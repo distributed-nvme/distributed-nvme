@@ -5277,6 +5277,411 @@ blob_batch_read_error(void)
 }
 
 static void
+blob_dirty_recovery_invalid_extents(void)
+{
+	struct spdk_blob_store bs = {};
+	struct spdk_bs_load_ctx ctx = {.bs = &bs};
+	struct spdk_blob_md_page page = {};
+	struct spdk_blob_md_descriptor_extent_rle *rle = (void *)page.descriptors;
+	struct spdk_blob_md_descriptor_extent_page *extent = (void *)page.descriptors;
+
+	bs.total_clusters = 16;
+	bs.num_free_clusters = bs.total_clusters;
+	ctx.used_clusters = spdk_bit_array_create(bs.total_clusters);
+	SPDK_CU_ASSERT_FATAL(ctx.used_clusters != NULL);
+
+	/* Do not silently truncate an incomplete RLE entry. */
+	rle->type = SPDK_MD_DESCRIPTOR_TYPE_EXTENT_RLE;
+	rle->length = sizeof(rle->extents[0]) + 1;
+	rle->extents[0].cluster_idx = 1;
+	rle->extents[0].length = 1;
+	CU_ASSERT(bs_load_replay_md_parse_page(&ctx, &page) == -EINVAL);
+
+	/* A descriptor cannot extend past the metadata page, even with a valid CRC. */
+	rle->length = sizeof(page.descriptors);
+	CU_ASSERT(bs_load_replay_md_parse_page(&ctx, &page) == -EINVAL);
+
+	/* Reject an extent crossing the end of the device before claiming any clusters. */
+	rle->length = sizeof(rle->extents[0]);
+	rle->extents[0].cluster_idx = bs.total_clusters - 1;
+	rle->extents[0].length = 2;
+	CU_ASSERT(bs_load_replay_md_parse_page(&ctx, &page) == -EINVAL);
+
+	/* Extent-page entries must also fit the used-cluster bitmap. */
+	memset(&page, 0, sizeof(page));
+	extent->type = SPDK_MD_DESCRIPTOR_TYPE_EXTENT_PAGE;
+	extent->length = sizeof(extent->start_cluster_idx) + sizeof(extent->cluster_idx[0]);
+	extent->cluster_idx[0] = bs.total_clusters;
+	CU_ASSERT(bs_load_replay_md_parse_page(&ctx, &page) == -EINVAL);
+	CU_ASSERT(bs.num_free_clusters == bs.total_clusters);
+	CU_ASSERT(spdk_bit_array_count_set(ctx.used_clusters) == 0);
+	spdk_bit_array_free(&ctx.used_clusters);
+}
+
+static void
+blob_dirty_recovery_multiple_extent_pages(void)
+{
+	struct spdk_blob_opts opts;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_blob *blob;
+	struct spdk_io_channel *channel;
+	spdk_blob_id blobid;
+	uint64_t offset, free_clusters;
+	uint8_t data[DEV_BUFFER_BLOCKLEN], readback[DEV_BUFFER_BLOCKLEN];
+
+	ut_spdk_blob_opts_init(&opts);
+	opts.use_extent_table = true;
+	opts.thin_provision = true;
+	opts.num_clusters = SPDK_EXTENTS_PER_EP + 1;
+	blob = ut_blob_create_and_open(g_bs, &opts);
+	blobid = spdk_blob_get_id(blob);
+	channel = spdk_bs_alloc_io_channel(g_bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	offset = SPDK_EXTENTS_PER_EP * bs_io_units_per_cluster(blob);
+	memset(data, 0x5a, sizeof(data));
+	spdk_blob_io_write(blob, channel, data, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	memset(data, 0xa5, sizeof(data));
+	spdk_blob_io_write(blob, channel, data, offset, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(blob->active.extent_pages[0] != 0);
+	CU_ASSERT(blob->active.extent_pages[1] != 0);
+	spdk_bs_free_io_channel(channel);
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	free_clusters = spdk_bs_free_cluster_count(g_bs);
+
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	bs_free(g_bs);
+	g_bs = NULL;
+	spdk_bs_load(init_dev(), &bs_opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	CU_ASSERT(spdk_bs_free_cluster_count(g_bs) == free_clusters);
+	spdk_bs_open_blob(g_bs, blobid, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
+	blob = g_blob;
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 2);
+	channel = spdk_bs_alloc_io_channel(g_bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	spdk_blob_io_read(blob, channel, readback, offset, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(memcmp(data, readback, sizeof(data)) == 0);
+	memset(data, 0x5a, sizeof(data));
+	spdk_blob_io_read(blob, channel, readback, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(memcmp(data, readback, sizeof(data)) == 0);
+	spdk_bs_free_io_channel(channel);
+	ut_blob_close_and_delete(g_bs, blob);
+}
+
+static void
+blob_dirty_recovery_corrupt_chain(void)
+{
+	struct spdk_blob *blob;
+	struct spdk_blob_md_page *page;
+	spdk_blob_id blobid;
+	struct spdk_bs_opts opts;
+	uint8_t xattr[4072 - sizeof(struct spdk_blob_md_descriptor_xattr) - 5] = {};
+	struct spdk_bs_super_block dirty_super;
+	uint64_t write_bytes;
+
+	blob = ut_blob_create_and_open(g_bs, NULL);
+	blobid = spdk_blob_get_id(blob);
+	CU_ASSERT(spdk_blob_set_xattr(blob, "large", xattr, sizeof(xattr)) == 0);
+	spdk_blob_resize(blob, 4, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+
+	page = (void *)&g_dev_buffer[bs_md_page_to_lba(g_bs, bs_blobid_to_page(blobid)) *
+							     g_bs->dev->blocklen];
+	SPDK_CU_ASSERT_FATAL(page->next != SPDK_INVALID_MD_PAGE);
+	page = (void *)&g_dev_buffer[bs_md_page_to_lba(g_bs, page->next) * g_bs->dev->blocklen];
+	page->crc ^= 1;
+	/* A valid root references this page. It cannot be discarded as unused metadata. */
+	memcpy(&dirty_super, g_dev_buffer, sizeof(dirty_super));
+	write_bytes = g_dev_write_bytes;
+	bs_free(g_bs);
+	g_bs = NULL;
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	spdk_bs_load(init_dev(), &opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EILSEQ);
+	CU_ASSERT(g_bs == NULL);
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(memcmp(&dirty_super, g_dev_buffer, sizeof(dirty_super)) == 0);
+}
+
+static void
+blob_dirty_recovery_reserved_cluster(void)
+{
+	struct spdk_blob_opts blob_opts;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_blob *blob;
+	struct spdk_blob_md_page *page;
+	struct spdk_blob_md_descriptor *desc;
+	struct spdk_blob_md_descriptor_extent_rle *rle = NULL;
+	spdk_blob_id blobid;
+	struct spdk_bs_super_block dirty_super;
+	uint64_t write_bytes;
+	size_t offset;
+
+	/* Use a metadata region spanning multiple clusters, so cluster 1 is reserved. */
+	bs_free(g_bs);
+	g_bs = NULL;
+	memset(g_dev_buffer, 0, DEV_BUFFER_SIZE);
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	bs_opts.num_md_pages = 512;
+	spdk_bs_init(init_dev(), &bs_opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	ut_spdk_blob_opts_init(&blob_opts);
+	blob_opts.use_extent_table = false;
+	blob_opts.num_clusters = 1;
+	blob = ut_blob_create_and_open(g_bs, &blob_opts);
+	blobid = spdk_blob_get_id(blob);
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	page = (void *)&g_dev_buffer[bs_md_page_to_lba(g_bs, bs_blobid_to_page(blobid)) *
+							     g_bs->dev->blocklen];
+	for (offset = 0; offset + sizeof(*desc) <= sizeof(page->descriptors);
+	     offset += sizeof(*desc) + desc->length) {
+		desc = (void *)(page->descriptors + offset);
+		if (desc->type == SPDK_MD_DESCRIPTOR_TYPE_EXTENT_RLE) {
+			rle = (void *)desc;
+			break;
+		}
+	}
+	SPDK_CU_ASSERT_FATAL(rle != NULL);
+	rle->extents[0].cluster_idx = 1;
+	page->crc = blob_md_page_calc_crc(page);
+	memcpy(&dirty_super, g_dev_buffer, sizeof(dirty_super));
+	write_bytes = g_dev_write_bytes;
+	bs_free(g_bs);
+	g_bs = NULL;
+	spdk_bs_load(init_dev(), &bs_opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EILSEQ);
+	CU_ASSERT(g_bs == NULL);
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(memcmp(&dirty_super, g_dev_buffer, sizeof(dirty_super)) == 0);
+}
+
+static void
+blob_dirty_recovery_force_write_failure(void)
+{
+	struct spdk_blob *blob;
+	struct spdk_bs_opts opts;
+	struct spdk_bs_super_block *super = (void *)g_dev_buffer;
+	struct spdk_bs_md_mask *mask;
+	struct spdk_power_failure_thresholds thresholds = {.write_threshold = 2};
+	spdk_blob_id blobid;
+	uint64_t free_clusters;
+	uint32_t md_page_size = g_bs->md_page_size;
+
+	blob = ut_blob_create_and_open(g_bs, NULL);
+	blobid = spdk_blob_get_id(blob);
+	spdk_blob_resize(blob, 4, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	free_clusters = spdk_bs_free_cluster_count(g_bs);
+	spdk_bs_unload(g_bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+	CU_ASSERT(super->clean == 1);
+
+	/* Force recovery repairs a stale blobid mask despite a clean superblock. */
+	mask = (void *)&g_dev_buffer[(uint64_t)super->used_blobid_mask_start * md_page_size];
+	memset(mask->mask, 0, spdk_divide_round_up(mask->length, 8));
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	opts.force_recover = true;
+	dev_set_power_failure_thresholds(thresholds);
+	spdk_bs_load(init_dev(), &opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	dev_reset_power_failure_event();
+	CU_ASSERT(g_bserrno == -EIO);
+	CU_ASSERT(g_bs == NULL);
+	CU_ASSERT(super->clean == 0);
+
+	/* A normal load must retry recovery, rather than trust the unfinished masks. */
+	spdk_bs_load(init_dev(), NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	CU_ASSERT(spdk_bs_free_cluster_count(g_bs) == free_clusters);
+	spdk_bs_open_blob(g_bs, blobid, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
+	CU_ASSERT(spdk_blob_get_num_clusters(g_blob) == 4);
+	ut_blob_close_and_delete(g_bs, g_blob);
+}
+
+static void
+bs_load_blobid_mask_read_failure(void)
+{
+	struct spdk_power_failure_thresholds thresholds = {.read_threshold = 4};
+	uint64_t write_bytes;
+
+	spdk_bs_unload(g_bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+	write_bytes = g_dev_write_bytes;
+
+	/* Clean load reads the superblock, page mask, cluster mask, then blobid mask. */
+	dev_set_power_failure_thresholds(thresholds);
+	spdk_bs_load(init_dev(), NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	dev_reset_power_failure_event();
+	CU_ASSERT(g_bserrno == -EIO);
+	CU_ASSERT(g_bs == NULL);
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+
+	spdk_bs_load(init_dev(), NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(g_bs != NULL);
+}
+
+static spdk_bs_sequence_cpl g_load_pool_nomem_cpl;
+static bool g_load_pool_nomem_dev_destroyed;
+
+static void
+bs_load_pool_nomem_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+{
+	/* The final mask completion creates the cluster bit pool. */
+	MOCK_SET(calloc, NULL);
+	g_load_pool_nomem_cpl(seq, cb_arg, bserrno);
+	MOCK_CLEAR(calloc);
+}
+
+static void
+bs_load_pool_nomem_read(struct spdk_bs_dev *dev, struct spdk_io_channel *channel,
+			void *payload, uint64_t lba, uint32_t lba_count,
+			struct spdk_bs_dev_cb_args *cb_args)
+{
+	struct spdk_bs_request_set *set = cb_args->cb_arg;
+
+	dev_read(dev, channel, payload, lba, lba_count, cb_args);
+	if (set->u.sequence.cb_fn == bs_load_used_blobids_cpl) {
+		g_load_pool_nomem_cpl = set->u.sequence.cb_fn;
+		set->u.sequence.cb_fn = bs_load_pool_nomem_cpl;
+	}
+}
+
+static void
+bs_load_pool_nomem_write(struct spdk_bs_dev *dev, struct spdk_io_channel *channel,
+			 void *payload, uint64_t lba, uint32_t lba_count,
+			 struct spdk_bs_dev_cb_args *cb_args)
+{
+	struct spdk_bs_request_set *set = cb_args->cb_arg;
+
+	dev_write(dev, channel, payload, lba, lba_count, cb_args);
+	if (set->u.sequence.cb_fn == bs_load_write_used_clusters_cpl) {
+		g_load_pool_nomem_cpl = set->u.sequence.cb_fn;
+		set->u.sequence.cb_fn = bs_load_pool_nomem_cpl;
+	}
+}
+
+static void
+bs_load_pool_nomem_destroy(struct spdk_bs_dev *dev)
+{
+	g_load_pool_nomem_dev_destroyed = true;
+	dev_destroy(dev);
+}
+
+static void
+bs_load_pool_nomem_complete(void *cb_arg, struct spdk_blob_store *bs, int bserrno)
+{
+	/* Allow the test thread's message queue to allocate during device cleanup. */
+	MOCK_CLEAR(calloc);
+	bs_op_with_handle_complete(cb_arg, bs, bserrno);
+}
+
+static void
+bs_load_pool_nomem_common(bool dirty)
+{
+	struct spdk_blob *blob;
+	struct spdk_bs_dev *dev;
+	struct spdk_blob_opts opts;
+	spdk_blob_id blobid;
+	uint64_t free_clusters;
+
+	ut_spdk_blob_opts_init(&opts);
+	opts.num_clusters = 4;
+	blob = ut_blob_create_and_open(g_bs, &opts);
+	blobid = spdk_blob_get_id(blob);
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	free_clusters = spdk_bs_free_cluster_count(g_bs);
+	if (dirty) {
+		bs_free(g_bs);
+	} else {
+		spdk_bs_unload(g_bs, bs_op_complete, NULL);
+	}
+	poll_threads();
+	g_bs = NULL;
+
+	dev = init_dev();
+	dev->destroy = bs_load_pool_nomem_destroy;
+	if (dirty) {
+		dev->write = bs_load_pool_nomem_write;
+	} else {
+		dev->read = bs_load_pool_nomem_read;
+	}
+	g_load_pool_nomem_dev_destroyed = false;
+	spdk_bs_load(dev, NULL, bs_load_pool_nomem_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -ENOMEM);
+	CU_ASSERT(g_bs == NULL);
+	CU_ASSERT(g_load_pool_nomem_dev_destroyed);
+
+	/* Allocation failure must release the failed store and allow a fresh load. */
+	spdk_bs_load(init_dev(), NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	CU_ASSERT(spdk_bs_free_cluster_count(g_bs) == free_clusters);
+	spdk_bs_open_blob(g_bs, blobid, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
+	CU_ASSERT(spdk_blob_get_num_clusters(g_blob) == 4);
+	ut_blob_close_and_delete(g_bs, g_blob);
+}
+
+static void
+bs_load_pool_nomem(void)
+{
+	bs_load_pool_nomem_common(false);
+}
+
+static void
+blob_dirty_recovery_pool_nomem(void)
+{
+	bs_load_pool_nomem_common(true);
+}
+
+static void
 blob_flags(void)
 {
 	struct spdk_blob_store *bs = g_bs;
@@ -5431,7 +5836,8 @@ bs_version(void)
 	poll_threads();
 	CU_ASSERT(g_bserrno == 0);
 	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
-	CU_ASSERT(super->clean == 1);
+	/* Rebuilding the missing v2 blobid mask marks the store dirty before writing masks. */
+	CU_ASSERT(super->clean == 0);
 	bs = g_bs;
 
 	/*
@@ -13166,6 +13572,8 @@ blob_delete_snapshot_power_failure(void)
 		 * reports success, changes to both blobs should already persisted. */
 		dev_reset_power_failure_event();
 		ut_bs_dirty_load(&bs, NULL);
+		/* Snapshot crash recovery must account for each physical cluster only once. */
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == spdk_bit_pool_count_free(bs->used_clusters));
 
 		SPDK_CU_ASSERT_FATAL(spdk_bit_pool_is_allocated(bs->used_clusters, first_data_cluster));
 		SPDK_CU_ASSERT_FATAL(!spdk_bit_pool_is_allocated(bs->used_clusters, first_data_cluster + 10));
@@ -13277,6 +13685,8 @@ blob_create_snapshot_power_failure(void)
 		 * reports success, both blobs should be power-fail safe. */
 		dev_reset_power_failure_event();
 		ut_bs_dirty_load(&bs, NULL);
+		/* Snapshot crash recovery must account for each physical cluster only once. */
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == spdk_bit_pool_count_free(bs->used_clusters));
 
 		SPDK_CU_ASSERT_FATAL(spdk_bit_pool_is_allocated(bs->used_clusters, first_data_cluster));
 		SPDK_CU_ASSERT_FATAL(!spdk_bit_pool_is_allocated(bs->used_clusters, first_data_cluster + 10));
@@ -16647,6 +17057,9 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite, bs_load_custom_cluster_size);
 		CU_ADD_TEST(suite, bs_load_after_failed_grow);
 		CU_ADD_TEST(suite, bs_load_error);
+		CU_ADD_TEST(suite_bs, bs_load_blobid_mask_read_failure);
+		CU_ADD_TEST(suite_bs, bs_load_pool_nomem);
+		CU_ADD_TEST(suite_bs, blob_dirty_recovery_pool_nomem);
 		CU_ADD_TEST(suite_bs, bs_unload);
 		CU_ADD_TEST(suite, bs_unload_hotremove);
 		CU_ADD_TEST(suite, bs_abandon_no_writes);
@@ -16673,6 +17086,11 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite_bs, blob_crc);
 		CU_ADD_TEST(suite, super_block_crc);
 		CU_ADD_TEST(suite, blob_batch_read_error);
+		CU_ADD_TEST(suite_bs, blob_dirty_recovery_multiple_extent_pages);
+		CU_ADD_TEST(suite, blob_dirty_recovery_invalid_extents);
+		CU_ADD_TEST(suite_bs, blob_dirty_recovery_force_write_failure);
+		CU_ADD_TEST(suite_bs, blob_dirty_recovery_reserved_cluster);
+		CU_ADD_TEST(suite_bs, blob_dirty_recovery_corrupt_chain);
 		CU_ADD_TEST(suite_blob, blob_dirty_shutdown);
 		CU_ADD_TEST(suite_bs, blob_flags);
 		CU_ADD_TEST(suite_bs, bs_version);
