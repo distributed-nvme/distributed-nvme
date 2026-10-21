@@ -5449,6 +5449,485 @@ blob_insert_cluster_after_snapshot_write_fails(void)
 	poll_threads();
 }
 
+/*
+ * Whether the blob's metadata on the device (g_dev_buffer) maps cluster
+ * cluster_num to the cluster the blob maps it to in memory: in its extent
+ * page, or without an extent table in the extents of its md pages.
+ */
+static bool
+ut_cluster_mapped_on_disk(struct spdk_blob *blob, uint32_t cluster_num)
+{
+	struct spdk_blob_store *bs = blob->bs;
+	uint64_t lba = blob->active.clusters[cluster_num];
+	struct spdk_blob_md_descriptor_extent_page *ep;
+	struct spdk_blob_md_descriptor_extent_rle *rle;
+	struct spdk_blob_md_descriptor *desc;
+	struct spdk_blob_md_page *page;
+	uint64_t want, seen = 0, n, i;
+	uint32_t page_num;
+	size_t cur;
+
+	if (lba == 0) {
+		return false;
+	}
+	want = bs_lba_to_cluster(bs, lba);
+	if (blob->use_extent_table) {
+		page_num = *bs_cluster_to_extent_page(blob, cluster_num);
+		if (page_num == 0) {
+			return false;
+		}
+	} else {
+		/* the first md page of a blob is the one of its id, page 0 included */
+		page_num = bs_blobid_to_page(blob->id);
+	}
+	while (page_num != SPDK_INVALID_MD_PAGE) {
+		page = (struct spdk_blob_md_page *)&g_dev_buffer[bs_md_page_to_lba(bs, page_num) *
+						      bs->dev->blocklen];
+		cur = 0;
+		while (cur < sizeof(page->descriptors)) {
+			desc = (struct spdk_blob_md_descriptor *)&page->descriptors[cur];
+			if (desc->type == SPDK_MD_DESCRIPTOR_TYPE_PADDING && desc->length == 0) {
+				break;
+			}
+			if (desc->type == SPDK_MD_DESCRIPTOR_TYPE_EXTENT_PAGE) {
+				ep = (struct spdk_blob_md_descriptor_extent_page *)desc;
+				n = (ep->length - sizeof(ep->start_cluster_idx)) / sizeof(ep->cluster_idx[0]);
+				if (cluster_num >= ep->start_cluster_idx &&
+				    cluster_num - ep->start_cluster_idx < n) {
+					return ep->cluster_idx[cluster_num - ep->start_cluster_idx] == want;
+				}
+			} else if (desc->type == SPDK_MD_DESCRIPTOR_TYPE_EXTENT_RLE) {
+				rle = (struct spdk_blob_md_descriptor_extent_rle *)desc;
+				for (i = 0; i < rle->length / sizeof(rle->extents[0]); i++) {
+					if (cluster_num < seen + rle->extents[i].length) {
+						return rle->extents[i].cluster_idx != 0 &&
+						       rle->extents[i].cluster_idx + (cluster_num - seen) == want;
+					}
+					seen += rle->extents[i].length;
+				}
+			}
+			cur += sizeof(*desc) + desc->length;
+		}
+		page_num = blob->use_extent_table ? SPDK_INVALID_MD_PAGE : page->next;
+	}
+	return false;
+}
+
+/* An op on a cluster being allocated: its status, when it completed, and
+ * whether the cluster's mapping was on disk then. */
+static struct ut_window_op {
+	bool done, mapped_on_disk;
+	int rc, seq;
+} g_window_ops[3];
+static int g_window_seq;
+static struct spdk_blob *g_window_blob;
+static uint32_t g_window_cluster;
+
+static void
+window_op_cpl(void *cb_arg, int bserrno)
+{
+	struct ut_window_op *op = cb_arg;
+
+	op->rc = bserrno;
+	op->seq = ++g_window_seq;
+	op->done = true;
+	op->mapped_on_disk = ut_cluster_mapped_on_disk(g_window_blob, g_window_cluster);
+}
+
+static void
+ut_window_reset(struct spdk_blob *blob, uint32_t cluster_num)
+{
+	memset(g_window_ops, 0, sizeof(g_window_ops));
+	g_window_seq = 0;
+	g_window_blob = blob;
+	g_window_cluster = cluster_num;
+}
+
+enum ut_alloc_window_op {
+	UT_ALLOC_WINDOW_WRITE,
+	UT_ALLOC_WINDOW_WRITEV,
+	UT_ALLOC_WINDOW_UNMAP,
+};
+
+/* A thin blob of one cluster, written with 0xE5 and then snapshotted: the
+ * next write to the blob allocates the cluster and copies the snapshot's. */
+static void
+ut_cow_blob_with_snapshot(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
+			  struct spdk_blob **blob, struct spdk_blob **snapshot)
+{
+	struct spdk_blob_opts opts;
+	uint64_t len = spdk_bs_get_cluster_size(bs);
+	uint8_t *buf = malloc(len);
+
+	SPDK_CU_ASSERT_FATAL(buf != NULL);
+	memset(buf, 0xE5, len);
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 1;
+	*blob = ut_blob_create_and_open(bs, &opts);
+	spdk_blob_io_write(*blob, channel, buf, 0, len / spdk_bs_get_io_unit_size(bs),
+			   blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	free(buf);
+
+	spdk_bs_create_snapshot(bs, spdk_blob_get_id(*blob), NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_blobid != SPDK_BLOBID_INVALID);
+	spdk_bs_open_blob(bs, g_blobid, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
+	*snapshot = g_blob;
+	CU_ASSERT((*blob)->active.clusters[0] == 0);
+}
+
+/*
+ * Write A starts the allocation of cluster 0. Step thread 0 one message at a
+ * time until the insert has mapped the cluster while A has not completed; then
+ * issue op B on the same channel and cluster, and after a write B a write C.
+ * Every write must complete only once the cluster's mapping is on disk, and
+ * all ops succeed. Returns the first byte of io unit 1 as read back: ops
+ * queued behind an allocation are re-executed in arrival order, and
+ * bs_dev_common writes at submission, so it is the last write's, or zeroes
+ * after the unmap. (A write after the unmap is not ordered after it: the unmap
+ * releases the cluster asynchronously.)
+ */
+static uint8_t
+ut_alloc_window_race(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
+		     struct spdk_blob *blob, enum ut_alloc_window_op op_b)
+{
+	uint64_t io_unit_size = spdk_bs_get_io_unit_size(bs);
+	uint64_t cluster_io_units = spdk_bs_get_cluster_size(bs) / io_unit_size;
+	uint8_t *a = malloc(io_unit_size), *b = malloc(io_unit_size);
+	uint8_t *c = malloc(io_unit_size), *r = malloc(io_unit_size);
+	struct iovec iov_a, iov_b;
+	uint8_t got;
+	int i;
+
+	SPDK_CU_ASSERT_FATAL(a != NULL && b != NULL && c != NULL && r != NULL);
+	memset(a, 0xA1, io_unit_size);
+	memset(b, 0xB2, io_unit_size);
+	memset(c, 0xC3, io_unit_size);
+	iov_a.iov_base = a;
+	iov_a.iov_len = io_unit_size;
+	iov_b.iov_base = b;
+	iov_b.iov_len = io_unit_size;
+	ut_window_reset(blob, 0);
+	CU_ASSERT(blob->active.clusters[0] == 0);
+
+	if (op_b == UT_ALLOC_WINDOW_WRITEV) {
+		spdk_blob_io_writev(blob, channel, &iov_a, 1, 1, 1, window_op_cpl, &g_window_ops[0]);
+	} else {
+		spdk_blob_io_write(blob, channel, a, 1, 1, window_op_cpl, &g_window_ops[0]);
+	}
+
+	/* Step until the insert has mapped the cluster. */
+	for (i = 0; i < 100000 && blob->active.clusters[0] == 0; i++) {
+		poll_thread_times(0, 1);
+	}
+	SPDK_CU_ASSERT_FATAL(blob->active.clusters[0] != 0);
+	CU_ASSERT(!g_window_ops[0].done);
+
+	switch (op_b) {
+	case UT_ALLOC_WINDOW_WRITE:
+		spdk_blob_io_write(blob, channel, b, 1, 1, window_op_cpl, &g_window_ops[1]);
+		break;
+	case UT_ALLOC_WINDOW_WRITEV:
+		spdk_blob_io_writev(blob, channel, &iov_b, 1, 1, 1, window_op_cpl, &g_window_ops[1]);
+		break;
+	case UT_ALLOC_WINDOW_UNMAP:
+		spdk_blob_io_unmap(blob, channel, 0, cluster_io_units, window_op_cpl, &g_window_ops[1]);
+		break;
+	}
+	if (op_b != UT_ALLOC_WINDOW_UNMAP) {
+		spdk_blob_io_write(blob, channel, c, 1, 1, window_op_cpl, &g_window_ops[2]);
+	} else {
+		g_window_ops[2].done = true;
+		g_window_ops[2].mapped_on_disk = true;
+	}
+	poll_threads();
+	for (i = 0; i < 3; i++) {
+		CU_ASSERT(g_window_ops[i].done && g_window_ops[i].rc == 0);
+		if (i != 1 || op_b != UT_ALLOC_WINDOW_UNMAP) {
+			CU_ASSERT(g_window_ops[i].mapped_on_disk);
+		}
+	}
+
+	memset(r, 0x5C, io_unit_size);
+	spdk_blob_io_read(blob, channel, r, 1, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	got = r[0];
+	CU_ASSERT(r[io_unit_size - 1] == got);
+
+	free(a);
+	free(b);
+	free(c);
+	free(r);
+	return got;
+}
+
+static void
+blob_alloc_window_keeps_order(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_io_channel *channel;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob, *snapshot;
+	int op_b, cow;
+
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+
+	for (op_b = UT_ALLOC_WINDOW_WRITE; op_b <= UT_ALLOC_WINDOW_UNMAP; op_b++) {
+		for (cow = 0; cow < 2; cow++) {
+			/* Only a thin blob backed by zeroes releases a cluster on unmap. */
+			if (cow && op_b == UT_ALLOC_WINDOW_UNMAP) {
+				continue;
+			}
+			snapshot = NULL;
+			if (cow) {
+				ut_cow_blob_with_snapshot(bs, channel, &blob, &snapshot);
+			} else {
+				ut_spdk_blob_opts_init(&opts);
+				opts.thin_provision = true;
+				opts.num_clusters = 1;
+				blob = ut_blob_create_and_open(bs, &opts);
+			}
+
+			CU_ASSERT(ut_alloc_window_race(bs, channel, blob, op_b) ==
+				  (op_b == UT_ALLOC_WINDOW_UNMAP ? 0x00 : 0xC3));
+			ut_check_cluster_map(blob);
+
+			ut_blob_close_and_delete(bs, blob);
+			if (snapshot != NULL) {
+				ut_blob_close_and_delete(bs, snapshot);
+			}
+		}
+	}
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+}
+
+/*
+ * A cluster allocation that fails fails the ops queued behind it, and maps
+ * nothing. Write A allocates cluster 0 of a thin blob, ops B and C to the same
+ * cluster queue behind it, and the allocation's first metadata write fails.
+ */
+static void
+blob_alloc_failure_fails_queued_ops(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_io_channel *channel;
+	struct spdk_power_failure_thresholds thresholds = {};
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	uint8_t payload[BLOCKLEN];
+	uint64_t free_before;
+	int i;
+
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	memset(payload, 0xA1, sizeof(payload));
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 1;
+	blob = ut_blob_create_and_open(bs, &opts);
+	free_before = spdk_bs_free_cluster_count(bs);
+	ut_window_reset(blob, 0);
+
+	thresholds.write_threshold = 1;
+	dev_set_power_failure_thresholds(thresholds);
+	spdk_blob_io_write(blob, channel, payload, 1, 1, window_op_cpl, &g_window_ops[0]);
+	spdk_blob_io_write(blob, channel, payload, 2, 1, window_op_cpl, &g_window_ops[1]);
+	spdk_blob_io_write(blob, channel, payload, 1, 1, window_op_cpl, &g_window_ops[2]);
+	poll_threads();
+	dev_reset_power_failure_event();
+
+	for (i = 0; i < 3; i++) {
+		CU_ASSERT(g_window_ops[i].done && g_window_ops[i].rc != 0);
+	}
+	CU_ASSERT(blob->active.clusters[0] == 0);
+	ut_check_cluster_map(blob);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+
+	ut_blob_close_and_delete(bs, blob);
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+}
+
+/*
+ * A write to a cluster whose allocation is in flight on another channel
+ * completes only once the cluster's mapping is on disk. Write A allocates
+ * cluster 1 on channel 0, and its extent page write is held; write B to the
+ * same cluster on channel 1 (other = 1) must not complete meanwhile. B
+ * allocates a cluster of its own, finds cluster 1 mapped when its insert runs,
+ * gives its cluster back and is written to A's. other = 0 is B on channel 0.
+ * Both writes survive a dirty load.
+ */
+static void
+blob_alloc_window_other_channel(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_io_channel *ch0, *ch1;
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
+	uint8_t a[BLOCKLEN], b[BLOCKLEN];
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	spdk_blob_id id;
+	uint64_t free_before;
+	int other;
+
+	if (!g_use_extent_table) {
+		/* without one, the cluster is mapped before the md sync */
+		return;
+	}
+	memset(a, 0xA1, sizeof(a));
+	memset(b, 0xB2, sizeof(b));
+	for (other = 1; other >= 0; other--) {
+		ch0 = spdk_bs_alloc_io_channel(bs);
+		set_thread(1);
+		ch1 = spdk_bs_alloc_io_channel(bs);
+		set_thread(0);
+		SPDK_CU_ASSERT_FATAL(ch0 != NULL && ch1 != NULL);
+		ut_spdk_blob_opts_init(&opts);
+		opts.thin_provision = true;
+		opts.num_clusters = 2;
+		blob = ut_blob_create_and_open(bs, &opts);
+		id = spdk_blob_get_id(blob);
+		/* cluster 0 first: its extent page exists and covers cluster 1 */
+		spdk_blob_io_write(blob, ch0, a, 0, 1, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		free_before = spdk_bs_free_cluster_count(bs);
+
+		ut_hold_io(bs, false, bs_md_page_to_lba(bs, blob->active.extent_pages[0]));
+		ut_window_reset(blob, 1);
+		spdk_blob_io_write(blob, ch0, a, cluster_io + 1, 1, window_op_cpl, &g_window_ops[0]);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_held_io.held && !g_window_ops[0].done);
+		CU_ASSERT(blob->active.clusters[1] == 0);
+
+		if (other) {
+			set_thread(1);
+			spdk_blob_io_write(blob, ch1, b, cluster_io + 2, 1, window_op_cpl, &g_window_ops[1]);
+			set_thread(0);
+		} else {
+			spdk_blob_io_write(blob, ch0, b, cluster_io + 2, 1, window_op_cpl, &g_window_ops[1]);
+		}
+		poll_threads();
+		CU_ASSERT(!g_window_ops[1].done);
+
+		ut_release_held_io(bs, false);
+		poll_threads();
+		CU_ASSERT(g_window_ops[0].done && g_window_ops[0].rc == 0 && g_window_ops[0].mapped_on_disk);
+		CU_ASSERT(g_window_ops[1].done && g_window_ops[1].rc == 0 && g_window_ops[1].mapped_on_disk);
+		/* B's own cluster went back */
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before - 1);
+		ut_check_cluster_map(blob);
+		ut_read_unit_is(blob, ch0, cluster_io + 1, 0xA1);
+		ut_read_unit_is(blob, ch0, cluster_io + 2, 0xB2);
+
+		spdk_blob_close(blob, blob_op_complete, NULL);
+		poll_threads();
+		spdk_bs_free_io_channel(ch0);
+		set_thread(1);
+		spdk_bs_free_io_channel(ch1);
+		set_thread(0);
+		poll_threads();
+		ut_bs_dirty_load(&bs, NULL);
+		spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+		blob = g_blob;
+		ch0 = spdk_bs_alloc_io_channel(bs);
+		SPDK_CU_ASSERT_FATAL(ch0 != NULL);
+		ut_read_unit_is(blob, ch0, cluster_io + 1, 0xA1);
+		ut_read_unit_is(blob, ch0, cluster_io + 2, 0xB2);
+		spdk_bs_free_io_channel(ch0);
+		poll_threads();
+		spdk_blob_close(blob, blob_op_complete, NULL);
+		poll_threads();
+		spdk_bs_delete_blob(bs, id, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+	}
+}
+
+/*
+ * The first write to a thin blob allocates a new extent page: the page is
+ * written, then the blob md that points the extent table at it. If that md
+ * sync fails, the write fails, the cluster is not mapped, the extent table
+ * does not point at the page, and the page and the cluster are released; the
+ * next write succeeds and survives a reload.
+ */
+static void
+blob_alloc_md_sync_fails(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_io_channel *channel;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	uint8_t payload[BLOCKLEN];
+	uint64_t free_before, md_before;
+	spdk_blob_id id;
+
+	if (!g_use_extent_table) {
+		return;
+	}
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	memset(payload, 0xA9, sizeof(payload));
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 1;
+	blob = ut_blob_create_and_open(bs, &opts);
+	id = spdk_blob_get_id(blob);
+	free_before = spdk_bs_free_cluster_count(bs);
+	md_before = spdk_bit_array_count_set(bs->used_md_pages);
+
+	ut_hold_io(bs, false, bs_md_page_to_lba(bs, bs_blobid_to_page(id)));
+	ut_window_reset(blob, 0);
+	spdk_blob_io_write(blob, channel, payload, 1, 1, window_op_cpl, &g_window_ops[0]);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_held_io.held && !g_window_ops[0].done);
+	CU_ASSERT(blob->active.extent_pages[0] != 0);
+	CU_ASSERT(blob->active.clusters[0] == 0);
+	ut_release_held_io(bs, true);
+	poll_threads();
+
+	CU_ASSERT(g_window_ops[0].done && g_window_ops[0].rc != 0);
+	CU_ASSERT(blob->active.clusters[0] == 0);
+	CU_ASSERT(blob->active.extent_pages[0] == 0);
+	CU_ASSERT(spdk_bit_array_count_set(bs->used_md_pages) == md_before);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+	ut_check_cluster_map(blob);
+
+	spdk_blob_io_write(blob, channel, payload, 1, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(ut_cluster_mapped_on_disk(blob, 0));
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_bs_reload(&bs, NULL);
+	spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	blob = g_blob;
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_read_unit_is(blob, channel, 1, 0xA9);
+	ut_check_cluster_map(blob);
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+}
+
 static void
 blob_thin_prov_rw(void)
 {
@@ -11500,6 +11979,10 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite_bs, blob_snapshot_waits_for_cow_alloc);
 		CU_ADD_TEST(suite_bs, blob_insert_cluster_write_fails);
 		CU_ADD_TEST(suite_bs, blob_insert_cluster_after_snapshot_write_fails);
+		CU_ADD_TEST(suite_bs, blob_alloc_window_keeps_order);
+		CU_ADD_TEST(suite_bs, blob_alloc_failure_fails_queued_ops);
+		CU_ADD_TEST(suite_bs, blob_alloc_window_other_channel);
+		CU_ADD_TEST(suite_bs, blob_alloc_md_sync_fails);
 		CU_ADD_TEST(suite_bs, blob_thin_prov_rw);
 		CU_ADD_TEST(suite, blob_thin_prov_write_count_io);
 		CU_ADD_TEST(suite, blob_thin_prov_unmap_cluster);

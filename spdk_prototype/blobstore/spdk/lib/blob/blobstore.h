@@ -232,6 +232,10 @@ struct spdk_bs_channel {
 
 	/* Freezes waiting for this channel's cluster allocation of their blob. */
 	TAILQ_HEAD(, spdk_bs_freeze_wait) freeze_waits;
+	/* The cluster whose allocation is in flight on this channel, if any.
+	 * Its allocating op is the head of need_cluster_alloc. */
+	struct spdk_blob		*alloc_blob;
+	uint32_t			alloc_cluster_num;
 
 	/* This page is only used during release of an existing cluster. */
 	struct spdk_blob_md_page        *release_cluster_page;
