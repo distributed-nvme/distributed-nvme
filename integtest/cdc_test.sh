@@ -125,7 +125,11 @@ WAIT_STAS=30
 SETTLE=3
 # The outage case keeps every cdc down this long, past the 600 seconds after
 # which the kernel gives up a host's lost connection to a cdc at its default
-# ctrl_loss_tmo, and probes the host every OUTAGE_PROBE seconds meanwhile.
+# ctrl_loss_tmo, and probes the host every OUTAGE_PROBE seconds meanwhile. A
+# run of the outage case alone may give another length (--outage-secs); for
+# one shorter than OUTAGE_GIVEUP no probe comes late enough to check that the
+# kernel gave the discovery controllers up, and the case logs that it did not
+# check it.
 OUTAGE_SECS=900
 OUTAGE_PROBE=30
 # From OUTAGE_GIVEUP seconds into the outage, the kernel must have given up
@@ -215,6 +219,8 @@ GHOST_ID=""
 JQ=jq
 ONLY=""
 CLEANUP_ONLY=0
+# --outage-secs as the command line gives it, empty when absent (parse_args).
+OUTAGE_SECS_OPT=""
 CASE=setup
 CID=""
 CID2=""
@@ -3575,12 +3581,14 @@ writes_grow() { # <n>
 	[ "$ok" -gt "$1" ]
 }
 
-# case_outage: every cdc down for OUTAGE_SECS under a host's writes, past
-# the kernel's default 600 seconds after which a host gives up its lost
-# discovery connections, which the case checks the kernel did. nvme-stas
-# must keep the data connection the whole time, and the host's writes must
-# go on without one failure; once the fleet is back, the hosts reconnect at
-# stafd's next retry and the data connection still stands. The case uses
+# case_outage: every cdc down for OUTAGE_SECS under a host's writes, by
+# default past the kernel's default 600 seconds after which a host gives up
+# its lost discovery connections, which the case then checks the kernel
+# did. nvme-stas must keep the data connection the whole time, and the
+# host's writes must go on without one failure; once the fleet is back, the
+# hosts reconnect, at stafd's next retry when the kernel gave them up and at
+# the kernel's own retry when it did not, and the data connection still
+# stands. The case uses
 # ssX on port4 for H1, a path no earlier case gave h1, so that stacd holds
 # no record of it from an earlier case.
 case_outage() {
@@ -3647,11 +3655,17 @@ case_outage() {
 			gaveup=1
 		fi
 	done
-	[ "$gaveup" = 1 ] || die "no probe came ${OUTAGE_GIVEUP}s or more into the outage"
-	log "  ok: h1 kept ssX and wrote $last times through ${OUTAGE_SECS}s of no cdc," \
-		"after the kernel gave up its discovery controllers"
+	if [ "$OUTAGE_SECS" -ge "$OUTAGE_GIVEUP" ]; then
+		[ "$gaveup" = 1 ] || die "no probe came ${OUTAGE_GIVEUP}s or more into the outage"
+		log "  ok: h1 kept ssX and wrote $last times through ${OUTAGE_SECS}s of no cdc," \
+			"after the kernel gave up its discovery controllers"
+	else
+		log "  ok: h1 kept ssX and wrote $last times through ${OUTAGE_SECS}s of no cdc;" \
+			"the outage was shorter than ${OUTAGE_GIVEUP}s, so the kernel's give-up" \
+			"of the discovery controllers was not checked"
+	fi
 
-	stage restart "relaunch the fleet: the hosts reconnect at stafd's next retry, and ssX still stands"
+	stage restart "relaunch the fleet: the hosts reconnect, and ssX still stands"
 	for i in 0 1 2 3; do start_cdc "$i"; done
 	for dir in "${CDC_DIRS[@]}"; do
 		wait_until "$WAIT_SHORT" "$dir: cdc scan complete" \
@@ -3820,8 +3834,8 @@ case_ha() {
 
 usage() {
 	cat >&2 <<EOF
-usage: bash integtest/cdc_test.sh [--only <case>] [--cleanup-only] \\
-           user@<s1> user@<s2> user@<h1> user@<h2>
+usage: bash integtest/cdc_test.sh [--only <case>] [--outage-secs N] \\
+           [--cleanup-only] user@<s1> user@<s2> user@<h1> user@<h2>
 
   s1  etcd + the dnv-cdc fleet   (plain user, NO sudo needed)
   s2  the nvmet target server    (passwordless sudo)
@@ -3829,6 +3843,9 @@ usage: bash integtest/cdc_test.sh [--only <case>] [--cleanup-only] \\
   h2  host 2                     (passwordless sudo)
 
 cases: ${CASES[*]}
+
+--outage-secs N keeps the fleet down N seconds in the outage case (default
+$OUTAGE_SECS); only --only outage takes it.
 EOF
 	exit 2
 }
@@ -3847,6 +3864,15 @@ parse_args() {
 			;;
 		--cleanup-only)
 			CLEANUP_ONLY=1
+			shift
+			;;
+		--outage-secs)
+			[ $# -ge 2 ] || usage
+			OUTAGE_SECS_OPT=$2
+			shift 2
+			;;
+		--outage-secs=*)
+			OUTAGE_SECS_OPT=${1#*=}
 			shift
 			;;
 		-h | --help) usage ;;
@@ -3873,6 +3899,15 @@ parse_args() {
 			[ "$name" = "$ONLY" ] && known=1
 		done
 		[ "$known" -eq 1 ] || usage
+	fi
+	# The outage case's length: only a run of that case alone takes another,
+	# so a default run stays as it is.
+	if [ -n "$OUTAGE_SECS_OPT" ]; then
+		[ "$ONLY" = outage ] || usage
+		case "$OUTAGE_SECS_OPT" in
+		'' | *[!0-9]* | 0*) usage ;;
+		esac
+		OUTAGE_SECS=$OUTAGE_SECS_OPT
 	fi
 }
 

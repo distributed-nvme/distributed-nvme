@@ -805,6 +805,10 @@ SLICE_CNT_SET=0
 # (keep_logs). LOGS_CASE names the case whose logs the guests hold now: the
 # case run_case last started, or "setup" while a build runs.
 KEEP_LOGS=""
+# --fsync-delay-ms and --fsync-writer as the command line gives them, empty
+# when absent; parse_args sets FSYNC_META_DELAY_MS and FSYNC_WRITER from them.
+FSYNC_DELAY_OPT=""
+FSYNC_WRITER_OPT=""
 LOGS_CASE=setup
 CASE=setup
 TRACE=it-setup
@@ -1575,6 +1579,7 @@ usage() {
 usage: bash integtest/e2e_test.sh [--only <case>] [--cleanup-only]
            [--slice-cnt N] [--redund raid1|none] [--dns-per-vm N]
            [--keep-logs DIR] [--pool-cnt N] [--soak-hours H]
+           [--fsync-delay-ms N] [--fsync-writer fsync|dsync]
            --cp user@ip --cn user@ip … --dn user@ip … --host user@ip …
 
 roles (repeatable flags; nothing is positional, nothing is hardcoded):
@@ -1614,6 +1619,13 @@ parameters:
                       $MANY_POOL_CNT_DEFAULT; 1..$MANY_POOL_CNT_MAX); that case alone takes it, and
                       it builds one-slice raid1 pools, so it refuses
                       --slice-cnt other than 1 and --redund none
+  --fsync-delay-ms N  the delay, in ms, the react case's fsync step puts on
+                      what the primary sends to the meta groups' legs
+                      (default $FSYNC_META_DELAY_MS_DEFAULT; 0 puts none in); only
+                      --only react takes it
+  --fsync-writer W    that step's writer: fsync, each write followed by an
+                      fsync (the default), or dsync, each write with direct
+                      IO and O_DSYNC and no fsync; only --only react takes it
   --soak-hours H       the soak case's length in hours, a decimal number
                       (default $SOAK_HOURS_DEFAULT; at least 30 minutes); that case alone
                       takes it, and it builds one-slice raid1 as setup's
@@ -1770,6 +1782,24 @@ parse_args() {
 			KEEP_LOGS=${1#*=}
 			shift
 			;;
+		--fsync-delay-ms)
+			[ $# -ge 2 ] || usage
+			FSYNC_DELAY_OPT=$2
+			shift 2
+			;;
+		--fsync-delay-ms=*)
+			FSYNC_DELAY_OPT=${1#*=}
+			shift
+			;;
+		--fsync-writer)
+			[ $# -ge 2 ] || usage
+			FSYNC_WRITER_OPT=$2
+			shift 2
+			;;
+		--fsync-writer=*)
+			FSYNC_WRITER_OPT=${1#*=}
+			shift
+			;;
 		-h | --help) usage ;;
 		*) usage ;;
 		esac
@@ -1812,6 +1842,25 @@ parse_args() {
 		[ "$SOAK_SECS" -ge 1800 ] || usage
 	elif [ -n "$SOAK_HOURS" ]; then
 		usage
+	fi
+	# The react case's fsync step can run with no slowing of the pool's
+	# commits, or with the writer that uses O_DSYNC (e2e_integtest.md, The
+	# cases, react); only a run of that case alone takes either, so a
+	# default run stays as it is.
+	if [ -n "$FSYNC_DELAY_OPT$FSYNC_WRITER_OPT" ]; then
+		[ "$ONLY" = react ] || usage
+	fi
+	if [ -n "$FSYNC_DELAY_OPT" ]; then
+		case "$FSYNC_DELAY_OPT" in
+		'' | *[!0-9]* | 0?*) usage ;;
+		esac
+		FSYNC_META_DELAY_MS=$FSYNC_DELAY_OPT
+	fi
+	if [ -n "$FSYNC_WRITER_OPT" ]; then
+		case "$FSYNC_WRITER_OPT" in
+		fsync | dsync) FSYNC_WRITER=$FSYNC_WRITER_OPT ;;
+		*) usage ;;
+		esac
 	fi
 	# The upgrade case's pools are RAID1, as only a RAID1 pool gets the array
 	# flag's write after the upgrade that makes its restore check read the
@@ -7691,11 +7740,12 @@ FSYNC_WATCH_SECS=60
 FSYNC_WATCH_MISSES=4
 
 # fsync_start <uuid> <jobs> <writes a job> <stride bytes> <iops a job>
-# [<fsync 1|0> [<offset bytes>]] starts the writer DETACHED (fsync_run):
+# [<fsync 1|0|dsync> [<offset bytes>]] starts the writer DETACHED (fsync_run):
 # `fsync=started pid=<pid> node=<node>`. With <fsync> 0 the writes take no
 # fsync, and the pool commits their mappings on its own, about once a
-# second, which is the writer of the react case's group cut; <offset> is
-# where the first job's region starts.
+# second, which is the writer of the react case's group cut; with dsync each
+# write goes out with O_DSYNC and takes no fsync, so it completes only once
+# it is durable; <offset> is where the first job's region starts.
 fsync_start() {
 	local node pid
 	node=$(swrite_node "$1") || return 1
@@ -7719,7 +7769,7 @@ fsync_start() {
 # fsync_run is the writer itself, its job logs w.<job>.log in $FSYNC_DIR,
 # its exit code in rc: 0 when every job wrote all its blocks, 1 when one
 # stopped at a failure.
-fsync_run() { # <dir> <node> <jobs> <writes a job> <stride> <iops a job> <fsync> <offset>
+fsync_run() { # <dir> <node> <jobs> <writes a job> <stride> <iops a job> <fsync 1|0|dsync> <offset>
 	local dir=$1 rc=0
 	cd "$dir" || return 1
 	python3 - fsyncw "$@" 2>"$dir/err" <<'PYEOF' || rc=$?
@@ -7727,10 +7777,11 @@ import mmap, os, sys, threading, time
 d, node = sys.argv[2], sys.argv[3]
 jobs, n, stride = int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
 iops, sync, off0 = float(sys.argv[7]), sys.argv[8] == "1", int(sys.argv[9])
+flags = os.O_WRONLY | os.O_DIRECT | (os.O_DSYNC if sys.argv[8] == "dsync" else 0)
 failed = []
 
 def job(j):
-    fd = os.open(node, os.O_WRONLY | os.O_DIRECT)
+    fd = os.open(node, flags)
     buf = mmap.mmap(-1, 4096)
     log = open(os.path.join(d, "w.%d.log" % (j + 1)), "w", buffering=1)
     base = off0 + j * n * stride
@@ -23068,13 +23119,20 @@ FSYNC_NS_ID=""
 # trips of that delay, a large part of each job's half second, while the
 # data groups' writes keep their speed. The delay goes with the primary's
 # guest at the reset. Each write maps a block that the pool zeroes whole, so
-# the writer allocates FSYNC_JOBS x FSYNC_WRITES blocks on every leg.
+# the writer allocates FSYNC_JOBS x FSYNC_WRITES blocks on every leg. A run of
+# the react case alone may set the delay, 0 for none (--fsync-delay-ms), and
+# FSYNC_WRITER, fsync for each write followed by an fsync or dsync for each
+# write sent with O_DSYNC and no fsync (--fsync-writer), whose completed
+# writes, the one in flight at the reset among them, must all read back: such
+# a write carries its data, so the host sends it again on the new path.
 FSYNC_JOBS=4
 FSYNC_WRITES=8
 FSYNC_IOPS=2
 FSYNC_PRE=2
 FSYNC_STALL_MS=2000
-FSYNC_META_DELAY_MS=100
+FSYNC_META_DELAY_MS_DEFAULT=100
+FSYNC_META_DELAY_MS=$FSYNC_META_DELAY_MS_DEFAULT
+FSYNC_WRITER=fsync
 FSYNC_STRIDE=0
 FSYNC_OUT=""
 # host0's clock read right before the reset is sent (react_fsync_start).
@@ -29584,7 +29642,9 @@ react_drop_target() {
 # flush commits the block's mapping (what scope.md says a completed write
 # means), with the primary's writes to the meta groups' legs delayed
 # (FSYNC_META_DELAY_MS), so that each fsync lasts long enough for the reset
-# to land in some, and the writer logging each fsync's own end. The judge
+# to land in some, and the writer logging each fsync's own end; a run of the
+# case alone may change the delay or take the dsync writer (FSYNC_WRITER).
+# The judge
 # sorts each write by the span host0's watch of the reset guest puts the
 # reset in, on host0's own clock (fsync_watch_start). A write whose
 # fsync completed before the reset must read back, as must the write in
@@ -29659,20 +29719,28 @@ react_fsync_start() {
 	case "$pairs" in
 	'' | *[!0-9.:,]*) die "sp get gives the meta groups' legs the nvmet addresses '$pairs'" ;;
 	esac
-	REACT_FSYNC_DELAY_CN=$PRIMARY_CN
-	out=$(helper_cn "$PRIMARY_CN" delay_to "$FSYNC_META_DELAY_MS" "$pairs") ||
-		die "cn$PRIMARY_CN: the delay_to verb could not be run"
-	case "$out" in
-	"delayed "*) ;;
-	*) die "cn$PRIMARY_CN: the delay of the meta groups' legs did not go in: $out" ;;
-	esac
-	log "  cn$PRIMARY_CN, the primary's node, delays what it sends to the meta" \
-		"groups' legs (${pairs//,/ }) by ${FSYNC_META_DELAY_MS} ms: $out"
+	if [ "$FSYNC_META_DELAY_MS" -gt 0 ]; then
+		REACT_FSYNC_DELAY_CN=$PRIMARY_CN
+		out=$(helper_cn "$PRIMARY_CN" delay_to "$FSYNC_META_DELAY_MS" "$pairs") ||
+			die "cn$PRIMARY_CN: the delay_to verb could not be run"
+		case "$out" in
+		"delayed "*) ;;
+		*) die "cn$PRIMARY_CN: the delay of the meta groups' legs did not go in: $out" ;;
+		esac
+		log "  cn$PRIMARY_CN, the primary's node, delays what it sends to the meta" \
+			"groups' legs (${pairs//,/ }) by ${FSYNC_META_DELAY_MS} ms: $out"
+	else
+		log "  no delay of what cn$PRIMARY_CN sends to the meta groups' legs" \
+			"(${pairs//,/ }): the pool commits at its own speed (--fsync-delay-ms 0)"
+	fi
+	local mode=1
+	[ "$FSYNC_WRITER" = fsync ] || mode=$FSYNC_WRITER
 	out=$(helper_host 0 fsync_start "$UUID_FSYNC" "$FSYNC_JOBS" \
-		"$FSYNC_WRITES" "$FSYNC_STRIDE" "$FSYNC_IOPS") ||
+		"$FSYNC_WRITES" "$FSYNC_STRIDE" "$FSYNC_IOPS" "$mode") ||
 		die "host0: the fsync writer did not start: $out"
 	log "  host0's fsync writer runs: $out, $FSYNC_JOBS jobs of" \
-		"$FSYNC_WRITES writes at $FSYNC_IOPS a second, $FSYNC_STRIDE bytes apart"
+		"$FSYNC_WRITES writes at $FSYNC_IOPS a second, $FSYNC_STRIDE bytes apart," \
+		"the $FSYNC_WRITER writer"
 	wait_until "$WAIT_HOST" \
 		"every job of host0's fsync writer to complete $FSYNC_PRE writes before the reset" \
 		react_fsync_done
@@ -29707,7 +29775,9 @@ react_fsync_ended() {
 # the span host0's watch put the reset in (fsync_watch_span): every write
 # before the reset, the one in flight at it and every write after it must
 # read back held, every job must have met the reset (it wrote across it),
-# and a write whose fsync was in flight is logged as held or lost. A
+# and a write whose fsync was in flight is logged as held or lost; the
+# dsync writer (FSYNC_WRITER) sends no fsync, so every write it completed is
+# one of the first three. A
 # non-zero exit of the writer, an error the host was told,
 # is logged; the failed write or fsync and its errno are on fsync_judge's
 # line for that block, as fsync_run logs a failure in its job's log, and its
@@ -29772,10 +29842,12 @@ react_fsync_judge() {
 		"fsync writer's blocks that read neither held nor zeros"
 	n=$(swrite_stat_field "$first" inflight_fsync)
 	log "  writes whose fsync was in flight at the reset: ${n%/*}, held" \
-		"${n#*/} (scope.md's fsync entry; logged, not asserted)"
+		"${n#*/} (scope.md's fsync entry; logged, not asserted); the" \
+		"$FSYNC_WRITER writer, the meta legs delayed by ${FSYNC_META_DELAY_MS} ms"
 	log "  the median fsync of the writes after the reset, on the new" \
 		"primary: $(swrite_stat_field "$first" after_fsync_median_ms) ms" \
-		"(an fsync whose flush is sent takes real time; logged, not asserted)"
+		"(an fsync whose flush is sent takes real time; -1 for the dsync" \
+		"writer, which sends none; logged, not asserted)"
 }
 
 # react_fsync_remove deletes step 13's namespace and thin device.

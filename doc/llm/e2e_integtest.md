@@ -281,7 +281,8 @@ md-raid1 or none, which sets the legs per group; the dn agents per disk-node
 guest, by default the placement bound, or the count of their own that the
 many-pools case and the long run take (E2E3); one case to run alone, a
 default case or an opt-in one (The cases); the many-pools case's pool count
-and the long run's length, which each case alone takes; a
+and the long run's length, which each case alone takes; the delay and the
+writer of the react case's flush stage, which that case alone takes; a
 cleanup-only run that sweeps every guest and stops; and a directory on the
 driver to keep the logs in. Every other number derives from these before a
 guest is touched, and a slice count `CreateStoragePool` would refuse is refused
@@ -1361,7 +1362,12 @@ every job has completed writes. While the writer runs, the primary's node
 delays what it sends to every meta group leg's nvmet port by
 `FSYNC_META_DELAY_MS`, so that each pool commit, and with it each fsync,
 lasts a few such round trips and the reset can land in one, while the data
-groups' writes keep their speed; the delay goes with the reset guest. The
+groups' writes keep their speed; the delay goes with the reset guest. A run
+of the react case alone can set that delay, or put none in, and can take a
+writer that sends each write with direct IO and O_DSYNC and no fsync: such
+a write completes only once it is durable and carries its data, so the
+host sends the one in flight at the reset again on the new path, and every
+write the writer was told was done must read back. The
 writer logs the time around each write and each fsync; after the failover
 every block is read back and told by its header for its offset from the
 zeros of a block never mapped. The reset's own command returns before the
