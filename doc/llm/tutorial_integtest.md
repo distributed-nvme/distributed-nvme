@@ -154,7 +154,10 @@ guest before its own cleanup touches it, and fails the run on anything the
 tutorial's teardown left that the tutorial says it removes: a dnv device or
 md array, an nvmet port, subsystem or host, an NVMe-oF controller, a dnv or
 etcd program, a loop device of the folder, a udev rule file or a connector
-unit's mask that differs from before the run, and, for the all-in-one
+unit's mask that differs from before the run, where a unit that is not
+there counts as not masked, so that the package the tutorial installs and
+leaves on a guest that had no `nvme-cli` is not read as a leftover, and,
+for the all-in-one
 tutorial, whose teardown puts nvme-stas's files back and leaves its daemons
 stopped, a file of `/etc/stas` that differs from before the run or a daemon
 that runs, and on a listing or a daemon's state it could not read. Reason: the

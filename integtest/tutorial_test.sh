@@ -488,24 +488,50 @@ udev_diff() { # <how>
 	done <"$SAVED/udev.saved"
 }
 
+# mask_of prints whether an answer of systemctl is-enabled is a mask:
+# "masked" for systemd's two answers for one, masked and masked-runtime,
+# and "not masked" for every other, a unit that is not there (not-found)
+# among them.
+mask_of() { # <answer>
+	case $1 in
+	masked | masked-runtime) echo masked ;;
+	*) echo "not masked" ;;
+	esac
+}
+
+# units_diff prints, one line each, a connector unit whose mask differs from
+# the save's record (units), whatever else its answer says: a guest that had
+# no nvme-cli before the run reads its units not-found then, and static once
+# the tutorial installed the package, masked the units and its teardown took
+# the mask off and left the package, as the tutorial says; and an "unread:"
+# line for a unit whose state did not read.
+units_diff() {
+	local u st cur
+	while read -r u st; do
+		cur=$(systemctl is-enabled "$u" 2>/dev/null) || true
+		if [ -z "$cur" ]; then
+			echo "unread: the state of unit $u"
+		elif [ "$(mask_of "$cur")" != "$(mask_of "$st")" ]; then
+			echo "unit $u reads $cur, $(mask_of "$cur"); before the run $st, $(mask_of "$st")"
+		fi
+	done <"$SAVED/units"
+}
+
 # after prints what the tutorial's own teardown left that the tutorial
 # says it removes, one line each, before the suite's cleanup touches the
 # guest: every dnv object state lists, a udev rule file that differs from
-# before the run, a connector unit whose mask differs from before the run,
-# and, for the all-in-one tutorial, whose teardown puts nvme-stas's files
-# back and leaves its daemons stopped, a file of /etc/stas that differs from
-# before the run and a daemon that runs; a reading that fails prints a line,
-# state's and the daemons' an "unread:" one, so that no failed reading passes
-# for a teardown that did what the tutorial says. Empty means the teardown
-# did what the tutorial says.
+# before the run, a connector unit whose mask differs from before the run
+# (units_diff), and, for the all-in-one tutorial, whose teardown puts
+# nvme-stas's files back and leaves its daemons stopped, a file of /etc/stas
+# that differs from before the run and a daemon that runs; a reading that
+# fails prints a line, state's, the units' and the daemons' an "unread:"
+# one, so that no failed reading passes for a teardown that did what the
+# tutorial says. Empty means the teardown did what the tutorial says.
 after() { # <all-in-one|csi>
-	local f u st cur
+	local f u st
 	state
 	udev_diff "differs from before the run"
-	while read -r u st; do
-		cur=$(systemctl is-enabled "$u" 2>/dev/null) || true
-		[ "$cur" = "$st" ] || echo "unit $u reads ${cur:-nothing}, before the run $st"
-	done <"$SAVED/units"
+	units_diff
 	[ "$1" = all-in-one ] || return 0
 	case $(cat "$SAVED/stas.present" 2>/dev/null) in
 	yes)
