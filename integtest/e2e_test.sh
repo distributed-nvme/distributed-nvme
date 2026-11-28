@@ -17176,6 +17176,12 @@ COPY_QUIET_LAST=""
 # COPY_MEMBER_LAST is copy_member_in_sync's last state and slot, logged when
 # they change.
 COPY_MEMBER_LAST=""
+# How long the two crashes of the destination's guest (copy_migr_crash,
+# copy_migr_crash_unflushed) wait for the moved leg's member to read in sync
+# before their read through the leg, a suite choice: after the guest is back
+# the primary can find the leg with no live path for a moment, fail its
+# member and put it back about ten seconds later.
+COPY_MEMBER_WAIT=60
 # Copy steps 5 and 6, the two repairs, and what step 5 hands step 6
 # (copy_repair says what each is): the rep_ids CreateRepair returned; the
 # kernel-log marker host0's witness counts from across both steps, minted per
@@ -17912,6 +17918,24 @@ copy_member_in_sync() { # <dm name>
 	*,in_sync,*) return 0 ;;
 	esac
 	return 1
+}
+
+# copy_member_wait <dm name> <what> waits up to COPY_MEMBER_WAIT for the
+# moved leg's member to read in sync on the primary before <what>, a read
+# through the leg after a crash of its guest. A member that does not read in
+# sync at the first look is a put-back after the reset, which the read would
+# fail on without the wait, and which only the run's log shows once the wait
+# passes: the step logs it apart, with the primary's kernel log, so a run
+# shows what the paths did.
+copy_member_wait() { # <dm name> <what>
+	COPY_MEMBER_LAST=""
+	copy_member_in_sync "$1" && return 0
+	log "  member $1 is not in sync on the primary before $2, which waits for" \
+		"it; the primary's kernel log on cn$PRIMARY_CN:"
+	ssh_cn_ok "$PRIMARY_CN" "dmesg | tail -n 80" | sed 's/^/    cn kernel: /' >&2
+	wait_until "$COPY_MEMBER_WAIT" \
+		"member $1 on the primary to read in sync before $2" \
+		copy_member_in_sync "$1"
 }
 
 # copy_drop_quiet is true when the primary's cn agent runs no `os command`
@@ -19637,7 +19661,9 @@ copy_mstamp_check() { # <leg id>
 # primary, having written at most COPY_READD_MAX_SECTORS to the moved leg's
 # member from before the reset, so it took the member back by its bitmap and
 # copied nothing onto it, and, with the cap off, the copy end, and the
-# migration is finished. Then host0 reads the stamp after the cutover back
+# migration is finished. Then, once the moved leg's member reads in sync on
+# the primary and md's writes to it are still within that bound
+# (copy_member_wait), host0 reads the stamp after the cutover back
 # through the moved leg alone (copy_leg_stamp_read): every write of it,
 # which fio was told was done before the crash, must read back from the side
 # whose guest was reset; and it writes a stamp over the whole volume once
@@ -20037,7 +20063,21 @@ copy_migr_crash() {
 	# Every write of the stamp after the cutover, which fio was told was done
 	# before the crash, reads back from the side whose guest was reset, then
 	# a stamp written after the leg serves again, over the whole volume and
-	# so over the stamp before the create, reads back from it too.
+	# so over the stamp before the create, reads back from it too. The read
+	# wants the moved leg's member in sync: the primary can fail the member
+	# for a moment after the groups read whole above and put it back seconds
+	# later (COPY_MEMBER_WAIT), and md's writes to the member, bounded above
+	# from before the reset to the groups whole, are bounded again once it
+	# is, so a put-back that copied onto the member is not read as what the
+	# reset guest kept.
+	copy_member_wait "$member" "the read through leg $legid"
+	wrote=$(copy_readd_writes "$wbefore" "$member") ||
+		die "cn$PRIMARY_CN: leg $legid's member $member's write count did not read before the read through the leg"
+	[ "$wrote" -le "$COPY_READD_MAX_SECTORS" ] ||
+		die "md wrote $wrote sectors to leg $legid's member from before dn$v's" \
+			"reset to the read through the leg, over" \
+			"$COPY_READD_MAX_SECTORS: a put-back copied onto the member, so" \
+			"the read would not read what the reset guest kept"
 	copy_leg_stamp_read "$legid" "$UUID_DSTAMP" "$cut" \
 		"the crash stamp written before dn$v's reset"
 	host_stamp write 0 "$UUID_DSTAMP" "$bytes" \
@@ -20173,6 +20213,10 @@ copy_migr_crash_unflushed() {
 		die "host0's stamped writer passed no pass and failed none across" \
 			"dn$v's second reset: it did not write across it"
 
+	# As after the first crash: the read wants the moved leg's member in
+	# sync, which the primary can fail for a moment after the groups read
+	# whole and put back seconds later (COPY_MEMBER_WAIT).
+	copy_member_wait "$member" "the read through leg $legid"
 	copy_leg_swrite_read "$legid" "$UUID_SWRITE"
 	line=$(printf '%s\n' "$COPY_LEG_SWRITE_OUT" | head -n 1)
 	rc=$(kv_of "$line" rc)
@@ -20200,13 +20244,14 @@ copy_migr_crash_unflushed() {
 # copy_leg_swrite_read <leg id> <uuid> reads the stamped writer's range back
 # with swrite_verify through slice 0's data group leg <leg id> alone, as
 # copy_leg_stamp_read reads a stamp: the other leg's member write-mostly on
-# the primary for the read, which leaves md the leg's own member, in sync,
-# and the flag still on once the read is done, cleared before the result is
-# looked at. The verb's answer lands in COPY_LEG_SWRITE_OUT.
+# the primary for the read, which leaves md the leg's own member, in sync
+# before the read and still once it is done, and the flag still on once the
+# read is done, cleared before the result is looked at. The verb's answer
+# lands in COPY_LEG_SWRITE_OUT.
 COPY_LEG_SWRITE_OUT=""
 COPY_UCRASH_LOST=""
 copy_leg_swrite_read() { # <leg id> <uuid>
-	local other name moved mrd state after rcv=0
+	local other name moved mrd state after mafter rcv=0
 	other=$(sp_field \
 		"$COPY_GRP0 | [.leg_list[] | select(.leg_id != \"$1\")] | .[0].leg_id")
 	case "$other" in
@@ -20234,6 +20279,8 @@ copy_leg_swrite_read() { # <leg id> <uuid>
 		"bash $HELPER swrite_verify $2 $SWRITE_BYTES" "$WAIT_STAMP") || rcv=$?
 	after=$(helper_cn "$PRIMARY_CN" md_member_read "$name") ||
 		after="unread: $after"
+	mafter=$(helper_cn "$PRIMARY_CN" md_member_read "$moved") ||
+		mafter="unread: $mafter"
 	mrd=$(helper_cn "$PRIMARY_CN" md_write_mostly "$name" off) ||
 		die "cn$PRIMARY_CN: clearing write-mostly on leg $other's member $name failed: $mrd"
 	state=${mrd%% *}
@@ -20256,18 +20303,35 @@ copy_leg_swrite_read() { # <leg id> <uuid>
 			"so md may have read the range from that leg"
 		;;
 	esac
+	copy_moved_held "$1" "$moved" "$mafter" "the writer's read"
+}
+
+# copy_moved_held <leg id> <dm name> <md_member_read's line> <what> dies
+# unless the moved leg's member, read right after <what>, still reads in
+# sync: md fails a member at a read's error and reads it again from the
+# write-mostly one, so a member that left sync during the read leaves the
+# read the other leg's.
+copy_moved_held() { # <leg id> <dm name> <line> <what>
+	local state=${3%% *}
+	case ",${state#state=}," in
+	*,in_sync,*) ;;
+	*)
+		die "leg $1's member $2 read '$3' right after $4: it left sync" \
+			"during the read, so md may have read from the other leg"
+		;;
+	esac
 }
 
 # copy_leg_stamp_read <leg id> <uuid> <bytes> <what> reads a fio stamp of
 # <bytes> back with fio's verify through slice 0's data group leg <leg id>
 # alone: under md-raid1 md reads a group's data from either member, so the
 # group's other leg's member is set write-mostly on the primary for the
-# read, which leaves md the leg's own member, which must read in sync, to
-# read from, and the flag must still be on once the read is done; it is
-# cleared before the read is judged, so a read that fails leaves no flag
-# behind.
+# read, which leaves md the leg's own member, which must read in sync before
+# the read and still once it is done, to read from, and the flag must still
+# be on once the read is done; it is cleared before the read is judged, so a
+# read that fails leaves no flag behind.
 copy_leg_stamp_read() {
-	local other name moved mrd state after
+	local other name moved mrd state after mafter
 	if [ "$REDUND" != raid1 ]; then
 		host_stamp verify 0 "$2" "$3" \
 			"$4 read through leg $1's new side, the group's only leg"
@@ -20308,6 +20372,8 @@ copy_leg_stamp_read() {
 		# line would stand in for the state the next check reads.
 		after=$(helper_cn "$PRIMARY_CN" md_member_read "$name") ||
 			after="unread: $after"
+		mafter=$(helper_cn "$PRIMARY_CN" md_member_read "$moved") ||
+			mafter="unread: $mafter"
 		mrd=$(helper_cn "$PRIMARY_CN" md_write_mostly "$name" off) ||
 			die "cn$PRIMARY_CN: clearing write-mostly on leg $other's member $name failed: $mrd"
 		state=${mrd%% *}
@@ -20328,6 +20394,7 @@ copy_leg_stamp_read() {
 				"so md may have read the stamp from that leg"
 			;;
 		esac
+		copy_moved_held "$1" "$moved" "$mafter" "the stamp's read"
 	fi
 }
 

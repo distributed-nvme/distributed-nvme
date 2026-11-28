@@ -951,9 +951,13 @@ since just before the reset, by the member device's own count of written
 sectors, no more than a bound with room for its superblock and bitmap pages
 and far below the member's data area, so md took the member back by its
 bitmap and copied nothing onto it; with the bucket off the copy must end and
-the migration be finished. Then host0 reads the first part's stamp back
-through the moved leg alone, with the write-mostly flag on the other leg's
-member as for the first migration, so every write of it, which fio was
+the migration be finished. Then, once the moved leg's member reads in sync
+on the primary, which can fail it for a moment after the groups read whole
+and put it back seconds later, and once md's writes to the member from
+before the reset are still within the same bound, host0 reads the first
+part's stamp back through the moved leg alone, with the write-mostly flag
+on the other leg's member as for the first migration, and the member must
+still read in sync once the read is done, so every write of it, which fio was
 told was done before the reset, reads back from what the reset guest kept,
 and writes a stamp over the whole volume, over the stamp before the create
 unread, which reads back through that leg too. The same
@@ -964,8 +968,10 @@ and a few seconds into a pass, with the group's array active, the guest is
 reset; md fails the member at the IO's first error and the writes go on to
 the other leg. Once the guest's agents are back, the primary's path to the
 side reads optimized and md holds every group whole again, the writer stops
-at the end of its pass in hand and its range is read back through the
-moved leg alone, with the seeds of the last pass that passed. The first
+at the end of its pass in hand and, once the moved leg's member reads in
+sync on the primary, as after the first reset, its range is read back
+through the moved leg alone, the member still in sync once the read is
+done, with the seeds of the last pass that passed. The first
 block that does not read back as that pass wrote it, where the read stops,
 the passes that failed and the sectors md wrote to the member across its
 return are logged, not asserted: the suite asserts on flushed writes only,
