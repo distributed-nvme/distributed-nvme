@@ -7677,11 +7677,18 @@ swrite_kill() {
 # around it: "w <n> <offset> <issued> <written> <synced>" (synced "-" with
 # no fsync), and on a failure "e <n> <offset> <issued> <failed> write|fsync
 # <errno>", after which the job stops, as fio's would. fsync_judge then reads
-# each logged block back and tells, from the log alone, which writes' fsyncs
-# had completed before the stall a fault made, which write or fsync was in
-# flight then, and which came after. Everything lives in $FSYNC_DIR, which
+# each logged block back and tells which writes' fsyncs had completed before
+# the fault, which write or fsync was in flight then, and which came after:
+# for the react case's reset by the span the reset lies in, which
+# fsync_watch_run times on this host, and for the group cut from the log
+# alone, by the stall the cut made. Everything lives in $FSYNC_DIR, which
 # host_cleanup's fsync_kill removes.
 FSYNC_DIR="$WORK/fsync"
+# How long the watch of the reset guest runs at most, and how many of its
+# tries in a row must go unanswered to end it: it is started right before
+# the reset is sent (fsync_watch_run).
+FSYNC_WATCH_SECS=60
+FSYNC_WATCH_MISSES=4
 
 # fsync_start <uuid> <jobs> <writes a job> <stride bytes> <iops a job>
 # [<fsync 1|0> [<offset bytes>]] starts the writer DETACHED (fsync_run):
@@ -7789,33 +7796,146 @@ fsync_progress() {
 	return 0
 }
 
-# fsync_judge <uuid> <stall ms> reads every block the writer logged back and
-# judges it against the log. In each job the first operation that waited
+# fsync_watch_start <ip> starts the watch of the guest the react case resets,
+# DETACHED (fsync_watch_run), and answers once one of its tries was
+# answered: `watch=started pid=<pid>`. It goes after fsync_start, whose
+# fsync_kill would end it, and right before the reset is sent. The reset's
+# own verb (power_reset in the node helper) returns a second before the
+# reset, so the suite cannot time the reset by its return; the watch times
+# it on this host, on the clock of the writer's log.
+fsync_watch_start() { # <ip>
+	local pid i
+	if [ ! -d "$FSYNC_DIR" ]; then
+		echo "fsync_watch_start: no writer's folder $FSYNC_DIR" >&2
+		return 1
+	fi
+	rm -f "$FSYNC_DIR/watch.log" "$FSYNC_DIR/watch.rc"
+	nohup bash "$0" fsync_watch_run "$FSYNC_DIR" "$1" "$FSYNC_WATCH_SECS" \
+		"$FSYNC_WATCH_MISSES" </dev/null >/dev/null 2>>"$FSYNC_DIR/watch.err" &
+	pid=$!
+	echo "$pid" >"$FSYNC_DIR/watch.pid"
+	for ((i = 0; i < 50; i++)); do
+		if grep -q ' ok$' "$FSYNC_DIR/watch.log" 2>/dev/null; then
+			printf 'watch=started pid=%s\n' "$pid"
+			return 0
+		fi
+		sleep 0.1
+	done
+	echo "fsync_watch_start: no try reached $1:22 in 5 s:" >&2
+	tail -n 5 "$FSYNC_DIR/watch.log" "$FSYNC_DIR/watch.err" >&2 2>/dev/null
+	return 1
+}
+
+# fsync_watch_run is the watch itself: a TCP connect to <ip>'s ssh port every
+# 50 ms, each bounded by 0.3 s, logged in watch.log as "<start> <end> ok|no"
+# on this host's clock, until <misses> tries in a row are not answered or
+# <secs> have passed. A live guest on the lab's own network answers a
+# connect at once, so the reset lies after the start of the last try
+# answered and before the end of the try that ends the watch
+# (fsync_watch_span). Several unanswered tries in a row end it, so that a
+# lost try or two do not end it, or the span, while the guest still runs;
+# the span stays far shorter than the failover, which no write the judge
+# asserts can outrun.
+fsync_watch_run() { # <dir> <ip> <secs> <misses>
+	python3 - fsyncwatch "$@" >"$1/watch.log" 2>>"$1/watch.err" <<'PYEOF'
+import socket, sys, time
+ip, secs, misses = sys.argv[3], float(sys.argv[4]), int(sys.argv[5])
+end, run = time.time() + secs, 0
+while time.time() < end:
+    s = time.time()
+    try:
+        socket.create_connection((ip, 22), timeout=0.3).close()
+        r = "ok"
+    except OSError:
+        r = "no"
+    print("%.6f %.6f %s" % (s, time.time(), r), flush=True)
+    run = run + 1 if r == "no" else 0
+    if run == misses:
+        break
+    time.sleep(0.05)
+PYEOF
+	echo "$?" >"$1/watch.rc"
+	return 0
+}
+
+# fsync_watch_span <secs> waits up to <secs> for the watch to end and answers
+# the span the reset lies in, on this host's clock: `span=seen lo=<the start
+# of the last try answered before the unanswered ones that ended the watch>
+# hi=<the end of the last of them> tries=<n>`, or `span=unseen reason=<why>
+# tries=<n>` when the watch did not end on FSYNC_WATCH_MISSES unanswered
+# tries in a row or had none answered before them.
+fsync_watch_span() { # <secs>
+	local i
+	for ((i = 0; i < $1 * 10; i++)); do
+		[ -e "$FSYNC_DIR/watch.rc" ] && break
+		sleep 0.1
+	done
+	python3 - "$FSYNC_DIR/watch.log" "$FSYNC_WATCH_MISSES" <<'PYEOF'
+import sys
+tries, misses, run = [], int(sys.argv[2]), 0
+try:
+    for ln in open(sys.argv[1]):
+        f = ln.split()
+        if len(f) == 3:
+            tries.append((float(f[0]), float(f[1]), f[2]))
+except OSError:
+    pass
+for i, t in enumerate(tries):
+    run = run + 1 if t[2] == "no" else 0
+    if run == misses:
+        ok = [x for x in tries[:i + 1 - misses] if x[2] == "ok"]
+        if not ok:
+            print("span=unseen reason=no_try_answered_first tries=%d" % len(tries))
+        else:
+            print("span=seen lo=%.6f hi=%.6f tries=%d" % (ok[-1][0], t[1], len(tries)))
+        sys.exit(0)
+print("span=unseen reason=too_few_unanswered_in_a_row tries=%d" % len(tries))
+PYEOF
+}
+
+# fsync_judge <uuid> <stall ms> [<span lo> <span hi>] reads every block the
+# writer logged back and judges it against the log. Given the span the reset
+# lies in, as seconds on this host's clock, each write and its fsync is
+# judged by it alone: one that ended before it came before, one that began
+# after it came after, and one that overlaps it was in flight, as an fsync in
+# flight when its fsync overlaps the span, since the write had then
+# completed or may have, and as a write in flight otherwise. A job met the
+# fault when its first operation that did not end before the span was in
+# flight in it, failed, or waited over <stall ms>, as a job between two
+# writes at the reset waits out the failover in its next one; a job whose
+# write or fsync failed before the span did not meet it. With no span,
+# in each job the first operation that waited
 # over <stall ms> is the fault's stall: a write that waited is the write in
 # flight then, an fsync that waited the fsync in flight, whose write had
 # completed. A failed operation ends its job and counts as failed wherever it
-# comes, its line, errno included, printed; one that comes before any such
-# wait is also the job's stall. The writes before it are those whose fsync
-# completed (or, without fsync, that completed) before the stall; the writes
-# after it came after. Each block is read with direct IO and called held when
+# comes, its line, errno included, printed; with no span, one that comes
+# before any such wait is also the job's stall. The writes before it are
+# those whose fsync completed (or, without fsync, that completed) before the
+# stall; the writes after it came after; a job met the fault when it has a
+# stall. Each block is read with direct IO and called held when
 # it carries its own header (the bytes ca ac and, at byte 16, its offset),
 # lost when it reads zeros, as a pool block no write mapped does, error when
 # the read fails, and other otherwise; other counts both. The answer is
-# `fsync=judged writes=<n> stalled_jobs=<n> stall_ms=<the longest>
+# `fsync=judged writes=<n> stalled_jobs=<the jobs that met the fault>
+# stall_ms=<the longest wait of the operation each such job met it in>
 # before=<n>/<held> inflight_write=<n>/<held> inflight_fsync=<n>/<held>
 # after=<n>/<held> failed=<n>/<held> other=<n> max_ms=<the longest write or
 # fsync of any job, over the stall or not> after_fsync_median_ms=<the median
-# fsync of the writes after the stall, -1 with none>`: an fsync that sends no
+# fsync of the writes after the stall or the span, -1 with none>
+# rule=span|stall`: an fsync that sends no
 # flush takes a few microseconds, one whose flush reaches the disks takes
 # more. Then a line for each block
 # not held and for each in flight or failed, with the times this host read
 # for it.
-fsync_judge() {
+fsync_judge() { # <uuid> <stall ms> [<span lo> <span hi>]
 	local node
 	node=$(swrite_node "$1") || return 1
-	python3 - "$node" "$FSYNC_DIR" "$2" <<'PYEOF'
+	python3 - "$node" "$FSYNC_DIR" "$2" "${3:-}" "${4:-}" <<'PYEOF'
 import glob, mmap, os, sys
 node, d, stall = sys.argv[1], sys.argv[2], float(sys.argv[3]) / 1000
+span = None
+if sys.argv[4] and sys.argv[5]:
+    span = (float(sys.argv[4]), float(sys.argv[5]))
 fd = os.open(node, os.O_RDONLY | os.O_DIRECT)
 buf = mmap.mmap(-1, 4096)
 def read(off):
@@ -7845,33 +7965,57 @@ for path in sorted(glob.glob(os.path.join(d, "w.*.log"))):
             ops.append(("e", int(f[1]), int(f[2]), float(f[3]), float(f[4]),
                         None, f[5] + " errno " + f[6]))
     ops.sort(key=lambda o: o[1])
-    cut, kind = None, None
-    for i, (k, seq, off, ti, tw, tf, why) in enumerate(ops):
-        if k == "e":
-            cut, kind = i, "failed"
-            longest = max(longest, tw - ti)
+    kinds = []
+    if span is None:
+        cut, kind = None, None
+        for i, (k, seq, off, ti, tw, tf, why) in enumerate(ops):
+            if k == "e":
+                cut, kind = i, "failed"
+                longest = max(longest, tw - ti)
+                break
+            if tw - ti > stall:
+                cut, kind = i, "inflight_write"
+                longest = max(longest, tw - ti)
+                break
+            if tf is not None and tf - tw > stall:
+                cut, kind = i, "inflight_fsync"
+                longest = max(longest, tf - tw)
+                break
+        if cut is not None:
+            stalled += 1
+        for i, (k, seq, off, ti, tw, tf, why) in enumerate(ops):
+            if k == "e":
+                kinds.append("failed")
+            elif cut is None or i < cut:
+                kinds.append("before")
+            elif i == cut:
+                kinds.append(kind)
+            else:
+                kinds.append("after")
+    else:
+        lo, hi = span
+        for k, seq, off, ti, tw, tf, why in ops:
+            if k == "e":
+                kinds.append("failed")
+            elif (tw if tf is None else tf) < lo:
+                kinds.append("before")
+            elif ti > hi:
+                kinds.append("after")
+            elif tf is not None and tw <= hi:
+                kinds.append("inflight_fsync")
+            else:
+                kinds.append("inflight_write")
+        for (k, seq, off, ti, tw, tf, why), c in zip(ops, kinds):
+            if (tw if tf is None else tf) < lo:
+                continue
+            wait = max(tw - ti, 0 if tf is None else tf - tw)
+            if c != "after" or wait > stall:
+                stalled += 1
+                longest = max(longest, wait)
             break
-        if tw - ti > stall:
-            cut, kind = i, "inflight_write"
-            longest = max(longest, tw - ti)
-            break
-        if tf is not None and tf - tw > stall:
-            cut, kind = i, "inflight_fsync"
-            longest = max(longest, tf - tw)
-            break
-    if cut is not None:
-        stalled += 1
-    for i, (k, seq, off, ti, tw, tf, why) in enumerate(ops):
+    for (k, seq, off, ti, tw, tf, why), c in zip(ops, kinds):
         writes += 1
         slowest = max(slowest, tw - ti, 0 if tf is None else tf - tw)
-        if k == "e":
-            c = "failed"
-        elif cut is None or i < cut:
-            c = "before"
-        elif i == cut:
-            c = kind
-        else:
-            c = "after"
         if c == "after" and tf is not None:
             after_fsync.append(tf - tw)
         r = read(off)
@@ -7890,27 +8034,32 @@ for path in sorted(glob.glob(os.path.join(d, "w.*.log"))):
                          (os.path.basename(path), c, r, off, t))
 after_fsync.sort()
 median = after_fsync[len(after_fsync) // 2] * 1000 if after_fsync else -1
-print("fsync=judged writes=%d stalled_jobs=%d stall_ms=%.0f %s other=%d max_ms=%.0f after_fsync_median_ms=%.3f" % (
+print("fsync=judged writes=%d stalled_jobs=%d stall_ms=%.0f %s other=%d max_ms=%.0f after_fsync_median_ms=%.3f rule=%s" % (
     writes, stalled, longest * 1000,
     " ".join("%s=%d/%d" % (k, v[0], v[1]) for k, v in cls.items()), other,
-    slowest * 1000, median))
+    slowest * 1000, median, "stall" if span is None else "span"))
 for ln in lines:
     print(ln)
 PYEOF
 }
 
-# fsync_kill ends the writer and removes $FSYNC_DIR: `fsync=killed|absent`.
+# fsync_kill ends the writer and the watch, and removes $FSYNC_DIR:
+# `fsync=killed|absent`.
 fsync_kill() {
-	local pid
+	local pid f
 	if [ -d "$FSYNC_DIR" ]; then
-		pid=$(cat "$FSYNC_DIR/pid" 2>/dev/null) || pid=""
-		case "$pid" in
-		'' | *[!0-9]*) ;;
-		*) kill -KILL "$pid" 2>/dev/null ;;
-		esac
+		for f in pid watch.pid; do
+			pid=$(cat "$FSYNC_DIR/$f" 2>/dev/null) || pid=""
+			case "$pid" in
+			'' | *[!0-9]*) ;;
+			*) kill -KILL "$pid" 2>/dev/null ;;
+			esac
+		done
 	fi
 	pkill -9 -f "[f]sync_run $FSYNC_DIR " >/dev/null 2>&1
 	pkill -9 -f "[p]ython3 - fsyncw $FSYNC_DIR " >/dev/null 2>&1
+	pkill -9 -f "[f]sync_watch_run $FSYNC_DIR " >/dev/null 2>&1
+	pkill -9 -f "[p]ython3 - fsyncwatch $FSYNC_DIR " >/dev/null 2>&1
 	if [ -d "$FSYNC_DIR" ]; then
 		rm -rf "$FSYNC_DIR"
 		echo "fsync=killed"
@@ -22840,8 +22989,11 @@ FSYNC_NS_ID=""
 # Step 13's writer, suite choices: FSYNC_JOBS jobs of FSYNC_WRITES writes
 # each at FSYNC_IOPS a job, every write in a pool block of its own, and the
 # reset only once every job has completed FSYNC_PRE writes, so that each job
-# has writes on both sides of it. An operation that waits longer than
-# FSYNC_STALL_MS is the stall the reset makes; the failover takes seconds.
+# has writes on both sides of it. The judge sorts the writes by the span
+# host0's watch puts the reset in (fsync_watch_start), and a job between two
+# writes at the reset meets it in its next one, which waits longer than
+# FSYNC_STALL_MS, as the failover takes seconds; the group cut, which has no
+# such span, takes its job's first wait over FSYNC_STALL_MS for the cut.
 # On the lab a write and its fsync take milliseconds, so a reset would land
 # in an fsync only by chance; the step delays what the primary's node sends
 # to every meta group leg's nvmet port by FSYNC_META_DELAY_MS (delay_to),
@@ -22858,6 +23010,8 @@ FSYNC_STALL_MS=2000
 FSYNC_META_DELAY_MS=100
 FSYNC_STRIDE=0
 FSYNC_OUT=""
+# host0's clock read right before the reset is sent (react_fsync_start).
+FSYNC_SENT=""
 REACT_FSYNC_DELAY_CN=-1
 
 # AR8: the leg this case kills, the repair the worker creates for it and the
@@ -29363,7 +29517,9 @@ react_drop_target() {
 # flush commits the block's mapping (what scope.md says a completed write
 # means), with the primary's writes to the meta groups' legs delayed
 # (FSYNC_META_DELAY_MS), so that each fsync lasts long enough for the reset
-# to land in some, and the writer logging each fsync's own end. A write whose
+# to land in some, and the writer logging each fsync's own end. The judge
+# sorts each write by the span host0's watch of the reset guest puts the
+# reset in, on host0's own clock (fsync_watch_start). A write whose
 # fsync completed before the reset must read back, as must the write in
 # flight at the reset, which the host's multipath code sends again to the
 # new primary, and every write after; a write whose fsync was in flight at
@@ -29453,6 +29609,20 @@ react_fsync_start() {
 	wait_until "$WAIT_HOST" \
 		"every job of host0's fsync writer to complete $FSYNC_PRE writes before the reset" \
 		react_fsync_done
+	# Last, right before the reset: host0's watch of the guest to be reset,
+	# which times the reset on host0's own clock for the judge
+	# (fsync_watch_start), then a read of that clock. power_reset arms the
+	# reset a second after it starts, which is after this read, so a span
+	# that ends less than a second after it was not the reset's
+	# (react_fsync_judge).
+	out=$(helper_host 0 fsync_watch_start "${CN_IP[$REACT_PL_CN]}") ||
+		die "host0: the watch of cn$REACT_PL_CN did not start: $out"
+	log "  host0 watches cn$REACT_PL_CN's ssh port to time the reset: $out"
+	FSYNC_SENT=$(ssh_host_user 0 'date +%s.%N') ||
+		die "host0: its clock did not read before the reset"
+	case "$FSYNC_SENT" in
+	'' | *[!0-9.]*) die "host0's clock read '$FSYNC_SENT' before the reset" ;;
+	esac
 }
 
 # react_fsync_ended is true once the fsync writer (fsync_run) has exited.
@@ -29466,18 +29636,36 @@ react_fsync_ended() {
 	return 1
 }
 
-# react_fsync_judge waits for the writer to end and judges what it wrote:
-# every write before the stall, the one in flight at it and every write
-# after it must read back held, every job must have met the stall (the reset
-# came while it wrote), and a write whose fsync was in flight is logged as
-# held or lost. A non-zero exit of the writer, an error the host was told,
+# react_fsync_judge waits for the writer to end and judges what it wrote by
+# the span host0's watch put the reset in (fsync_watch_span): every write
+# before the reset, the one in flight at it and every write after it must
+# read back held, every job must have met the reset (it wrote across it),
+# and a write whose fsync was in flight is logged as held or lost. A
+# non-zero exit of the writer, an error the host was told,
 # is logged; the failed write or fsync and its errno are on fsync_judge's
 # line for that block, as fsync_run logs a failure in its job's log, and its
 # err file holds only a Python error. A failed write or fsync counts as
 # failed wherever it comes, logged, held or not (fsync_judge), so its job's
 # writes before it are still judged.
 react_fsync_judge() {
-	local out first rc f n h
+	local out first rc f n h lo hi
+	out=$(helper_host 0 fsync_watch_span 30) ||
+		die "host0: the fsync_watch_span verb failed: $out"
+	case "$out" in
+	span=seen*) ;;
+	*) die "host0's watch of cn$REACT_PL_CN did not time the reset: $out" ;;
+	esac
+	lo=$(swrite_stat_field "$out" lo)
+	hi=$(swrite_stat_field "$out" hi)
+	log "  host0's watch of cn$REACT_PL_CN puts the reset between $lo and" \
+		"$hi on host0's clock, which read $FSYNC_SENT right before the reset" \
+		"was sent: $out"
+	awk -v hi="$hi" -v sent="$FSYNC_SENT" 'BEGIN { exit !(hi >= sent + 1) }' ||
+		die "host0's watch lost cn$REACT_PL_CN at $hi, less than a second" \
+			"after host0's clock read $FSYNC_SENT right before the reset was" \
+			"sent, and power_reset arms the reset a second after it starts:" \
+			"the guest went unanswered while it still ran, so the span is" \
+			"not the reset's"
 	wait_until "$WAIT_PROVISION" "host0's fsync writer to end its writes" \
 		react_fsync_ended
 	rc=$(swrite_stat_field "$FSYNC_OUT" rc)
@@ -29487,7 +29675,8 @@ react_fsync_judge() {
 			"writer's Python" \
 			"errors: $(ssh_host_ok 0 "tail -n 8 $WORK/fsync/err" | tr '\n' ' ')"
 	fi
-	out=$(ssh_host_watched 0 "bash $HELPER fsync_judge $UUID_FSYNC $FSYNC_STALL_MS" \
+	out=$(ssh_host_watched 0 \
+		"bash $HELPER fsync_judge $UUID_FSYNC $FSYNC_STALL_MS $lo $hi" \
 		"$WAIT_STAMP") ||
 		host_watch_verdict $? 0 "the read-back of the fsync writer's blocks" \
 			"$WAIT_STAMP" ||
@@ -29495,11 +29684,11 @@ react_fsync_judge() {
 	printf '%s\n' "$out" | sed 's/^/  fsync: /'
 	first=$(printf '%s\n' "$out" | head -n 1)
 	case "$first" in
-	fsync=judged*) ;;
+	fsync=judged*rule=span*) ;;
 	*) die "host0: the fsync writer's judge printed '$first'" ;;
 	esac
 	assert_eq "$(swrite_stat_field "$first" stalled_jobs)" "$FSYNC_JOBS" \
-		"jobs of the fsync writer whose writes met the reset's stall (a job that did not wrote around it)"
+		"jobs of the fsync writer whose writes met the reset (a job that did not wrote around it)"
 	if [ "$rc" = 0 ]; then
 		assert_eq "$(swrite_stat_field "$first" writes)" \
 			"$((FSYNC_JOBS * FSYNC_WRITES))" \

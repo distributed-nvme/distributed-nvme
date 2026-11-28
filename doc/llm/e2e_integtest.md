@@ -1358,17 +1358,29 @@ lasts a few such round trips and the reset can land in one, while the data
 groups' writes keep their speed; the delay goes with the reset guest. The
 writer logs the time around each write and each fsync; after the failover
 every block is read back and told by its header for its offset from the
-zeros of a block never mapped. Each job's first write or fsync that waits seconds is the reset's
-stall: the writes before it, whose fsync completed, the write in flight
-then, which the host's multipath code sends again to the new primary, and
-every write after must read back, and every job must have met the stall; a
+zeros of a block never mapped. The reset's own command returns before the
+reset, so the suite times the reset on host0 instead: from just before the
+reset, host0 tries a connect to the ssh port of the guest to be reset many
+times a second, and the last try answered and the end of the unanswered
+tries in a row that follow it put the reset in a span of host0's own
+clock, the clock of the writer's log; several such tries are wanted, so
+that a lost try does not end the span early, and a span that ends before
+the reset could have come fails the step. Each write and its fsync is
+judged by that span alone: one that ended before it came before, one that
+began after it came after, and one that overlaps it was in flight, its
+fsync in flight when the fsync overlaps the span. The writes before, whose
+fsync completed, the write in flight, which the host's multipath code
+sends again to the new primary, and every write after must read back, and
+every job must have met the reset, by a write or an fsync in flight in the
+span or failing at or after it, or, for a job between two writes then, by
+its next one waiting out the failover; a
 write whose fsync was in flight at the reset is the case of the entry of
 `scope.md` "A host's fsync completes after the primary died with its
 writes", counted held or lost and logged, not asserted (Known limits,
 The flush stage's lost fsync is logged, not asserted), and so is the
 kernel-log witness of that second reset, which an fsync the reset fails
 would fill. The stage also logs the median fsync of the writes after the
-stall, which takes real time only where its flush is sent. A write or an fsync that fails ends its job there and is
+reset, which takes real time only where its flush is sent. A write or an fsync that fails ends its job there and is
 logged, held or not, as an error the host was told; the writes before it
 must still read back. Nothing of the old primary survives to advertise a path, so
 host0 keeps every path it holds through the failover: the standby must
