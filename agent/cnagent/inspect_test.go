@@ -577,3 +577,36 @@ func TestInspectGrpDryRunOverAHeldArray(t *testing.T) {
 		assertNoCall(t, f.node, "cmd mdadm")
 	})
 }
+
+// TestInspectGrpDryRunOverAHeldCloneMetaGroup pins the step the dry run
+// names for a clone meta group's array that its clone's dm-clone holds open
+// at a level that builds clones: the stop would be refused, and the array
+// is freed by stepping the pool's level down to NO_CLONE, not to the
+// NO_THINPOOL that frees a slice's group (TestInspectGrpDryRunOverAHeldArray).
+// It stops nothing itself.
+func TestInspectGrpDryRunOverAHeldCloneMetaGroup(t *testing.T) {
+	srv, node := newTestServer(t)
+	syncupBoth(t, srv, reqOpts{revision: 2, primary: true, raid1: true,
+		clones: []*pb.Clone{cloneOf()}})
+	if _, ok := node.dms[cloneName(srv, testClone)]; !ok {
+		t.Fatalf("the primary built no dm-clone over the clone meta group")
+	}
+	node.setArrayState(cloneMdPath(srv), "broken")
+	node.Reset()
+	reply, err := srv.InspectGrp(context.Background(), &pb.InspectGrpRequest{
+		ClusterId: testCluster, CnId: testCn, SpId: testSp,
+		CntlrId: testCntlr, GrpId: testCloneGrp, LegId: testCloneLeg2,
+	})
+	if err != nil {
+		t.Fatalf("InspectGrp: %v", err)
+	}
+	dry := reply.GetDryRun()
+	if !dry.GetStopsArray() ||
+		!strings.Contains(dry.GetRefusal(), "is held open by") ||
+		!strings.Contains(dry.GetRefusal(), "NO_CLONE first") ||
+		strings.Contains(dry.GetRefusal(), "NO_THINPOOL") {
+		t.Fatalf("dry run %v, want the stop first, refused for the "+
+			"dm-clone that holds the array, with the step to NO_CLONE", dry)
+	}
+	assertNoCall(t, node, "cmd mdadm")
+}
