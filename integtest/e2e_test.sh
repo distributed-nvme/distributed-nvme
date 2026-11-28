@@ -11,10 +11,10 @@
 # over ssh (E2E2) — no workerctl, no gatewayctl, no direct etcd write.
 #
 #   bash integtest/e2e_test.sh \
-#     --cp   yupeng@192.168.122.78 \
-#     --cn   yupeng@192.168.122.125 --cn yupeng@192.168.122.229 --cn yupeng@192.168.122.77 \
-#     --dn   yupeng@192.168.122.48  --dn yupeng@192.168.122.70  --dn yupeng@192.168.122.49 --dn yupeng@192.168.122.122 \
-#     --host yupeng@192.168.122.193 --host yupeng@192.168.122.197
+#     --cp   user@192.0.2.10 \
+#     --cn   user@192.0.2.20 --cn user@192.0.2.21 --cn user@192.0.2.22 \
+#     --dn   user@192.0.2.30 --dn user@192.0.2.31 --dn user@192.0.2.32 --dn user@192.0.2.33 \
+#     --host user@192.0.2.40 --host user@192.0.2.41
 #
 #   optional: [--only <case>] [--cleanup-only] [--slice-cnt N]
 #             [--redund raid1|none] [--dns-per-vm N] [--keep-logs DIR]
@@ -8088,7 +8088,7 @@ disconnect_discovery() { # <traddr>
 # $NQN_PREFIX is `nqn.2024-01.io.dnv` with no
 # terminator, so the prefix test also matches `nqn.2024-01.io.dnv-it:cdc:*` —
 # cdc_test.sh's own host-facing subsystems, on the very host guests that suite
-# shares with this one (.193 and .197 are in
+# shares with this one (the lab's two hosts are in
 # both). That is convenient at the START, where a dead cdc suite's leftovers
 # are debris to be swept, and it is another reason rule 8 forbids running two
 # dnv suites at once. The discovery sweep is NOT affected: disconnect_discovery

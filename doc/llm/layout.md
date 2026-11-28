@@ -98,7 +98,14 @@ of `dnv-worker.md`,
 **The runner.** `integtest/runner.sh` runs the suites one after another,
 never two at once, in the order its configuration file lists the runs, each
 run a suite and its arguments; the end-to-end suite has one run for each
-slice count it is run at. Each suite still stops at its first failure. The
+slice count it is run at. The guests come from the runner's command line,
+one flag for each guest, `--cp`, `--cn`, `--dn` or `--host`, as the
+end-to-end suite takes them, and the configuration file names them by role
+and position, `{cp0}`, `{cn0}`, `{cn1}` and so on, so the file holds no
+address and no login. The runner puts each guest in where its name stands
+when it reads the file, and refuses, before anything runs, a name the
+command line gave no guest for and a flag that does not name a user at a
+host. Each suite still stops at its first failure. The
 runner judges a run by the suite's exit status alone and takes the failing
 stage and its trace id from the failure report every suite prints. After a
 failed run, a usage error included, it keeps the run's output and runs the
@@ -106,8 +113,9 @@ same suite with the same arguments as a cleanup-only run, so that the next
 run finds the guests clean; then it goes on with the next run. Before that
 cleanup it copies the logs the suite left in its work directory on each of
 the run's guests next to the kept output. The runner ends with a summary of
-every run, naming the failing stage of each failed run and whether its
-cleanup finished, and exits non-zero when any run failed. It names the
+every run, naming the guests it was given, the failing stage of each failed
+run and whether its cleanup finished, and exits non-zero when any run
+failed. It names the
 commit the tree is on and whether the tree holds changes when it starts,
 and its summary names both as read at the start and at the end, since every
 suite builds the programs from the working tree; a git call that fails

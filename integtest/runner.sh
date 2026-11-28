@@ -3,7 +3,9 @@
 # runner.sh — runs the integration suites one after another from one
 # configuration file (layout.md, Directory tree).
 #
-#   bash integtest/runner.sh [--conf <file>] [--out <dir>]
+#   bash integtest/runner.sh [--conf <file>] [--out <dir>] \
+#     [--cp <user@host>]… [--cn <user@host>]… [--dn <user@host>]… \
+#     [--host <user@host>]…
 #
 # <file> is integtest/runner.conf unless given; its header gives the format,
 # one run per line: a name, the suite's script, the suite's arguments. <dir>
@@ -13,6 +15,17 @@
 # and the output of its cleanup-only run to <dir>/<nn>-<name>.cleanup.log; and
 # the summary to <dir>/summary.txt as well as to stdout. Follow a run with
 # `tail -f` on the log its start line names.
+#
+# The guests come from the command line: one flag gives one guest, and a flag
+# is given as often as its role has guests. The file names them by role and
+# position, {cp0} for the guest of the first --cp, {cn0} and {cn1} for those
+# of the first and the second --cn, and so on for --dn and --host, and the
+# runner puts each guest in where its name stands in a run's arguments when
+# it reads the file. A flag whose value is no user@host word is a usage
+# error; a name the command line gave no guest for, or any other brace in an
+# argument, is a configuration error. A guest that no run names is not used,
+# and a user@host word the file writes out is passed on as it is. The summary
+# names the guests given.
 #
 # Each suite stops at its first failure, as it does when run by hand. After
 # every failed run, a usage error included, the runner keeps its output,
@@ -77,6 +90,15 @@ REPO_ROOT=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 CONF="$REPO_ROOT/integtest/runner.conf"
 OUT=""
 
+# The guests the command line gave, by the name a configuration file has for
+# each: cp0, cn0, cn1 and so on, a role and the guest's position among the
+# role's flags. A guest is a user@host word (GUEST_RE): add_guest takes no
+# other, and copy_logs finds a run's guests by it.
+declare -A GUEST=()
+declare -A GUEST_CNT=() # how many guests each role has
+GUEST_RE='^[A-Za-z0-9._][A-Za-z0-9._-]*@[A-Za-z0-9._:-]+$'
+ARG="" # put_guests' result
+
 # copy_logs reaches a guest with the ssh options the suites use, ends one
 # guest's copy after COPY_SECS seconds, and kills it ten seconds after that if
 # it is still there.
@@ -104,6 +126,11 @@ LINE_NO=""      # the file line the run being read starts on, for read_conf's re
 usage() {
 	cat >&2 <<EOF
 usage: bash integtest/runner.sh [--conf <file>] [--out <dir>]
+           [--cp <user@host>]… [--cn <user@host>]… [--dn <user@host>]…
+           [--host <user@host>]…
+
+A flag gives one guest and may be repeated. The configuration file names the
+guests by role in the order given: {cp0}, {cn0}, {cn1}, {dn0}, {host0}, …
 EOF
 	exit 2
 }
@@ -112,6 +139,18 @@ EOF
 conf_error() {
 	echo "runner: $CONF: ${LINE_NO:+line $LINE_NO: }$*" >&2
 	exit 2
+}
+
+# add_guest takes the guest one role flag gave. A user@host word holds no
+# blank and no brace, so a guest can stand for its name in any argument.
+add_guest() { # <role> <user@host>
+	local n=${GUEST_CNT[$1]:-0}
+	[[ $2 =~ $GUEST_RE ]] || {
+		echo "runner: --$1 $2: not a user@host word" >&2
+		usage
+	}
+	GUEST[$1$n]=$2
+	GUEST_CNT[$1]=$((n + 1))
 }
 
 parse_args() {
@@ -125,6 +164,11 @@ parse_args() {
 		--out)
 			[ $# -ge 2 ] || usage
 			OUT=$2
+			shift 2
+			;;
+		--cp | --cn | --dn | --host)
+			[ $# -ge 2 ] || usage
+			add_guest "${1#--}" "$2"
 			shift 2
 			;;
 		-h | --help | *) usage ;;
@@ -178,7 +222,9 @@ read_conf() {
 # blank: the arguments are kept joined by single spaces (RUN_ARGS) and split
 # at every blank again when the suite starts, so an argument that holds one
 # is refused rather than handed to the suite as two, past the refusal of
-# --cleanup-only and --wipe, which looks at the words as read.
+# --cleanup-only and --wipe, which looks at the words as read. Before both
+# refusals each argument's guest names are replaced (put_guests), so the run
+# is kept, shown and run again for its cleanup with the guests themselves.
 read_run() { # <text>
 	local words name script arg i
 	# shellcheck disable=SC2162
@@ -198,6 +244,11 @@ read_run() { # <text>
 	*) script="$REPO_ROOT/$script" ;;
 	esac
 	[ -f "$script" ] || conf_error "run '$name': no such script $script"
+	for i in "${!words[@]}"; do
+		[ "$i" -ge 2 ] || continue
+		put_guests "$name" "${words[$i]}"
+		words[i]=$ARG
+	done
 	for arg in "${words[@]:2}"; do
 		case $arg in
 		--cleanup-only | --wipe) conf_error "run '$name': $arg runs no case" ;;
@@ -207,6 +258,47 @@ read_run() { # <text>
 	RUN_NAME+=("$name")
 	RUN_SCRIPT+=("$script")
 	RUN_ARGS+=("${words[*]:2}")
+}
+
+# put_guests replaces each guest name in one argument of a run, {cp0}, {cn1}
+# and the like, by the guest the command line gave under it, wherever in the
+# argument the name stands, and leaves the result in ARG. It refuses a name
+# the command line gave no guest for, and any brace that is no part of such
+# a name: a brace is a guest name's and nothing else's, so a misspelt name
+# never reaches a suite as an argument.
+put_guests() { # <run name> <argument>
+	local run=$1 rest=$2 out="" role n
+	local name_re='^([^{}]*)\{(cp|cn|dn|host)(0|[1-9][0-9]{0,3})\}(.*)$'
+	while [[ $rest =~ $name_re ]]; do
+		out+=${BASH_REMATCH[1]}
+		role=${BASH_REMATCH[2]}
+		n=${BASH_REMATCH[3]}
+		rest=${BASH_REMATCH[4]}
+		[ "$n" -lt "${GUEST_CNT[$role]:-0}" ] ||
+			conf_error "run '$run': {$role$n} names a guest the command line does not give: --$role was given ${GUEST_CNT[$role]:-0} times"
+		out+=${GUEST[$role$n]}
+	done
+	case $rest in
+	*[{}]*) conf_error "run '$run': the argument '$2' holds a brace that names no guest" ;;
+	esac
+	ARG=$out$rest
+}
+
+# guests_given prints the summary's account of the guests the command line
+# gave, each under the name a configuration file has for it, one line for
+# each role that has any.
+guests_given() {
+	local role i line head="    guests:"
+	for role in cp cn dn host; do
+		line=""
+		for ((i = 0; i < ${GUEST_CNT[$role]:-0}; i++)); do
+			line+=" $role$i=${GUEST[$role$i]}"
+		done
+		[ -n "$line" ] || continue
+		echo "$head$line"
+		head="           "
+	done
+	[ "$head" != "    guests:" ] || echo "$head none given"
 }
 
 ts() { date -u +%H:%M:%S; }
@@ -338,7 +430,6 @@ run_one() { # <run index>
 copy_logs() { # <run index>
 	local i=$1 line work args word host seen=" " guests=() dir tgz err rc why see
 	local copied=0 missed=""
-	local guest_re='^[A-Za-z0-9._][A-Za-z0-9._-]*@[A-Za-z0-9._:-]+$'
 	[ -z "$STOP_RC" ] || return 0
 	line=$(grep -a -m 1 '^WORK=/' "${RUN_SCRIPT[$i]}" 2>/dev/null) || line=""
 	work=${line#WORK=}
@@ -348,7 +439,7 @@ copy_logs() { # <run index>
 		# A guest is a user@host word, given alone or as the value of a
 		# --<flag>=, which the e2e suite takes for every flag.
 		word=${word#--*=}
-		[[ $word =~ $guest_re ]] || continue
+		[[ $word =~ $GUEST_RE ]] || continue
 		host=${word#*@}
 		case $seen in *" $host "*) continue ;; esac
 		seen+="$host "
@@ -432,6 +523,7 @@ summary() {
 		echo ""
 		echo "=== runner summary: $CONF"
 		echo "    output: $OUT"
+		guests_given
 		echo "    start: $TREE_START"
 		echo "    end:   $tree_end"
 		for i in "${!RUN_NAME[@]}"; do

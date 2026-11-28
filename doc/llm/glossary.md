@@ -268,7 +268,7 @@ The vocabulary of dnv in alphabetical order, one entry per term, with synonyms s
 
 **group** — `Group`, a unit of pool space on disk nodes, made of legs. A slice's groups feed its pool: a meta group backs the slice's thin-pool metadata and a data group backs its data, and a grow, by an operator or by auto-grow, appends groups to a slice's lists (`GrowSlice`). A clone meta group is a group of a clone and of no slice. A group is one leg (`RedundNone`), which the primary wraps in a group device (`CnGrpName`), or the legs of an md-raid1 (`RedundMdRaid1`), which the primary assembles into an md array.
 
-**guest** — A lab VM a suite drives over ssh; the e2e suite takes each guest from its command line in one role, control plane, controller node, disk node or host.
+**guest** — A lab VM a suite drives over ssh; the e2e suite takes each guest from its command line in one role, control plane, controller node, disk node or host, and so does the runner, for the runs of every suite.
 
 **health block** — The reserved block every leg carries in its meta region, behind the md superblock and write-intent bitmap of a redundant leg, that the primary's leg health probe reads and writes; probe IO never touches the data region.
 
@@ -570,7 +570,7 @@ The vocabulary of dnv in alphabetical order, one entry per term, with synonyms s
 
 **row** — One line of an agent's report about one device, export or connection, or about the agent's local store (see store row), with a status and a text: one `ResInfo` of an info (see ResInfo).
 
-**runner** — The script that runs the suites one after another from one configuration file listing each run of a suite with its arguments (`integtest/runner.sh`), runs a failed suite's cleanup-only run before it goes on, and ends with a summary of every run (see `layout.md`, Directory tree). The STM runners of `etcdutil` (see `dnv-worker.md` EU4) and gatewayctl's barrier runner are other things.
+**runner** — The script that runs the suites one after another from one configuration file listing each run of a suite with its arguments (`integtest/runner.sh`), takes the guests from its command line and puts each in where the file names it by role, runs a failed suite's cleanup-only run before it goes on, and ends with a summary of every run (see `layout.md`, Directory tree). The STM runners of `etcdutil` (see `dnv-worker.md` EU4) and gatewayctl's barrier runner are other things.
 
 **seam** — A place where a test steps into the code it runs without changing what that code does in production: a value the test hands in for the production one, such as the clock or the dial a whole worker starts with, or a log handler that knows one of a call's records and runs the test's own action inside that call, between two of its steps (see `gateway.md`, Integration test plan).
 

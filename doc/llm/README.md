@@ -51,8 +51,8 @@ are its document's:
 - `integtest/tutorial_test.sh` — `tutorial_integtest.md`
 
 `integtest/runner.sh` runs the suites one after another, as listed in
-`integtest/runner.conf`, and ends with a summary of every run (`layout.md`,
-Directory tree).
+`integtest/runner.conf`, on the guests its command line gives, and ends with
+a summary of every run (`layout.md`, Directory tree).
 
 ## Build and test
 

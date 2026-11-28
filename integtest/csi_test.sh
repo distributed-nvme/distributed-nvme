@@ -11,10 +11,10 @@
 # registered. It never builds a pool: the driver does, one per volume.
 #
 #   bash integtest/csi_test.sh \
-#     --cp   yupeng@192.168.122.78 \
-#     --cn   yupeng@192.168.122.125 --cn yupeng@192.168.122.229 --cn yupeng@192.168.122.77 \
-#     --dn   yupeng@192.168.122.48  --dn yupeng@192.168.122.70  --dn yupeng@192.168.122.49 --dn yupeng@192.168.122.122 \
-#     --host yupeng@192.168.122.193 --host yupeng@192.168.122.197
+#     --cp   user@192.0.2.10 \
+#     --cn   user@192.0.2.20 --cn user@192.0.2.21 --cn user@192.0.2.22 \
+#     --dn   user@192.0.2.30 --dn user@192.0.2.31 --dn user@192.0.2.32 --dn user@192.0.2.33 \
+#     --host user@192.0.2.40 --host user@192.0.2.41
 #
 #   optional: [--only <case>] [--cleanup-only] [--slice-cnt N] [--keep-logs DIR]
 #
