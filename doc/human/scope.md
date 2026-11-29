@@ -1809,9 +1809,15 @@ Measured times are in [the introduction](introduction.md#status-and-limits).
   where an enabled standby with no health epoch is left. A cntlr
   replacement of the primary follows the same rule with no end: a new
   primary whose error rows are all among those of the cntlr it replaced is
-  not replaced again, and in a pool of one cntlr a disable gives no way out,
-  as a disabled cntlr is never replaced. State: fix later for the
-  replacement. Read from dnv's code; not seen in the lab.
+  not replaced again, and in a pool of one cntlr a disable alone gives no
+  way out, as a disabled cntlr is never replaced. State: accepted for the
+  replacement too: with a bound, a fault that every node shares would
+  make a new cntlr every cntlr threshold with no end. To move such a
+  pool's primary, give the pool a new cntlr, wait until it is built, and
+  disable the primary, as [Replace a cntlr by
+  hand](operations.md#replace-a-cntlr-by-hand) says: the rule does not
+  hold a disabled primary, so the failover to the new cntlr follows at
+  once. Read from dnv's code; not seen in the lab.
 - **A controller node's agent that takes longer than the start hold to
   rebuild fails over its primaries.** After a restart the agent answers
   each check round with "starting", an answer that says it is still
