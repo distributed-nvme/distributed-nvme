@@ -175,6 +175,14 @@ cases):
   faults come in turn, each with the outcome The cases, soak, states before
   the run; every generation of writes reads back, and no program's memory
   or open files and not etcd's size grow past the stated bound.
+* **A reboot of the primary's machine fails the primary over at its
+  threshold though the agent, started at boot, answers that it starts, and
+  a restart of the agent alone fails nothing over** (`dnagent.md` SH33;
+  `dnv-worker.md` HL8). With the agent of the primary's node run by the
+  install kit's unit, enabled, a restart of it alone fails nothing over;
+  then the guest is reset, the agent starts at boot with its record of a
+  reboot, and the primary fails over at its threshold, while the agent
+  still starts, before the start hold would end.
 
 **What it does not prove.** The RPCs it never issues, the deletions of
 clusters, disk nodes and controller nodes, the listings of disk nodes,
@@ -348,7 +356,11 @@ elected standby is held to the cntlr threshold while it settles
 (`dnv-worker.md` AR5, HL2), so its own build cannot hand the role back.
 The many-pools case builds under the cutoff set too, for the same reasons:
 its cuts must fail every pool over within seconds, and nothing else may
-react while a node is cut off. The
+react while a node is cut off. The reboot case builds under a reboot set:
+a primary threshold longer than a reset guest takes to boot and serve
+again, and shorter than its agent's rebuild of a pool of the slice
+ceiling then takes, as measured on the lab, and the quiet set's other
+three, as nothing else may react. The
 upgrade case's pools take the shipped thresholds, as their creates name none:
 a worker that ran while a controller node's agent was stopped and its
 standby's ran would then fail a primary over within the default primary
@@ -1822,6 +1834,39 @@ fault's records are logged, and the case deletes the wide pool and the
 RAID1 pool's writer namespace and thin device and reaches the shared
 ending.
 
+**reboot**, an opt-in case, proves that a reboot of the primary's machine
+fails the primary over at its threshold, though the agent, started at boot,
+answers that it starts, and that a restart of the agent alone fails nothing
+over (`dnagent.md` SH33; `dnv-worker.md` HL8). It builds its pool at the
+slice ceiling and refuses another slice count, under thresholds of its own:
+a primary threshold that outlasts the boot of a reset guest and that the
+agent's rebuild of the pool after the boot outlasts in turn, and the quiet
+set's other three (Topology and parameters). The agent of the primary's
+node moves under the install kit's unit, enabled, with a drop-in that
+gives it the suite's program, store and flags and sends its output to the
+suite's log of it, and with the kit's module list in place so that the
+modules load at boot; the move is a stop and a start that must fail
+nothing over, and so must a restart of the agent alone by the unit, each
+start logging no reboot. Then the guest is reset through the kernel's
+sysrq trigger: the agent, started at boot, must log a reboot, the worker
+must log rounds that found it starting after a reboot, and the primary
+must fail over to the standby no sooner than its threshold after the
+reset, and before the start hold would end counted from the agent's
+start; the new primary must then build the pool's stack, and host0 read
+its data through it. The case also asserts the moment it rests on: a
+round of the worker found the agent starting after a reboot before the
+failover came, so that the record decided the failover and the boot's
+missed rounds alone did not, and the agent still answered that it starts
+when the failover came; it first lets the agent's start run to its end, so
+that a missed moment, a worker that held the agent and a failover of the
+boot's missed rounds each fail with their own message. The guest's per-boot preparation is the kit's, its module
+list loaded at boot; the unit, its drop-in and the module list then go off
+the guest, and the agent starts again the suite's way over the stack the
+unit's agent rebuilt, as a planned restart does, before the case reaches
+the shared ending; the cleanup of a
+controller-node guest takes them off too, before it stops any agent, as
+the unit would start again an agent ended by a kill.
+
 **The ending every case shares**, which the upgrade case alone leaves out
 but for its space caps, first checks the pool's state on disk by
 its status lines, while the pool still stands: once md runs no sync on any
@@ -2021,7 +2066,9 @@ node, as its stacks sit on the disk nodes' sides, in the cn agent suite's order
 (`cnagent_integtest.md`, Teardown and cleanup) and in two phases across all of
 them, so that every clone final is gone, removed while its transfer source is
 connected, before any transfer goes, as a dm-clone flushes through its source
-(`cnagent.md` L3). The first phase first takes off the many-pools case's
+(`cnagent.md` L3). The first phase first takes off the reboot case's unit,
+its drop-in and its module list, as the unit would start again an agent the
+cleanup kills, then the many-pools case's
 cut, the long run's CPU cap, the copy case's clone bucket, which also holds
 the react case's flush-stage delay and the long run's delay and loss, and
 the react case's reject rule and group cut, whether or not this run set them,
@@ -2095,6 +2142,17 @@ the connect attempted.
 ## Known limits
 
 * **A multi-case run pays a full rebuild per case** (E2E11).
+* **The reboot case's moment rests on the lab's times.** On the lab a reset
+  controller-node guest's agent, started at boot, served 6 to 8 seconds
+  after the reset, and its rebuild of a RAID1 pool of the slice ceiling
+  took 10.8 to 12.7 seconds more; at one slice it took half a second. So
+  the case runs at the slice ceiling alone, with a primary threshold of 10
+  seconds, and the failover came 14.5 to 15.8 seconds after the reset,
+  about 4 seconds before the rebuild ended. A slower boot or a quicker
+  rebuild fails the case with a plain message, not a false pass. A restart
+  of the agent alone takes about a second even at the slice ceiling, so
+  the case's restart shows that no failover comes, not that the worker
+  held a long start.
 * **The loss of a machine is a guest's reset through the kernel's sysrq
   trigger.** The suite reaches its guests by ssh alone (E2E1), so it resets
   a guest that way, which drops every kernel object as a power loss does but

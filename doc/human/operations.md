@@ -2133,9 +2133,12 @@ Tested: the e2e suite runs the node check on every disk node and controller
 node guest before it creates its pool, and the disk node, controller node,
 e2e and csi suites install the udev rules of `deploy/udev/`; the e2e suite
 passed in the lab with them on 2026-11-21. Every suite loads the modules
-with `modprobe` and starts the programs by hand: no suite loads the modules
-from the kit's files, starts an agent from the kit's units or reboots a
-machine set up this way. A one-off check did, in the lab on 2026-11-22,
+with `modprobe` and starts the programs by hand, but for one case: the e2e
+suite's reboot case installs the controller node agent's unit and module
+list of the kit on one guest, its program and flags the suite's own, and
+resets the guest so that the unit starts the agent at boot. No suite sets
+up a disk node, the control plane or a whole machine from the kit. A
+one-off check did, in the lab on 2026-11-22,
 on one guest that held two disk nodes, a controller node and the control
 plane, with the programs and the kit of commit 802231a7, but for one line
 of the kit: the controller node unit's `KillMode=`, then `mixed`. It

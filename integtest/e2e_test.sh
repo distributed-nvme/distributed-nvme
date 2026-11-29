@@ -483,6 +483,18 @@ THR_CUT_CNTLR=1800
 THR_CUT_SIDE=1800
 THR_CUT_LEG=3600
 
+# THE REBOOT SET — reboot alone. Its primary threshold must outlast the boot
+# of a reset guest, so that the boot's missed rounds alone fail nothing
+# over, and the agent's start after the boot must outlast it in turn
+# (e2e_integtest.md, The cases, reboot); nothing else may react, so the other
+# three are the quiet set's. On the lab a reset controller-node guest's agent
+# serves about 7 s after the reset, and its rebuild of a pool of the slice
+# ceiling after the boot takes about 13 s more, so the threshold sits between.
+THR_REBOOT_PRIMARY=10
+THR_REBOOT_CNTLR=1800
+THR_REBOOT_SIDE=1800
+THR_REBOOT_LEG=3600
+
 # The argv strings, composed once so log_topology can print them and
 # sp_thresholds only has to choose. Each splits into eight words at the call
 # site (see setup_create_sp). The cutoff set's is composed by read_constants,
@@ -492,6 +504,8 @@ THR_QUIET="--thr-primary $THR_QUIET_PRIMARY --thr-cntlr $THR_QUIET_CNTLR"
 THR_QUIET="$THR_QUIET --thr-side $THR_QUIET_SIDE --thr-leg $THR_QUIET_LEG"
 THR_REACT="--thr-primary $THR_REACT_PRIMARY --thr-cntlr $THR_REACT_CNTLR"
 THR_REACT="$THR_REACT --thr-side $THR_REACT_SIDE --thr-leg $THR_REACT_LEG"
+THR_REBOOT="--thr-primary $THR_REBOOT_PRIMARY --thr-cntlr $THR_REBOOT_CNTLR"
+THR_REBOOT="$THR_REBOOT --thr-side $THR_REBOOT_SIDE --thr-leg $THR_REBOOT_LEG"
 THR_CUT=""
 THR_CUT_SHOW="--thr-primary <2 x common.DefaultHealthCheckInterval>"
 THR_CUT_SHOW="$THR_CUT_SHOW --thr-cntlr $THR_CUT_CNTLR"
@@ -700,7 +714,7 @@ CASES=(smoke ops copy react cutoff)
 # far longer than a default run or needs parameters of its own. Every name
 # here also needs its arm in sp_thresholds, like any case, and one in
 # sp_shape only when its shape is not the run's (many, soak).
-OPTIN_CASES=(many upgrade soak)
+OPTIN_CASES=(many upgrade soak reboot)
 
 # Which build's binaries ship_binaries ships and which build's start flags
 # the start lines carry: this tree's (`new`) for every case, and v0.1.0's
@@ -989,6 +1003,12 @@ on_exit() {
 	# cleanup removes them then. keep_logs never dies.
 	if [ "$CLEANUP_ONLY" -eq 0 ] && [ "$SETUP_DONE" -eq 1 ]; then
 		keep_logs "$LOGS_CASE"
+	fi
+	# The reboot case's unit goes off its guest also when the run fails, so
+	# that no boot of the guest starts an agent outside a run; the rest of
+	# what the run left stays for the diagnosis (kit_unit_down).
+	if [ "$rc" -ne 0 ] && [ "$REBOOT_CN" -ge 0 ]; then
+		helper_cn "$REBOOT_CN" kit_unit_down >/dev/null 2>&1 || :
 	fi
 	# CLEANUP_DIRTY is only read where an END cleanup actually ran: cleanup_all
 	# clears it on entry, so after a mid-run failure it still holds the START
@@ -1554,7 +1574,8 @@ read_constants() {
 	# would fail its case's `sp create` with INVALID_ARGUMENT two builds into
 	# the run, so it fails here instead, naming the set.
 	for val in "quiet $THR_QUIET_PRIMARY" "reacting $THR_REACT_PRIMARY" \
-		"cutoff $THR_CUT_PRIMARY" "shipped $DEFAULT_PRIMARY_UNHEALTHY"; do
+		"cutoff $THR_CUT_PRIMARY" "shipped $DEFAULT_PRIMARY_UNHEALTHY" \
+		"reboot $THR_REBOOT_PRIMARY"; do
 		[ "${val#* }" -ge "$((2 * DEFAULT_HC_INTERVAL))" ] ||
 			die "the ${val%% *} threshold set's primary_unhealthy ${val#* }" \
 				"is under two of common.DefaultHealthCheckInterval" \
@@ -1614,7 +1635,9 @@ parameters:
   --only <case>       run one case: ${CASES[*]}; or one opt-in case,
                       which no default run includes: ${OPTIN_CASES[*]:-(none)};
                       the upgrade case builds raid1 pools, so it refuses
-                      --redund none
+                      --redund none; the reboot case needs a raid1 pool of
+                      the slice ceiling, so it refuses another --slice-cnt
+                      and --redund none
   --pool-cnt N        the many case's pools, setup's included (default
                       $MANY_POOL_CNT_DEFAULT; 1..$MANY_POOL_CNT_MAX); that case alone takes it, and
                       it builds one-slice raid1 pools, so it refuses
@@ -1842,6 +1865,15 @@ parse_args() {
 		[ "$SOAK_SECS" -ge 1800 ] || usage
 	elif [ -n "$SOAK_HOURS" ]; then
 		usage
+	fi
+	# The reboot case needs the rebuild of a RAID1 pool of the slice ceiling
+	# after a boot to outlast its primary threshold (e2e_integtest.md, The
+	# cases, reboot), so it refuses another slice count and --redund none,
+	# whose groups the agent builds with no array.
+	if [ "$ONLY" = reboot ]; then
+		{ [ "$SLICE_CNT_SET" -eq 0 ] || [ "$SLICE_CNT" = "$SLICE_CNT_DEFAULT" ]; } ||
+			usage
+		[ "$REDUND" = raid1 ] || usage
 	fi
 	# The react case's fsync step can run with no slowing of the pool's
 	# commits, or with the writer that uses O_DSYNC (e2e_integtest.md, The
@@ -6497,6 +6529,107 @@ cn_up() { # <dir> <store> <log> <ip> <grpc_port> <trsvcid> <capacity> [new|v010]
 	return 0
 }
 
+# --- the reboot case's agent under the install kit's unit (e2e_integtest.md,
+# The cases, reboot)
+#
+# The case runs the guest's cn agent under deploy/systemd/dnv-agent-cn.service,
+# enabled, so that it starts at boot, with the kit's module list in place so
+# that the modules load before it. KIT_UNIT, KIT_DROPIN_DIR and KIT_MODULES are
+# where the files go; the drop-in replaces only the unit's ExecStart, with the
+# suite's own program and cn_up's flags, sends the agent's output to the
+# suite's log of it, and empties StateDirectory, so that the unit makes no
+# /var/lib/dnv.
+KIT_UNIT=/etc/systemd/system/dnv-agent-cn.service
+KIT_DROPIN_DIR=/etc/systemd/system/dnv-agent-cn.service.d
+KIT_MODULES=/etc/modules-load.d/dnv-cn.conf
+# Where the driver copies the kit's two files for kit_unit_up, which removes
+# them once installed, as kit_unit_down does when a run left them.
+KIT_COPY_UNIT=/var/tmp/dnv-e2e-kit-dnv-agent-cn.service
+KIT_COPY_MODULES=/var/tmp/dnv-e2e-kit-dnv-cn.conf
+
+# kit_unit_up <unit file> <modules file> <dir> <store> <log> <ip> <grpc_port>
+# <trsvcid> <capacity> installs the unit, its drop-in and the module list
+# from the two files the driver copied to the guest, enables the unit and
+# starts it, and writes its main process into the pid file kill_pidfile
+# reads (kit_unit_pid): `pid=<pid>`. The suite's own agent must be stopped
+# first; one that still serves on the same gRPC address fails the verb.
+kit_unit_up() {
+	local unit=$1 mods=$2 dir=$3 store=$4 log=$5 ip=$6 gport=$7 svcid=$8 cap=$9
+	if pgrep -f -- "[-]-grpc-address $ip:$gport " >/dev/null 2>&1; then
+		echo "kit_unit_up: an agent on $ip:$gport still runs" >&2
+		return 1
+	fi
+	install -m 0644 "$unit" "$KIT_UNIT" || return 1
+	mkdir -p "$KIT_DROPIN_DIR" || return 1
+	cat >"$KIT_DROPIN_DIR/dnv-e2e.conf" <<EOF_KIT_DROPIN || return 1
+[Service]
+ExecStart=
+ExecStart=$WORK/bin/dnv-agent cn --grpc-network tcp --grpc-address $ip:$gport --tr-type tcp --adr-fam ipv4 --tr-addr $ip --tr-svc-id $svcid --local-store $store --capacity $cap --log-level debug
+StateDirectory=
+StandardOutput=append:$log
+StandardError=append:$log
+EOF_KIT_DROPIN
+	install -m 0644 "$mods" "$KIT_MODULES" || return 1
+	rm -f "$unit" "$mods"
+	systemctl daemon-reload || return 1
+	if ! systemctl enable --now dnv-agent-cn.service >/dev/null 2>&1; then
+		echo "kit_unit_up: systemctl enable --now dnv-agent-cn.service failed:" >&2
+		systemctl status --no-pager dnv-agent-cn.service 2>&1 | tail -n 20 >&2
+		return 1
+	fi
+	kit_unit_pid "$dir"
+}
+
+# kit_unit_pid <dir> waits up to ten seconds for the unit to run a main
+# process, as after a restart or a boot, and writes it into the pid file of
+# <dir>: `pid=<pid>`.
+kit_unit_pid() { # <dir>
+	local pid i
+	for ((i = 0; i < 40; i++)); do
+		pid=$(systemctl show -p MainPID --value dnv-agent-cn.service 2>/dev/null) ||
+			pid=""
+		case "$pid" in
+		'' | 0 | *[!0-9]*) ;;
+		*)
+			echo "$pid" >"$1/pid" || return 1
+			printf 'pid=%s\n' "$pid"
+			return 0
+			;;
+		esac
+		sleep 0.25
+	done
+	echo "kit_unit_pid: dnv-agent-cn.service runs no main process" >&2
+	return 1
+}
+
+# kit_unit_restart <dir> restarts the unit's agent alone, as an operator's
+# `systemctl restart` does: SIGTERM to the main process (the unit's
+# KillMode=process), then a new start. `pid=<pid>`.
+kit_unit_restart() { # <dir>
+	systemctl restart dnv-agent-cn.service || return 1
+	kit_unit_pid "$1"
+}
+
+# kit_unit_down stops the unit's agent and removes the unit, its drop-in and
+# the module list: `kit=removed|absent`. The reboot case runs it at its end,
+# and cn_cleanup_phase1 first of all, as the unit's Restart=on-failure would
+# start again an agent that kill_agents ends with SIGKILL.
+kit_unit_down() {
+	local was=absent
+	if [ -e "$KIT_UNIT" ] || [ -d "$KIT_DROPIN_DIR" ] || [ -e "$KIT_MODULES" ]; then
+		was=removed
+		systemctl disable --now dnv-agent-cn.service >/dev/null 2>&1
+	fi
+	rm -f "$KIT_UNIT" "$KIT_MODULES" "$KIT_COPY_UNIT" "$KIT_COPY_MODULES"
+	rm -rf "$KIT_DROPIN_DIR"
+	if [ "$was" = removed ]; then
+		systemctl daemon-reload >/dev/null 2>&1
+		systemctl reset-failed dnv-agent-cn.service >/dev/null 2>&1
+	fi
+	echo "kit=$was"
+	return 0
+}
+
 # cn_cleanup_phase1 and cn_cleanup_phase2 are cleanup_phase1 and
 # cleanup_phase2 (integtest/cnagent_test.sh), minus their dn half. The split is
 # what makes the ordering
@@ -6515,11 +6648,14 @@ cn_up() { # <dir> <store> <log> <ip> <grpc_port> <trsvcid> <capacity> [new|v010]
 # case's group cut goes too: left behind, it cuts this node from the disk
 # nodes' ports it lists. throttle_rules reads the flush stage's delay and
 # the long run's delay and loss as well, which sit under the throttle's root
-# qdisc. The many-pools case's cut and the long run's CPU cap go first of
-# all, so the node answers again. The readings after the removals decide the
+# qdisc. The reboot case's unit goes first of all (kit_unit_down), as its
+# restart rule would start again an agent the cleanup kills, and the
+# many-pools case's cut and the long run's CPU cap right after it, so the
+# node answers again. The readings after the removals decide the
 # sentinel, so a throttle or a rule still on leaves the verb unfinished.
 cn_cleanup_phase1() {
 	local left
+	kit_unit_down >/dev/null
 	net_uncut >/dev/null
 	cpu_uncap >/dev/null
 	unthrottle >/dev/null
@@ -12914,6 +13050,14 @@ sp_thresholds() { # <case name>
 		THR_SIDE=0
 		THR_LEG=0
 		THR=""
+		;;
+	reboot)
+		THR_SET=reboot
+		THR_PRIMARY=$THR_REBOOT_PRIMARY
+		THR_CNTLR=$THR_REBOOT_CNTLR
+		THR_SIDE=$THR_REBOOT_SIDE
+		THR_LEG=$THR_REBOOT_LEG
+		THR=$THR_REBOOT
 		;;
 	smoke | ops | copy)
 		THR_SET=quiet
@@ -34048,6 +34192,327 @@ case_upgrade() {
 }
 
 # ---------------------------------------------------------------------------
+# Case: reboot — the primary's machine reboots with its agent started at boot
+# (e2e_integtest.md, The cases, reboot), an opt-in case
+# ---------------------------------------------------------------------------
+#
+# The agent of the primary's node moves under the install kit's unit,
+# enabled, so that it starts at boot (kit_unit_up in the cn helper). A
+# restart of that agent alone is then a start with no reboot, and no failover
+# comes; its start is too short on the lab to need the worker's hold of a
+# starting primary (dnv-worker.md HL8), which the step logs. Then the
+# guest is reset: the agent starts at boot, sees the kernel's new boot id
+# (dnagent.md SH33) and answers "starting" with its record of a reboot, and
+# the worker, as another cntlr of the pool serves, holds nothing for it: the
+# primary fails over at its threshold, not after the start hold. The case
+# shows that only while the agent still answers "starting" when the threshold
+# ends, and only when the boot ends before it, so it asserts both. The unit
+# goes at the case's end, and in cn_cleanup_phase1.
+
+REBOOT_CN=-1
+# Where the driver copies the kit's unit and module list on the guest, for
+# kit_unit_up to install: the cn helper's KIT_COPY_UNIT and KIT_COPY_MODULES.
+REBOOT_KIT_UNIT=/var/tmp/dnv-e2e-kit-dnv-agent-cn.service
+REBOOT_KIT_MODULES=/var/tmp/dnv-e2e-kit-dnv-cn.conf
+# What reboot_started read of the agent's start records after a mark of its
+# log, in seconds since the epoch.
+REBOOT_SEEN=""
+REBOOT_SERVING_T=""
+REBOOT_STARTED_T=""
+REBOOT_STARTUP_MS=""
+
+# reboot_cn_mark prints the line count of the cn agent's log on cn<v>.
+reboot_cn_mark() { # <v>
+	local n
+	n=$(ssh_cn "$1" "wc -l < $(cn_log)") ||
+		die "cannot count the lines of $(cn_log) on cn$1"
+	case "$n" in
+	'' | *[!0-9]*) die "the line count of $(cn_log) on cn$1 reads '$n'" ;;
+	esac
+	echo "$n"
+}
+
+# epoch_of prints an RFC 3339 time of a log record as seconds since the
+# epoch, with its fraction.
+epoch_of() { # <time>
+	date -d "$1" +%s.%N 2>/dev/null
+}
+
+# reboot_started is true once the agent of cn<v> has logged `agent started`
+# after line <mark> of its log, and served after <after> seconds since the
+# epoch when that is given; it keeps in REBOOT_SEEN, REBOOT_SERVING_T,
+# REBOOT_STARTED_T and REBOOT_STARTUP_MS what the last start after the mark
+# logged: whether it saw a reboot, when it served, when its startup pass
+# ended and how long that took. After a reset the mark is 0 and <after> the
+# reset's time: the reset drops the log's lines the guest had not written
+# to its disk yet, so a line count taken before it can lie past the file's
+# new end.
+reboot_started() { # <v> <mark> [<after>]
+	local recs line msg t val
+	recs=$(ssh_cn "$1" "tail -n +$(($2 + 1)) $(cn_log) |
+		grep -aF -e '\"msg\":\"agent boot seen\"' -e '\"msg\":\"agent serving\"' \
+			-e '\"msg\":\"agent started\"' || [ \$? -eq 1 ]" |
+		"$JQ" -R -r 'fromjson? // empty |
+			"\(.msg | gsub(" "; "_")) \(.time) \(if .msg == "agent boot seen" then .rebooted
+				elif .msg == "agent started" then .startup_ms else "-" end)"') ||
+		return 1
+	REBOOT_SEEN="" REBOOT_SERVING_T="" REBOOT_STARTED_T="" REBOOT_STARTUP_MS=""
+	while read -r msg t val; do
+		case "$msg" in
+		agent_boot_seen)
+			REBOOT_SEEN=$val
+			REBOOT_SERVING_T="" REBOOT_STARTED_T="" REBOOT_STARTUP_MS=""
+			;;
+		agent_serving) REBOOT_SERVING_T=$(epoch_of "$t") ;;
+		agent_started)
+			REBOOT_STARTED_T=$(epoch_of "$t")
+			REBOOT_STARTUP_MS=$val
+			;;
+		esac
+	done <<<"$recs"
+	[ -n "$REBOOT_STARTED_T" ] && [ -n "$REBOOT_SERVING_T" ] || return 1
+	[ -z "${3:-}" ] ||
+		awk -v s="$REBOOT_SERVING_T" -v a="$3" 'BEGIN { exit !(s > a) }'
+}
+
+# worker_rec_time_after prints the time, in seconds since the epoch, of the
+# worker's first record after line <mark> (worker_log_mark) that the jq
+# filter <select> keeps, and nothing when there is none.
+worker_rec_time_after() { # <mark> <jq select>
+	local t
+	t=$(ssh_cp "tail -n +$(($1 + 1)) $WORK/worker/worker.log" |
+		"$JQ" -R -r "fromjson? // empty | select($2) | .time" | head -n 1) ||
+		die "cannot read $WORK/worker/worker.log on $CP_IP"
+	[ -z "$t" ] || epoch_of "$t"
+}
+
+# reboot_no_reaction waits out the primary threshold and a few passes after a
+# start of the agent of cn$REBOOT_CN with no reboot, and asserts that the
+# worker applied no failover and no cntlr replacement since <mark>, and that
+# cntlr <id> is still the primary on that node, as react_restart does; the
+# reboot set's cntlr threshold is far longer than the case, so no wait for it
+# could show more.
+reboot_no_reaction() { # <worker mark> <cntlr id> <what>
+	local settle=$((THR_PRIMARY + 3 * DEFAULT_HC_INTERVAL + VOTE_INTERVAL))
+	log "  waiting ${settle}s: thr_primary ${THR_PRIMARY}s, plus three passes" \
+		"and a vote interval"
+	sleep "$settle"
+	assert_eq "$(worker_reaction_kind_cnt "$1" failover)" 0 \
+		"failovers the worker applied after $3 (AR5)"
+	assert_eq "$(worker_reaction_kind_cnt "$1" replace_cntlr)" 0 \
+		"cntlr replacements the worker applied after $3 (AR7)"
+	sp_refresh
+	sp_read_roles
+	assert_eq "$PRIMARY_CNTLR_ID" "$2" "the primary after $3"
+	assert_eq "$PRIMARY_CN" "$REBOOT_CN" "and it is still on cn$REBOOT_CN"
+}
+
+# reboot_unit moves the primary's cn agent under the kit's unit: a stop and
+# a start of the agent, which the worker holds as any restart.
+reboot_unit() {
+	stage 01 "the primary's cn agent moves under the install kit's unit, enabled to start at boot"
+	local out mark wmark id
+	sp_refresh
+	sp_read_roles
+	REBOOT_CN=$PRIMARY_CN
+	id=$PRIMARY_CNTLR_ID
+	log "  primary cntlr $id is on cn$REBOOT_CN"
+	scp -q "${SSH_OPTS[@]}" "$REPO_ROOT/deploy/systemd/dnv-agent-cn.service" \
+		"${CN[$REBOOT_CN]}:$REBOOT_KIT_UNIT" ||
+		die "copying the kit's unit to cn$REBOOT_CN failed"
+	scp -q "${SSH_OPTS[@]}" "$REPO_ROOT/deploy/modules-load.d/dnv-cn.conf" \
+		"${CN[$REBOOT_CN]}:$REBOOT_KIT_MODULES" ||
+		die "copying the kit's module list to cn$REBOOT_CN failed"
+	mark=$(reboot_cn_mark "$REBOOT_CN")
+	wmark=$(worker_log_mark)
+	out=$(stop_cn_agent "$REBOOT_CN") || die "cn$REBOOT_CN: kill_pidfile failed"
+	case "$out" in
+	stopped*) ;;
+	*) die "cn$REBOOT_CN's agent did not stop on SIGTERM: $out" ;;
+	esac
+	out=$(helper_cn "$REBOOT_CN" kit_unit_up "$REBOOT_KIT_UNIT" \
+		"$REBOOT_KIT_MODULES" "$(cn_dir)" "$(cn_store)" "$(cn_log)" \
+		"${CN_IP[$REBOOT_CN]}" "$CN_GRPC_PORT" "$CN_TRSVCID" 0) ||
+		die "cn$REBOOT_CN: the kit's unit did not start the agent: $out"
+	log "  cn$REBOOT_CN: dnv-agent-cn.service runs the agent, $out"
+	wait_until "$((DEFAULT_START_HOLD + WAIT_REACT))" \
+		"cn$REBOOT_CN's agent under the unit to serve and end its startup pass" \
+		reboot_started "$REBOOT_CN" "$mark"
+	log "  cn$REBOOT_CN: rebooted=$REBOOT_SEEN, startup pass" \
+		"${REBOOT_STARTUP_MS} ms"
+	assert_eq "$REBOOT_SEEN" false \
+		"the agent's record of a reboot at a start under the unit with no reboot"
+	reboot_no_reaction "$wmark" "$id" "the agent's move under the unit"
+}
+
+# reboot_restart is the restart of the agent alone, under the unit: no
+# reboot is seen, and no failover comes.
+reboot_restart() {
+	stage 02 "the agent restarts alone under the unit: it sees no reboot, and no failover comes"
+	local out mark wmark id
+	sp_refresh
+	sp_read_roles
+	id=$PRIMARY_CNTLR_ID
+	assert_eq "$PRIMARY_CN" "$REBOOT_CN" "the primary is on the unit's node"
+	mark=$(reboot_cn_mark "$REBOOT_CN")
+	wmark=$(worker_log_mark)
+	out=$(helper_cn "$REBOOT_CN" kit_unit_restart "$(cn_dir)") ||
+		die "cn$REBOOT_CN: systemctl restart of the unit failed: $out"
+	log "  cn$REBOOT_CN: the unit restarted the agent, $out"
+	wait_until "$((DEFAULT_START_HOLD + WAIT_REACT))" \
+		"cn$REBOOT_CN's restarted agent to serve and end its startup pass" \
+		reboot_started "$REBOOT_CN" "$mark"
+	log "  cn$REBOOT_CN: rebooted=$REBOOT_SEEN, startup pass" \
+		"${REBOOT_STARTUP_MS} ms"
+	if [ "$REBOOT_STARTUP_MS" -lt $((2 * DEFAULT_HC_INTERVAL * 1000)) ]; then
+		log "  the pass ended within two cn intervals: no round needed the" \
+			"worker's hold, so this restart shows no failover and not the hold"
+	fi
+	assert_eq "$REBOOT_SEEN" false "the agent's record of a reboot at a restart"
+	reboot_no_reaction "$wmark" "$id" "the restart under the unit"
+}
+
+# reboot_reset resets the guest: the agent starts at boot under the unit,
+# with its record of a reboot, and the primary fails over at its threshold.
+reboot_reset() {
+	stage 03 "the primary's guest is reset: its agent starts at boot, answers starting with its record of a reboot, and the primary fails over at its threshold, not after the start hold"
+	local out wmark id old_standby boot t_reset t_back t_fo t_rb n slack moved deadline
+	sp_refresh
+	sp_read_roles
+	id=$PRIMARY_CNTLR_ID
+	old_standby=$STANDBY_CNTLR_ID
+	assert_eq "$PRIMARY_CN" "$REBOOT_CN" "the primary is on the unit's node"
+	wmark=$(worker_log_mark)
+	out=$(helper_cn "$REBOOT_CN" power_reset) ||
+		die "cn$REBOOT_CN: the power_reset verb failed: $out"
+	# power_reset arms the reset a second after it starts and returns first,
+	# so the times below count from a second after its return.
+	t_reset=$(awk -v t="$(date +%s.%N)" 'BEGIN { printf "%.6f", t + 1 }')
+	boot=${out#boot=}
+	wait_until "$REACT_PL_BOOT_WAIT" \
+		"cn$REBOOT_CN to answer ssh again under a new boot id" \
+		react_guest_rebooted "$REBOOT_CN" "$boot"
+	t_back=$(date +%s.%N)
+	log "  cn$REBOOT_CN answers again $(awk -v a="$t_reset" -v b="$t_back" \
+		'BEGIN { printf "%.1f", b - a }')s after the reset"
+	# The agent's start after the boot runs to its end first, whatever the
+	# worker does meanwhile; then a failover still due has the primary
+	# threshold and a few passes to land. Only then is the outcome read, so
+	# that a missed moment, a worker that held the agent and a failover that
+	# came from the boot's missed rounds alone each fail with their own
+	# message.
+	wait_until "$((DEFAULT_START_HOLD + WAIT_REACT))" \
+		"cn$REBOOT_CN's agent, started at boot, to serve and end its startup pass" \
+		reboot_started "$REBOOT_CN" 0 "$t_reset"
+	REACT_ROLE_LAST=""
+	moved=0
+	deadline=$((SECONDS + THR_PRIMARY + 3 * DEFAULT_HC_INTERVAL + VOTE_INTERVAL))
+	while :; do
+		if react_primary_moved "$id"; then
+			moved=1
+			break
+		fi
+		[ "$SECONDS" -lt "$deadline" ] || break
+		sleep 1
+	done
+	t_fo=$(worker_rec_time_after "$wmark" \
+		'.msg == "reaction applied" and .kind == "failover"')
+	t_rb=$(worker_rec_time_after "$wmark" \
+		'.msg == "check round failed" and .error == "agent starting after a reboot"')
+	n=$(ssh_cp "tail -n +$((wmark + 1)) $WORK/worker/worker.log |
+		grep -c '\"error\":\"agent starting after a reboot\"' || [ \$? -eq 1 ]")
+	log "  measured, in seconds after the reset: the agent served at" \
+		"$(awk -v a="$t_reset" -v b="$REBOOT_SERVING_T" 'BEGIN { printf "%.1f", b - a }')," \
+		"ended its startup pass at" \
+		"$(awk -v a="$t_reset" -v b="$REBOOT_STARTED_T" 'BEGIN { printf "%.1f", b - a }')" \
+		"(${REBOOT_STARTUP_MS} ms); the worker's first round that found it" \
+		"starting after a reboot came at" \
+		"$([ -n "$t_rb" ] && awk -v a="$t_reset" -v b="$t_rb" 'BEGIN { printf "%.1f", b - a }' || echo none)" \
+		"($n such rounds), and it failed the primary over at" \
+		"$([ -n "$t_fo" ] && awk -v a="$t_reset" -v b="$t_fo" 'BEGIN { printf "%.1f", b - a }' || echo none);" \
+		"thr_primary ${THR_PRIMARY}s, start hold ${DEFAULT_START_HOLD}s;" \
+		"rebooted=$REBOOT_SEEN"
+	assert_eq "$REBOOT_SEEN" true "the agent's record of a reboot after its machine's reset"
+	[ -n "$t_rb" ] ||
+		die "no round of the worker found the agent starting after a reboot:" \
+			"the worker held its primary as after a restart (dnv-worker.md HL8)"
+	{ [ "$moved" = 1 ] && [ -n "$t_fo" ]; } ||
+		die "no failover came: the agent ended its start before the primary" \
+			"threshold did, so the moment this case needs was missed"
+	# The moment the case needs, and the failover's place. A round that
+	# found the agent starting after a reboot came before the failover: with
+	# no record of a reboot that round would have held the primary, so the
+	# record decided the failover, and the boot's missed rounds alone did
+	# not; the agent still answered starting when the failover came; and the
+	# failover came at the threshold, not after the start hold, counted from
+	# the agent's start. One second of slack covers the clocks.
+	slack=1
+	awk -v b="$t_rb" -v f="$t_fo" 'BEGIN { exit !(b < f) }' ||
+		die "the worker's first round that found the agent starting after a" \
+			"reboot came after the failover: the boot's missed rounds alone" \
+			"failed the primary over, so the record decided nothing"
+	awk -v e="$REBOOT_STARTED_T" -v f="$t_fo" -v k="$slack" \
+		'BEGIN { exit !(e + k > f) }' ||
+		die "the agent ended its start before the failover came: the moment" \
+			"this case needs was missed"
+	awk -v f="$t_fo" -v r="$t_reset" -v t="$THR_PRIMARY" -v k="$slack" \
+		'BEGIN { exit !(f + k >= r + t) }' ||
+		die "the failover came before the primary threshold after the reset"
+	awk -v f="$t_fo" -v s="$REBOOT_SERVING_T" -v h="$DEFAULT_START_HOLD" \
+		'BEGIN { exit !(f < s + h) }' ||
+		die "the failover came after the start hold, counted from the" \
+			"agent's start: the worker held the rebooted agent's primary"
+	sp_refresh
+	sp_read_roles
+	assert_eq "$PRIMARY_CNTLR_ID" "$old_standby" \
+		"the elected primary is the cntlr that was the standby (AR5)"
+	# The new primary builds the pool's stack, as after any failover (react's
+	# step 3), and host0 reads its data through the path it held to it.
+	sp_totals
+	stack_wait_reset
+	REACT_SETTLE_LAST=""
+	wait_until "$WAIT_BUILD" \
+		"the new primary cntlr $PRIMARY_CNTLR_ID on cn$PRIMARY_CN to build $SLICE_CNT pools, $SP_GRP_TOTAL groups and $((SP_LEG_TOTAL + SP_REPAIR_TOTAL)) legs" \
+		react_new_primary_ready "$PRIMARY_CNTLR_ID"
+	wait_until "$WAIT_PROVISION" "the new primary to build the raid0 of $TD0" \
+		cntlr_raid0_ready "$PRIMARY_CNTLR_ID" 1
+	ops_level_want READWRITE
+	LEVEL_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"the new primary to report CN19's READWRITE shape, subsystem and namespace rows included" \
+		cntlr_level_ready "$PRIMARY_CNTLR_ID"
+	host_wait_ana 0 "$SS0" "$PRIMARY_TRADDR" "$UUID1" optimized
+	wait_dev 0 "$UUID1"
+	check_sha0 "through the new primary, after the old primary's machine was reset"
+	out=$(helper_cn "$REBOOT_CN" kit_unit_pid "$(cn_dir)") ||
+		die "cn$REBOOT_CN: the unit runs no agent after the boot: $out"
+}
+
+# reboot_off takes the unit away, which stops its agent, and starts the agent
+# again the suite's way, over the stack the unit's agent rebuilt after the
+# boot, as a planned restart does. The guest's per-boot preparation was the
+# kit's, its module list loaded at boot; the suite's own (preflight_node)
+# is for a guest whose agent has built nothing yet, and reads the node's
+# nvmet port, which outlives the agent, as a port in use.
+reboot_off() {
+	stage 04 "the kit's unit goes off the guest, and the agent starts again the suite's way"
+	local out
+	out=$(helper_cn "$REBOOT_CN" kit_unit_down) ||
+		die "cn$REBOOT_CN: kit_unit_down failed: $out"
+	assert_eq "$out" kit=removed "the unit taken off cn$REBOOT_CN"
+	start_cn_agent "$REBOOT_CN"
+}
+
+case_reboot() {
+	CASE=reboot
+	reboot_unit
+	reboot_restart
+	reboot_reset
+	reboot_off
+	case_finish
+}
+
+# ---------------------------------------------------------------------------
 # The long run (e2e_integtest.md, The cases, soak), an opt-in case
 # ---------------------------------------------------------------------------
 #
@@ -34999,6 +35464,9 @@ log_topology() {
 	log "              cutoff          $THR_CUT_SHOW"
 	log "              (cutoff: a stopped primary fails over within seconds," \
 		"and nothing else may react while it is stopped)"
+	log "              reboot          $THR_REBOOT"
+	log "              (reboot: the primary threshold outlasts a guest's boot," \
+		"and nothing else may react)"
 	log "  placement: $DNS_PER_VM dnagent(s) per DN VM (E2E3 bound" \
 		"$DNS_PER_VM_BOUND), $DN_TOTAL disk nodes on $DN_VM_CNT DN VM(s)"
 	log "  sizes:     extent $EXTENT_SIZE, stripe the cluster's narrowed to" \

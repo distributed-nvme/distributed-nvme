@@ -1873,12 +1873,22 @@ Measured times are in [the introduction](introduction.md#status-and-limits).
   lost, have no boot id to compare: a reboot then looks like a restart,
   and each primary on the node keeps its role for up to the start hold
   while its hosts' IO waits. State: fixed. Unit tests of the agent and of
-  the worker, and the worker's scenario tests on fake agents. A fast
-  reboot is not tested on the lab. There a VM answers ssh again 6 to 57
-  seconds after a reset, and at the default event thresholds a failover
-  comes about 6 to 10 seconds after a node dies. The e2e suite starts the
-  agent again only after it has checked the failover and the cntlr
-  replacement, and it starts no agent at boot.
+  the worker, and the worker's scenario tests on fake agents. The e2e
+  suite's reboot case tests it on the lab: with the agent of the
+  primary's node started at boot by the install kit's unit, it resets
+  that machine, and the primary fails over at its threshold while the
+  agent answers "starting" with its record of the reboot; a restart of
+  the agent alone fails nothing over. The case needs a primary threshold
+  longer than the machine's boot and shorter than the agent's rebuild
+  after it, so it runs at the widest pool, whose rebuild takes about 13
+  seconds on the lab, with a threshold of 10 seconds: the case wants a
+  round of the worker that found the agent starting after the reboot
+  before the failover, so that the record decided it. At the default
+  thresholds this is not tested: the default primary threshold is shorter
+  than a machine's boot, so the rounds the boot misses fail the primary
+  over before the agent answers at all. Nor in a smaller pool: the
+  agent's start then ends before the threshold does, and no failover is
+  due.
 - **A machine that holds a pool's primary and a leg of a group stops the
   group when it stops.** A new pool keeps its legs out of the location of
   its first primary while another location has room, and a node's location
@@ -2083,7 +2093,7 @@ known today" below says what three of the longer procedures rest on.
 |---|---|---|---|
 | Add a disk node or a controller node | `dnvctl dn create`, `dnvctl cn create` | the tutorials | done |
 | Choose a node's location: the machine's host name by default, or a location the operator names | `--location` of `dnvctl dn create` and `dnvctl cn create` | the operations doc, Choose a node's location | procedure written |
-| Prepare a node: the kernel modules at boot, the udev rules on every node that keep the system's own md assembly, LVM and bcache off dnv's devices, the LVM and md settings that go with them, the network and the firewall, the agents' units and their start order | the kit in the release's `deploy/` folder: the module lists of `deploy/modules-load.d/`, the udev rules of `deploy/udev/`, the systemd units of `deploy/systemd/` and the firewall example `deploy/nftables/dnv-filter.nft`; `dnv-agent check dn`, `dnv-agent check cn`: the node check reports what a node lacks and how to fix it | [the operations doc, Prepare a node](operations.md#prepare-a-node), which leads to the udev rules and the two settings, the node check and the networks; the tutorials, for the udev rules | procedure written; the suites install the udev rules and run the node check, but load the modules by hand and start no agent from a unit. A check by hand on one lab guest, on 2026-11-22, set the guest up from an archive that `make release` built from the repository, whose `deploy/` holds the kit. After a reboot its modules were loaded, every unit ran, the node check passed, and a volume read back the data written before the reboot. The check ran before a later change of the controller node agent's unit, which now stops only the agent's main process. The firewall's proof is in [the operations doc's network section](operations.md#the-networks). |
+| Prepare a node: the kernel modules at boot, the udev rules on every node that keep the system's own md assembly, LVM and bcache off dnv's devices, the LVM and md settings that go with them, the network and the firewall, the agents' units and their start order | the kit in the release's `deploy/` folder: the module lists of `deploy/modules-load.d/`, the udev rules of `deploy/udev/`, the systemd units of `deploy/systemd/` and the firewall example `deploy/nftables/dnv-filter.nft`; `dnv-agent check dn`, `dnv-agent check cn`: the node check reports what a node lacks and how to fix it | [the operations doc, Prepare a node](operations.md#prepare-a-node), which leads to the udev rules and the two settings, the node check and the networks; the tutorials, for the udev rules | procedure written; the suites install the udev rules and run the node check, but load the modules by hand and start agents by hand, but for the e2e suite's reboot case, which starts the controller node agent from the kit's unit, with its module list, on one guest. A check by hand on one lab guest, on 2026-11-22, set the guest up from an archive that `make release` built from the repository, whose `deploy/` holds the kit. After a reboot its modules were loaded, every unit ran, the node check passed, and a volume read back the data written before the reboot. The check ran before a later change of the controller node agent's unit, which now stops only the agent's main process. The firewall's proof is in [the operations doc's network section](operations.md#the-networks). |
 | Gather a node's state for a bug report | `dnv-agent collect` | the operations doc, Gather a node's state for a bug report | done |
 | Disable a node | `dnvctl dn set-disabled`, `dnvctl cn set-disabled` | [the operations doc, Disable a node](operations.md#disable-a-node), which says when to disable and what a disable does not do: a standby on a disabled controller node can still become the primary | procedure written; the e2e suite's ops case checks the refusals of new legs and new cntlrs on disabled nodes |
 | Remove a node | `dnvctl dn delete`, `dnvctl cn delete`. Refused while a side or a cntlr is on it, and until the node's agent shows the node clean; `--force` deletes without asking the agent. | the operations doc, Remove a node | procedure written |
