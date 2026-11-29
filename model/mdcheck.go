@@ -101,6 +101,7 @@ func UpdateMdChecks(
 				NextEpoch:    edit.To.GetNextEpoch(),
 				RequestEpoch: edit.To.GetRequestEpoch(),
 				DoneEpoch:    edit.To.GetDoneEpoch(),
+				BoundEpoch:   edit.To.GetBoundEpoch(),
 			}
 			applied++
 			if !containsHolder(changed, holder) {
@@ -127,5 +128,6 @@ func UpdateMdChecks(
 func SameMdCheck(a, b *pb.MdCheck) bool {
 	return a.GetNextEpoch() == b.GetNextEpoch() &&
 		a.GetRequestEpoch() == b.GetRequestEpoch() &&
-		a.GetDoneEpoch() == b.GetDoneEpoch()
+		a.GetDoneEpoch() == b.GetDoneEpoch() &&
+		a.GetBoundEpoch() == b.GetBoundEpoch()
 }

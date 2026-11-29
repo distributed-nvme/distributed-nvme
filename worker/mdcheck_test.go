@@ -269,3 +269,96 @@ func TestMdCheckKeepsTheDoneTime(t *testing.T) {
 		})
 	}
 }
+
+// TestARangesGroupWhoseCheckNeverEndsWaitsForItsTurn pins AR16's rule for a
+// check that never reaches its end: the request's end at
+// MdCheckRequestBound records its time as the group's bound_epoch, and a
+// done end clears it; while it is set, a group that holds a candidate for a
+// repair for md's bad-block ranges gets no place ahead of the others: the
+// pool's due group is asked for, and the group itself once its time comes.
+// Before the rule it was asked again at once, pass after pass, and the other
+// groups got a check only in the one pass between.
+func TestARangesGroupWhoseCheckNeverEndsWaitsForItsTurn(t *testing.T) {
+	const days = 30
+	interval := uint64(days * 24 * 3600)
+	t.Run("the bound's end sets it, a done end clears it", func(t *testing.T) {
+		for _, done := range []bool{false, true} {
+			h := mdCheckHarness(t, days)
+			req := h.ago(common.MdCheckRequestBound)
+			h.dataGrp().MdCheck = &pb.MdCheck{NextEpoch: h.ago(
+				common.MdCheckRequestBound + 1), RequestEpoch: req,
+				BoundEpoch: h.ago(interval)}
+			h.setGrpInfo(reactDataGrp, true, reactDataLegA, reactDataLegB)
+			if done {
+				h.w.cntlrs[reactCntlrA].driver.lastInfo.
+					GrpIdToGrpInfo[reactDataGrp].MdCheckDoneEpoch = req
+			}
+			h.pass()
+			end := editOf(mdEdits(t, h), reactDataGrp)
+			want := h.now()
+			if done {
+				want = 0
+			}
+			if end == nil || end.To.GetRequestEpoch() != 0 ||
+				end.To.GetBoundEpoch() != want {
+				t.Fatalf("done %v: edit %+v, want the request ended with "+
+					"bound_epoch %d", done, end, want)
+			}
+		}
+	})
+	t.Run("the due group is asked for, not the ranges group", func(t *testing.T) {
+		h := mdCheckHarness(t, days)
+		setRanges(h, reactDataLegA)
+		h.dnCands(reactDnD)
+		h.metaGrp().MdCheck = &pb.MdCheck{NextEpoch: h.ago(10)}
+		h.dataGrp().MdCheck = &pb.MdCheck{NextEpoch: h.now() + interval,
+			BoundEpoch: h.ago(60)}
+		h.pass()
+		edits := mdEdits(t, h)
+		if data := editOf(edits, reactDataGrp); data != nil &&
+			data.To.GetRequestEpoch() != 0 {
+			t.Fatalf("edits %+v: the group whose check never ended was "+
+				"asked for again ahead of its time", edits)
+		}
+		ask := editOf(edits, reactMetaGrp)
+		if ask == nil || ask.To.GetRequestEpoch() != h.now() {
+			t.Fatalf("edits %+v, want the due meta group asked for", edits)
+		}
+	})
+	t.Run("a withdrawal and a stamp keep it", func(t *testing.T) {
+		h := mdCheckHarness(t, days)
+		h.dataGrp().MdCheck = &pb.MdCheck{NextEpoch: h.ago(100),
+			RequestEpoch: h.ago(60), BoundEpoch: h.ago(interval)}
+		h.dataGrp().RepName = "r"
+		h.metaGrp().MdCheck = &pb.MdCheck{BoundEpoch: h.ago(interval)}
+		h.pass()
+		edits := mdEdits(t, h)
+		withdrawn := editOf(edits, reactDataGrp)
+		if withdrawn == nil || withdrawn.To.GetRequestEpoch() != 0 ||
+			withdrawn.To.GetBoundEpoch() != h.ago(interval) {
+			t.Fatalf("edits %+v, want the data group's request withdrawn, "+
+				"its bound_epoch kept", edits)
+		}
+		stamped := editOf(edits, reactMetaGrp)
+		if stamped == nil || stamped.To.GetNextEpoch() == 0 ||
+			stamped.To.GetBoundEpoch() != h.ago(interval) {
+			t.Fatalf("edits %+v, want the meta group stamped, its "+
+				"bound_epoch kept", edits)
+		}
+	})
+	t.Run("the ranges group once its time comes", func(t *testing.T) {
+		h := mdCheckHarness(t, days)
+		setRanges(h, reactDataLegA)
+		h.dnCands(reactDnD)
+		h.metaGrp().MdCheck = &pb.MdCheck{NextEpoch: h.ago(1)}
+		h.dataGrp().MdCheck = &pb.MdCheck{NextEpoch: h.ago(5),
+			BoundEpoch: h.ago(interval)}
+		h.pass()
+		ask := editOf(mdEdits(t, h), reactDataGrp)
+		if ask == nil || ask.To.GetRequestEpoch() != h.now() ||
+			ask.To.GetBoundEpoch() != h.ago(interval) {
+			t.Fatalf("edit %+v, want the data group asked for at its "+
+				"time, its bound_epoch kept", ask)
+		}
+	})
+}

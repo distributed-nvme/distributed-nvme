@@ -1154,11 +1154,8 @@ Measured times are in [the introduction](introduction.md#status-and-limits).
   drop stops a running check, and the next try starts again from the
   leg's start, so a sector on which reads fail often enough can keep the
   check from reaching it. The worker gives that check up after two days
-  and asks again one interval later; for a group whose leg waits for the
-  check before it is replaced for its bad blocks, it asks again once no
-  check of the pool is asked for, ahead of every other group, and
-  meanwhile at most one other group of the pool gets a check each two
-  days. A cluster created before this
+  and asks again one interval later, also for a group whose leg waits for
+  the check before it is replaced for its bad blocks. A cluster created before this
   setting existed, or with zero, has no check. A leg with slow IO reads
   ok, and every write of the group waits for it. `dnvctl cntlr inspect`
   shows how long the primary's last small test write and read of each leg
@@ -1466,7 +1463,11 @@ Measured times are in [the introduction](introduction.md#status-and-limits).
   the leg only once md's check of the group has run to its end, with the
   other leg clean, within the last two days; it asks for that check when
   there is none, and a group whose check cannot run to its end within the
-  two days the worker allows a check never gets this repair. A leg that
+  two days the worker allows a check never gets this repair. After a
+  request the worker gave up at two days, the group waits a whole check
+  interval for its next check, even when the check never ran, as while the
+  array was degraded; the regions bad on one of its legs keep a single
+  copy meanwhile. A leg that
   joined the group after that check, as a repair's new leg, was written by
   md's copy and not read back, yet it can be the clean leg within those
   two days. Two cases remain. A clone meta group gets no md check, so the worker repairs such

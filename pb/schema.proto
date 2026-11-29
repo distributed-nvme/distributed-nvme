@@ -346,6 +346,14 @@ message MdCheck {
     // ended so within common.MdCheckDoneFresh (dnv-worker.md AR8, AR16).
     // Appended, never renumbered.
     uint64 done_epoch = 3;
+    // The time the sp worker ended the group's last request at
+    // common.MdCheckRequestBound, its check not having reached its end, in
+    // Unix seconds; zero once a request the primary's reading named done
+    // has ended, and before any request ended at the bound. While it is set
+    // the group is asked for no check ahead of its time, though a repair
+    // for md's bad-block ranges waits for one (dnv-worker.md AR16).
+    // Appended, never renumbered.
+    uint64 bound_epoch = 4;
 }
 
 // The mark of a forced start (Group.forced_start): the leg the primary

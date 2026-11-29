@@ -115,3 +115,29 @@ func TestUpdateMdChecksKeepsTheDoneTime(t *testing.T) {
 			"%d, err %v; want no write", applied, err)
 	}
 }
+
+// TestUpdateMdChecksKeepsTheBoundTime: an edit's bound_epoch, the time a
+// request ended at MdCheckRequestBound, is written whole, and an edit whose
+// From differs from the stored schedule in that field alone is skipped, as
+// SameMdCheck compares it (dnv-worker.md AR16).
+func TestUpdateMdChecksKeepsTheBoundTime(t *testing.T) {
+	env := newOpsEnv(t)
+	ref := GrpRef{Parent: opsSliceParent, GrpId: opsDataGrpId}
+	bound := &pb.MdCheck{NextEpoch: 5000, BoundEpoch: 3000}
+	if n, _, err := UpdateMdChecks(env.ctx, env.cli, env.cid, opsShard,
+		opsSpId, opsSpName, []MdCheckEdit{{Ref: ref, To: bound}}); err != nil ||
+		n != 1 {
+		t.Fatalf("UpdateMdChecks = %d, %v", n, err)
+	}
+	got := findGroup(env.slice(), opsDataGrpId).GetMdCheck()
+	if got.GetBoundEpoch() != 3000 || !SameMdCheck(got, bound) {
+		t.Fatalf("schedule %v, want %v", got, bound)
+	}
+	stale := &pb.MdCheck{NextEpoch: 5000}
+	if n, _, err := UpdateMdChecks(env.ctx, env.cli, env.cid, opsShard,
+		opsSpId, opsSpName, []MdCheckEdit{{Ref: ref, From: stale,
+			To: &pb.MdCheck{NextEpoch: 6000}}}); err != nil || n != 0 {
+		t.Fatalf("an edit from a schedule that lacks the bound time = %d, "+
+			"%v, want none applied", n, err)
+	}
+}

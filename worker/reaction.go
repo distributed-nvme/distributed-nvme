@@ -139,7 +139,8 @@ const (
 	// reasonMdCheckWaits is AR8's wait of a repair for md's bad-block
 	// ranges on a slice group's md check: the group has no fresh check that
 	// md ran to its end (mdCheckFresh), so the other leg is not known to
-	// read whole; the pass asks for a check when none stands (AR16), and the
+	// read whole; the pass asks for a check when none stands, or at the
+	// group's time when its last request ended at the bound (AR16), and the
 	// create waits for its end.
 	reasonMdCheckWaits = "md_check_waits"
 	// The grp_row_ reasons are AR8's gate on the create of a repair, which
@@ -3660,7 +3661,8 @@ func repairHold(p *spPass, target *repairTarget) (string, []slog.Attr) {
 // the array broken. So the create waits until a check of the group that the
 // primary ran to its end is fresh (mdCheckFresh), the other leg clean in
 // the current reading (the candidate's own test), and the pass asks for one
-// when none is (scheduleMdChecks, AR16). A clone meta group gets no md
+// when none is, or at the group's time when its last request ended at the
+// bound (scheduleMdChecks, AR16). A clone meta group gets no md
 // check, so its repair does not wait; and while the cluster's check
 // interval is zero no check runs, and the repair does not wait either.
 func mdCheckWaits(p *spPass, target *repairTarget) bool {
@@ -3690,7 +3692,8 @@ func mdCheckFresh(p *spPass, grp *pb.Group) bool {
 // bad-block ranges, while another leg is clean of them (legRanges,
 // otherLegClean) and the leg is not due for repair on AR8's own triggers:
 // AR8's candidate for a repair for its ranges, which waits for a fresh md
-// check of the group (mdCheckWaits), so AR16 asks for one.
+// check of the group (mdCheckWaits), so AR16 asks for one, ahead of its
+// time unless its last request ended at the bound.
 func rangesWaitCheck(p *spPass, grp *pb.Group) bool {
 	for _, leg := range grp.GetLegList() {
 		if !legNeedsRepair(p, leg) && legRanges(p, grp, leg.GetLegId()) &&
@@ -4634,7 +4637,8 @@ const (
 //     longer, has the request ended and its next check set one interval
 //     ahead; an end for a done request also records its time as the
 //     group's done_epoch, which AR8's repair for md's bad-block ranges reads
-//     (mdCheckFresh);
+//     (mdCheckFresh), and clears its bound_epoch, while an end at the bound
+//     records its time as the group's bound_epoch;
 //   - a group never scheduled (next_epoch zero, no request) is stamped with
 //     a first time one interval ahead, spread over half an interval either
 //     side by its id (mdCheckSpread), so a new pool's groups do not fall
@@ -4642,12 +4646,18 @@ const (
 //     which gets its time when a request of its own ends;
 //   - when no request stands in the pool after the first part, the first
 //     group that holds a candidate for a repair for ranges with no fresh
-//     check (rangesWaitCheck, mdCheckFresh) and that a check suits
-//     (mdCheckSuits) is asked for one at once, whatever its time; failing
-//     that, the due group of the earliest time that a check suits:
-//     request_epoch is now, the group's time kept.
+//     check (rangesWaitCheck, mdCheckFresh), that a check suits
+//     (mdCheckSuits) and whose bound_epoch is clear is asked for one at
+//     once, whatever its time; failing that, the due group of the earliest
+//     time that a check suits: request_epoch is now, the group's time kept.
+//     A group whose last request ended at the bound waits for its time as
+//     any other: its check did not reach its end in MdCheckRequestBound,
+//     and asked for again at once it would take the pool's one request
+//     pass after pass, the other groups getting a check only in the one
+//     pass between.
 //
-// Every edit keeps the group's done_epoch but the end of a done request. It
+// Every edit keeps the group's done_epoch but the end of a done request,
+// and its bound_epoch but an end, which sets or clears it. It
 // runs only for an md-raid1 pool of a cluster whose setting is not zero.
 // Each edit carries the schedule the snapshot read, so a second owner's
 // write over the same read applies nothing (MD6).
@@ -4688,7 +4698,7 @@ func (w *spWorker) scheduleMdChecks(ctx context.Context, p *spPass) {
 					common.MdCheckRequestBound:
 					edits = append(edits, model.MdCheckEdit{Ref: ref,
 						From: mc, To: &pb.MdCheck{NextEpoch: p.now + interval,
-							DoneEpoch: mc.GetDoneEpoch()}})
+							DoneEpoch: mc.GetDoneEpoch(), BoundEpoch: p.now}})
 					ended = append(ended, grp.GetGrpId())
 				case !mdCheckShapeSuits(grp):
 					// The group stopped suiting a check while its request
@@ -4697,13 +4707,14 @@ func (w *spWorker) scheduleMdChecks(ctx context.Context, p *spPass) {
 					// stops a check it started for it.
 					edits = append(edits, model.MdCheckEdit{Ref: ref,
 						From: mc, To: &pb.MdCheck{NextEpoch: mc.GetNextEpoch(),
-							DoneEpoch: mc.GetDoneEpoch()}})
+							DoneEpoch:  mc.GetDoneEpoch(),
+							BoundEpoch: mc.GetBoundEpoch()}})
 					ended = append(ended, grp.GetGrpId())
 				default:
 					standing = true
 				}
 			case rangesWaitCheck(p, grp) && !mdCheckFresh(p, grp) &&
-				w.mdCheckSuits(p, grp):
+				mc.GetBoundEpoch() == 0 && w.mdCheckSuits(p, grp):
 				if ranges == nil {
 					ranges = &dueGrp{ref: ref, from: mc}
 				}
@@ -4711,7 +4722,8 @@ func (w *spWorker) scheduleMdChecks(ctx context.Context, p *spPass) {
 				edits = append(edits, model.MdCheckEdit{Ref: ref, From: mc,
 					To: &pb.MdCheck{NextEpoch: p.now +
 						mdCheckSpread(grp.GetGrpId(), interval),
-						DoneEpoch: mc.GetDoneEpoch()}})
+						DoneEpoch:  mc.GetDoneEpoch(),
+						BoundEpoch: mc.GetBoundEpoch()}})
 				stamped = append(stamped, grp.GetGrpId())
 			case mc.GetNextEpoch() <= p.now && w.mdCheckSuits(p, grp) &&
 				(due == nil || mc.GetNextEpoch() < due.from.GetNextEpoch()):
@@ -4726,7 +4738,8 @@ func (w *spWorker) scheduleMdChecks(ctx context.Context, p *spPass) {
 	if !standing && due != nil {
 		edits = append(edits, model.MdCheckEdit{Ref: due.ref, From: due.from,
 			To: &pb.MdCheck{NextEpoch: due.from.GetNextEpoch(),
-				RequestEpoch: p.now, DoneEpoch: due.from.GetDoneEpoch()}})
+				RequestEpoch: p.now, DoneEpoch: due.from.GetDoneEpoch(),
+				BoundEpoch: due.from.GetBoundEpoch()}})
 		requested = due.ref.GrpId
 	}
 	if len(edits) == 0 {

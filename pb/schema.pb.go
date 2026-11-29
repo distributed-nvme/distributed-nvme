@@ -2718,7 +2718,15 @@ type MdCheck struct {
 	// repair of a leg for md's bad-block ranges waits for a check that
 	// ended so within common.MdCheckDoneFresh (dnv-worker.md AR8, AR16).
 	// Appended, never renumbered.
-	DoneEpoch     uint64 `protobuf:"varint,3,opt,name=done_epoch,json=doneEpoch,proto3" json:"done_epoch,omitempty"`
+	DoneEpoch uint64 `protobuf:"varint,3,opt,name=done_epoch,json=doneEpoch,proto3" json:"done_epoch,omitempty"`
+	// The time the sp worker ended the group's last request at
+	// common.MdCheckRequestBound, its check not having reached its end, in
+	// Unix seconds; zero once a request the primary's reading named done
+	// has ended, and before any request ended at the bound. While it is set
+	// the group is asked for no check ahead of its time, though a repair
+	// for md's bad-block ranges waits for one (dnv-worker.md AR16).
+	// Appended, never renumbered.
+	BoundEpoch    uint64 `protobuf:"varint,4,opt,name=bound_epoch,json=boundEpoch,proto3" json:"bound_epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2770,6 +2778,13 @@ func (x *MdCheck) GetRequestEpoch() uint64 {
 func (x *MdCheck) GetDoneEpoch() uint64 {
 	if x != nil {
 		return x.DoneEpoch
+	}
+	return 0
+}
+
+func (x *MdCheck) GetBoundEpoch() uint64 {
+	if x != nil {
+		return x.BoundEpoch
 	}
 	return 0
 }
@@ -21196,13 +21211,15 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\bmd_check\x18\f \x01(\v2\b.MdCheckR\amdCheck\x12\x1d\n" +
 	"\n" +
 	"grow_epoch\x18\r \x01(\x04R\tgrowEpoch\x12)\n" +
-	"\x11fence_last_leg_id\x18\x0e \x01(\x04R\x0efenceLastLegIdJ\x04\b\x06\x10\aR\x0espare_leg_list\"l\n" +
+	"\x11fence_last_leg_id\x18\x0e \x01(\x04R\x0efenceLastLegIdJ\x04\b\x06\x10\aR\x0espare_leg_list\"\x8d\x01\n" +
 	"\aMdCheck\x12\x1d\n" +
 	"\n" +
 	"next_epoch\x18\x01 \x01(\x04R\tnextEpoch\x12#\n" +
 	"\rrequest_epoch\x18\x02 \x01(\x04R\frequestEpoch\x12\x1d\n" +
 	"\n" +
-	"done_epoch\x18\x03 \x01(\x04R\tdoneEpoch\"\x91\x01\n" +
+	"done_epoch\x18\x03 \x01(\x04R\tdoneEpoch\x12\x1f\n" +
+	"\vbound_epoch\x18\x04 \x01(\x04R\n" +
+	"boundEpoch\"\x91\x01\n" +
 	"\vForcedStart\x12\x15\n" +
 	"\x06leg_id\x18\x01 \x01(\x04R\x05legId\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\x04R\brevision\x12\x14\n" +

@@ -170,9 +170,12 @@ that lacks the field decodes false, a cutover that has started
 (`architecture.md`, Upgrade in lockstep). `Group.md_check` (`MdCheck`) is
 AR16's schedule of the group's md check: the time of its next check, the
 standing request and the time the last request the primary ran to its
-end was ended (`done_epoch`, which AR8 reads), which the sp worker alone
-writes; a record that lacks it reads as a group never scheduled, and one
-that lacks `done_epoch` as a group with no check ended so (AR16). Nothing else in the
+end was ended (`done_epoch`, which AR8 reads), and the time the last
+request that stood the bound was ended (`bound_epoch`), which the sp
+worker alone writes; a record that lacks it reads as a group never
+scheduled, one that lacks `done_epoch` as a group with no check ended so,
+and one that lacks `bound_epoch` as a group whose last request did not end
+at the bound (AR16). Nothing else in the
 schema is this document's; in particular `Cntlr.demoted_revision`, which
 RW22's demotion hold reads and clears, is `architecture.md`'s
 (Terminology and object model), and `Migration` carries no other field of this
@@ -5155,9 +5158,10 @@ stands in the snapshot while the reading names it done
 (`md_check_done_epoch`; `cnagent.md` CN12, The md check); the other leg
 is clean in the current reading, as the candidate's own test asks.
 Otherwise the leg logs `md_check_waits`, the scan moves on, and AR16 asks
-for the group's check when no request stands in the SP and a check suits
-the group, one such group at a time, the first in order first (AR16,
-step 3). The joined
+for the group's check when no request stands in the SP, a check suits the
+group and its last request did not end at the bound, one such group at a
+time, the first in order first, and asks for a group whose last request
+ended at the bound once its time comes (AR16, step 3). The joined
 cancel and create waits the same way, its cancel running alone. Reason:
 the primary takes the bad leg out of the array before it adds the new leg
 (`cnagent.md` CN12), so the group runs on the clean leg alone during the
@@ -5168,11 +5172,9 @@ within the bound is the proof that the legs the group held then read
 whole, and a group whose repair waits on something else asks for a new
 check at most once in that time while its checks end, so its asks do not
 starve the SP's other groups. A group whose check never reaches its end
-is asked for one again once no request stands, ahead of every due group
-(AR16, step 3); the pass that ends its request at the bound may first ask
-a due group, whose check it then waits for, so while that lasts the SP's
-other groups get a check only in the passes that end such a request, one
-in each `MdCheckRequestBound` at most. The proof does not cover a leg that joined the group after that
+waits for its time as any other once its request ended at the bound
+(`bound_epoch`; AR16, step 3), so the SP's other groups get their checks
+meanwhile, and its repair for ranges waits with it. The proof does not cover a leg that joined the group after that
 check, as a repair's new leg, which md's copy wrote and no check read back;
 nothing clears `done_epoch` when the group's legs change, so such a leg can
 be the clean leg of a repair within the bound (`scope.md`). A clone meta
@@ -5567,14 +5569,16 @@ running — the pass edits the md check schedule (`Group.md_check`) of the
 groups of its slices, in `slice_id_list` order, meta groups before data
 groups, in one `model.UpdateMdChecks`, which raises `SpRev` once when it
 applies an edit; every edit keeps the group's `done_epoch` but the one
-step 1 records:
+step 1 records, and its `bound_epoch` but the end step 1 makes:
 
 1. a group whose request (`request_epoch`) the current primary's latest
    reading names done (`md_check_done_epoch`; `cnagent.md` CN12, The md
    check), or whose request has stood `MdCheckRequestBound` or longer, has
    the request ended and its next time (`next_epoch`) set one interval
    ahead of now, and the end of a done request records now as the group's
-   `done_epoch`, which AR8's repair for bad-block ranges reads; any other group whose request stands while it no longer
+   `done_epoch`, which AR8's repair for bad-block ranges reads, and clears
+   its `bound_epoch`, while the end of a request that stood the bound
+   records now as its `bound_epoch`; any other group whose request stands while it no longer
    suits a check by its record (step 3's test, its row and its reading
    aside) has the request withdrawn and its time kept, so it is asked for
    again once it suits, and the primary stops a check it started for it;
@@ -5587,13 +5591,25 @@ step 1 records:
    the same;
 3. while no request stands in the pool after step 1, the first group that
    holds a candidate for a repair for bad-block ranges beside a clean leg,
-   with no fresh check (AR8, A leg with bad-block ranges), and that a check
-   suits is asked for one, whatever its time; failing that, the group whose time is
+   with no fresh check (AR8, A leg with bad-block ranges), whose
+   `bound_epoch` is clear and that a check suits is asked for one,
+   whatever its time; failing that, the group whose time is
    the earliest of those at or before now that a check suits is asked for
    one: its request is now, its time kept. A check suits a group with more than one leg,
    none of them with two sides, no repair, no forced-start mark and no
    operator-in-charge flag, whose row in the primary's latest report reads
-   `RES_STATUS_OK` and whose reading says whole.
+   `RES_STATUS_OK` and whose reading says whole. A group whose last request
+   ended at the bound, its check not having reached its end, waits for its
+   time as any other, its repair for ranges with it. Reason: a check that
+   did not end in `MdCheckRequestBound` does not end sooner for being asked
+   again at once, and asked again at once it would take the pool's one
+   request pass after pass, the other groups getting a check only in the one
+   pass between, so md would find their legs' failing sectors that much
+   later. The cost: any request that stood the bound sets the time, a
+   check that never ran, as while the array read degraded or its read did
+   not answer, as much as one that never reached its end; the group's
+   repair for ranges then waits a whole interval, and the regions bad on
+   one of its legs keep a single copy meanwhile.
 
 Each edit carries the schedule the snapshot read, and the op applies it
 only while the group still holds it, and a new request only while no group
