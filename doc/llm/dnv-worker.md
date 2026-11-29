@@ -170,8 +170,9 @@ that lacks the field decodes false, a cutover that has started
 (`architecture.md`, Upgrade in lockstep). `Group.md_check` (`MdCheck`) is
 AR16's schedule of the group's md check: the time of its next check, the
 standing request and the time the last request the primary ran to its
-end was ended (`done_epoch`, which AR8 reads), and the time the last
-request that stood the bound was ended (`bound_epoch`), which the sp
+end was ended (`done_epoch`, which AR8 reads), and, while the last
+request ended so, the time the worker ended a request that stood the bound
+(`bound_epoch`, cleared by an end the primary names done), which the sp
 worker alone writes; a record that lacks it reads as a group never
 scheduled, one that lacks `done_epoch` as a group with no check ended so,
 and one that lacks `bound_epoch` as a group whose last request did not end
@@ -622,9 +623,9 @@ timer runs (AR12); `LatchClone`, the latch `DeleteClone` stages, which
 this worker's `LatchCopiedClone` stages in a transaction of its own
 (CLD13); and `EndMigrationIn`, the write the gateway's `CancelMigration`
 and `FinishMigration` stage, which this worker's ops of those names stage
-in theirs (AR8), and whose recopy mark, of the gateway's forced cancel or
-of a repair's move to ABORTED (AR11), the worker clears with `ClearRecopy`
-(AR13) — each a body staged into its
+in theirs (AR8), whose recopy mark of a forced cancel the worker clears
+with `ClearRecopy` (AR13), as it clears the one `SetRepairStage` writes at
+a repair's move to ABORTED (AR11) — each a body staged into its
 caller's transaction, not an op, so it takes no expected revision, the
 gateway checking the token itself (`gateway.md` GW6); save
 `ForceStartGroup`, the body of the gateway's call of that name, which this
@@ -675,9 +676,11 @@ then clones; every later op that writes the group reads that one record,
 checks that it holds the group, and puts it back where it found it;
 `SetRepairAbort` reads the parent of either kind, since it refuses while
 the group's forced-start mark names the repair's new leg (`architecture.md`,
-Repairs); `SetRepairStage`
-and `FlipRepairProvisioned`, which write only the `Repair`, read a clone
-parent alone, for the refusal below, and the epoch writes read no parent.
+Repairs); `FlipRepairProvisioned`, which writes only the `Repair`, and
+`SetRepairStage`, which writes only the `Repair` but on a move to ABORTED
+handed legs to mark, where it loads the group of either parent kind and
+puts it back with their marks, read a clone parent for the refusal below,
+and the epoch writes read no parent.
 The forced start's two ops take the group the same way: `ForceStartGroup`
 the parent from its caller's look-up, as `CreateRepair` does, and
 `ClearForcedStart` the parent the worker's pass found the group in
@@ -1031,8 +1034,13 @@ list; the flip, which reads the repair's key alone, and
   created again under the name is another repair); `REP_STAGE_CREATED`; a
   move to `REP_STAGE_STARTED`, or to `REP_STAGE_ABORTED` with the stored
   flag set ("abort flag not set"), any other stage being "not a stage
-  move". It writes the `Repair` and bumps `SpRev`, since the cn agent acts
-  on the stage (`architecture.md`, Repair).
+  move"; and legs to mark only with a move to `REP_STAGE_ABORTED` ("a
+  recopy mark comes with a move to ABORTED alone"). It writes the `Repair`
+  and bumps `SpRev`, since the cn agent acts on the stage
+  (`architecture.md`, Repair); on a move to ABORTED handed legs, it also
+  sets `recopy_revision` to that bump's revision on each named leg that is
+  a bad leg of the repair in the group's `leg_list`, and puts the group
+  back (AR11).
 * `DeleteRetiredLeg` takes the leg id and the cluster conf, and requires
   the cluster conf valid, checked first; the expected revision; the
   any-level SP checks; the retired leg listed and its key present; its
@@ -4281,8 +4289,9 @@ its last two reports at its plan's revision both read `ERROR` (AR5) and
 the standbys whose latest
 report, of a round or of a `Syncup*`, says that their sweep left a stack
 (`CntlrInfo.stack_left`, AR5), which each report of the cntlr's child sets
-or clears and a report while the plan is a primary's or a disabled
-cntlr's clears, the count of legs in error included. A
+or clears and a report while the plan is a primary's clears; a report
+while the plan is a primary's or a disabled cntlr's clears the count of
+legs in error too. A
 verdict counts whether or not its monitor writes, so one that
 finds the record set already — re-seeded from another observer's epoch,
 say (HL3) — counts though it is no transition. The memo lives with the
@@ -4508,7 +4517,8 @@ it. The first two read a report and the
 third the memo of a refusal (AR10), none of which an STM sees, so
 `model.Failover` does not re-validate them, nor AR10's verdict, which no
 STM sees either; it takes the standbys the pass passes over for a refusal,
-an unknown object, an unreached group or a left stack on the worker's word, and re-validates the election among the rest. The second
+an unknown object, an unreached group, a left stack or more legs in error
+than the candidate's on the worker's word, and re-validates the election among the rest. The second
 rests on the coordinator's record of the last failover it applied, one of
 the records of its own a pass decides by (AR7's second refusal rests on
 the last replacement's): why the role moved is kept in no etcd record. A coordinator
@@ -4709,7 +4719,8 @@ sole-primary variant, `disabled` false, `err_epoch` zero (HL2: a primary
 replacement is created settling, as a promoted primary is, and AR5 judges it
 by the settling threshold until it reports its stack built and clean as
 primary). The op is handed the standbys AR5 passes over for their refusal,
-their unknown object, their unreached group or their left stack as well
+their unknown object, their unreached group, their left stack or their
+legs in error as well
 (`ReplaceCntlrPassingOver`), so its test for a failover candidate
 passes over them as AR5's election does (MD6). The old CN is black-listed even when the node itself is healthy: its
 cntlr is what failed. None means `reaction skipped` (`no candidate`), and

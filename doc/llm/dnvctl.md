@@ -795,8 +795,8 @@ from it, and the reply prints `copy_again` and `loss`, which says where the
 writes since the cutover are lost (`architecture.md`, Migrations, The
 forced cancel). The call answers once the primary uses the old side alone
 and, for a leg it copies again beside another leg in sync, reports the
-recopy begun or the leg no longer carries the cancel's mark, which takes
-up to `MigrCancelWaitSeconds`, so it needs a `--timeout` above that, as
+recopy begun, or at once, with no report read, once that leg no longer
+carries the cancel's mark, which takes up to `MigrCancelWaitSeconds`, so it needs a `--timeout` above that, as
 the flag's help says.
 `migr get` prints the record
 as stored, its `cutover_pending` included (CT4), which tells whether a

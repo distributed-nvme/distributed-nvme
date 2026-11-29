@@ -3704,8 +3704,9 @@ case_volume() {
 	# A raw block volume written past its first MiB alone, kept by its
 	# reclaim policy Retain, and given to Kubernetes again as a filesystem
 	# volume by a record written by hand with no may-format mark: the node
-	# plugin refuses its stage, before any read or format, naming the mark
-	# (csi.md CSI17), and the pod stays waiting.
+	# plugin refuses its stage, after blkid's probe and before any other
+	# read or a format, naming the mark (csi.md CSI17), and the pod stays
+	# waiting.
 	stage 04 "a volume record written by hand is not formatted"
 	claim h0 512Mi Block
 	wait_until "$WAIT_PVC" "claim h0 Bound" pvc_bound h0

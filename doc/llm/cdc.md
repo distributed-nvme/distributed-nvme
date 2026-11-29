@@ -869,12 +869,12 @@ hosts keep the device of each subsystem they use (What a pass means,
 the first host a subsystem on a path no earlier case gave it, starts a
 loop on that host that writes 4 KiB with fsync to the subsystem's device
 every second, counting the writes that failed, and kills the whole fleet
-with SIGKILL for 900 seconds, past the 600 seconds after which the kernel
-gives up a host's lost connection at its default, or for as long as a run
-of the case alone asks; every 30 seconds the host
-still holds the device, the loop has written more and no write has failed,
-and from 690 seconds on neither host holds a discovery controller to the
-fleet, which shows the kernel gave them up; an outage shorter than that
+with SIGKILL for `OUTAGE_SECS`, past the `ctrl_loss_tmo` after which the
+kernel gives up a host's lost connection at its default, or for as long as
+a run of the case alone asks; every `OUTAGE_PROBE` the host still holds
+the device, the loop has written more and no write has failed, and from
+`OUTAGE_GIVEUP` on neither host holds a discovery controller to the fleet,
+which shows the kernel gave them up; an outage shorter than that
 logs that the give-up was not checked. The fleet then starts again,
 both hosts reconnect, each wait bounded by two minutes, as stafd connects a controller the
 kernel gave up only at its own retry, once a minute, and the device still

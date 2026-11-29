@@ -259,10 +259,12 @@ flag, the environment or a config file's string that is not a plain
 unsigned decimal number, with no leading zero, is refused at start; a
 config file's YAML number is taken by the value YAML decodes, and one that
 is no whole number is refused (`capacityFromViper`, `dnagent.md` CM3). And
-`agent.Serve` gets no `dnagent.md` SH27 background waiter: the cn joins no
-background task — its CN11 probers, its CN10 path watchers, its sweep's
-background `nvme disconnect` (CN10) and its background reads are cancelled
-at `rootCtx` and never joined, for the reasons `dnagent.md` SH27 gives.
+`agent.Serve` gets the `dnagent.md` SH27 background waiter
+(`WaitBackground`): the cn joins its store test loop and its checks of a
+thin pool's metadata (CN13, CN28), the tasks that run a child process;
+its CN11 probers, its CN10 path watchers, its sweep's background `nvme
+disconnect` (CN10) and its background reads are cancelled at `rootCtx`
+and never joined, for the reasons `dnagent.md` SH27 gives.
 
 ## The cn role — package `cnagent`
 
@@ -1234,7 +1236,8 @@ half as much again, so a dial outlives one lost SYN, which Linux sends
 again after a second. A dial the address refuses — a port that does not
 listen yet — is a failed attempt, tried again within the budget as a
 failed connect is. A dial that times out spends the whole budget at once,
-and the pass marks its address dead in the pass's plan: every later
+save in a clone source's first round of tries, which draws on no budget
+(CN18 step 1), and the pass marks its address dead in the pass's plan: every later
 attempt of the pass at that address, at another leg's side or at a clone
 source's endpoint, fails at once with the dial's error, and takes no
 place, dials nothing and draws nothing. So a disk node whose machine is
@@ -6377,7 +6380,8 @@ The rows, each with its `res_name` and what its probe checks:
   cannot save.
 * `CnInfo.wcache_info`, the write cache row, named by
   `NameFmt.CnWcacheFile`: `RES_STATUS_ERROR` with the error of the last
-  look or make of the write cache loop device while it failed,
+  look or make of the write cache loop device while it failed, or of a
+  two-target table's load over it that failed (`wcacheLoadFailed`),
   `RES_STATUS_OK` once one found or made it, and no row before any ended
   (CN15; `wcacheRow`), on both channels; a read reports what the last
   converge tried, as it never looks or makes. Reason: while the device
@@ -6914,10 +6918,12 @@ leftover of this cntlr from one read.
 
 The node-level verdict of a CN's read also names what of the CN's base
 state (CN5) the read's own probe read wrong in a way a `SyncupCn` would
-cure, of the node's nvmet port: a missing port directory or ANA group, an
+cure: of the node's nvmet port, a missing port directory or ANA group, an
 ANA group in a state other than its fixed one, and a transport attribute
 that differs while no subsystem is linked to the port, under the rule both
-roles share (`dnagent.md` SH31). That rule also says how each is
+roles share (`dnagent.md` SH31); and the write cache loop device while the
+agent's last look, make or table load of it failed and the retry wait has
+passed (CN15, `wcacheRedrive`). That rule also says how each is
 rendered, why a probe that did not answer and a transport attribute that
 differs while a subsystem is linked name nothing, and why neither the
 `SyncupCn` reply nor the observation a converge stores carries them.
@@ -8159,8 +8165,9 @@ stores instead is CN23's.
   the source again. A role move, a CN reboot, which takes the dm-clone and
   the source's controllers together, and a level that suppresses the clone,
   raised and lowered again (CN19), each need that build; it fails on a CN
-  where no endpoint ends the step with a live controller, and on any CN
-  while the source has no namespace. CN16 rule 5 then parks every ns-dev
+  where the source does not pass step 1 (CN18), as with no live controller
+  at any endpoint while one has none, and on any CN while the source has
+  no namespace. CN16 rule 5 then parks every ns-dev
   of the destination td on its `CnErrorName`, and a host waits on the
   namespace, which stays inaccessible, until the source comes back or the
   clone is deleted with `force`. Without `force` the delete is refused: its

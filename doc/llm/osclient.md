@@ -113,8 +113,8 @@ the method set is exactly the following, each taking the caller's ctx:
   path — no temp file, no rename, no create — and exists only for kernel
   virtual filesystems.
 * `ReadBlock` reads exactly the requested length at a byte offset of a block
-  device (or regular file); a short read is an error; buffered IO, which
-  callers use only for regions no dm table references.
+  device (or regular file); a short read is an error; buffered IO, fit
+  only for regions no dm table references; no agent calls it (below).
 * `ReadBlockDirect` reads exactly the requested length at a byte offset of
   a block device with O_DIRECT in the caller's own process; offset and
   length must be multiples of the alignment `LegHealthBlockSize` names and
@@ -801,9 +801,10 @@ prefix is load-bearing: the cn suite's mutation grep (`mutations` in
 `os write block` explicitly, and the continuous health probes must fall out
 of that grep **by construction** rather than by a path-based exemption; an
 `os read block direct` record is a ReadBlockDirect read, the cn agent's
-superblock read, the dn agent's read of its disk header in a check round
-(`dnagent.md` DN18), the md replay's or the CSI node plugin's read of a
-volume's start, and never a leg prober's. `os write block` is the dn
+superblock read, the dn agent's reads of its disk header and table slots,
+in a check round and at every load of its table (`dnagent.md` DN18), the
+md replay's or the CSI node plugin's read of a volume's start, and never a
+leg prober's. `os write block` is the dn
 agent's `diskmeta.go` record, so a "probe …" record and an "os …" record can
 never be confused for one another.
 

@@ -753,7 +753,8 @@ func TestNodeStageRefuses(t *testing.T) {
 // TestNodeStageFormatsOnlyAVolumeTheDriverMade pins csi.md CSI17's mark: a
 // blank device of a volume whose context lacks the driver's may-format mark,
 // as a volume record written by hand, is refused FAILED_PRECONDITION with
-// the way to format it by hand, and nothing is read or formatted; one whose
+// the way to write the record again with the mark, and nothing past blkid's
+// probe is read and nothing formatted; one whose
 // device carries the volume's filesystem already mounts without the mark.
 func TestNodeStageFormatsOnlyAVolumeTheDriverMade(t *testing.T) {
 	n, f := newTestNode(t)

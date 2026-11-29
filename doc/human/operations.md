@@ -2404,7 +2404,8 @@ as the record `agent node versions`.
 When to stop: the check exits 2 as root, or the md replay or the write
 cache line names something it could not remove. Ask for help; remove what
 the replay names by hand with `mdadm --stop`, `losetup -d` and `rm -rf`,
-and what the write cache line names with `losetup -d` and `rm -f`.
+and what the write cache line names with `losetup -d`, `rm -f` for its
+file and `rmdir` for a folder it made.
 
 Tested: unit tests check each line of the report at each level on modelled
 nodes, the exit statuses, and the md replay against a stand-in mdadm,
@@ -7996,9 +7997,11 @@ causes are known:
    `mkfs` ending with an error, or the
    plugin restarted during the `mkfs`: `kubectl -n dnv-csi get pods` counts
    a restart of the node's plugin pod.
-2. **The volume held data already.** Someone wrote to the volume before:
-   through a raw block volume, or by hand, and then gave it to Kubernetes
-   as a filesystem volume. That data is someone's.
+2. **The volume held data already.** Someone wrote to the volume before,
+   through a raw block volume or by hand, under a record that carries the
+   attribute: a record written by hand without it gets the refusal "Not
+   made by the driver" instead, before any read past blkid's probe. That
+   data is someone's.
 
 Safe steps:
 
@@ -8977,7 +8980,8 @@ over** a volume is one the node's own tools made of it, such as an LVM
 volume or an md array.
 
 Symptom: a pod that uses a claim does not start on another node, and
-`kubectl describe pod <pod>` shows that the volume is still attached
+`kubectl -n <Kubernetes namespace> describe pod <pod>` shows that the
+volume is still attached
 elsewhere. On the node it was on, the node plugin refuses each request of
 the kubelet to let go of it, and `kubectl -n dnv-csi logs <node plugin
 pod> -c dnv-csi` shows: "volume <id>: its device <device> is still held,
@@ -9008,10 +9012,12 @@ Safe steps, as root on that node:
 2. A copy of the mount in another mount namespace: `grep -l ' <MAJ:MIN> '
    /proc/[0-9]*/mountinfo` lists the processes whose mount namespace holds
    a mount of the device; `ps -o pid,comm -p <pid>` names each, and
-   `nsenter -t <pid> -m findmnt -rno TARGET -S <MAJ:MIN>` shows where it
-   is mounted there. A container's process belongs to a pod or a service:
-   stop that pod or service, or, once you know that nothing in it uses the
-   volume, unmount it there: `nsenter -t <pid> -m umount <target>`.
+   `findmnt -N <pid> -rno TARGET -S <MAJ:MIN>` shows where it is mounted
+   there. A container's process belongs to a pod or a service: stop that
+   pod or service, or, once you know that nothing in it uses the volume,
+   unmount it there: `nsenter -t <pid> -m -p umount <target>`, which
+   enters the container's processes as well as its mounts, as a
+   container's own `/proc` holds its processes alone.
 3. The kubelet asks again by itself; once nothing holds the device, the
    node plugin lets go of the volume, and the pod starts on its new node.
 
@@ -9021,8 +9027,10 @@ another program still uses.
 
 Tested: each command of the steps was run on a lab guest against a holder
 of its kind over a loop device in place of the volume's device: a copy
-of a mount in a mount namespace of its own, which `grep` found and
-`nsenter ... umount` ended, and a device of device mapper built over it,
+of a mount in a mount namespace of its own, also in one with a process
+namespace of its own, as a container has, which `grep` and `findmnt -N`
+found and `nsenter ... umount` ended, and a device of device mapper built
+over it,
 which `lsblk` and the `holders` folder named and `dmsetup remove` ended;
 an exclusive open of the device read it busy before each end and free
 after. The Kubernetes suite's unstage case makes the first kind under the

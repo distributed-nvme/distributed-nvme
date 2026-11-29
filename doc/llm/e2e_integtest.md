@@ -2147,8 +2147,8 @@ the connect attempted.
   controller-node guest's agent, started at boot, served 6 to 8 seconds
   after the reset, and its rebuild of a RAID1 pool of the slice ceiling
   took 10.8 to 12.7 seconds more; at one slice it took half a second. So
-  the case runs at the slice ceiling alone, with a primary threshold of 10
-  seconds, and the failover came 14.5 to 15.8 seconds after the reset,
+  the case runs at the slice ceiling alone, with a primary threshold of
+  `THR_REBOOT_PRIMARY`, and the failover came 14.5 to 15.8 seconds after the reset,
   about 4 seconds before the rebuild ended. A slower boot or a quicker
   rebuild fails the case with a plain message, not a false pass. A restart
   of the agent alone takes about a second even at the slice ceiling, so

@@ -6535,7 +6535,7 @@ cn_up() { # <dir> <store> <log> <ip> <grpc_port> <trsvcid> <capacity> [new|v010]
 # The case runs the guest's cn agent under deploy/systemd/dnv-agent-cn.service,
 # enabled, so that it starts at boot, with the kit's module list in place so
 # that the modules load before it. KIT_UNIT, KIT_DROPIN_DIR and KIT_MODULES are
-# where the files go; the drop-in replaces only the unit's ExecStart, with the
+# where the files go; the drop-in replaces the unit's ExecStart with the
 # suite's own program and cn_up's flags, sends the agent's output to the
 # suite's log of it, and empties StateDirectory, so that the unit makes no
 # /var/lib/dnv.

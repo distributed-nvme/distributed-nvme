@@ -109,7 +109,7 @@ type cloneSource struct {
 	readErr error
 	// stepErrs are the connects of the converge's CN18 step 1 that failed,
 	// in the order they were tried, those after the build included
-	// (connectSourceRest). The probe connects nothing and never has one.
+	// (connectClonesLate). The probe connects nothing and never has one.
 	stepErrs []error
 	// headPending: the converge's CN18 step 1 ran a connect of the source in
 	// this pass, and the read after it (the head wait, awaitNsHead, the
@@ -774,17 +774,21 @@ func (s *CnAgentServer) cloneDmName(
 // ensureCloneSource converges CN18 step 1, connecting the entries of
 // src_tr_conf_list that have no controller (srcToConnect, the test a cntlr's
 // read names the entries by), and returns the source namespace device, the
-// source as the step last read it, the entries still to connect after the
-// build (connectSourceRest), and whether the step holds: the read is ready.
+// source as the step last read it, the entries still to connect at the end
+// of the converge (connectClonesLate), and whether the step holds: the read
+// is ready.
 // A read ready before any connect, through an endpoint's live controller,
-// connects nothing here: every entry it lacks waits for after the build, so
-// an address that does not answer spends no time of the build. Otherwise
-// the entries are connected in order; a connect that fails does not end
-// the step, and the next entry is tried; once a connect makes the read
-// ready, the entries after it wait for after the build. The connect step is
+// connects nothing here: every entry it lacks waits for the end of the
+// converge, so an address that does not answer spends no time of the build.
+// Otherwise the entries are connected in order, with several each first
+// tried once with no retry and no draw on the budget; a connect that fails
+// does not end the step, and the ones that failed are tried again in the
+// budget while the read is not ready; once a connect makes the read ready,
+// the entries left wait for the end of the converge. The connect step is
 // CN10's, on the same pass budget the legs drew on (CN18): a failed connect
 // is tried again while the budget covers the pause, a dial that times out
-// overdraws it at once and is not tried again in the pass, and after a
+// overdraws it at once (in the first round, it costs its timeout and draws
+// on no budget) and is not tried again in the pass, and after a
 // connect this pass made the subsystem is looked up again until the source
 // namespace's head is complete (awaitNsHead). The step holds on a head that
 // the budget left picked but not complete, since the step reads no number:

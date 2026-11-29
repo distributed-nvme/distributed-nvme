@@ -2420,8 +2420,9 @@ type Leg struct {
 	// mark stands: a forced CancelMigration after the cutover sets it on the
 	// migration's leg, as the old side then serves the leg's content as of
 	// the cutover, and a repair's move to ABORTED on each of its bad legs md
-	// did not hold in sync, as md may have copied past its record of the
-	// regions written while that leg was away. The primary then reports whether that side
+	// did not hold in sync, where md may have held a new leg of the repair,
+	// as md may then have copied past its record of the regions written
+	// while that leg was away. The primary then reports whether that side
 	// alone serves the leg on its node (RES_REASON_LEG_PATH_NOT_SOLE). In an
 	// md-raid1 group of more than one leg the primary also fails the leg's
 	// member, zeroes its md superblock and adds it fresh, so md copies it

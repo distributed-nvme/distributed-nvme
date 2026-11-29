@@ -341,8 +341,9 @@ const neverInThePass = 1 << 20
 // is listed with its nsid, so the wait goes on until the head's ng device,
 // the last step, is listed beside it. Here the /sys/block entry and the ng
 // device come three listings after the head: the pass takes three short
-// pauses, never a scan pause, reads the head's number once, after the head
-// is complete, and builds the leg, so the reply is clean and the read after
+// pauses, never a scan pause, reads the head's number after the head is
+// complete, once to build and once more around the wrapper's build
+// (legHeadHolds), and builds the leg, so the reply is clean and the read after
 // it names nothing (CN30). A wait that ended at the first listing that picks the
 // head would read the number before the kernel made it and fail the leg with
 // "block device … is not there": in a grow of a running pool its group then
@@ -455,7 +456,8 @@ func TestHeadWaitWaitsForTheNgDevice(t *testing.T) {
 // wait: a clone source the pass connected whose /sys/block entry and ng
 // device come three listings after its head is waited for with three short
 // pauses, and the clone builds on the first reply, reading the source's
-// number once, and the read after it names nothing (CN30). A wait that ended at the first listing that picks the head
+// number twice, for the build and around it (headHolds), and the read after
+// it names nothing (CN30). A wait that ended at the first listing that picks the head
 // would leave the dm-clone's number read to fail.
 func TestCloneSourceWaitsForACompleteHead(t *testing.T) {
 	srv, node := newTestServer(t)

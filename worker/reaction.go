@@ -4976,9 +4976,9 @@ func (w *spWorker) markPartialLegs(
 // taken from a retired leg that carries its partial mark (AR11), which md
 // held. md copied onto that new leg while the bad leg was away and cleared,
 // behind its copy, its record of the regions written meanwhile, so the bad
-// leg must come back by a whole copy. None when md held no new leg, as when
-// the repair is aborted while its new leg still provisions or its
-// take-back is refused: md copied nothing, and the bad leg's bitmap
+// leg must come back by a whole copy. None when md cannot have held a new
+// leg, as when the repair is aborted while its new leg still provisions or
+// its take-back is refused: md copied nothing, and the bad leg's bitmap
 // re-add takes it back in seconds. None either when the group has no
 // reading: the primary confirms an abort with no running array only once
 // md holds nothing on the new legs (cnagent.md CN12). A bad leg in sync

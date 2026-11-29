@@ -264,7 +264,8 @@ always means the SP's `DmPoolConf.data_block_size`.
   `rep_name` names, and a repair has one bad leg and one new leg. Its
   stage, `rep_stage`, moves from CREATED to STARTED or to ABORTED
   (Repair); the move to ABORTED marks the bad leg for a whole copy when md
-  did not hold it in sync (`Leg.recopy_revision`; `dnv-worker.md` AR11). It records the parent of its group, the slice by `slice_id`
+  did not hold it in sync and may have held a new leg of the repair
+  (`Leg.recopy_revision`; `dnv-worker.md` AR11). It records the parent of its group, the slice by `slice_id`
   or the clone by `clone_name`, exactly one of the two, which stays true
   for its life because a group never moves to another parent (Repairs).
   A repair whose `rep_name` starts with the reserved prefix is the sp
@@ -2862,8 +2863,9 @@ give the rest. A pool's rows are:
   (`model.ErrorLegs`) than another's, one row naming both counts, which
   the failover passes over too, the read comparing as AR5 does but for a
   refusing agent's, which only the worker knows, and for one report
-  standing for two; a standby whose call fails, whose reply carries no
-  report or whose report says its sweep left a stack gives no row.
+  standing for two, and leaving out of that comparison a reply with no
+  report and a report whose sweep left a stack; a standby whose call fails
+  gives no row.
 
 A pool's rows are ordered by what they say — lost records, the report,
 the pool, its thin pools' space, their error rows and grows, its cntlrs'
@@ -7476,7 +7478,9 @@ the other parts rely on this much of them.
   so a plain add would take the bad leg back by a short copy of what that
   record still names and leave it holding old bytes where the copy had
   passed, which md then serves. An abort with no running array, one whose
-  new leg md never held, and a bad leg md holds in sync mark nothing: md
+  new leg md cannot have held (a fresh new leg whose side is not
+  provisioned, a taken-back one with no partial mark), and a bad leg md
+  holds in sync mark nothing: md
   copied nothing, and a whole copy would leave the group on one copy for
   as long as it ran.
 * A step of a repair that fails is re-driven by the primary's read-only
@@ -10820,8 +10824,9 @@ document and only pointed to here.
   whose connect never gives up (`csi.md` CSI14). The way out is the
   operator's: disabling the primary starts a failover with no threshold wait
   where an enabled standby with a zero health epoch exists (`dnv-worker.md`
-  AR5). Since that rule takes the smallest such `cntlr_id` whatever the
-  hosts see, and a standby's disable starts no failover, the operator first
+  AR5). Since that rule takes, of those it does not pass over, the one
+  whose reports read the fewest legs in error, the smallest `cntlr_id`
+  between equals, whatever the hosts see, and a standby's disable starts no failover, the operator first
   disables each such standby that a host using the pool cannot reach, and
   disables the primary only while such a standby that every such host
   reaches is left; the operator enables each disabled cntlr again once

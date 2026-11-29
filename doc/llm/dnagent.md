@@ -2001,8 +2001,10 @@ node. The rows, by role:
 - cn only, the write cache loop device (`cnagent.md` CN15): the check makes
   the agent's folder (`common.CnWcacheDir`) when it is not there, writes a
   file of the device's size in it under a name the agent never uses, puts
-  a loop device over it with `losetup --find --show` and reads its number,
-  then detaches the device, removes the file, and the folder if it made
+  a loop device over it with `losetup --find --show`, reads its number,
+  and reads that the device is over that file, holds at least
+  `common.DmErrorWcSectors` and its write cache reads "write back", then
+  detaches the device, removes the file, and the folder if it made
   it; a step that fails, or a cleanup that fails, fails the row, naming the
   step and what is left. Reason: while the agent cannot make that device,
   its td's dm-errors report no write cache, so a host that connects
@@ -2406,7 +2408,8 @@ probe-first (SH16), building `DnInfo` as it goes:
   converge whose read answers 512 formats it. Reason: the format is where a
   disk enters use, and DN3's reason holds for every side carved from it. A
   disk already formatted converges as it would at 512, whatever its block
-  size reads now up to 4 KiB (above it, no read of its table answers: DN18,
+  size reads now up to the size of its header's direct reads
+  (`common.DnHeaderSize`; above it, no read of its table answers: DN18,
   Known limits), and nothing of it is removed: a loop device set up again
   with `-b` over the same file holds the same table and the same sides'
   data, which stay in place with the sides' devices for the operator's fix
@@ -4847,8 +4850,8 @@ else reported through `agent_reply` is still a protocol-level refusal.
   moves (`dnv-worker.md`, Known limits), serves unreliably until the
   operator sets the device up at 512 again. The disk row's error names the
   fix, and the node takes no new side meanwhile (DN5). A device whose
-  logical blocks read above 4 KiB refuses the agent's 4 KiB direct reads of
-  its header and table (DN18) too, so its check round and every load of
+  logical blocks read larger than the agent's direct reads of its header
+  and table (`common.DnHeaderSize`, `dnSlotBlock`; DN18) refuses them too, so its check round and every load of
   its table fail, and its sides' converges fail with them until the device
   reads 512 again; the table and the data stay in place.
 * A migration's bitmap apply takes time that grows with its ranges: each

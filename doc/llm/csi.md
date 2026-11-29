@@ -647,8 +647,8 @@ named, only when the volume's context carries the driver's mark
 (`ctxMayFormat`), and only once it is proven blank: its start,
 the first MiB or the whole of a smaller device, read past the page cache,
 is all zero. A device blkid finds nothing on, of a volume with no mark, is
-FAILED_PRECONDITION, read for nothing, the refusal naming the format by
-hand and the mark. Reason for the mark: Kubernetes fixes a volume's kind,
+FAILED_PRECONDITION, read no more than blkid's probe, the refusal naming
+the mark and the record to write again with it. Reason for the mark: Kubernetes fixes a volume's kind,
 raw or filesystem, when its record is made, and the driver makes no volume
 from a snapshot or from another volume, so a volume the driver made for a
 filesystem is new; a device used raw before, by a host or a pod, and given
