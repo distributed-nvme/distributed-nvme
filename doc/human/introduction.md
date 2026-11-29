@@ -682,6 +682,16 @@ once took 314 s with no failover; the disk nodes' reports of their sides
 grew 14 to 18 s old meanwhile over two runs, which starts no leg repair at
 the default thresholds (section 8 of the same document).
 
+One etcd member of three that hangs was measured on the lab VMs with the
+worker suite's three-member mode: at the default timers, a follower frozen
+for 60 s stopped no worker; at a vote interval of 2 s the workers stopped,
+three times in all, and drove again about one grace time later, no
+reaction running meanwhile; at a vote interval of 6 s, a leader frozen for
+3 s stopped no worker. The worker loads a pool of 1024 volumes in 73 ms
+where one etcd read takes 7.3 ms, and in 0.23 s where one takes 22.5 ms,
+measured with a test that slows every request to etcd through a proxy, so
+it stays well inside its load budget of 10 s.
+
 The limits dnv enforces, each against the largest size a test has run. The
 Go tests run the control plane against fake agents, test programs that answer
 an agent's calls with no node behind them, and the agents against a fake

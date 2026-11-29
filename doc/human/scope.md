@@ -1014,12 +1014,12 @@ Measured times are in [the introduction](introduction.md#status-and-limits).
 | A controller node is down and comes back | Each primary on it that has a healthy enabled standby is failed over to it. Hosts see a pause. A pool of one cntlr waits for a cntlr replacement. Back, the cntlrs that were failed over are standbys; a node that was cut off from the network can fail a host's writes for a few seconds first (section 8). A cntlr unhealthy for long is replaced on another controller node. | `primary_unhealthy`, 4 at the default, with two check rounds in a row that find the primary unhealthy; a round runs every `cntlr_interval`, 2 at the default. A missed round counts only once its own wait of one interval has run out, so a failover comes about 6 to 10 seconds after the node dies. `cntlr_unhealthy`, 600, before a replacement. | Nothing. A node that never returns: [replace it](operations.md#replace-a-dead-controller-node). |
 | The network between a controller node and a disk node is cut | When the controller node holds the primary, as for a disk node down, seen from that controller node: md fails the legs behind the cut and takes them back when the cut ends. A long cut moves the legs. A cut from a node that holds only standbys changes nothing until a failover. The failover does not choose a standby whose latest reports read error on every leg of some group, while another standby can take the role; the worker logs such a standby as a warning, and the status read lists it. In a pool with no redundancy, one disk node down makes every standby read so for its group; the failover then takes them as before. Of the standbys left, it takes the one whose latest reports read the fewest legs in error, the smallest id between equals, so a standby cut off from a disk node that another standby reaches is passed over; the worker logs it as a warning, and the status read lists it. When no standby reads none, as with one standby left, with every standby reading as many, or with two standbys cut off from different disk nodes, it can still choose a standby that reaches one leg of a RAID1 group: mdadm does not start the array from that one leg while its superblock counts both, and the pool then serves nothing until the worker moves the role again, after the cntlr threshold, `cntlr_unhealthy`, 600 at the default (the entry "A primary that never reports its stack built waits for the longer threshold" of section 6.1). State: accepted for those cases, since starting an array from one leg whose superblock counts both is the operator's decision, by a forced start. Read from dnv's code; not seen in the lab. | `leg_unhealthy`, 1200. | Nothing. |
 | The network between hosts and a controller node is cut | Nothing. dnv reads the agents, never a host. The primary stays the primary and stays in the cdc's answer. The host's IO queues as long as a standby path is left. | None. | First disable each enabled standby with no health epoch that the hosts cannot reach, since the failover takes the one with the smallest id, whatever the hosts see; it passes over a standby its node does not know, one whose agent refuses the worker's syncups, one whose node left an old stack behind, and, while another candidate is left, one that reaches no leg of some group or that reads more legs in error than another (each a `standby` line of the status read). Then, while such a standby that the hosts reach is left, disable the primary, so a failover runs at once. If none is left, as in a pool of one cntlr, do not disable the primary: enable again each cntlr you disabled, and repair the network. With no enabled standby that has no health epoch, the disable of the primary starts no failover and stops the pool's IO, and a host that follows the discovery log drops its last path, so writes not yet flushed are lost (section 6.1). When the agent of each enabled standby with no health epoch refuses the worker's syncups, the disable starts no failover either and stops the pool's IO, but the cdc still lists those standbys, so the hosts keep their paths to them and their IO waits (section 6.1); enable the primary again at once then. When another cntlr takes the role but a minute later has still not reported its devices built, as when its agent refuses the syncup that makes it primary, do not enable the old primary while the hosts cannot reach it: the worker can then give it the role back, and the cdc stops listing the new primary, so a host that follows the discovery log loses its last path. Disable the new primary only while another enabled standby with no health epoch that the hosts reach is left; otherwise repair the network first, then enable the old primary and, once it shows no health epoch and the hosts show its path live, disable the new primary (section 6.1). After a failover, enable each disabled cntlr again once the hosts reach it. State: procedure written, [the steps](operations.md#a-fault-only-a-host-sees); the worker suite runs the disable on fake agents and the e2e suite the disable and the enable on the lab's agents, and a failover past a disabled standby runs in a unit test of the worker alone; the fault is not tested; fix later, a host health signal into the worker. |
-| The network between the control plane and the agents is cut | The data plane keeps serving. The primaries of one cut-off controller node are failed over. The old primary never gets its demotion, and the fence comes after the three-second hold, so hosts that drop the old path inside the hold see a pause, and a host still on it sees IO errors (section 8) and, in the cases section 5.1 lists, can lose a write it was told was done. A cut-off disk node keeps serving its legs to the primary that has them, but it opens no new primary's path, so a failover of a pool with a leg there can leave a group of that pool down (section 6.1). With every agent cut off, the primaries keep serving, but within a few check rounds the worker sets a health epoch on every node, cntlr and side it drives. Then no node is offered for new space, so every pool create, grow and cntlr create is refused, and so is a repair that needs a new leg; every standby leaves the cdc's answer, so a host that follows the cdc drops its paths to the standbys; and no failover or cntlr replacement follows: a worker whose check rounds no agent has answered for five `cntlr_interval`s takes no reaction, and with no answer at all no cntlr or controller node is healthy. A worker cut off from the agents while another worker of each of its roles runs gives its pools up 30 to 45 seconds after its last answer, and the other workers drive them. It joins again after a wait of 30 seconds at the default vote interval, doubled each time it gives its pools up for this in a row, up to four minutes. While the cut lasts it takes its share of the pools back at each return, takes no reaction and sets no health epoch, and gives them up again, so those pools go undriven for about a minute each time (section 6.1). With every worker cut off, one at least keeps the pools with its reactions held, unless two give theirs up in the same second, and the pools move between the workers at each return; once the network is back, a worker that gave its pools up drives again only after the rest of its wait and a grace window, up to about five minutes. When the network comes back, the reactions wait about 20 seconds more, while each controller node's connection comes back. A worker that still reaches one agent is not cut off by this measure. State: fixed. The worker's scenario tests on fake agents cut one worker of two from the agents and sees the other take its pools and, when the cut-off worker drives an object after its return, sees it give them up again, with no health epoch, and unit tests run the hold, the wait and the 20 seconds; not seen in the lab. | As for a controller node down. The hold comes after five `cntlr_interval`s with no answer, 10 seconds at the default; an event threshold set shorter can be reached first. The 30 seconds are a constant. | Nothing. A worker that stays cut off from the agents can be stopped while another worker runs, which ends its returns. |
+| The network between the control plane and the agents is cut | The data plane keeps serving. The primaries of one cut-off controller node are failed over. The old primary never gets its demotion, and the fence comes after the three-second hold, so hosts that drop the old path inside the hold see a pause, and a host still on it sees IO errors (section 8) and, in the cases section 5.1 lists, can lose a write it was told was done. A cut-off disk node keeps serving its legs to the primary that has them, but it opens no new primary's path, so a failover of a pool with a leg there can leave a group of that pool down (section 6.1). With every agent cut off, the primaries keep serving, but within a few check rounds the worker sets a health epoch on every node, cntlr and side it drives. Then no node is offered for new space, so every pool create, grow and cntlr create is refused, and so is a repair that needs a new leg; every standby leaves the cdc's answer, so a host that follows the cdc drops its paths to the standbys; and no failover or cntlr replacement follows: a worker whose check rounds no agent has answered for five `cntlr_interval`s takes no reaction, and with no answer at all no cntlr or controller node is healthy. A worker cut off from the agents while another worker of each of its roles runs gives its pools up 30 to 45 seconds after its last answer, and the other workers drive them. It joins again after a wait of 30 seconds at the default vote interval, doubled each time it gives its pools up for this in a row, up to four minutes. While the cut lasts it takes its share of the pools back at each return, takes no reaction and sets no health epoch, and gives them up again, so those pools go undriven for about a minute each time (section 6.1). With every worker cut off, one at least keeps the pools with its reactions held, unless two give theirs up in the same second, and the pools move between the workers at each return; once the network is back, a worker that gave its pools up drives again only after the rest of its wait and a grace window, up to about five minutes. When the network comes back, the reactions wait about 20 seconds more, while each controller node's connection comes back. A worker that still reaches one agent is not cut off by this measure. State: accepted: while it reaches no agent, a worker takes no reaction it cannot judge, and its returns are bounded. The worker's scenario tests on fake agents cut one worker of two from the agents and sees the other take its pools and, when the cut-off worker drives an object after its return, sees it give them up again, with no health epoch, and unit tests run the hold, the wait and the 20 seconds; not seen in the lab. | As for a controller node down. The hold comes after five `cntlr_interval`s with no answer, 10 seconds at the default; an event threshold set shorter can be reached first. The 30 seconds are a constant. | Nothing. A worker that stays cut off from the agents can be stopped while another worker runs, which ends its returns. |
 | etcd is down and comes back | The data plane keeps serving. No call and no reaction runs. A worker that cannot write to etcd stops driving its pools about 30 seconds into the outage, and drives again about one grace time after etcd is back. | The worker's flags: `--vote-interval`, 10 at the default, for the 30 seconds, which are three intervals; `--vote-grace-time`, 60, for the wait after. | Nothing. State: procedure written, [while the control plane is down](operations.md#while-the-control-plane-is-down). |
 | etcd's store reaches its quota | The data plane keeps serving. etcd refuses every write but a delete and still serves reads, so no call that writes the state and no reaction runs: each worker stops driving its pools within three vote intervals and does so again each time it starts. Once etcd takes writes again, every worker drives again about one grace time later. | The worker's flags: `--vote-interval`, 10 at the default, three intervals before it stops; `--vote-grace-time`, 60, for the wait after. The cause: etcd's `--quota-backend-bytes`, 2 GiB when not given; the history shrinks only with a compaction, which `--auto-compaction-retention` runs. | Compact, defragment and disarm the alarm: [the steps](operations.md#etcd-refuses-writes-its-store-is-full). |
-| One etcd member of several hangs, or its machine is gone with no TCP reset | The data plane keeps serving. Each worker writes a small record to etcd at a fixed interval to show that it is alive; a write to that member gives up after 3 seconds and goes again at once, usually to another member, so at the default timers no worker stops driving its pools. Measured: at the default timers, a follower frozen for 60 seconds stopped no worker; before this fix the same freeze stopped two of three workers 20 seconds in. At a vote interval of 2 seconds the workers still stopped, three times in all, and drove again about one grace time later, no reaction running meanwhile. At a vote interval of 6 seconds, a leader frozen for 3 seconds stops no worker. Other calls a worker sends that member wait out its etcd call timeout, 10 seconds, and are tried again on the next pass, until the client closes the connection, about 15 seconds after the freeze. | The worker's flags `--vote-interval` and `--vote-grace-time`, 10 and 60 at the defaults. | Nothing. State: fixed for the defaults; at a short vote interval, as 2 seconds, writes that meet the member in a row can still stop a worker. Measured on the lab with the worker suite's three-member mode. |
+| One etcd member of several hangs, or its machine is gone with no TCP reset | The data plane keeps serving. Each worker writes a small record to etcd at a fixed interval to show that it is alive; a write to that member gives up after 3 seconds and goes again at once, usually to another member, so at the default timers no worker stops driving its pools; [the introduction](introduction.md#status-and-limits) gives the freezes measured. Other calls a worker sends that member wait out its etcd call timeout, 10 seconds, and are tried again on the next pass, until the client closes the connection, about 15 seconds after the freeze. | The worker's flags `--vote-interval` and `--vote-grace-time`, 10 and 60 at the defaults. | Nothing. State: accepted for a short vote interval, as 2 seconds, where writes that meet the member in a row can still stop a worker until about one grace time later, no reaction running meanwhile. Measured on the lab with the worker suite's three-member mode. |
 | A worker, the gateway or the cdc is down and comes back | Another worker, when one runs, takes the pools after a bounded window. The gateway has no state. Without the cdc, hosts keep their paths and get no path changes. On a host that uses nvme-stas, the lab showed the host keep its paths, and its writes go on with no failure, through 900 seconds with every cdc down, though the kernel gave up the host's connections to the cdcs after about 620 seconds; a longer outage is not tested. A Kubernetes node keeps its paths while a cdc of its list cannot be reached. | The worker's flags `--vote-interval`, 10 at the default, and `--vote-leave-grace-time`, 25: a dead worker counts as gone after twice the interval, and the change then holds for the leave grace time, about 45 seconds in all. A worker that keeps running and has just given pools away waits for them to stop before it starts any pool that a later change gives it in that time: up to 60 seconds for a request in flight, and 60 more when the hand-over of a list of written blocks to a migration's new side or a clone follows it, so up to about two minutes; read from dnv's code. | Bring the program back. Bring a cdc back at once. On a host where a longer outage of every cdc made nvme-stas drop every path of a volume, unmount its file system and mount it again on the new device, which replays its journal; when the mount fails or the kernel log reports an error, unmount it if it is mounted, check it with its own check tool, and mount it again once the check finds nothing more to repair. A failover during a cdc outage leaves hosts on a withdrawn path (section 6.1). State: procedure written, [while the control plane is down](operations.md#while-the-control-plane-is-down). |
-| An agent restarts | The agent rebuilds its desired state from its local store, the files in which it keeps the desired state it last accepted. The kernel keeps the devices. As soon as the program runs again, the agent answers each check round with "starting", an answer that says it is still rebuilding, and while it does, for the start hold at most, the worker starts no failover, cntlr replacement or leg repair because of that node. A controller node agent that stays stopped for longer than one check interval can have its primaries failed over, as for a controller node that is down. | For a stopped agent, `primary_unhealthy` with two check rounds in a row: its rounds fail at once, so a stop a little longer than one `cntlr_interval`, 2 at the default, can already fail a primary over, and a failover comes about 4 to 8 seconds after the agent stops, at the defaults. For an agent that answers "starting", the start hold: the longest time the worker waits for an agent that is still rebuilding, 120 at the default, counted from its first start even when it stops and starts again while it rebuilds or just after, before a check round has judged it, a cluster setting fixed when the cluster is created (`--start-hold-seconds` of `dnvctl cluster create`). | For a planned restart, the steps in [the operations doc](operations.md#a-planned-restart-of-an-agent). A rebuild longer than the start hold, and a reboot that the worker first sees as an agent that answers "starting", are in section 6.1. |
+| An agent restarts | The agent rebuilds its desired state from its local store, the files in which it keeps the desired state it last accepted. The kernel keeps the devices. As soon as the program runs again, the agent answers each check round with "starting", an answer that says it is still rebuilding, and while it does, for the start hold at most, the worker starts no failover, cntlr replacement or leg repair because of that node. A controller node agent that stays stopped for longer than one check interval can have its primaries failed over, as for a controller node that is down. | For a stopped agent, `primary_unhealthy` with two check rounds in a row: its rounds fail at once, so a stop a little longer than one `cntlr_interval`, 2 at the default, can already fail a primary over, and a failover comes about 4 to 8 seconds after the agent stops, at the defaults. For an agent that answers "starting", the start hold: the longest time the worker waits for an agent that is still rebuilding, 120 at the default, counted from its first start even when it stops and starts again while it rebuilds or just after, before a check round has judged it, a cluster setting fixed when the cluster is created (`--start-hold-seconds` of `dnvctl cluster create`). | For a planned restart, the steps in [the operations doc](operations.md#a-planned-restart-of-an-agent). A rebuild longer than the start hold, and a reboot right after an upgrade or after an agent lost its local files, are in section 6.1. |
 | A host reboots | Nothing on dnv's side. nvme-stas or the Kubernetes node plugin, the part of dnv's Kubernetes driver that runs on each Kubernetes node, connects the paths again. | None. | See the host actions in section 7. |
 | All disk nodes of a pool are down at once, as in a switch reload | md marks each array broken under IO. Hosts see IO errors. The broken array makes the primary unhealthy, so the worker fails it over at the primary threshold, even while the nodes are still down. Once the legs are back, the new primary assembles the arrays again. If a data group broke while its meta group still took writes, the new primary checks the thin pool's metadata before it loads the pool, its volumes waiting meanwhile, and then loads it writable; metadata the check finds damaged stays down ([the operations doc](operations.md#repair-a-thin-pools-metadata)). A pool of one cntlr waits for a cntlr replacement at the cntlr threshold. | `primary_unhealthy` for the failover. `cntlr_unhealthy`, 600, for a replacement. | A forced start, when no failover comes. The blocks mapped since the last commit of a broken meta group are gone (accepted case 1). |
 
@@ -1831,36 +1831,18 @@ Measured times are in [the introduction](introduction.md#status-and-limits).
   is down. Not seen in the lab. A host still writing through such a
   primary can also lose a write it was told was done, in the cases
   section 5.1 lists.
-- **A reboot that the worker first sees as an agent that answers
-  "starting" delays the failover only where the agent cannot tell.** An
-  agent keeps the kernel's boot id in its local files and tells a reboot
-  of its machine from a restart of the agent alone. After a reboot, each
-  primary on the node fails over at the usual time while another cntlr of
-  its pool serves, though the agent, started at boot, already answers
-  "starting". In a cold start of every node, as after a power loss, no
-  cntlr serves, and the start hold keeps the roles in place until the
-  first other cntlr of the pool ends its own start and serves; from then
-  on a primary still starting fails over at the usual time. The first
-  start after an upgrade, and a start after the agent's local files were
-  lost, have no boot id to compare: a reboot then looks like a restart,
-  and each primary on the node keeps its role for up to the start hold
-  while its hosts' IO waits. State: fixed. Unit tests of the agent and of
-  the worker, and the worker's scenario tests on fake agents. The e2e
-  suite's reboot case tests it on the lab: with the agent of the
-  primary's node started at boot by the install kit's unit, it resets
-  that machine, and the primary fails over at its threshold while the
-  agent answers "starting" with its record of the reboot; a restart of
-  the agent alone fails nothing over. The case needs a primary threshold
-  longer than the machine's boot and shorter than the agent's rebuild
-  after it, so it runs at the widest pool, whose rebuild takes about 13
-  seconds on the lab, with a threshold of 10 seconds: the case wants a
-  round of the worker that found the agent starting after the reboot
-  before the failover, so that the record decided it. At the default
-  thresholds this is not tested: the default primary threshold is shorter
-  than a machine's boot, so the rounds the boot misses fail the primary
-  over before the agent answers at all. Nor in a smaller pool: the
-  agent's start then ends before the threshold does, and no failover is
-  due.
+- **A reboot right after an upgrade, or after an agent lost its local
+  files, waits for the start hold.** An agent keeps the kernel's boot id in
+  its local files and tells a reboot of its machine from a restart of the
+  agent alone, so after a reboot each primary on the node fails over at
+  the usual time while another cntlr of its pool serves. The first start
+  after an upgrade from 0.1, and a start after the agent's local files
+  were lost, have no boot id to compare: a reboot then looks like a
+  restart, and each primary on the node keeps its role for up to the start
+  hold while its hosts' IO waits. State: accepted: from the agent's first
+  start on, the boot id is there. Unit tests of the agent and of the
+  worker; the e2e suite's reboot case runs the reboot with the boot id in
+  place.
 - **A machine that holds a pool's primary and a leg of a group stops the
   group when it stops.** A new pool keeps its legs out of the location of
   its first primary while another location has room, and a node's location
@@ -1927,8 +1909,8 @@ Measured times are in [the introduction](introduction.md#status-and-limits).
   measure, and it can still react to the check rounds that the other
   agents miss. A worker whose nodes are all down for real is taken as cut
   off as well, and its share moves away and back at each return. State:
-  fixed. Stop a worker that stays cut off, while another worker runs, to
-  end its returns. The worker's scenario tests run the cut on fake
+  accepted: stop a worker that stays cut off, while another worker runs,
+  to end its returns. The worker's scenario tests run the cut on fake
   agents; not seen in the lab.
 - **A cntlr or a side that its node never came to know waits for the
   start hold.** A controller node whose store disk, the disk that holds
@@ -2471,40 +2453,22 @@ failover's among them.
   busy with a converge of the cntlr just then waits for it to end. State:
   accepted for these cases. Read from dnv's code and the kernel's; the
   reads of zeros are not seen in the lab.
-- **A failover while the disk nodes are still opening a pool's paths could
-  leave the pool unbuilt.** When the new primary builds while the disk nodes
-  are still opening its paths, it starts a group's RAID1 array only once both
-  copies are reachable, and on a busy controller node that start took
-  longer than the 3 seconds the node's agent gave it, which then stopped
-  it. Stopped after it had taken in one copy and before the array started,
-  the array stayed inactive with that copy, and nothing started it again,
-  until the worker failed the pool over once the error had lasted the cntlr
-  threshold, 600 seconds at the default. The e2e suite's many-pools case saw
-  it once, in one of three builds of 64 pools at once. Now an array's start
-  gets 15 seconds; one still stopped leaves an inactive array that the same
-  pass stops, and the next check round names it, so the worker's next
-  request starts it from both copies, a few seconds later. State: fixed.
-  Unit tests of the controller node agent.
-- **Creating many volumes at once can fail over volumes that are already
-  built.** A controller node that builds many new primaries at once must
-  not answer the worker's check rounds of the primaries it has finished
-  with reports that are too old: the worker counts those as missed rounds
-  and fails those primaries over, so their hosts see a pause with no fault
-  behind it. The cause was measured: each new cntlr brings a syncup of the
-  controller node itself, at a newer revision, and that syncup stopped
-  every read of the node's cntlrs and then waited for the builds in flight;
-  these syncups came one after another, so no read of a finished primary
-  ran for 9 to 18 seconds. The wait for the agent's command slots was
-  short. Now a syncup that only adds cntlrs to the node runs beside the
-  reads: it stops no read of a cntlr, waits for no build, and leaves the
-  repair of anything it finds wrong to the next syncup, which the worker
-  sends at its next check round. The e2e suite's many-pools case built 64 pools at
-  once in 314 seconds with no failover, where it made 22 and 18 before,
-  and it now fails if a pool fails over while the pools build. The
-  thresholds are as they were. The disk nodes' reports of their sides
-  still grow old during such a build, up to about 14 to 18 seconds over
-  two runs; at the default thresholds this starts no leg repair. State: fixed. Unit tests of the controller
-  node agent and the e2e suite's many-pools case.
+- **A failover while the disk nodes are still opening a pool's paths can
+  start a group a few seconds late.** When the new primary builds while
+  the disk nodes are still opening its paths, it starts a group's RAID1
+  array only once both copies are reachable, and gives the start 15
+  seconds. A start stopped after it took in one copy and before the array
+  started leaves an inactive array, which the same pass stops; the next
+  check round names it, and the worker's next request starts it from both
+  copies, a few seconds later. State: accepted: the cost is a round and a
+  converge. Unit tests of the controller node agent.
+- **A disk node's side reports go old while many pools build.** While
+  controller nodes build many new primaries at once, the disk nodes'
+  reports of their sides grow old: in the lab they were up to 17.8
+  seconds old while 64 pools were built at once. So a side threshold
+  under 30 seconds can repair a healthy leg during such a build; at the
+  default thresholds this starts no leg repair. State: fix later.
+  Measured with the e2e suite's many-pools case.
 - **A controller node that comes back after a network cut fails a host's
   writes for a few seconds.** While the node is cut off, the failover moves
   its primaries to other controller nodes and the disk nodes fence its
@@ -2535,10 +2499,9 @@ failover's among them.
   reports read younger by up to the step, and a node whose reads hang is
   taken for unreachable up to the step later. When the agent also
   restarts, the worker forgets the newest report time it saw from that
-  node, so the new reports count from the round after the restart. State: fixed for an epoch in the
-  reader's future and for the newest report time after an agent's
-  restart; accepted for a clock that runs ahead and for the reports that
-  read younger after a node's clock steps back. Keep every machine's clock
+  node, so the new reports count from the round after the restart. State:
+  accepted for a clock that runs ahead and for the reports that read
+  younger after a node's clock steps back. Keep every machine's clock
   in time, as [the operations doc](operations.md#prepare-a-node) says.
   Unit tests of the worker and of the store's write; not seen in the lab.
 - **One slow syncup holds an object's check rounds.** The worker runs the
@@ -2551,23 +2514,6 @@ failover's among them.
   end. State: accepted: the one loop is what
   keeps two syncups of one object apart. Read from dnv's code; not seen in
   the lab.
-- **A pool of many volumes on a slow etcd took long to load.** The worker
-  reads a pool from etcd under one time budget of 10 seconds. With one
-  read for each volume, a pool of 1024 volumes took 3.6 seconds where one
-  read to etcd took 3.3 milliseconds, 7.7 seconds where it took 7.3, and
-  passed the budget where it took 12.5, so such a pool got no reaction.
-  The volumes are now read with one range read: the same load takes 73
-  milliseconds where one read takes 7.3, and 0.23 seconds where it takes
-  22.5. State: fixed. Measured with a test that slows every request to
-  etcd through a proxy; not seen in the lab.
-- **A healthy leg could get a health epoch from rows a later read
-  replaced.** The worker judged a side or a cntlr by the latest rows it
-  knew, which a syncup's answer could hold after a later read of the agent
-  replaced them, as when two workers drive one pool for a few seconds at a
-  change of the pool's owner. A check round is now judged by the rows its
-  own stream last carried, which the agent says it still holds, and a
-  syncup's answer by its own rows. State: fixed. Unit tests of the worker;
-  not seen in the lab.
 - **Reactions read a state the primary reported a while ago.** The
   primary's last answer is at most one interval old, and the state it
   reports can be up to three intervals older still: at most four
