@@ -582,7 +582,8 @@ SH19: the agent's `--nvmet-port-id` port, default `NvmetPortId`, from the
 transport flags plus the three fixed ANA groups), whose outcome is
 `port_info`. `CnInfo` also carries the node's store row, `store_info`, as
 `dnagent.md` DN18 gives it, and its write cache row, `wcache_info`, from
-the last look or make of the write cache loop device, which the converge
+the last look or make of the write cache loop device, or a failed load of
+a two-target table over it, which the converge
 asks for while the agent does not know it to work (CN15, CN28). CN host-facing namespaces only ever use
 the optimized and the inaccessible group — the non-optimized group exists on
 every port (`architecture.md`, [D4]) but no cn code path assigns it. The CN
@@ -2255,9 +2256,9 @@ dm-clone (CN18).
   md keeps every region written while the array is degraded marked in
   that bitmap, save the regions behind a copy onto another new leg, which
   md clears as that copy passes them, the reason a retired leg taken back
-  is added as a fresh member (the take-back check, below); a `leg_list`
-  member put back after such a copy can still be re-added from the bitmap,
-  as when the array was built anew since (Known limits). It is not a write of "re-add" to the member's "state":
+  is added as a fresh member (the take-back check, below), and a repair's
+  bad leg md did not hold in sync when its repair moved to ABORTED carries
+  a recopy mark and is added fresh too (The recopy, below). It is not a write of "re-add" to the member's "state":
   that write is made in the agent's own process and waits on md's own
   lock, which a superblock write stuck on a member holds for as long as
   that member's IO is held; it cannot be killed and would hold the

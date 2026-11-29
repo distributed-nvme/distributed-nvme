@@ -2036,9 +2036,10 @@ func (b *statusBuilder) standbyRows() {
 	}
 	// The counts of legs in error, of the standbys that reach a leg of
 	// every group or, where none does, of all, as AR5 compares them; a
-	// reply of unknown object or of a starting agent, a reply with no
-	// report, and a report whose sweep left a stack are left out, as AR5
-	// passes those standbys over before it compares.
+	// reply of unknown object and a report whose sweep left a stack are
+	// left out, as AR5 passes those standbys over before it compares, and
+	// so are a starting agent's reply and a reply with no report, which
+	// carry no count to compare (AR5 keeps the count it had).
 	errLegs := map[uint64]int{}
 	var reach, all []uint64
 	for _, cntlrId := range sortedIds(b.in.standbys) {

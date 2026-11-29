@@ -3081,22 +3081,19 @@ func (s *CnAgentServer) reconcileMembers(
 	// to ABORTED marked leaves the array, if md holds it, and loses its md
 	// superblock, so the add loop below adds it fresh and md copies it whole
 	// from a member in sync. A leg md does not hold whose superblock carries
-	// another identity than the running array's is no recopy: the add loop's
-	// identity check refuses it, as it refuses a plain add of such a leg, and
-	// its mark stands, so nothing zeroes a copy the design keeps (a forced
-	// start's kept bad leg, an operator's leg of another identity).
+	// another identity than the running array's is no recopy
+	// (recopyRefused): it is passed over, as the add loop refuses a plain add
+	// of such a leg, and its mark stands, so nothing zeroes a copy the design
+	// keeps (a forced start's kept bad leg, an operator's leg of another
+	// identity), and a read names nothing of it.
 	arrayUuid := s.arrayUuidOnce(detail)
 	fresh := make(map[string]bool)
-	for _, lp := range recopyLegs(gp, recopies, available, sources, held) {
-		if _, ok := held[lp.name]; !ok {
-			why, err := s.legListAddRefusal(ctx, gp, lp, arrayUuid)
-			if err != nil {
-				return changed, grpRefusals{}, err
-			}
-			if why != "" {
-				continue
-			}
-		}
+	legs, err := recopyLegs(gp, recopies, available, sources, held,
+		s.recopyRefused(ctx, gp, arrayUuid))
+	if err != nil {
+		return changed, grpRefusals{}, err
+	}
+	for _, lp := range legs {
 		if _, ok := held[lp.name]; ok {
 			if err := run(s.md.Fail, lp.path); err != nil {
 				return changed, grpRefusals{}, err
@@ -3598,12 +3595,29 @@ func (s *CnAgentServer) recopyDue(
 	sources := func(lp *legPlan) bool {
 		return copySourceLeg(available[lp.legId], legRows[lp.legId])
 	}
-	legs := recopyLegs(gp, st.recopies, available, sources,
-		heldMembers(detail))
-	if len(legs) == 0 {
+	legs, err := recopyLegs(gp, st.recopies, available, sources,
+		heldMembers(detail), s.recopyRefused(ctx, gp, s.arrayUuidOnce(detail)))
+	if err != nil || len(legs) == 0 {
 		return ""
 	}
 	return legs[0].name
+}
+
+// recopyRefused is the recopy's identity check (CN12, The recopy): a marked
+// leg md does not hold whose superblock carries another identity than the
+// running array's (legListAddRefusal) is no recopy, as a plain add of it is
+// refused, so the converge zeroes nothing and a read names nothing of it,
+// and the next marked leg of the group can be taken. A superblock read that
+// fails is the error.
+func (s *CnAgentServer) recopyRefused(
+	ctx context.Context,
+	gp *grpPlan,
+	arrayUuid func(context.Context) (string, error),
+) func(*legPlan) (bool, error) {
+	return func(lp *legPlan) (bool, error) {
+		why, err := s.legListAddRefusal(ctx, gp, lp, arrayUuid)
+		return why != "", err
+	}
 }
 
 // recopyLegs are the legs of gp's leg_list a converge copies again (CN12,
@@ -3617,14 +3631,18 @@ func (s *CnAgentServer) recopyDue(
 // a pass: the copy source it tested must stay in the array, and a second
 // marked leg of the group, as two forced cancels leave, is tested again at
 // a later pass, once the first is back in sync, so the recopy never fails
-// the group's last member in sync.
+// the group's last member in sync. A leg md does not hold that refused
+// rejects (recopyRefused: another identity) is passed over, its mark left
+// standing, and the next marked leg is taken; a refused that fails is the
+// error.
 func recopyLegs(
 	gp *grpPlan,
 	recopies map[uint64]uint64,
 	available map[uint64]bool,
 	sources func(*legPlan) bool,
 	held map[string]MdMember,
-) []*legPlan {
+	refused func(*legPlan) (bool, error),
+) ([]*legPlan, error) {
 	for _, lp := range gp.legs {
 		revision := lp.leg.GetRecopyRevision()
 		if revision == 0 || recopies[lp.legId] == revision ||
@@ -3634,9 +3652,18 @@ func recopyLegs(
 			!hasCopySource(gp, held, sources, lp.name) {
 			continue
 		}
-		return []*legPlan{lp}
+		if _, ok := held[lp.name]; !ok {
+			no, err := refused(lp)
+			if err != nil {
+				return nil, err
+			}
+			if no {
+				continue
+			}
+		}
+		return []*legPlan{lp}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // hasCopySource reports whether a member other than name can feed the copy

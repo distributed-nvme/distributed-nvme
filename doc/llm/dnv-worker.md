@@ -170,10 +170,10 @@ that lacks the field decodes false, a cutover that has started
 (`architecture.md`, Upgrade in lockstep). `Group.md_check` (`MdCheck`) is
 AR16's schedule of the group's md check: the time of its next check, the
 standing request and the time the last request the primary ran to its
-end was ended (`done_epoch`, which AR8 reads), and, while the last
-request ended so, the time the worker ended a request that stood the bound
-(`bound_epoch`, cleared by an end the primary names done), which the sp
-worker alone writes; a record that lacks it reads as a group never
+end was ended (`done_epoch`, which AR8 reads), and the time the worker
+ended a request that stood the bound (`bound_epoch`), set by such an end,
+cleared by an end the primary names done and kept by a withdrawal, which
+the sp worker alone writes; a record that lacks it reads as a group never
 scheduled, one that lacks `done_epoch` as a group with no check ended so,
 and one that lacks `bound_epoch` as a group whose last request did not end
 at the bound (AR16). Nothing else in the
@@ -5352,7 +5352,8 @@ back (CLD9), and the fan-out leaves it out of every cntlr's request
 (RW16). A verdict of abort confirmed on a repair whose stored flag is
 clear is skipped (`abort_flag_clear`), as the op would refuse it. Each
 move logs `repair stage moved`, naming the repair, the stage, the primary
-and the revision of its report; each skip, and each op
+and the revision of its report, and, for a move to ABORTED that marks bad
+legs for a recopy, those legs (`recopy_leg_ids`); each skip, and each op
 that refuses or fails, logs `repair stage skipped` with its reason, the
 op's own for a refusal (MD7), and the next pass judges again. A move's
 `SpRev` bump re-fans the SP, so every cntlr is handed the new stage (RW14,

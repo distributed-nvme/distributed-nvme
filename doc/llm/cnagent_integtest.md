@@ -556,7 +556,8 @@ that asks for the counters, which reads them at the call as
   runs every `DnStoreTestInterval` under a trace id of the agent's own and
   touches local state, not the node's, so neither the mutation reader nor
   the reader of the commands since a mark lists it, as the dn suite's
-  mutation reader leaves out the dn agent's (`dnagent_integtest.md`).
+  mutation reader leaves out the dn agent's (`mutations` in
+  `integtest/dnagent_test.sh`).
 * **A crash fails the case.** As each case ends, the suite reads every log
   under the work directory of both VMs, and a line that starts as Go's report
   of a crash starts, `panic: ` or `fatal error: `, fails the case with the VM,

@@ -691,8 +691,9 @@ message CnInfo {
     // The agent's local store, as DnInfo.store_info says (cnagent.md CN28).
     ResInfo store_info = 6;
     // The agent's write cache loop device, whose write cache a td's
-    // dm-error reports: an error while it could not be found or made
-    // (cnagent.md CN15, CN28).
+    // dm-error reports: an error while it could not be found or made, or
+    // while a two-target table's load over it failed (cnagent.md CN15,
+    // CN28).
     ResInfo wcache_info = 7;
 }
 

@@ -2292,8 +2292,9 @@ Words: the **node check** is `dnv-agent check dn` or `dnv-agent check cn`,
 a run of the agent program that reads the node and reports, one line each,
 what the agent needs to work and what dnv's safety rests on. It starts no
 agent and changes nothing on the node, but for one small file and loop
-device on a controller node, which it makes to see that the agent can make
-its write cache device and removes again. The **md replay** is the check's
+device on a controller node, and that file's folder when it is not there,
+which it makes to see that the agent can make its write cache device and
+removes again. The **md replay** is the check's
 `--md-replay` mode on a controller node: it runs md's start rules on two
 small loop devices with the node's mdadm and kernel.
 

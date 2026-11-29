@@ -737,8 +737,10 @@ The machine is as it was, except for the packages installed at the start,
 docker among them; the two identity files under `/etc/nvme`, which are the
 machine's and stay; the kernel modules, which stay loaded until a reboot; the
 configfs mount, if the all-in-one tutorial's mount step made one: on Ubuntu,
-systemd mounts configfs at boot and that step then does nothing; the directory
-`/run/dnv-thin-dump`, which the controller node's agent made for `thin_dump`
-and which goes at a reboot; and some of what k3s's uninstall script leaves,
+systemd mounts configfs at boot and that step then does nothing; the
+directories `/run/dnv-thin-dump`, which the controller node's agent made
+for `thin_dump`, and `/run/dnv`, with the agent's write cache file in it
+and the loop device over that file, which both go at a reboot; and some of
+what k3s's uninstall script leaves,
 such as its node password under `/etc/rancher/node` and the logs of the pods it
 stopped under `/var/log/pods` and `/var/log/containers`.

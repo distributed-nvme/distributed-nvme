@@ -261,6 +261,8 @@ func TestAnAbortedRepairsMarkedBadLegComesBackWhole(t *testing.T) {
 		plain int
 		// refused is text the group's reading carries.
 		refused string
+		// quietRead: a read after the converge names nothing of the leg.
+		quietRead bool
 	}{
 		{name: "while the repair is ABORTED", set: out, req: aborted(),
 			fresh: 1},
@@ -273,7 +275,8 @@ func TestAnAbortedRepairsMarkedBadLegComesBackWhole(t *testing.T) {
 		{name: "of another identity", set: func(f *repFix) {
 			out(f)
 			f.identity(f.leg1, "older")
-		}, req: aborted(), refused: "carries another array's superblock"},
+		}, req: aborted(), refused: "carries another array's superblock",
+			quietRead: true},
 		{name: "while another side may serve it", set: func(f *repFix) {
 			out(f)
 			f.node.mu.Lock()
@@ -304,6 +307,15 @@ func TestAnAbortedRepairsMarkedBadLegComesBackWhole(t *testing.T) {
 				t.Errorf("the group's refusal is %q, want %q",
 					info.GetGrpIdToGrpInfo()[testDataGrp].GetRefusal(),
 					tc.refused)
+			}
+			// No converge copies the leg again while the identity check
+			// refuses it, so no read names it (CN12, The recopy; CN30).
+			if tc.quietRead {
+				details := rowRound(t, f.srv, tc.req.GetRevision()).
+					GetAgentReply().GetDetails()
+				if strings.Contains(details, legName(f.srv, testDataLeg)) {
+					t.Errorf("a read names the refused leg: %q", details)
+				}
 			}
 		})
 	}

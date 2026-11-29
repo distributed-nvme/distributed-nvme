@@ -3189,8 +3189,9 @@ type CnInfo struct {
 	// The agent's local store, as DnInfo.store_info says (cnagent.md CN28).
 	StoreInfo *ResInfo `protobuf:"bytes,6,opt,name=store_info,json=storeInfo,proto3" json:"store_info,omitempty"`
 	// The agent's write cache loop device, whose write cache a td's
-	// dm-error reports: an error while it could not be found or made
-	// (cnagent.md CN15, CN28).
+	// dm-error reports: an error while it could not be found or made, or
+	// while a two-target table's load over it failed (cnagent.md CN15,
+	// CN28).
 	WcacheInfo    *ResInfo `protobuf:"bytes,7,opt,name=wcache_info,json=wcacheInfo,proto3" json:"wcache_info,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

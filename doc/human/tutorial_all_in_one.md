@@ -250,7 +250,8 @@ sudo -v
 First, the node check: the agent program reads the machine as a disk node
 and as a controller node and reports what an agent needs, one line each.
 It starts no agent and changes nothing, but for one small file and loop
-device it makes and removes again as a controller node.
+device it makes and removes again as a controller node, and the folder of
+that file when it is not there.
 
 <!-- test
 has 0 failures
@@ -759,6 +760,8 @@ kernel modules, which stay loaded until a reboot; the configfs mount, if the
 tutorial made one: on Ubuntu, systemd mounts configfs at boot and the
 tutorial's mount step then does nothing; the two nvme-stas daemons, `stafd` and
 `stacd`, which stay stopped until they are started again, by you or, if their
-units are enabled, at the next boot; and the directory `/run/dnv-thin-dump`,
-which the controller node's agent made for `thin_dump` and which goes at a
-reboot.
+units are enabled, at the next boot; the directory `/run/dnv-thin-dump`,
+which the controller node's agent made for `thin_dump`; and the directory
+`/run/dnv`, with the agent's write cache file in it and the loop device
+over that file, which the controller node's agent made for its volumes'
+write cache. All three go at a reboot.

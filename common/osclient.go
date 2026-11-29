@@ -214,8 +214,9 @@ var ErrCommandNotFound = exec.ErrNotFound
 var ErrProtoDecode = errors.New("does not decode")
 
 // UnmarshalProto decodes raw into target as ReadProto does, an error of the
-// decode wrapping ErrProtoDecode. Every ReadProto decodes through it, the
-// test fakes' too.
+// decode wrapping ErrProtoDecode. Every ReadProto of LimitedOsClient
+// decodes through it, and so do the agents' fake nodes and the store's
+// test fake.
 func UnmarshalProto(raw []byte, target proto.Message) error {
 	if err := proto.Unmarshal(raw, target); err != nil {
 		return fmt.Errorf("%w: %w", ErrProtoDecode, err)

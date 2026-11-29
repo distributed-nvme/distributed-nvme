@@ -451,8 +451,9 @@ the method set is exactly the following, each taking the caller's ctx:
 * `ReadProto` reads the file bytes, then unmarshals them into the target
   through `UnmarshalProto`, whose error wraps `ErrProtoDecode`: a caller
   tells bytes that were read and do not decode from a read that failed, as
-  the agents' start does (`dnagent.md` SH6). The test fakes decode through
-  `UnmarshalProto` too.
+  the agents' start does (`dnagent.md` SH6). The agents' fake nodes and the
+  store's test fake decode through `UnmarshalProto` too; the shared
+  `FakeOsClient` decodes nothing unless a test gives it a `ReadProtoFn`.
 * `WriteProto` marshals the message (`proto.Marshal`), then does the same
   atomic replace as `WriteFile`.
 * These are the methods the agents use for the `Local*Path` files
