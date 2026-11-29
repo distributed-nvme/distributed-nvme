@@ -1076,6 +1076,8 @@ func TestStatusMigration(t *testing.T) {
 }
 
 // TestStatusClone pins the clone rows: one that waits for its source, one
+// whose copy serves while its source reads a fault, some address or every
+// one with no live path, one
 // being deleted, whose drain waits for a worker in a pool whose revision key
 // is absent, and none for a copy that runs.
 func TestStatusClone(t *testing.T) {
@@ -1087,16 +1089,30 @@ func TestStatusClone(t *testing.T) {
 		// noRev leaves the pool's revision key absent, so no worker
 		// runs for the pool, its clone drain included.
 		noRev bool
+		// copyOk gives the clone a dm-clone row that reads OK.
+		copyOk bool
 	}{
 		{"source", false, &pb.ResInfo{
 			Status:  pb.ResStatus_RES_STATUS_MISSING,
 			Reason:  pb.ResReason_RES_REASON_SOURCE_FAULT,
 			Details: "source not connected",
-		}, "source not connected", false},
-		{"deleting", true, stOkRow(), "deleted", false},
+		}, "it waits for its source: source not connected", false, false},
+		{"an address down beside a copy that serves", false, &pb.ResInfo{
+			Status:  pb.ResStatus_RES_STATUS_MISSING,
+			Reason:  pb.ResReason_RES_REASON_SOURCE_FAULT,
+			Details: "paths: live; no live path at 192.0.2.9:4420",
+		}, "its copy serves, but its source has a fault: paths: live; " +
+			"no live path at 192.0.2.9:4420", false, true},
+		{"every address down beside a copy that serves", false, &pb.ResInfo{
+			Status:  pb.ResStatus_RES_STATUS_MISSING,
+			Reason:  pb.ResReason_RES_REASON_SOURCE_FAULT,
+			Details: "paths: connecting; no live path at 192.0.2.9:4420",
+		}, "its copy serves, but its source has a fault: paths: " +
+			"connecting", false, true},
+		{"deleting", true, stOkRow(), "deleted", false, false},
 		{"deleting, no worker", true, stOkRow(),
-			"once a worker drives the pool again", true},
-		{"copying", false, stOkRow(), "", false},
+			"once a worker drives the pool again", true, false},
+		{"copying", false, stOkRow(), "", false, true},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			env := newStEnv(t)
@@ -1104,9 +1120,13 @@ func TestStatusClone(t *testing.T) {
 			pool := env.newPool("p0", cn, stDns(env))
 			pool.clones["c1"] = &pb.Clone{CloneId: 80, Deleting: tc.deleting}
 			pool.noRev = tc.noRev
-			fake.setInfo(nil, nil, nil, &pb.CntlrInfo{
+			info := &pb.CntlrInfo{
 				CloneIdToTarget: map[uint64]*pb.ResInfo{80: tc.target},
-			})
+			}
+			if tc.copyOk {
+				info.CloneIdToDmClone = map[uint64]*pb.ResInfo{80: stOkRow()}
+			}
+			fake.setInfo(nil, nil, nil, info)
 			env.put(pool)
 			rows := stRowsOf(env.status(0, ""), "p0")
 			if tc.fragment == "" {

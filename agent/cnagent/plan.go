@@ -692,6 +692,18 @@ type clonePlan struct {
 	// reload or resume, or enable message, that failed, or a read's
 	// cloneDmName.
 	dmName error
+	// late is the source as the converge's step 1 left it and the entries it
+	// left with no controller, which connectClonesLate tries at the end of
+	// the converge; nil for none.
+	late *lateSource
+}
+
+// lateSource is a clone's source whose step 1 held with entries still to
+// connect (ensureCloneSource): the read the clone's rows were written from,
+// and those entries.
+type lateSource struct {
+	src  cloneSource
+	rest []*pb.NvmeTrConf
 }
 
 // xferPlan is one transfer export (CN17).

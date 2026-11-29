@@ -240,12 +240,12 @@ func TestACloneSourceEndpointIsNotNamedWhereAConvergeWouldNotConnectIt(
 // a live controller, a connecting one or none, under a lookup as built, a
 // disconnect in flight, a lookup that did not answer and an address read of
 // one entry's controller that did not answer: the read names an entry
-// exactly when the converge after it connects it. The one state where they
-// part is pinned on its own: an unanswered address read of the second
-// entry's controller while the first entry has none, where the read names
-// nothing and the converge connects the first entry before the host refuses
-// the second as a duplicate (cnagent.md CN30: that controller may be any
-// entry's).
+// exactly when the converge after it connects it. The two states where they
+// part are pinned on their own: an unanswered address read of one entry's
+// controller while the other entry has none, where the read names nothing
+// (cnagent.md CN30: that controller may be any entry's) and the converge
+// connects the entry with none, whatever the host answers its duplicate of
+// the other, since a failed connect does not end step 1 (CN18).
 func TestTheReadNamesACloneSourceEndpointExactlyWhenAConvergeWouldConnectIt(
 	t *testing.T,
 ) {
@@ -335,15 +335,22 @@ func TestTheReadNamesACloneSourceEndpointExactlyWhenAConvergeWouldConnectIt(
 						cntlrReq(opts)); err != nil {
 						t.Fatalf("SyncupCntlr: %v", err)
 					}
-					// The one state where the two part, on purpose.
-					parts := gate.unknown == 1 && s0 == "none"
+					// The two states where the two part, on purpose: the
+					// entry with none is the converge's alone.
+					alone := -1
+					switch {
+					case gate.unknown == 1 && s0 == "none":
+						alone = 0
+					case gate.unknown == 0 && s1 == "none":
+						alone = 1
+					}
 					for i, e := range eps {
 						named := strings.Contains(details,
 							noCtrlName(testSrcNqn, e.addr, e.svcId))
 						connected := !had[i] &&
 							srcHasCtrl(node, e.addr, e.svcId)
 						seen[named]++
-						if parts && i == 0 {
+						if i == alone {
 							if named || !connected {
 								t.Fatalf("entry %d: named %v, connected "+
 									"%v; want the converge alone to "+

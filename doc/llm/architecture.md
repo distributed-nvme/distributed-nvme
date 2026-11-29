@@ -2796,8 +2796,8 @@ give the rest. A pool's rows are:
   subsystem dark, save a namespace whose move fails (`cnagent.md` CN33),
   or, with `RES_REASON_SHARED_NQN` and a text of its own, a subsystem whose
   NQN a cntlr of another pool on the node names too (`cnagent.md` CN16, A
-  shared NQN), and a clone's row that waits for its source (Live-state
-  reporting);
+  shared NQN), and a clone's row that waits for its source, or whose copy
+  serves while its source reads a fault (Live-state reporting);
 * a health epoch of a cntlr, a leg, a side, a clone meta group's leg or
   side, a repair's new leg or its side, or a retired leg's side; a leg's
   row is one row with its sides' epochs, its report row and the bad blocks
@@ -2874,7 +2874,7 @@ registration's by the gateway's, and a waiting grow's from its group's
 `grow_epoch`, by the clock of the gateway or the worker that grew it. No record holds the time of a repair, a
 migration, a clone, a lost record or a refused grow, so such a row carries
 an age only where it shows a report row: a pending cutover's path row, a
-clone's row that waits for its source. The reply carries the defaulted
+clone's row of its source's fault. The reply carries the defaulted
 name, the rows, the token, the count of pools read and the gateway's clock
 at the read. The read bounds its agent calls per request (`gateway.md`
 GW20): a node that does not answer costs one agent budget per read, and
@@ -11179,9 +11179,14 @@ document and only pointed to here.
   cntlr's reads off while it runs (`cnagent.md`, Known limits); a source
   whose every endpoint has a controller but which has no namespace is
   named by nothing and costs no converge. A build of the clone's dm-clone
-  that cannot
-  connect the source, or finds no source namespace, while the fault
-  lasts — after a role move or a CN reboot, among others —
+  goes on once one of the source's endpoints has a live controller and
+  the source namespace is there: an endpoint that does not answer, as a
+  dead source cntlr's, is named by the target row and tried at the end of
+  the converge, or, on a build with no controller yet, once before the
+  endpoint that answers when it is listed first, outside the pass's wait
+  budget (`cnagent.md` CN18 step 1). A build that cannot
+  connect the source at any endpoint, or finds no source namespace, while
+  the fault lasts — after a role move or a CN reboot, among others —
   takes the clone out of service until the source comes back or the clone
   is deleted with `force`. A clone whose copy the current primary has
   reported whole is latched by the worker's next pass that reads the report

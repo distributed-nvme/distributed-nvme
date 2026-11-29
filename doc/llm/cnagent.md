@@ -4695,10 +4695,34 @@ CN18. Clones (`clone.go`; primary only; `architecture.md`, Clones;
    path per source cntlr; the source's own ANA picks the serving path —
    with the host NQN `CnHostNqn` and the `dnagent.md` SH20 flags, its fast
    IO fail timeout `DefaultNvmeFastIoFailTmo` whatever the pool's
-   (`dnagent.md` SH20 gives the reason); a
-   failure ends the pass for the clone, and a read names each entry the
-   source has no controller for (The clone names, below), whose re-send
-   connects it. The source namespace device
+   (`dnagent.md` SH20 gives the reason). The source passes step 1 once its
+   namespace device is there and either every entry has a controller, in
+   any state, or one has a live controller (`cloneSource.ready`), so a
+   source address that does not answer, as a dead or replaced source
+   cntlr's, does not hold the build. A source that passes before any
+   connect connects nothing here: the entries with no controller are tried
+   at the end of the converge, after every clone's build and the ns-devs
+   and namespaces (CN16) (`connectClonesLate`), their dials first, beside
+   each other and outside the pass's budget, so the addresses that do not
+   answer cost the pass one dial timeout at most and are marked dead for
+   it, then their connects in what is left of the budget; the target row
+   is then written again from the read after them. Otherwise the entries
+   are connected in order, and with several to connect each is first tried
+   once, with no retry and no draw on the budget, so an address that does
+   not answer takes nothing from the connect of one that answers or from
+   its head wait: a refused one costs its one attempt, and a dead one
+   listed before one that answers its dial timeout, outside the budget. A
+   connect that fails does not end the step; the ones that failed are tried
+   again in the budget while the source does not pass; once a connect
+   leaves the source passing step 1, the entries left wait for the end of
+   the converge, as above. The connects that failed lead the target row's
+   details, in their order, and that row names each entry with no live
+   controller (the shared rule below); a read names each entry the source
+   has no controller for (The clone names, below), whose re-send tries it
+   again. Reason: the move procedure gives a clone every cntlr of the
+   source pool, so one source machine that is down would otherwise keep
+   every host of the volume waiting until an operator gave the clone the
+   addresses that answer. The source namespace device
    is found by a lookup in the pass's sysfs walk like CN10's, by
    `src_nqn` and the nsid `src_ns_idx`. When the walk holds no entry for
    the source, or its entry fails CN10's check, the converge walks once
@@ -4718,8 +4742,9 @@ CN18. Clones (`clone.go`; primary only; `architecture.md`, Clones;
    step 3. CN10's unknown-controller rule is not applied here: a source
    controller whose "address" did not answer matches no entry, so an
    entry it alone serves reads unconnected and is connected again — a
-   duplicate the host refuses while that controller lives, which fails
-   step 1 once the budget is spent — and nothing is disconnected, since
+   duplicate the host refuses while that controller lives, which step 1
+   passes over once the budget is spent, trying the next entry — and
+   nothing is disconnected, since
    step 1 retires no path; a cntlr's read names no entry while such an
    address read does not answer (The clone names, below). CN10's rule
    for a walk or a lookup that did not answer is applied: it fails step 1
@@ -4918,10 +4943,14 @@ same status, and a row's epoch moves only when the state does:
   the source is in flight or the walk or the lookup did not answer, both
   on this node's own side, not the source's; `RES_STATUS_MISSING` with no
   subsystem entry, and for a fault of the source, which is an endpoint
-  with no live controller, its details the path states, or no source
+  with no live controller, its details the path states and each such
+  endpoint's address and port ("no live path at …"), or no source
   namespace, each with the reason `RES_REASON_SOURCE_FAULT`, save a
-  namespace still to come after a connect of the pass (below); and
-  `RES_STATUS_OK` with the path states otherwise;
+  namespace still to come after a connect of the pass (below); an
+  endpoint with no live controller reads so beside a dm-clone that serves
+  through another endpoint too, since step 1 does not wait for it, so the
+  row shows the address that does not answer; and `RES_STATUS_OK` with the
+  path states otherwise;
 * `clone_id_to_dm_clone`: `RES_STATUS_ERROR` when the dm-clone's read did
   not answer; `RES_STATUS_MISSING` when the dm-clone is absent, its
   details saying why — "source not connected", or "source unknown: …"
@@ -4950,9 +4979,10 @@ reason but reads one with the source-fault reason as built (`dnv-worker.md`
 HL2), so a source this node does not read as ready must not hide that
 build from it. For the same reason, a converge whose step 1 ran a connect
 of the source in its own pass, and whose read after it finds a controller
-at every endpoint and no source namespace — the head wait ended with the
-budget spent, or a connect failed after the kernel made its controller
-(`dnagent.md` SH15) — writes the target row's "no namespace" and the
+at an endpoint it tried, a source that would pass step 1 but for the head,
+and no source namespace — the head wait ended with the budget spent, or a
+connect failed after the kernel made its controller (`dnagent.md` SH15) —
+writes the target row's "no namespace" and the
 dm-clone row's source text with no reason: step 1 connects only an
 endpoint its lookup found with no controller, so a controller found there
 after is one a connect made since that lookup — the pass's own, a failed
@@ -4982,7 +5012,8 @@ nothing because a sweep's disconnect of the source was in flight or a
 walk or a lookup did not answer (that converge's own target row reads
 `ERROR`), of a source with no subsystem entry until the converge that a
 read's name of its endpoints brings connects it — or a converge that finds
-at every endpoint a controller made before its step 1 looked, by an
+a source that would pass step 1 but for the head through controllers
+made before its step 1 looked, by an
 earlier pass of its own cntlr, as a converge that a re-send for another of
 the cntlr's names or a new revision brings, by another clone's step 1 or
 by another cntlr's pass, before the kernel adds the namespace head. The
@@ -8079,15 +8110,17 @@ stores instead is CN23's.
   or fails. A fault in the primary's own path to the source reads the same,
   though a new primary would not meet it: the operator can move the role by
   disabling the primary cntlr (`dnv-worker.md` AR5), and the new primary
-  creates the dm-clone over the clone meta group's metadata (CN18 step 3). A
-  fault that fails step 1 at an endpoint with no controller at all, which
-  step 1 then fails to connect, is named by every read while no disconnect
-  of the source is in flight and every controller's address read answers
-  (CN18, The clone names; CN30), so each round that answers from a read
-  brings a `SyncupCntlr`, every second round at most (`dnv-worker.md` RW4
-  step 5), and one converge that fails at the connect after the pass's
-  connect budget or, at an endpoint whose machine is down, after one dial
-  timeout, which outlasts the budget (CN10). It lasts until the source
+  creates the dm-clone over the clone meta group's metadata (CN18 step 3). An
+  endpoint with no controller at all, which step 1 then fails to connect,
+  is named by every read while no disconnect of the source is in flight and
+  every controller's address read answers (CN18, The clone names; CN30), so
+  each round that answers from a read brings a `SyncupCntlr`, every second
+  round at most (`dnv-worker.md` RW4 step 5), and one converge whose try of
+  that endpoint fails after the pass's connect budget or, at an endpoint
+  whose machine is down, after one dial timeout, which outlasts the budget
+  (CN10); where another endpoint's live controller serves the source, the
+  try comes at the end of the converge, and the clone builds and serves
+  meanwhile, its target row naming the endpoint. It lasts until the source
   answers a connect, as a source that comes back does, the clone leaves the
   request, or an operator steps the pool's level to `SP_LEVEL_NO_CLONE` or
   above, where no read names a clone's source (CN30). An operator who
@@ -8118,8 +8151,8 @@ stores instead is CN23's.
   the source again. A role move, a CN reboot, which takes the dm-clone and
   the source's controllers together, and a level that suppresses the clone,
   raised and lowered again (CN19), each need that build; it fails on a CN
-  with no controller at an endpoint that it then cannot connect, and on any
-  CN while the source has no namespace. CN16 rule 5 then parks every ns-dev
+  where no endpoint ends the step with a live controller, and on any CN
+  while the source has no namespace. CN16 rule 5 then parks every ns-dev
   of the destination td on its `CnErrorName`, and a host waits on the
   namespace, which stays inaccessible, until the source comes back or the
   clone is deleted with `force`. Without `force` the delete is refused: its

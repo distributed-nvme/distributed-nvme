@@ -1311,8 +1311,9 @@ func (s *tdStacks) owner(row cntlrRowId) (uint64, bool) {
 // writes the source-fault reason, a known limit of CN18: a background read,
 // which connects nothing, of that state, or after a converge whose step 1
 // connected nothing (a disconnect in flight, a lookup that did not answer)
-// of a source with no subsystem entry yet; and a converge that finds at
-// every endpoint a controller made before its step 1 looked — by an earlier
+// of a source with no subsystem entry yet; and a converge that finds a
+// source that would pass step 1 but for the head through controllers made
+// before its step 1 looked — by an earlier
 // pass of its own cntlr, as the converge a read's name of the dm-clone
 // brings after that state finds one, by another clone's step 1 or by
 // another cntlr's pass — before the namespace head is there. A round that

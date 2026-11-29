@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/distributed-nvme/distributed-nvme/agent"
 	"github.com/distributed-nvme/distributed-nvme/common"
@@ -105,14 +107,16 @@ type cloneSource struct {
 	view *subsysView
 	// readErr is the lookup that did not answer (errSubsysUnknown).
 	readErr error
-	// stepErr is a connect of the converge's CN18 step 1 that failed. The
-	// probe connects nothing and never has one.
-	stepErr error
+	// stepErrs are the connects of the converge's CN18 step 1 that failed,
+	// in the order they were tried, those after the build included
+	// (connectSourceRest). The probe connects nothing and never has one.
+	stepErrs []error
 	// headPending: the converge's CN18 step 1 ran a connect of the source in
 	// this pass, and the read after it (the head wait, awaitNsHead, the
 	// budget spent; or the lookup after a connect that failed) finds a
-	// controller at every endpoint and no source namespace head
-	// (headToCome). The kernel adds the head after it made the controller,
+	// controller at an endpoint it tried, a read ready takes but for the
+	// head (headToCome), and no source namespace head. The kernel adds the
+	// head after it made the controller,
 	// so it may be a scan still in progress, a build in progress the
 	// source-fault reason must not hide from the settle: the target row's
 	// "no namespace" and the dm-clone row's source text then carry no reason
@@ -139,18 +143,18 @@ func (s *CnAgentServer) readCloneSource(
 }
 
 // ready reports whether CN18 step 1 holds on this read: no sweep's disconnect
-// of the source is in flight, the lookup answered, every configured endpoint
-// has a controller, whatever its state, since the converge connects only the
-// ones that are missing, and the source namespace device is there. It is not
-// cloneSourceLive, which answers the target row; this answers "did the
+// of the source is in flight, the lookup answered, the source can be read
+// (reachable) and the source namespace device is there. It is not
+// cloneSourceLive, which answers the target row; this answers "may the
 // converge get past step 1", which is what makes the two channels name the
 // same cause for an absent dm-clone (cloneDmRow). A read that still needs a
-// connect is not ready: whether that connect would succeed is exactly what a
-// read-only probe may not find out (CN23). A failed connect of the converge's
-// is not asked: the probe never has one, and ensureCloneSource stops step 1
-// on it itself.
+// connect is ready only through another endpoint's live controller: whether
+// that connect would succeed is exactly what a read-only probe may not find
+// out (CN23), and the build does not wait for it. A failed connect of the
+// converge's is not asked: the probe never has one, and the converge tries
+// every endpoint whatever an earlier one answered (ensureCloneSource).
 func (src cloneSource) ready(cp *clonePlan) bool {
-	return src.atEveryEndpoint(cp) && src.view.nsDev != ""
+	return src.reachable(cp) && src.view.nsDev != ""
 }
 
 // headToCome reports whether this read is one ready would take but for the
@@ -158,19 +162,62 @@ func (src cloneSource) ready(cp *clonePlan) bool {
 // while the kernel has made a controller and not yet added the head
 // (headPending).
 func (src cloneSource) headToCome(cp *clonePlan) bool {
-	return src.atEveryEndpoint(cp) && src.view.nsDev == ""
+	return src.reachable(cp) && src.view.nsDev == ""
 }
 
-// atEveryEndpoint reports whether no sweep's disconnect of the source is in
-// flight, the lookup answered and found the subsystem, and every configured
-// endpoint has a controller, whatever its state: step 1 has no endpoint to
-// connect (srcToConnect).
-func (src cloneSource) atEveryEndpoint(cp *clonePlan) bool {
+// reachable reports whether no sweep's disconnect of the source is in
+// flight, the lookup answered and found the subsystem, and either every
+// configured endpoint has a controller, whatever its state, so step 1 has
+// no endpoint to connect (srcToConnect), or one has a live controller, so
+// the source namespace is read through it while step 1 tries the others
+// after the build (CN18: a source address that does not answer does not
+// hold the build).
+func (src cloneSource) reachable(cp *clonePlan) bool {
 	view := src.view
 	if src.inFlight || src.readErr != nil || view == nil || !view.found {
 		return false
 	}
-	return len(srcToConnect(cp, view)) == 0
+	return len(srcToConnect(cp, view)) == 0 || liveAtOne(cp, view)
+}
+
+// liveAtOne reports whether a configured source endpoint has a live
+// controller in view.
+func liveAtOne(cp *clonePlan, view *subsysView) bool {
+	for _, tr := range cp.clone.GetSrcTrConfList() {
+		if ctrl := view.ctrlOf(tr.GetTrAddr(), tr.GetTrSvcId()); ctrl != nil &&
+			ctrl.state == "live" {
+			return true
+		}
+	}
+	return false
+}
+
+// notLive names each configured source endpoint with no live controller in
+// view, as "address:port", the target row's list of the addresses that do
+// not serve (cloneTargetRow).
+func notLive(cp *clonePlan, view *subsysView) string {
+	var out []string
+	for _, tr := range cp.clone.GetSrcTrConfList() {
+		if ctrl := view.ctrlOf(tr.GetTrAddr(), tr.GetTrSvcId()); ctrl == nil ||
+			ctrl.state != "live" {
+			out = append(out, tr.GetTrAddr()+":"+tr.GetTrSvcId())
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// madeAt reports whether view has a controller at one of the endpoints
+// tried: one a connect of the pass made (headPending).
+func madeAt(view *subsysView, tried []*pb.NvmeTrConf) bool {
+	if view == nil {
+		return false
+	}
+	for _, tr := range tried {
+		if view.ctrlOf(tr.GetTrAddr(), tr.GetTrSvcId()) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // srcToConnect is CN18 step 1's connect test, which the converge connects by
@@ -225,26 +272,31 @@ func (src cloneSource) unready() string {
 // details the path states, or no source namespace. A MISSING row sets no
 // health epoch, so the row does not move the role: moving the primary cannot
 // repair the source, and the worker cannot tell a fault in this node's own
-// path to the source from one at the source (CN18). Each MISSING the rule
+// path to the source from one at the source (CN18). The MISSING of an
+// endpoint with no live controller names each such endpoint (notLive), and
+// reads so beside a dm-clone that serves through another endpoint as well:
+// the build does not wait for it (ready), and the row shows the address
+// that does not answer. Each MISSING the rule
 // gives carries RES_REASON_SOURCE_FAULT, which the worker's settle reads as
 // built (dnv-worker.md HL2), but the converge's "no namespace" after a
-// connect of its own pass, with a controller at every endpoint
-// (headPending): that head may be a scan still in progress, a build in
+// connect of its own pass, with a controller at an endpoint it tried and a
+// source that would pass step 1 but for the head (headPending): that head may be a scan still in progress, a build in
 // progress the settle waits for, and once the head is there a read names the
 // dm-clone a converge would build (cloneDmName). No other row of it carries
 // a reason. The row reads OK, with
 // the path states, while every endpoint has a live controller and the
-// namespace is there. A failed connect of the converge's decides no status
-// and leads the details of a row that is not OK.
+// namespace is there. The failed connects of the converge's decide no
+// status and lead the details of a row that is not OK.
 func cloneTargetRow(
 	cp *clonePlan,
 	src cloneSource,
 ) (pb.ResStatus, string, pb.ResReason) {
 	nqn := cp.clone.GetSrcNqn()
-	note := ""
-	if src.stepErr != nil {
-		note = src.stepErr.Error()
+	notes := make([]string, 0, len(src.stepErrs))
+	for _, err := range src.stepErrs {
+		notes = append(notes, err.Error())
 	}
+	note := strings.Join(notes, "; ")
 	view := src.view
 	switch {
 	case src.inFlight:
@@ -258,7 +310,8 @@ func cloneTargetRow(
 			pb.ResReason_RES_REASON_SOURCE_FAULT
 	case !cloneSourceLive(view, cp):
 		return pb.ResStatus_RES_STATUS_MISSING,
-			withNote(note, pathStates(view)),
+			withNote(note, pathStates(view)+"; no live path at "+
+				notLive(cp, view)),
 			pb.ResReason_RES_REASON_SOURCE_FAULT
 	case view.nsDev == "":
 		details := fmt.Sprintf("no namespace %d on %s",
@@ -451,11 +504,17 @@ func (s *CnAgentServer) ensureClone(
 	// (1) the source connection: one controller per source cntlr, all in one
 	// subsystem, so the source's own ANA picks the serving path. A source
 	// that is not ready ends the pass; a dm-clone an earlier pass built may
-	// still serve, and its row says so.
-	srcDev, src, ok := s.ensureCloneSource(ctx, plan, cp, budget)
+	// still serve, and its row says so. A source ready through one live
+	// controller goes on: the entries still to connect are tried at the end
+	// of the converge (connectClonesLate), wherever this clone's pass ends,
+	// and the target row is written again from what they answered.
+	srcDev, src, rest, ok := s.ensureCloneSource(ctx, plan, cp, budget)
 	if !ok {
 		s.cloneRows(st, cp, info, src, fresh, "")
 		return
+	}
+	if len(rest) > 0 {
+		cp.late = &lateSource{src: src, rest: rest}
 	}
 
 	// (2) what the dm-clone is built over and the dm-clone as the build finds
@@ -712,28 +771,37 @@ func (s *CnAgentServer) cloneDmName(
 	return build.name()
 }
 
-// ensureCloneSource converges CN18 step 1, connecting every entry of
-// src_tr_conf_list that has no controller (srcToConnect, the test a cntlr's
-// read names the entries by), and returns the source namespace
-// device, the source as the step last read it, and whether the step holds:
-// the read is ready and no connect of the step failed. Its connect step is
+// ensureCloneSource converges CN18 step 1, connecting the entries of
+// src_tr_conf_list that have no controller (srcToConnect, the test a cntlr's
+// read names the entries by), and returns the source namespace device, the
+// source as the step last read it, the entries still to connect after the
+// build (connectSourceRest), and whether the step holds: the read is ready.
+// A read ready before any connect, through an endpoint's live controller,
+// connects nothing here: every entry it lacks waits for after the build, so
+// an address that does not answer spends no time of the build. Otherwise
+// the entries are connected in order; a connect that fails does not end
+// the step, and the next entry is tried; once a connect makes the read
+// ready, the entries after it wait for after the build. The connect step is
 // CN10's, on the same pass budget the legs drew on (CN18): a failed connect
-// is tried again while the budget covers the pause, and after a connect this
-// pass made the subsystem is looked up again until the source namespace's
-// head is complete (awaitNsHead). The step holds on a head that the budget
-// left picked but not complete, since the step reads no number: the number
-// is first read in step 3, and a read that fails there fails step 3
-// (ensureDmClone). A wait that ended with no head fails the step. A connect
-// that fails ends the step, and the subsystem is looked up once more, on a
-// fresh walk, so the rows say what that connect left behind. Either read
-// marks the source headPending when it finds a controller at every endpoint
-// and no head: the step connected only endpoints its lookup found with none,
-// so a controller found there after is one a connect made since that lookup
-// — the pass's own, a failed one too, whose kill landed after the kernel
-// made it (dnagent.md SH15), or, in a race, another cntlr's — whose head may
-// be still to come; one whose address did not answer at that lookup, found
-// once it answers, is marked the same way, on the side that holds the
-// settle. CN10's unknown-controller guard is not applied: a source
+// is tried again while the budget covers the pause, a dial that times out
+// overdraws it at once and is not tried again in the pass, and after a
+// connect this pass made the subsystem is looked up again until the source
+// namespace's head is complete (awaitNsHead). The step holds on a head that
+// the budget left picked but not complete, since the step reads no number:
+// the number is first read in step 3, and a read that fails there fails
+// step 3 (ensureDmClone). A wait that ended with no head fails the step.
+// When the last read came before a connect tried since, the subsystem is
+// looked up once more, on a fresh walk, so the rows say what that connect
+// left behind. The read the step ends on marks the source headPending when
+// it finds no head, a controller at an endpoint the step tried and a
+// source ready but for the head (headToCome): the step tried only endpoints
+// its lookup found with none, so a controller found there after is one a
+// connect made since that lookup — the pass's own, a failed one too, whose
+// kill landed after the kernel made it (dnagent.md SH15), or, in a race,
+// another cntlr's — whose head may be still to come; one whose address did
+// not answer at that lookup, found once it answers, is marked the same way,
+// on the side that holds the settle. CN10's unknown-controller guard is not
+// applied: a source
 // controller whose address did not answer matches no entry, so an entry it
 // alone serves is connected again — a duplicate the host refuses while that
 // controller lives — and nothing is disconnected, since this step retires
@@ -754,51 +822,187 @@ func (s *CnAgentServer) ensureCloneSource(
 	plan *cntlrPlan,
 	cp *clonePlan,
 	budget *agent.WaitBudget,
-) (string, cloneSource, bool) {
+) (string, cloneSource, []*pb.NvmeTrConf, bool) {
 	nqn := cp.clone.GetSrcNqn()
 	nsIdx := cp.clone.GetSrcNsIdx()
 	src := s.readCloneSource(ctx, plan, cp)
 	if src.inFlight || src.readErr != nil {
-		return "", src, false
+		return "", src, nil, false
 	}
 	if !src.view.found {
 		plan.walk.stale = true
 		src = s.readCloneSource(ctx, plan, cp)
 		if src.inFlight || src.readErr != nil {
-			return "", src, false
+			return "", src, nil, false
 		}
 	}
-	connected := false
-	for _, tr := range srcToConnect(cp, src.view) {
-		plan.walk.stale = true
-		// The default fast IO fail timeout, never the pool's: one source
-		// controller serves every clone of its source on this node, of
-		// whichever pool (dnagent.md SH20).
-		if err := s.connectWithin(ctx, plan, budget, agent.TrConf{
-			TrType:  tr.GetTrType(),
-			AdrFam:  tr.GetAdrFam(),
-			TrAddr:  tr.GetTrAddr(),
-			TrSvcId: tr.GetTrSvcId(),
-		}, nqn, plan.hostNqn(), common.DefaultNvmeFastIoFailTmo); err != nil {
-			src.stepErr = err
-			break
-		}
-		connected = true
+	toConnect := srcToConnect(cp, src.view)
+	if src.ready(cp) {
+		return src.view.nsDev, src, toConnect, true
 	}
-	switch {
-	case src.stepErr != nil:
+	several := len(toConnect) > 1
+	var rest, failed []*pb.NvmeTrConf
+	fresh := true
+	// connectAll connects trs in order, each through b, and ends once the
+	// source reads ready, the entries after it left for after the build.
+	connectAll := func(trs []*pb.NvmeTrConf, b *agent.WaitBudget) bool {
+		for i, tr := range trs {
+			fresh = false
+			if err := s.connectSource(ctx, plan, b, cp, tr); err != nil {
+				src.stepErrs = append(src.stepErrs, err)
+				failed = append(failed, tr)
+				continue
+			}
+			src.view, src.readErr = s.awaitNsHead(
+				ctx, budget, plan.walk, nqn, nsIdx)
+			fresh = true
+			if src.readErr != nil {
+				return true
+			}
+			if src.ready(cp) {
+				rest = append(slices.Clone(failed), trs[i+1:]...)
+				return true
+			}
+		}
+		return false
+	}
+	// With several entries to connect, each is first tried once with no
+	// retry and no draw on the budget (a nil budget), so an address that
+	// does not answer takes nothing from the connect of one that answers or
+	// from its head wait: a refused one costs its one attempt, and a dead
+	// one, listed before the one that answers, its dial timeout, outside
+	// the budget, and marks it dead for the pass. The ones that failed are
+	// tried again in the budget only while the source still does not read
+	// ready.
+	first := budget
+	if several {
+		first = nil
+	}
+	if !connectAll(toConnect, first) && several && len(failed) > 0 {
+		again := failed
+		failed = nil
+		src.stepErrs = nil
+		connectAll(again, budget)
+	}
+	if !fresh {
 		src.view, src.readErr = s.lookupSubsys(ctx, plan.walk, nqn, nsIdx)
-		src.headPending = src.headToCome(cp)
-		return "", src, false
-	case connected:
-		src.view, src.readErr = s.awaitNsHead(
-			ctx, budget, plan.walk, nqn, nsIdx)
-		src.headPending = src.headToCome(cp)
 	}
+	src.headPending = len(toConnect) > 0 && src.headToCome(cp) &&
+		madeAt(src.view, toConnect)
 	if !src.ready(cp) {
-		return "", src, false
+		return "", src, nil, false
 	}
-	return src.view.nsDev, src, true
+	return src.view.nsDev, src, rest, true
+}
+
+// connectSource is one connect of CN18 step 1, CN10's connect step
+// (connectWithin) to src_nqn at tr. The default fast IO fail timeout, never
+// the pool's: one source controller serves every clone of its source on
+// this node, of whichever pool (dnagent.md SH20).
+func (s *CnAgentServer) connectSource(
+	ctx context.Context,
+	plan *cntlrPlan,
+	budget *agent.WaitBudget,
+	cp *clonePlan,
+	tr *pb.NvmeTrConf,
+) error {
+	plan.walk.stale = true
+	return s.connectWithin(ctx, plan, budget, srcTrConf(tr),
+		cp.clone.GetSrcNqn(), plan.hostNqn(), common.DefaultNvmeFastIoFailTmo)
+}
+
+// srcTrConf is the transport of one src_tr_conf_list entry.
+func srcTrConf(tr *pb.NvmeTrConf) agent.TrConf {
+	return agent.TrConf{
+		TrType:  tr.GetTrType(),
+		AdrFam:  tr.GetAdrFam(),
+		TrAddr:  tr.GetTrAddr(),
+		TrSvcId: tr.GetTrSvcId(),
+	}
+}
+
+// dialAhead dials, beside each other, each entry of trs whose address the
+// pass has not marked dead, and marks each whose dial timed out
+// (markDeadAddr), so that every connect of the pass at it fails at once
+// (connectWithin). A dead address then costs the pass one dial timeout at
+// most, whatever their count, and none of CN10's wait budget, which the
+// connects of the addresses that answer and their head wait keep whole. A
+// dial the address refuses marks nothing: its connect is tried as CN10's
+// are, within the budget.
+func (s *CnAgentServer) dialAhead(
+	ctx context.Context,
+	plan *cntlrPlan,
+	trs []*pb.NvmeTrConf,
+) {
+	addrs := make([]string, len(trs))
+	errs := make([]error, len(trs))
+	var wg sync.WaitGroup
+	for i, tr := range trs {
+		conf := srcTrConf(tr)
+		addrs[i] = agent.DialAddress(conf)
+		if plan.deadAddrs[addrs[i]] != nil {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = s.host.Dial(ctx, conf, common.CnConnectDialTimeout)
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if errors.Is(err, common.ErrDialTimeout) {
+			plan.markDeadAddr(addrs[i], err)
+		}
+	}
+}
+
+// connectClonesLate is the end of CN18 step 1, at the end of the converge,
+// after every clone's build and the ns-devs and namespaces (CN16): each
+// entry a clone's step 1 left with no controller (clonePlan.late) is tried,
+// after one dialAhead of them all, in what is left of the pass's budget; a
+// connect that fails is kept for the target row, and the next entry is
+// tried. Each such clone's source is then looked up once more and its
+// target row written again from that read, so the row names what the tries
+// answered. Reason: a try of an address that does not answer takes time,
+// and here it takes none from a build, this clone's or another's, nor from
+// the hosts' namespaces.
+func (s *CnAgentServer) connectClonesLate(
+	ctx context.Context,
+	st *cntlrState,
+	plan *cntlrPlan,
+	info *pb.CntlrInfo,
+	budget *agent.WaitBudget,
+) {
+	var all []*pb.NvmeTrConf
+	for _, cp := range plan.clones {
+		if cp.late != nil {
+			all = append(all, cp.late.rest...)
+		}
+	}
+	if len(all) == 0 {
+		return
+	}
+	s.dialAhead(ctx, plan, all)
+	for _, cp := range plan.clones {
+		late := cp.late
+		if late == nil {
+			continue
+		}
+		cp.late = nil
+		src := late.src
+		for _, tr := range late.rest {
+			if err := s.connectSource(ctx, plan, budget, cp, tr); err != nil {
+				src.stepErrs = append(src.stepErrs, err)
+			}
+		}
+		src.view, src.readErr = s.lookupSubsys(ctx, plan.walk,
+			cp.clone.GetSrcNqn(), cp.clone.GetSrcNsIdx())
+		status, details, reason := cloneTargetRow(cp, src)
+		info.CloneIdToTarget[cp.cloneId] = st.tracker.SetReason(
+			resKeyOf(resKeyCloneTgtFmt, cp.cloneId), cp.clone.GetSrcNqn(),
+			status, details, reason)
+	}
 }
 
 // pathStates renders one subsystem's controller states for ResInfo.details.

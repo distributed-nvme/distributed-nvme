@@ -466,8 +466,9 @@ assert_suppressed() { # json path label
 # and on its clone_id_to_dm_clone row when that row is MISSING saying the
 # source is not connected or unknown beside an OK row of the clone's clone
 # meta group; any other dm-clone row carries no reason. No call reads a
-# converge that ran a connect of the source and then found a controller at
-# every endpoint, CN18's head-pending state, where the rows may carry no
+# converge that ran a connect of the source and then found a source that
+# would pass step 1 but for its head, CN18's head-pending state, where the
+# rows may carry no
 # reason: in srcgone's fallback the converges' connects are refused and
 # leave no controller. protojson leaves an unset reason out.
 assert_source_fault() { # json clone-id clone-meta-grp-id label

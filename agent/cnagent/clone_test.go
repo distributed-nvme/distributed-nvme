@@ -1384,6 +1384,7 @@ func TestCloneTargetRowRule(t *testing.T) {
 	noNs := &subsysView{found: true, ctrls: []ctrlView{live}}
 	const none = pb.ResReason_RES_REASON_NONE
 	const fault = pb.ResReason_RES_REASON_SOURCE_FAULT
+	down := "; no live path at " + testIp2 + ":" + testSvcId2
 	for _, tc := range []struct {
 		name    string
 		src     cloneSource
@@ -1397,7 +1398,7 @@ func TestCloneTargetRowRule(t *testing.T) {
 		{"the walk unanswered", cloneSource{readErr: unknown},
 			pb.ResStatus_RES_STATUS_ERROR, unknown.Error(), none},
 		{"the walk unanswered after a refused connect",
-			cloneSource{readErr: unknown, stepErr: refused},
+			cloneSource{readErr: unknown, stepErrs: []error{refused}},
 			pb.ResStatus_RES_STATUS_ERROR,
 			refused.Error() + "\n" + unknown.Error(), none},
 		{"no read", cloneSource{},
@@ -1405,27 +1406,27 @@ func TestCloneTargetRowRule(t *testing.T) {
 		{"no subsystem", cloneSource{view: &subsysView{}},
 			pb.ResStatus_RES_STATUS_MISSING, "", fault},
 		{"no subsystem after a refused connect",
-			cloneSource{view: &subsysView{}, stepErr: refused},
+			cloneSource{view: &subsysView{}, stepErrs: []error{refused}},
 			pb.ResStatus_RES_STATUS_MISSING, refused.Error(), fault},
 		{"no controller for the endpoint",
 			cloneSource{view: &subsysView{found: true, nsDev: "/dev/x"}},
-			pb.ResStatus_RES_STATUS_MISSING, "paths: ", fault},
+			pb.ResStatus_RES_STATUS_MISSING, "paths: " + down, fault},
 		{"no controller for the endpoint after a refused connect",
 			cloneSource{view: &subsysView{found: true, nsDev: "/dev/x"},
-				stepErr: refused},
+				stepErrs: []error{refused}},
 			pb.ResStatus_RES_STATUS_MISSING,
-			refused.Error() + "\npaths: ", fault},
+			refused.Error() + "\npaths: " + down, fault},
 		{"a path not live", cloneSource{view: withNs(connecting)},
-			pb.ResStatus_RES_STATUS_MISSING, "paths: connecting", fault},
+			pb.ResStatus_RES_STATUS_MISSING, "paths: connecting" + down, fault},
 		{"a path not live after a refused connect",
-			cloneSource{view: withNs(connecting), stepErr: refused},
+			cloneSource{view: withNs(connecting), stepErrs: []error{refused}},
 			pb.ResStatus_RES_STATUS_MISSING,
-			refused.Error() + "\npaths: connecting", fault},
+			refused.Error() + "\npaths: connecting" + down, fault},
 		{"no namespace", cloneSource{view: noNs},
 			pb.ResStatus_RES_STATUS_MISSING,
 			fmt.Sprintf("no namespace 1 on %s", testSrcNqn), fault},
 		{"no namespace after a refused connect",
-			cloneSource{view: noNs, stepErr: refused},
+			cloneSource{view: noNs, stepErrs: []error{refused}},
 			pb.ResStatus_RES_STATUS_MISSING,
 			refused.Error() + fmt.Sprintf("\nno namespace 1 on %s",
 				testSrcNqn), fault},
@@ -1434,18 +1435,23 @@ func TestCloneTargetRowRule(t *testing.T) {
 			pb.ResStatus_RES_STATUS_MISSING,
 			fmt.Sprintf("no namespace 1 on %s", testSrcNqn), none},
 		{"no namespace yet after a killed connect of the pass",
-			cloneSource{view: noNs, stepErr: killed, headPending: true},
+			cloneSource{view: noNs, stepErrs: []error{killed}, headPending: true},
 			pb.ResStatus_RES_STATUS_MISSING,
 			killed.Error() + fmt.Sprintf("\nno namespace 1 on %s",
 				testSrcNqn), none},
 		{"a path not live beside a head still pending",
 			cloneSource{view: &subsysView{found: true,
 				ctrls: []ctrlView{connecting}}, headPending: true},
-			pb.ResStatus_RES_STATUS_MISSING, "paths: connecting", fault},
+			pb.ResStatus_RES_STATUS_MISSING, "paths: connecting" + down, fault},
 		{"live with its namespace", cloneSource{view: withNs(live)},
 			pb.ResStatus_RES_STATUS_OK, "paths: live", none},
+		{"two refused connects, in their order",
+			cloneSource{view: withNs(connecting),
+				stepErrs: []error{refused, killed}},
+			pb.ResStatus_RES_STATUS_MISSING, refused.Error() + "; " +
+				killed.Error() + "\npaths: connecting" + down, fault},
 		{"live after a refused connect, the note dropped",
-			cloneSource{view: withNs(live), stepErr: refused},
+			cloneSource{view: withNs(live), stepErrs: []error{refused}},
 			pb.ResStatus_RES_STATUS_OK, "paths: live", none},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1518,7 +1524,7 @@ func TestCloneDmRowRule(t *testing.T) {
 			"source not connected", none},
 		{"absent beside a source head still pending after a killed connect",
 			cloneSource{view: &subsysView{found: true,
-				ctrls: ready.view.ctrls}, stepErr: killed,
+				ctrls: ready.view.ctrls}, stepErrs: []error{killed},
 				headPending: true}, true,
 			cloneDmRead{}, pb.ResStatus_RES_STATUS_MISSING,
 			"source not connected", none},
@@ -1731,12 +1737,27 @@ func TestCloneSourceReadyRule(t *testing.T) {
 		{"a controller connecting", cloneSource{
 			view: view("/dev/nvme5n1", ctrl("connecting"))}, true, false},
 		{"a failed connect beside a ready read", cloneSource{
-			view:    view("/dev/nvme5n1", ctrl("live")),
-			stepErr: errors.New("refused")}, true, false},
+			view:     view("/dev/nvme5n1", ctrl("live")),
+			stepErrs: []error{errors.New("refused")}}, true, false},
 		{"live", cloneSource{view: view("/dev/nvme5n1", ctrl("live"))},
 			true, false},
+		// Two entries, the second with no controller: one live controller
+		// at the first is enough (CN18: an address that does not answer
+		// does not hold the build), one connecting is not.
+		{"two entries, one live, one with none", cloneSource{
+			view: view("/dev/nvme5n1", ctrl("live"))}, true, false},
+		{"two entries, one connecting, one with none", cloneSource{
+			view: view("/dev/nvme5n1", ctrl("connecting"))}, false, false},
+		{"two entries, one live, one with none, no namespace", cloneSource{
+			view: view("", ctrl("live"))}, false, true},
+		{"two entries, one connecting, one with none, no namespace",
+			cloneSource{view: view("", ctrl("connecting"))}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			cp := cp
+			if strings.HasPrefix(tc.name, "two entries") {
+				cp = twoEntries(cp)
+			}
 			if got := tc.src.ready(cp); got != tc.ready {
 				t.Fatalf("ready is %v, want %v", got, tc.ready)
 			}
@@ -1744,6 +1765,37 @@ func TestCloneSourceReadyRule(t *testing.T) {
 				t.Fatalf("headToCome is %v, want %v", got, tc.headToCome)
 			}
 		})
+	}
+}
+
+// twoEntries is cp with a second source entry, testIp:testSvcId, after the
+// fixture's own.
+func twoEntries(cp *clonePlan) *clonePlan {
+	clone := proto.Clone(cp.clone).(*pb.Clone)
+	clone.SrcTrConfList = append(clone.SrcTrConfList,
+		sideTrConf(testIp, testSvcId))
+	out := *cp
+	out.clone = clone
+	return &out
+}
+
+// TestMadeAtReadsTheEndpointsTried pins headPending's test of a controller
+// the step made (CN18): a controller at an endpoint the step tried counts,
+// one at another endpoint does not, and no read counts nothing.
+func TestMadeAtReadsTheEndpointsTried(t *testing.T) {
+	tried := []*pb.NvmeTrConf{sideTrConf(testIp, testSvcId)}
+	at := func(addr, svcId string) *subsysView {
+		return &subsysView{found: true, ctrls: []ctrlView{{name: "nvme5",
+			trAddr: addr, trSvcId: svcId, state: "connecting"}}}
+	}
+	if !madeAt(at(testIp, testSvcId), tried) {
+		t.Fatalf("a controller at the endpoint tried does not count")
+	}
+	if madeAt(at(testIp2, testSvcId2), tried) {
+		t.Fatalf("a controller at an endpoint not tried counts")
+	}
+	if madeAt(nil, tried) {
+		t.Fatalf("no read counts")
 	}
 }
 

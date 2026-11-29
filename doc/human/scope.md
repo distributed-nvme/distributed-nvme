@@ -2011,17 +2011,6 @@ Measured times are in [the introduction](introduction.md#status-and-limits).
   leg with the superblock. Fix later: the primary finishes such a create by
   itself, once it can tell that md never changed that one superblock. Read
   from dnv's code; not seen in the lab.
-- **A clone's new build waits while one of its source addresses does not
-  answer.** When the destination's primary builds the device that copies a
-  clone anew, after a failover of the destination pool or a reboot of its
-  controller node, it connects to every source address the clone holds and
-  builds the device only once each has a controller. An address whose
-  controller node is down, as a source cntlr's that died or was replaced,
-  then holds the build, and every host of the volume waits. State: fix
-  later. Until then, give the clone the addresses that answer with
-  `dnvctl clone set-tr`, as step 13 of [the operations
-  doc](operations.md#move-a-volume-to-another-pool) says. Read from dnv's
-  code; not seen in the lab.
 - **A corrupt cdc entry withdraws its subsystem from hosts.** A cdc entry
   is the record in etcd that the cdc serves for one subsystem. Only a hand
   edit or a bug corrupts it. State: accepted.

@@ -4686,10 +4686,10 @@ Safe steps:
     names both. Nothing checks them for a transfer of another cluster.
     The clone reads through whichever of those cntlrs is the source's
     primary, so it reads on after a failover of the source pool. A listed
-    address that does not answer, as a dead controller node's, holds a new
-    build of the clone, as after a failover of the destination pool: give
-    the clone the list without it, as step 13 says ([the scope
-    page](scope.md#53-transfers-clones-and-migrations)). Run
+    address that does not answer, as a dead controller node's, does not
+    hold the clone: the destination's primary builds the copy through the
+    addresses that answer, tries the dead one again at each build, and
+    the clone's status names it. Run
     `dnvctl --sp <destination> clone get --name <clone>` once now, and see
     that it shows the clone.
 11. To shorten the copy, give the clone the list of the regions the origin
@@ -4702,9 +4702,13 @@ Safe steps:
     them, ANA optimized, once the clone serves, and their IO goes on there.
 13. While the clone copies, read both pools' `dnvctl sp get` again from
     time to time. If the source pool shows a cntlr at an address step 10
-    did not give the clone, as after a cntlr replacement, or a listed
-    address's controller node is down, give the clone the whole new list
-    of the cntlrs that serve:
+    did not give the clone, as after a cntlr replacement, give the clone
+    the whole new list of the cntlrs that serve, since the clone cannot
+    read through a cntlr it has no address of. A listed address whose
+    controller node is down does not hold the copy, but the destination's
+    primary tries it again from time to time and `dnvctl cluster
+    get-status` shows it, so drop it from the list the same way once the
+    node is gone for good:
     `dnvctl --sp <destination> clone set-tr --name <clone> --src-tr-type
     <tr_type> --src-adr-fam <adr_fam> --src-tr-addr <tr_addr>,<tr_addr>
     --src-tr-svc-id <tr_svc_id>,<tr_svc_id>`, with the address flags as
@@ -6335,9 +6339,10 @@ Safe steps:
    whichever of them is the source pool's primary, and only a controller
    node on a transfer's list may read the transfer. Neither changes by
    itself. When the source's primary is at an address the clone does not
-   hold, or a held address is the dead node's, the copy can stop, and a
-   host's read of a block not yet copied waits or fails. For each pool of
-   the node:
+   hold, the copy can stop, and a host's read of a block not yet copied
+   waits or fails. A held address that is the dead node's stops nothing
+   while another held address serves, but the clone's status names it.
+   For each pool of the node:
    - If it holds a transfer, under `sp_conf.xfer_name_list` of
      `dnvctl --sp '<pool name>' sp get`, give the clone that reads the
      transfer the addresses of the pool's cntlrs that serve now:

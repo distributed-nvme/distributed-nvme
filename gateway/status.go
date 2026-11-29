@@ -1926,7 +1926,11 @@ func (b *statusBuilder) migrationRows(info *pb.CntlrInfo) {
 
 // cloneRows are the clones that wait: one being deleted, whose drain runs,
 // and one the primary keeps missing because it does not read the source as
-// ready (cnagent.md CN18).
+// ready (cnagent.md CN18). A clone whose dm-clone row reads OK while its
+// target row reads the source's fault gets a row of its own words, since
+// its copy serves: an address it holds with no live path beside one that
+// serves, which does not hold its build (CN18), or a dm-clone an earlier
+// pass built that serves on while its source does not answer at all.
 func (b *statusBuilder) cloneRows(info *pb.CntlrInfo) {
 	state := b.in.state
 	for _, name := range state.Conf.GetCloneNameList() {
@@ -1949,6 +1953,8 @@ func (b *statusBuilder) cloneRows(info *pb.CntlrInfo) {
 			})
 			continue
 		}
+		serves := info.GetCloneIdToDmClone()[cloneId].GetStatus() ==
+			pb.ResStatus_RES_STATUS_OK
 		for _, table := range []struct {
 			name string
 			rows map[uint64]*pb.ResInfo
@@ -1961,13 +1967,18 @@ func (b *statusBuilder) cloneRows(info *pb.CntlrInfo) {
 				row.GetReason() != pb.ResReason_RES_REASON_SOURCE_FAULT {
 				continue
 			}
+			text := "it waits for its source: " + row.GetDetails()
+			if serves {
+				text = "its copy serves, but its source has a fault: " +
+					row.GetDetails()
+			}
 			b.used[statusRowKey{table.name, cloneId}] = true
 			b.add(rankClone, &pb.StatusRow{
 				Kind:    pb.StatusKind_STATUS_KIND_CLONE,
 				Object:  object,
 				Status:  statusOf(row.GetStatus()),
 				Reason:  row.GetReason(),
-				Text:    "it waits for its source: " + row.GetDetails(),
+				Text:    text,
 				Age:     b.rowAge(row),
 				ObjName: name,
 			})

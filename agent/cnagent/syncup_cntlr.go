@@ -930,6 +930,9 @@ func (s *CnAgentServer) build(
 		// resource from one the agent never looked at.
 		s.reportSuppressed(st, plan, info)
 	}
+	// The end of CN18 step 1: the clone source entries the clones' builds
+	// left with no controller, tried once every build is done.
+	s.connectClonesLate(ctx, st, plan, info, budget)
 }
 
 // snapshotPrePass sends one snapshot td's per-slice `create_snap` messages
