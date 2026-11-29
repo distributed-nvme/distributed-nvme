@@ -1111,17 +1111,32 @@ the same machine can connect meanwhile, can name that subsystem's head
 as the leg's was named. A number read by the old name would be that head's,
 and the wrapper would map another pool's leg. The lookup before the read
 and the one after it bound the read of the name: the name must pass to
-another subsystem and back to the leg between them to get past. They do
-not bound the number itself up to the wrapper's create, a few reads later
-in the step: a head that goes in that time frees its number, which the
-next new block device can take (Known limits). The second lookup is the
+another subsystem and back to the leg between them to get past. A step
+that creates or reloads the wrapper over the number is checked once more
+once its table holds its devices and before any IO reaches it
+(`takeCheckedStep`; `legHeadHolds`, `headHolds`): the leg's head must still
+carry that name and the name that number. A create is checked once the
+wrapper exists, before md gets it, and removed when the check fails. A
+reload is split: the wrapper is suspended, the table loaded, checked while
+it waits, and only then resumed live; when the check fails the waiting
+table is dropped and the old one resumed (`Dm.Resume`), so md's IO never
+reaches the other head. A check that fails, a lookup that does not answer
+included, fails the leg for the pass, its row naming why, and the next pass
+builds it again; a reload whose live table maps the number already, which
+it held throughout, is not checked. Reason: the two lookups bound the
+name, not the number up to the build, a few reads later in the step, and a
+head that goes in that time frees its number, which the next new block
+device can take; a loaded table holds its devices open, so the check
+closes that window (CN18 checks a clone's source the same way). The second lookup is the
 plain one, and it reads no path's write cache: the primary's write cache
 step keeps the view it read that cache in. A wrapper that exists holds its
 head open, so the kernel frees neither the head nor its subsystem; the
 case is a leg with no wrapper yet, as at its first build or for a
-repair's new leg. The read builds nothing, and its number read
-(`wrapperStepOf`) takes no second lookup. A clone source's number read
-takes none either (CN18, step 3; Known limits).
+repair's new leg, and a leg whose subsystem went and came back with a new
+head, whose wrapper's reload the check covers. The read builds nothing,
+and its number read (`wrapperStepOf`) takes no second lookup, nor does a
+read's of a clone source (`cloneDmName`); a converge's build of a dm-clone
+takes both (CN18, step 3).
 
 **The connect step waits, briefly and boundedly, for what it has just
 asked for.** A primary's connect to a new side can reach the disk node
@@ -4769,7 +4784,18 @@ CN18. Clones (`clone.go`; primary only; `architecture.md`, Clones;
    device, named by its number by the rule the pool concats name a group
    by (CN13: an md array's from the pass's md walk, a `CnGrpName`'s from
    `dmsetup info`), destination = the destination td's `CnRaid0Name`,
-   source = the connected device, region size = one block in sectors,
+   source = the connected device by the number its head name holds, taken
+   only once one more lookup of the source, made after that read, finds
+   the same head, and checked once more after a create or a reload, which
+   load the table with hydration off, so before step 5: the head must
+   still carry the name and the name the number (`takeCheckedStep`,
+   `headHolds`; CN10, The head is looked up again around its number). A
+   source that changed fails the clone for the pass: before the step no
+   step runs; a dm-clone the step created is removed before anything maps
+   it; and a reload, of a dm-clone an ns-dev maps, is checked while its new
+   table waits, and dropped for the old one, so no read ever reaches
+   another pool's volume. A step whose live table maps the number already
+   takes neither look. Region size = one block in sectors,
    created with the two features "no_hydration no_discard_passdown" always
    — the second feature is not optional: a discard is this design's
    metadata-only "mark hydrated" primitive (`architecture.md`, Bitmap push
@@ -7309,18 +7335,6 @@ stores instead is CN23's.
 
 ## Known limits
 
-* A leg's wrapper can still map another device in a window of a few reads
-  (CN10, The head is looked up again around its number): the second
-  lookup proves the head's name, and the number read by it, up to that
-  lookup; if the leg's last controller goes between it and the wrapper's
-  create, with no wrapper yet to hold the head, the head's number is freed
-  and the next new block device can take it before the create. A check
-  after the create, which then holds the device, would close it; it is not
-  built. A clone source's number has the same race over the longer window
-  of steps 1 to 3 (CN18), with no second lookup at all: at a clone's first
-  build nothing of the cntlr holds the source head, and a source the node
-  pass cuts as unused (CN21) frees its name and number for another
-  connection, which the dm-clone would then copy from.
 * The cut of a migrating leg's path (CN10) leaves three cases. A
   destination that dies inside the migration's gap, while both paths read
   inaccessible, leaves a down path whose last ANA state is inaccessible,

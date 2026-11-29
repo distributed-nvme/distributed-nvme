@@ -582,6 +582,9 @@ type cloneDmBuild struct {
 	table     string
 	shape     dmShape
 	hydrating bool
+	// srcNo is the source head's number the table names, which the build
+	// is checked against (ensureDmClone, headHolds).
+	srcNo string
 }
 
 // step is step 3's command: a create of a dm-clone that is absent, a reload
@@ -680,8 +683,8 @@ func (s *CnAgentServer) readCloneDmBuild(
 	if err != nil {
 		return cloneDmBuild{}, err
 	}
-	return cloneDmBuild{table: table, shape: shape, hydrating: dm.hydrating},
-		nil
+	return cloneDmBuild{table: table, shape: shape, hydrating: dm.hydrating,
+		srcNo: srcNo}, nil
 }
 
 // cloneDmName is what a cntlr's read names the clone's dm-clone with (CN18,
@@ -829,8 +832,34 @@ func (s *CnAgentServer) ensureDmClone(
 	if err != nil {
 		return build, err
 	}
-	if err := s.takeDmStep(
-		ctx, cp.finalName, build.step(), build.table); err != nil {
+	step := build.step()
+	nqn, nsIdx := cp.clone.GetSrcNqn(), cp.clone.GetSrcNsIdx()
+	// A step that builds over the source's number looks the source up again
+	// after the number's read, as a leg's head is (CN10, CN18): the steps
+	// between ensureCloneSource's lookup and the read can take seconds, and
+	// a freed head name holds the next new controller's number, another
+	// pool's volume. A source that changed, or a lookup that fails, fails
+	// the clone for the pass, with no step. The build is then checked once
+	// more around its table's load (takeCheckedStep), before any read
+	// reaches it and before step 5 switches the copy on.
+	if buildsOverNumber(step) &&
+		!s.liveTableMaps(ctx, cp.finalName, build.srcNo) {
+		again, err := s.lookupSubsys(ctx, plan.walk, nqn, nsIdx)
+		if err != nil {
+			return build, err
+		}
+		if again.nsDev != srcDev {
+			err := fmt.Errorf("the head of %s changed from %q to %q "+
+				"before its dm-clone's step", nqn, srcDev, again.nsDev)
+			cp.dmName = rowFailure(errRowDiffers, err.Error())
+			return build, err
+		}
+	}
+	if err := s.takeCheckedStep(ctx, cp.finalName, step, build.table,
+		build.srcNo, func() error {
+			return s.headHolds(ctx, plan, nqn, nsIdx, srcDev, build.srcNo,
+				"its dm-clone")
+		}); err != nil {
 		cp.dmName = rowFailure(errRowDiffers, err.Error())
 		return build, err
 	}

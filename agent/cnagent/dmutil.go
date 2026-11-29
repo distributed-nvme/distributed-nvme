@@ -249,6 +249,30 @@ func (s *CnAgentServer) stepDmSingle(
 		ctx, name, step, dmTable(targetType, sectors, args))
 }
 
+// stepDmSingleChecked is stepDmSingle for a table built over the number of
+// a head (number): its step goes through takeCheckedStep with check.
+func (s *CnAgentServer) stepDmSingleChecked(
+	ctx context.Context,
+	name string,
+	targetType string,
+	sectors uint64,
+	args []string,
+	number string,
+	check func() error,
+) (dmStep, error) {
+	if sectors == 0 {
+		return dmStepNone, fmt.Errorf("device size is 0")
+	}
+	shape, err := s.dmShapeOf(
+		ctx, nil, name, targetType, sectors, args, 0, true)
+	if err != nil {
+		return dmStepNone, err
+	}
+	step := dmSingleStep(shape)
+	return step, s.takeCheckedStep(ctx, name, step,
+		dmTable(targetType, sectors, args), number, check)
+}
+
 // ensureDmError converges a single-target dm-error: a transfer device that
 // does not serve (CN17), which no ns-dev maps.
 func (s *CnAgentServer) ensureDmError(

@@ -549,7 +549,10 @@ func (s *CnAgentServer) ensureLeg(
 	if err != nil {
 		return nil, err
 	}
-	step, err := s.stepDmLinear(ctx, lp.name, lp.sectors, headNo, 0)
+	step, err := s.stepDmSingleChecked(ctx, lp.name, "linear", lp.sectors,
+		linearArgs(headNo, 0), headNo, func() error {
+			return s.legHeadHolds(ctx, plan, lp, view, headNo)
+		})
 	if err != nil {
 		// CN30: a create, reload or resume of the wrapper that failed is
 		// named by the converge's own verdict, as a read names a wrapper
@@ -582,7 +585,8 @@ func (s *CnAgentServer) ensureLeg(
 // the old name would be that connection's head, another pool's leg. The
 // lookup before the read and the one after it bound the read of the name;
 // the number can still be freed between the second lookup and the
-// wrapper's create (cnagent.md, Known limits). A head that changed, or a
+// wrapper's create, which the look after the build checks (legHeadHolds).
+// A head that changed, or a
 // second lookup that fails, fails the leg for the pass, as any other step
 // of it does. view itself is kept: the second lookup reads no path's write
 // cache, which a primary's write cache step reads from view.
@@ -606,6 +610,149 @@ func (s *CnAgentServer) legHeadNo(
 	}
 	return headNo, nil
 }
+
+// legHeadHolds is ensureLeg's look after the wrapper's build (CN10, The head
+// is looked up again around its number): the leg's head must still carry
+// the name the build read, and that name the number the wrapper was built
+// on. The wrapper's table, once loaded, holds the number open, so the kernel
+// cannot give it to another controller after that; between legHeadNo's
+// second lookup and the load it could. It runs before any IO reaches the
+// table: before md gets a created wrapper, and before a reloaded one's new
+// table is resumed live (takeCheckedStep).
+func (s *CnAgentServer) legHeadHolds(
+	ctx context.Context,
+	plan *cntlrPlan,
+	lp *legPlan,
+	view *subsysView,
+	headNo string,
+) error {
+	return s.headHolds(ctx, plan, lp.nqn, sideNsid, view.nsDev, headNo,
+		"its wrapper")
+}
+
+// headHolds is the look after a build over a head's number (legHeadHolds,
+// the clone's source): the subsystem nqn's namespace nsIdx must still be the
+// head name, and the name the number. A look that fails, as any read that
+// does not answer, holds nothing either.
+func (s *CnAgentServer) headHolds(
+	ctx context.Context,
+	plan *cntlrPlan,
+	nqn string,
+	nsIdx uint32,
+	name string,
+	number string,
+	device string,
+) error {
+	again, err := s.lookupSubsys(ctx, plan.walk, nqn, nsIdx)
+	if err != nil {
+		return err
+	}
+	if again.nsDev != name {
+		return fmt.Errorf("the head of %s changed from %q to %q after "+
+			"%s's build", nqn, name, again.nsDev, device)
+	}
+	got, err := s.blockDevNo(ctx, path.Base(name))
+	if err != nil {
+		return err
+	}
+	if got != number {
+		return fmt.Errorf("the head %s of %s reads number %s after %s's "+
+			"build over %s", name, nqn, got, device, number)
+	}
+	return nil
+}
+
+// buildsOverNumber says whether a step builds a device's table over a
+// number: a create or a reload; a resume, or no step, reads none.
+func buildsOverNumber(step dmStep) bool {
+	return step == dmStepCreate || step == dmStepReload ||
+		step == dmStepReloadWritable
+}
+
+// takeCheckedStep is takeDmStep for a build over a head's number (CN10, CN18;
+// headHolds): the table's devices are opened when it is loaded, which holds
+// the number from the kernel's reuse, and check runs once they are and
+// before any IO reaches the table. A create is checked once it exists and
+// before anything maps it, and removed when the check fails. A reload is
+// split: the device is suspended, the table loaded, checked while it waits,
+// and only then resumed live; when the check fails the waiting table is
+// dropped and the old one resumed (Dm.Resume), so no IO ever reaches the
+// head another subsystem took. A reload whose live table already maps the
+// number, which it then held throughout, as a grow's or a read-only fix's,
+// is not checked. A check that fails, a lookup that does not answer
+// included, fails the device for the pass; the next one builds it again.
+func (s *CnAgentServer) takeCheckedStep(
+	ctx context.Context,
+	name string,
+	step dmStep,
+	table string,
+	number string,
+	check func() error,
+) error {
+	if !buildsOverNumber(step) ||
+		(step != dmStepCreate && s.liveTableMaps(ctx, name, number)) {
+		return s.takeDmStep(ctx, name, step, table)
+	}
+	if step == dmStepCreate {
+		if err := s.dm.Create(ctx, name, table); err != nil {
+			return err
+		}
+		if err := check(); err != nil {
+			if rmErr := s.dm.Remove(ctx, name); rmErr != nil {
+				slog.ErrorContext(ctx, msgCheckedBuildUndo,
+					slog.String("dm", name),
+					slog.String("error", rmErr.Error()))
+			}
+			return err
+		}
+		return nil
+	}
+	if err := s.dm.Suspend(ctx, name); err != nil {
+		return err
+	}
+	if err := s.dm.LoadTable(ctx, name, table); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		if rErr := s.dm.Resume(ctx, name); rErr != nil {
+			slog.ErrorContext(ctx, msgCheckedBuildUndo,
+				slog.String("dm", name), slog.String("error", rErr.Error()))
+		}
+		return err
+	}
+	if err := s.dm.FinishReload(ctx, name); err != nil {
+		return err
+	}
+	if step == dmStepReloadWritable {
+		return s.dm.SetWritable(ctx, s.nf.DmPath(name))
+	}
+	return nil
+}
+
+// liveTableMaps says whether the live table of the device name names
+// number among its targets' arguments. A read that does not answer says no,
+// so the build is checked.
+func (s *CnAgentServer) liveTableMaps(
+	ctx context.Context,
+	name string,
+	number string,
+) bool {
+	targets, err := s.dm.Table(ctx, name)
+	if err != nil {
+		return false
+	}
+	for _, target := range targets {
+		if slices.Contains(target.Args, number) {
+			return true
+		}
+	}
+	return false
+}
+
+// msgCheckedBuildUndo is the record of a failed undo of a build whose check
+// failed (takeCheckedStep): the remove of a created device, or the resume
+// of a reloaded one's old table.
+const msgCheckedBuildUndo = "undoing a build over a head that moved failed"
 
 // freshenWrapper is the rest of a primary's write cache step on lp (CN10,
 // The write cache of a leg's path): a wrapper whose table is as wanted and

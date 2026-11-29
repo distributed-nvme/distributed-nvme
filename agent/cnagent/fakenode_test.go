@@ -300,6 +300,11 @@ type fakeNode struct {
 	// path takes its answer, so the change shows in that answer: a head's
 	// name given to another subsystem just before its number is read, say.
 	beforeRead map[string]func()
+	// beforeCmd runs once, under the fake's lock, right before the first
+	// command whose line holds its key: a head's name given to another
+	// subsystem just before the device built over its number is created,
+	// say.
+	beforeCmd map[string]func()
 
 	// thinDumps is the scripted `thin_dump` output per pool metadata path;
 	// without one the fake synthesizes an empty document from the pool whose
@@ -633,6 +638,7 @@ func newFakeNode() *fakeNode {
 		afterList:        make(map[string]func()),
 		afterRead:        make(map[string]func()),
 		beforeRead:       make(map[string]func()),
+		beforeCmd:        make(map[string]func()),
 		thinDumps:        make(map[string]string),
 		failCmd:          make(map[string]string),
 		failCmdAlways:    make(map[string]string),
@@ -1455,6 +1461,13 @@ func (f *fakeNode) runCommand(
 
 	f.mu.Lock()
 	f.record("%s", line)
+	for key, before := range f.beforeCmd {
+		if strings.Contains(line, key) {
+			delete(f.beforeCmd, key)
+			before()
+			break
+		}
+	}
 	if deadline, ok := ctx.Deadline(); ok && name == "mdadm" {
 		for _, action := range []string{"--create", "--assemble", "--stop",
 			"--force"} {

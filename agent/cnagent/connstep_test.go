@@ -327,6 +327,12 @@ func numberReads(node *fakeNode, head string) int {
 	return countCalls(node, "read "+sysfsBlockDir+"/"+head+"/dev")
 }
 
+// buildReads is the number reads of a pass that builds a device over a
+// complete head: the read the build is made over, and the look after the
+// build that its head still has that number (CN10, CN18; headHolds). A
+// wait that ended before the head was complete reads it more, or fails.
+const buildReads = 2
+
 // neverInThePass is a step count no pass of a test reaches.
 const neverInThePass = 1 << 20
 
@@ -364,8 +370,8 @@ func TestLegBuiltOnceItsHeadIsComplete(t *testing.T) {
 				got, shortPauses, want)
 		}
 		head, _ := headOf(t, node, nqn)
-		if got := numberReads(node, head); got != 1 {
-			t.Fatalf("the pass read %s's number %d times, want once",
+		if got := numberReads(node, head); got != buildReads {
+			t.Fatalf("the pass read %s's number %d times, want twice",
 				head, got)
 		}
 		assertRowVerdict(t, rowRound(t, srv, 2).GetAgentReply(),
@@ -393,8 +399,8 @@ func TestLegBuiltOnceItsHeadIsComplete(t *testing.T) {
 				got, shortPauses, want)
 		}
 		head, _ := headOf(t, node, nqn)
-		if got := numberReads(node, head); got != 1 {
-			t.Fatalf("the grow read %s's number %d times, want once",
+		if got := numberReads(node, head); got != buildReads {
+			t.Fatalf("the grow read %s's number %d times, want twice",
 				head, got)
 		}
 		assertRowVerdict(t, rowRound(t, srv, 3).GetAgentReply(),
@@ -438,8 +444,8 @@ func TestHeadWaitWaitsForTheNgDevice(t *testing.T) {
 			}
 		}
 	}
-	if got := numberReads(node, head); got != 1 {
-		t.Fatalf("the pass read %s's number %d times, want once", head, got)
+	if got := numberReads(node, head); got != buildReads {
+		t.Fatalf("the pass read %s's number %d times, want twice", head, got)
 	}
 	assertRowVerdict(t, rowRound(t, srv, 2).GetAgentReply(),
 		"the read after a head that completed in the pass")
@@ -475,8 +481,8 @@ func TestCloneSourceWaitsForACompleteHead(t *testing.T) {
 		t.Fatalf("the pass waited %v, want three short pauses, %v", got, want)
 	}
 	head, _ := headOf(t, node, testSrcNqn)
-	if got := numberReads(node, head); got != 1 {
-		t.Fatalf("the pass read %s's number %d times, want once", head, got)
+	if got := numberReads(node, head); got != buildReads {
+		t.Fatalf("the pass read %s's number %d times, want twice", head, got)
 	}
 	assertRowVerdict(t, rowRound(t, srv, 3).GetAgentReply(),
 		"the read after the build")
