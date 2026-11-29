@@ -2856,13 +2856,20 @@ give the rest. A pool's rows are:
   such group (`model.UnreachedGroups`), which the failover passes over
   while another candidate stands once two reports in a row at its plan's
   revision read so (`dnv-worker.md` AR5), so a row after one such report
-  can name a standby the failover would still choose; a standby whose
-  call fails gives no row.
+  can name a standby the failover would still choose; and, of the
+  candidate standbys that reach a leg of every group, or of all where none
+  does, each whose latest report reads more legs in error
+  (`model.ErrorLegs`) than another's, one row naming both counts, which
+  the failover passes over too, the read comparing as AR5 does but for a
+  refusing agent's, which only the worker knows, and for one report
+  standing for two; a standby whose call fails, whose reply carries no
+  report or whose report says its sweep left a stack gives no row.
 
 A pool's rows are ordered by what they say — lost records, the report,
 the pool, its thin pools' space, their error rows and grows, its cntlrs'
 health, its legs, its groups, its repairs, migrations and clones, its other
-report rows, its torn devices, its standbys that reach no leg of a group — so that a leg's row comes before every
+report rows, its torn devices, its standbys that reach no leg of a group
+or read more legs in error than another — so that a leg's row comes before every
 group's, and a node's fault shows by the legs it holds before the groups
 they touch; then oldest first. At most
 `MaxStatusRowPerSp` rows of a pool are listed, then one row that counts the

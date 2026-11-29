@@ -2007,7 +2007,14 @@ func (b *statusBuilder) tornRows() {
 // every leg of a group (model.UnreachedGroups), one row per such group: the
 // failover passes over them while another candidate stands, once two of
 // their reports in a row read so (dnv-worker.md AR5), so a row after one
-// such report can name a standby the failover would still choose. A
+// such report can name a standby the failover would still choose. Of the
+// others, or of all where every one reaches no leg of some group, each
+// whose report reads more legs in error (model.ErrorLegs) than another's
+// gives one row too: the failover passes over it, by the legs two of its
+// reports in a row read so. The read compares the standbys AR5 would,
+// but for two of its tests: a standby whose agent refuses its syncups,
+// which only the worker knows, is compared, and one report stands for two,
+// so a row can name a standby the failover would still choose. A
 // standby whose call failed gives no row; its health epoch shows it once the worker reads it
 // so.
 func (b *statusBuilder) standbyRows() {
@@ -2027,19 +2034,58 @@ func (b *statusBuilder) standbyRows() {
 				model.PoolGroups(nil, []*pb.Clone{clone})...)
 		}
 	}
+	// The counts of legs in error, of the standbys that reach a leg of
+	// every group or, where none does, of all, as AR5 compares them; a
+	// reply of unknown object or of a starting agent, a reply with no
+	// report, and a report whose sweep left a stack are left out, as AR5
+	// passes those standbys over before it compares.
+	errLegs := map[uint64]int{}
+	var reach, all []uint64
 	for _, cntlrId := range sortedIds(b.in.standbys) {
 		rep := b.in.standbys[cntlrId]
 		if rep == nil || rep.err != nil || rep.reply == nil {
 			continue
 		}
-		for _, grpId := range model.UnreachedGroups(
-			rep.reply.GetCntlrInfo(), groups) {
+		info := rep.reply.GetCntlrInfo()
+		unreached := model.UnreachedGroups(info, groups)
+		code := rep.reply.GetAgentReply().GetCode()
+		if info != nil && !info.GetStackLeft() &&
+			code != common.ReplyCodeUnknownObject &&
+			code != common.ReplyCodeStarting {
+			errLegs[cntlrId] = len(model.ErrorLegs(info, groups))
+			all = append(all, cntlrId)
+			if len(unreached) == 0 {
+				reach = append(reach, cntlrId)
+			}
+		}
+		for _, grpId := range unreached {
 			b.add(rankStandby, &pb.StatusRow{
 				Kind:    pb.StatusKind_STATUS_KIND_STANDBY,
 				Object:  cntlrObject(cntlrId, state.Cntlrs[cntlrId]),
 				Text:    fmt.Sprintf("reaches no leg of group %d: the failover passes over it while another candidate stands", grpId),
 				CntlrId: cntlrId,
 				GrpId:   grpId,
+			})
+		}
+	}
+	cands := reach
+	if len(cands) == 0 {
+		cands = all
+	}
+	if len(cands) < 2 {
+		return
+	}
+	fewest := errLegs[cands[0]]
+	for _, cntlrId := range cands[1:] {
+		fewest = min(fewest, errLegs[cntlrId])
+	}
+	for _, cntlrId := range cands {
+		if n := errLegs[cntlrId]; n > fewest {
+			b.add(rankStandby, &pb.StatusRow{
+				Kind:    pb.StatusKind_STATUS_KIND_STANDBY,
+				Object:  cntlrObject(cntlrId, state.Cntlrs[cntlrId]),
+				Text:    fmt.Sprintf("reads more legs in error than another candidate, %d to %d: the failover passes over it", n, fewest),
+				CntlrId: cntlrId,
 			})
 		}
 	}

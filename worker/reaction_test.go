@@ -4790,6 +4790,111 @@ func TestReactionFailoverPassesOverAStandbyThatReachesNoLeg(t *testing.T) {
 	})
 }
 
+// TestReactionFailoverPassesOverAStandbyThatReadsMoreLegsInError pins AR5's
+// last test: of the candidates its other tests leave, the failover takes
+// the one whose reports read the fewest legs in error and hands the op each
+// that reads more to pass over too; between equals the smallest id wins; a
+// single candidate is taken whatever it reads; and among standbys that all
+// reach no leg of some group the same count decides.
+func TestReactionFailoverPassesOverAStandbyThatReadsMoreLegsInError(
+	t *testing.T,
+) {
+	withC := func(t *testing.T) *reactHarness {
+		state := reactFixture(t)
+		state.Conf.CntlrIdList = append(state.Conf.CntlrIdList, reactCntlrC)
+		state.Cntlrs[reactCntlrC] = &pb.Cntlr{AddrPort: reactCnC}
+		h := newReactHarness(t, state)
+		h.state.Cntlrs[reactCntlrA].Disabled = true
+		return h
+	}
+	for _, tc := range []struct {
+		name    string
+		harn    func(t *testing.T) *reactHarness
+		errB    int
+		errC    int
+		noLeg   bool
+		refuseB bool
+		want    uint64
+		passed  []uint64
+	}{
+		{"the smaller id reads one leg in error", withC, 1, 0, false, false,
+			reactCntlrC, []uint64{reactCntlrB}},
+		{"the same count on both", withC, 1, 1, false, false, reactCntlrB,
+			nil},
+		{"none on either", withC, 0, 0, false, false, reactCntlrB, nil},
+		{"the larger id reads more", withC, 1, 3, false, false, reactCntlrB,
+			[]uint64{reactCntlrC}},
+		{"one standby", func(t *testing.T) *reactHarness {
+			h := newReactHarness(t, reactFixture(t))
+			h.state.Cntlrs[reactCntlrA].Disabled = true
+			return h
+		}, 2, 0, false, false, reactCntlrB, nil},
+		{"every candidate reaches no leg of some group", withC, 3, 2, true,
+			false, reactCntlrC, []uint64{reactCntlrB}},
+		// A refusing standby reads none, but it is no candidate, so it
+		// makes the other none that reads more.
+		{"a refusing standby with fewer", withC, 0, 1, false, true,
+			reactCntlrC, []uint64{reactCntlrB}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := tc.harn(t)
+			h.w.verdicts.noteErrLegs(reactCntlrB, tc.errB)
+			h.w.verdicts.noteErrLegs(reactCntlrC, tc.errC)
+			if tc.noLeg {
+				h.w.verdicts.noteNoLeg(reactCntlrB, true)
+				h.w.verdicts.noteNoLeg(reactCntlrC, true)
+			}
+			if tc.refuseB {
+				h.w.verdicts.noteRefusing(reactCntlrB, true)
+			}
+			h.pass()
+			calls := h.wantOps("failover")
+			if calls[0].newId != tc.want ||
+				!slices.Equal(calls[0].passed, tc.passed) {
+				t.Fatalf("failover to %d passing over %v, want %d passing "+
+					"over %v", calls[0].newId, calls[0].passed, tc.want,
+					tc.passed)
+			}
+		})
+	}
+}
+
+// TestTheWorkerLogsTheStandbysPassedOverForLegsInError pins AR5's records:
+// the pass that passes a standby over for more legs in error logs it at
+// Warn once, with the counts and the candidate, a pass with the same set
+// logs nothing, and the pass whose set empties logs one Info record naming
+// the standbys it held.
+func TestTheWorkerLogsTheStandbysPassedOverForLegsInError(t *testing.T) {
+	state := reactFixture(t)
+	state.Conf.CntlrIdList = append(state.Conf.CntlrIdList, reactCntlrC)
+	state.Cntlrs[reactCntlrC] = &pb.Cntlr{AddrPort: reactCnC}
+	h := newReactHarness(t, state)
+	logs := h.logs
+	h.w.verdicts.noteErrLegs(reactCntlrB, 2)
+	h.pass()
+	h.pass()
+	recs := logs.withMsg(msgSpStandbyMoreErrLegs)
+	if len(recs) != 1 {
+		t.Fatalf("%d %q records for one standing set, want 1", len(recs),
+			msgSpStandbyMoreErrLegs)
+	}
+	rec := recs[0]
+	if fmt.Sprint(rec["cntlr_ids"]) != fmt.Sprint([]uint64{reactCntlrB}) ||
+		fmt.Sprint(rec["err_leg_cnts"]) != "[2]" ||
+		fmt.Sprint(rec["cand_cntlr_id"]) != fmt.Sprint(reactCntlrC) ||
+		fmt.Sprint(rec["cand_err_leg_cnt"]) != "0" {
+		t.Fatalf("the record is %v", rec)
+	}
+	h.w.verdicts.noteErrLegs(reactCntlrB, 0)
+	h.pass()
+	ends := logs.withMsg(msgSpStandbyErrLegsEven)
+	if len(ends) != 1 ||
+		fmt.Sprint(ends[0]["cntlr_ids"]) != fmt.Sprint([]uint64{reactCntlrB}) {
+		t.Fatalf("the end records are %v, want one naming [%d]", ends,
+			reactCntlrB)
+	}
+}
+
 // TestReactionTheSameErrorHoldEndsAtTheCntlrThreshold pins AR5's second
 // refusal's bound: the hold that keeps the role from going back to the
 // cntlr the last failover took it from, while the new primary fails only on

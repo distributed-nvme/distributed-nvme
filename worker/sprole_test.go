@@ -8520,6 +8520,89 @@ func TestObserveMarksAnUnknownCntlr(t *testing.T) {
 	}
 }
 
+// TestObserveCountsAStandbysLegsInError pins the count AR5 compares the
+// standbys by: the legs that a report of an enabled standby at its plan's
+// revision and the report before it both read ERROR, so one report alone
+// counts nothing; a migrating leg's ERROR counts for nothing; a report at
+// another revision changes nothing; and a plan as the primary drops the
+// count.
+func TestObserveCountsAStandbysLegsInError(t *testing.T) {
+	ctx := context.Background()
+	captureLogs(t)
+	d := newTestDeps(
+		testConfig(common.WorkerRoleSp), newFakeStore(), newFakeClock(),
+	)
+	d.health = &fakeHealthWriter{}
+	w := spTestWorker(d)
+	w.verdicts = newVerdictMemo()
+	count := func(id uint64) int {
+		w.verdicts.mu.Lock()
+		defer w.verdicts.mu.Unlock()
+		return w.verdicts.errLegs[id]
+	}
+	errRow := &pb.ResInfo{Status: pb.ResStatus_RES_STATUS_ERROR}
+	okRow := &pb.ResInfo{Status: pb.ResStatus_RES_STATUS_OK}
+	plans := spTestWorker(nil).buildPlan(ctx, spFixture()).cntlrs
+	standby := newCntlrDriver(w, nil, plans[spCntlrStandby])
+	reply := &replyState{revision: testSpRev, infoPresent: true,
+		fromRound: true}
+	two := &pb.CntlrInfo{LegIdToLeg: map[uint64]*pb.ResInfo{
+		spLegB: errRow, spLegD: errRow, spLegMigr: errRow,
+	}}
+	standby.storeInfo(two, 0)
+	standby.observe(ctx, reply)
+	if n := count(spCntlrStandby); n != 0 {
+		t.Fatalf("one report counted %d legs in error, want 0", n)
+	}
+	standby.observe(ctx, reply)
+	if n := count(spCntlrStandby); n != 2 {
+		t.Fatalf("two reports counted %d legs in error, want 2", n)
+	}
+	one := &pb.CntlrInfo{LegIdToLeg: map[uint64]*pb.ResInfo{
+		spLegB: errRow, spLegD: okRow, spLegMigr: errRow,
+	}}
+	standby.storeInfo(one, 0)
+	standby.observe(ctx, &replyState{revision: testSpRev - 1,
+		infoPresent: true, fromRound: true})
+	if n := count(spCntlrStandby); n != 2 {
+		t.Fatalf("a report at another revision changed the count to %d", n)
+	}
+	standby.observe(ctx, reply)
+	if n := count(spCntlrStandby); n != 1 {
+		t.Fatalf("a report that reads one of the two counted %d, want 1", n)
+	}
+	// A restarted child's first report has none before it: the count
+	// stays until its second.
+	restarted := newCntlrDriver(w, nil, plans[spCntlrStandby])
+	restarted.storeInfo(&pb.CntlrInfo{}, 0)
+	restarted.observe(ctx, reply)
+	if n := count(spCntlrStandby); n != 1 {
+		t.Fatalf("a restarted child's first report changed the count to %d",
+			n)
+	}
+	restarted.observe(ctx, reply)
+	if n := count(spCntlrStandby); n != 0 {
+		t.Fatalf("two clean reports kept a count of %d", n)
+	}
+	primary := newCntlrDriver(w, nil, plans[spCntlrPrimary])
+	w.verdicts.noteErrLegs(spCntlrPrimary, 3)
+	primary.storeInfo(two, 0)
+	primary.observe(ctx, reply)
+	if n := count(spCntlrPrimary); n != 0 {
+		t.Fatalf("a primary's report kept a count of %d", n)
+	}
+	disabledState := spFixture()
+	disabledState.Cntlrs[spCntlrStandby].Disabled = true
+	disabled := newCntlrDriver(w, nil,
+		spTestWorker(nil).buildPlan(ctx, disabledState).cntlrs[spCntlrStandby])
+	w.verdicts.noteErrLegs(spCntlrStandby, 3)
+	disabled.storeInfo(two, 0)
+	disabled.observe(ctx, reply)
+	if n := count(spCntlrStandby); n != 0 {
+		t.Fatalf("a disabled standby's report kept a count of %d", n)
+	}
+}
+
 // TestObserveMarksAStandbyThatReachesNoLeg pins the memo AR5's election reads
 // and its records: two reports in a row of an enabled standby, at its
 // plan's revision, that read ERROR on every leg of group 110 mark the cntlr

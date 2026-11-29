@@ -819,7 +819,8 @@ list; the flip, which reads the repair's key alone, and
   it the standbys whose agents refuse their own `SyncupCntlr` (AR5, HL9),
   those whose latest answer was unknown object (AR5, RW5), those whose
   reports read `ERROR` on every leg of some group while another candidate
-  stands (AR5) and those whose
+  stands (AR5), those whose reports read more legs in error than the
+  candidate's (AR5) and those whose
   report says their sweep left a stack (AR5, `cnagent.md` CN35), which no
   STM can see. It flips both `primary` booleans, sets the
   new cntlr's `settling` and clears the old one's (HL2), writes the
@@ -3123,9 +3124,12 @@ The rules are the same for every kind of record:
   (a group with a migrating leg, two sides, never counts, as AR5 says), is
   marked for AR5's election and
   logged `standby reaches no leg` at Warn when that set of groups changes,
-  and `standby reaches its legs again` at Info when it empties; a report of
-  the cntlr as a primary or as a disabled cntlr clears the mark with no
-  record — and cleared when the primary reports the row
+  and `standby reaches its legs again` at Info when it empties, and the
+  count of the legs two of its reports in a row at its plan's revision
+  both read `ERROR` (`model.ErrorLegs`, a migrating leg not counted) is
+  kept for AR5's comparison, a child's first report, as after a restart of
+  the child, leaving the count it finds; a report of the cntlr as a primary or as a disabled cntlr
+  clears the mark and the count with no record — and cleared when the primary reports the row
   `RES_STATUS_OK`. The rows count only from a reply at the revision of the
   plan the cntlr's child drives, the test the settle makes: a promoted
   cntlr's reply at the revision before still describes a standby. RW18's
@@ -4272,10 +4276,13 @@ to it), and it marks the cntlrs and the sides HL8 holds, the cntlrs
 whose latest verdict is clean with no start noted since, which HL8 reads
 for a reboot, the cntlrs whose agent refuses a `SyncupCntlr` (HL9), the cntlrs whose latest answer
 was unknown object (RW5, AR5), the standbys whose latest report reads
-`ERROR` on every leg of some group (AR5) and the standbys whose latest
+`ERROR` on every leg of some group (AR5), each standby's count of the legs
+its last two reports at its plan's revision both read `ERROR` (AR5) and
+the standbys whose latest
 report, of a round or of a `Syncup*`, says that their sweep left a stack
 (`CntlrInfo.stack_left`, AR5), which each report of the cntlr's child sets
-or clears and a report while the plan is a primary's clears. A
+or clears and a report while the plan is a primary's or a disabled
+cntlr's clears, the count of legs in error included. A
 verdict counts whether or not its monitor writes, so one that
 finds the record set already — re-seeded from another observer's epoch,
 say (HL3) — counts though it is no transition. The memo lives with the
@@ -4334,17 +4341,34 @@ it; a migrating leg, with two sides, does not count, as its row reads
 a group, as with one disk node down every standby of a RAID1 pool reads
 such a row and can still serve) while another candidate stands — where
 every candidate is so marked, as when a disk node of a pool with no
-redundancy is down, the election takes the smallest of them and passes
-over none of them —,
+redundancy is down, the election takes one of them, by the count below,
+and passes over none of them for the mark —,
 and whose latest report does not say that its sweep left a stack of the
 cntlr (`CntlrInfo.stack_left`, `cnagent.md` CN35), since a promotion would
 serve nothing until the removal goes through, and which moves no health
-epoch;
+epoch — and, of the cntlrs those tests leave, or of the marked ones where
+every candidate reaches no leg of some group, whose reports read the
+fewest legs in error (`fewestErrLegs`: the legs with one side, two
+reports in a row at its plan's revision reading their rows
+`RES_STATUS_ERROR`, HL2; a leg with no row, or a migrating one, does not
+count), the smallest `cntlr_id` deciding only between equals; each that
+reads more is passed over and logged `standby reads more legs in error`
+at Warn when that set changes, and `no standby passed over for legs in
+error` at Info when it empties, whatever emptied it: a promotion, a
+health epoch or a disable of the candidate empties it too, and the
+standbys it named may still read their legs in error. Reason: a standby cut off from a disk node
+another standby reaches reaches one leg fewer of a RAID1 group, and mdadm
+does not start the array from one leg whose superblock still counts the
+other in sync, so the pool would serve nothing until the role moved again
+at `cntlr_unhealthy`. A single candidate is taken whatever it reads:
+starting an array from such a leg is the operator's call, by a forced
+start (`architecture.md`, Repair, Forced start);
 none means `reaction skipped` (`no candidate`, naming the standbys passed
 over) and the
 pass continues (AR2); else `model.FailoverPassingOver` of the old primary
 and the candidate, handed the standbys passed over for their refusal,
-their unknown object, their unreached group or their stack, so the election it re-validates
+their unknown object, their unreached group, their stack or their legs in
+error, so the election it re-validates
 inside its STM passes over them as well (MD6),
 unless one of the three refusals below holds it, the first two only an
 enabled primary. The first is
@@ -6297,7 +6321,12 @@ fence-last write failed` a write of the groups' fence-last legs into their
 records that failed, with the count of groups and the error (RW24);
 `standby reaches no leg` at Warn a standby whose report reads `ERROR` on
 every leg of the groups it names, once per change of that set, and
-`standby reaches its legs again` at Info its end (HL2, AR5).
+`standby reaches its legs again` at Info its end (HL2, AR5); `standby reads
+more legs in error` at Warn the standbys the failover's election passes
+over for more legs in error than its candidate's, with their counts, the
+candidate and its count (`cntlr_ids`, `err_leg_cnts`, `cand_cntlr_id`,
+`cand_err_leg_cnt`), once per change of that set, and `no standby passed
+over for legs in error` at Info its end, whatever ended it (AR5).
 
 **Bitmap pushes.** `bitmap pushed` every push that got a reply, with the
 agent's code (BM3); `bitmap push failed` a push that got none — the chunk

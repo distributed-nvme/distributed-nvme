@@ -1423,6 +1423,11 @@ type verdictMemo struct {
 	// of some group (model.UnreachedGroups): AR5 does not fail a primary
 	// over onto one. It moves no health epoch (HL2).
 	noLeg map[uint64]bool
+	// errLegs holds, per standby, how many legs its last two reports at its
+	// plan's revision both read ERROR (model.ErrorLegs): of the standbys AR5
+	// leaves, it passes over each that reads more than another does. A
+	// standby with none is absent. It moves no health epoch (HL2).
+	errLegs map[uint64]int
 	// sidesStarting holds the sides whose latest round answered that their
 	// disk node's agent is starting, within the start hold (HL8): no side
 	// clock of AR6 or AR8 counts for them. A verdict on the side, or the end
@@ -1446,8 +1451,24 @@ func newVerdictMemo() *verdictMemo {
 		stackLeft:     make(map[uint64]bool),
 		unknown:       make(map[uint64]bool),
 		noLeg:         make(map[uint64]bool),
+		errLegs:       make(map[uint64]int),
 		sidesStarting: make(map[sideKey]bool),
 	}
+}
+
+// noteErrLegs records how many legs a standby's last two reports both read
+// ERROR (AR5); zero drops the standby.
+func (m *verdictMemo) noteErrLegs(cntlrId uint64, n int) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n > 0 {
+		m.errLegs[cntlrId] = n
+		return
+	}
+	delete(m.errLegs, cntlrId)
 }
 
 // noteNoLeg records whether a standby's latest report reads ERROR on every
@@ -1544,7 +1565,9 @@ func (m *verdictMemo) noteStarting(cntlrId uint64) {
 // over: one whose agent refuses its syncups, does not know it, reaches no
 // leg of some group or keeps a stack it was told to leave (AR5). A pool
 // where one has is not in a cold start of every node (HL8,
-// holdsRebootedStart). A disabled cntlr the memo cannot tell, so it counts.
+// holdsRebootedStart). A disabled cntlr the memo cannot tell, so it counts,
+// and so does one the failover passes over for more legs in error than
+// another's, which serves and which only the pass's comparison tells.
 func (m *verdictMemo) anotherServes(cntlrId uint64) bool {
 	if m == nil {
 		return false
@@ -1695,6 +1718,9 @@ type judgedSet struct {
 	// reads ERROR on every leg of some group (verdictMemo.noLeg).
 	unknown map[uint64]bool
 	noLeg   map[uint64]bool
+	// errLegs are the standbys' counts of legs in error
+	// (verdictMemo.errLegs).
+	errLegs map[uint64]int
 	// sidesStarting are the sides held while their disk node's agent starts
 	// (HL8).
 	sidesStarting map[sideKey]bool
@@ -1728,6 +1754,7 @@ func (m *verdictMemo) snapshot(state *model.SpState) judgedSet {
 		stackLeft:     make(map[uint64]bool),
 		unknown:       make(map[uint64]bool),
 		noLeg:         make(map[uint64]bool),
+		errLegs:       make(map[uint64]int),
 		sidesStarting: make(map[sideKey]bool),
 	}
 	if m == nil {
@@ -1804,6 +1831,13 @@ func (m *verdictMemo) snapshot(state *model.SpState) judgedSet {
 		}
 		out.noLeg[cntlrId] = true
 	}
+	for cntlrId, n := range m.errLegs {
+		if _, ok := state.Cntlrs[cntlrId]; !ok {
+			delete(m.errLegs, cntlrId)
+			continue
+		}
+		out.errLegs[cntlrId] = n
+	}
 	for legId := range m.legs {
 		if _, ok := legs[legId]; !ok {
 			delete(m.legs, legId)
@@ -1861,11 +1895,13 @@ type spPass struct {
 	// refuses its own SyncupCntlr (HL9), 0 = none, and passedOver every
 	// standby passed over, for such a refusal, for a latest answer of
 	// unknown object (HL2), for a report that reads ERROR on every leg of
-	// a group, or for a report that its sweep left a stack (CN35), which
-	// the ops' own checks pass over too.
+	// a group, for a report that its sweep left a stack (CN35), or for
+	// more legs in error than the candidate's, which the ops' own checks
+	// pass over too. moreErrLegs are the last of those (fewestErrLegs).
 	failoverCand uint64
 	refusingCand uint64
 	passedOver   []uint64
+	moreErrLegs  []uint64
 	// judged is AR10's memo as the pass began: the objects this coordinator
 	// last judged unhealthy, which alone a threshold may fire on, and each
 	// cntlr's run of unhealthy verdicts from its rounds.
@@ -1983,6 +2019,7 @@ func (w *spWorker) reactionPass(ctx context.Context) {
 		return
 	}
 	p := w.newPass(state, cc)
+	w.logMoreErrLegs(ctx, p)
 	// AR5: each pass, whatever it goes on to do, reads every cntlr's
 	// stretch of unhealthy verdicts with no counted round (uncountedFor).
 	w.reactor().noteStretches(p)
@@ -2168,7 +2205,7 @@ func (w *spWorker) newPass(state *model.SpState, cc *pb.ClusterConf) *spPass {
 		judged: w.verdicts.snapshot(state),
 		moved:  make(map[string]bool),
 	}
-	var noLeg []uint64
+	var noLeg, left []uint64
 	for _, cntlrId := range sortedIds(state.Conf.GetCntlrIdList()) {
 		cntlr, ok := state.Cntlrs[cntlrId]
 		if !ok {
@@ -2223,27 +2260,88 @@ func (w *spWorker) newPass(state *model.SpState, cc *pb.ClusterConf) *spPass {
 			}
 			continue
 		}
-		if p.failoverCand == 0 {
-			// AR5: the smallest cntlr_id among the healthy, enabled,
-			// non-primary cntlrs whose agent does not refuse its syncups;
-			// the ids are walked ascending.
-			p.failoverCand = cntlrId
-		}
+		// AR5: the healthy, enabled, non-primary cntlrs whose agent does not
+		// refuse its syncups, walked ascending.
+		left = append(left, cntlrId)
 	}
-	if p.failoverCand == 0 && len(noLeg) > 0 {
+	if len(left) == 0 && len(noLeg) > 0 {
 		// AR5: where every candidate reaches no leg of some group, as when
 		// a disk node of a pool with no redundancy is down, the election
-		// takes the smallest of them, and none of them is passed over for
-		// it.
-		p.failoverCand = noLeg[0]
+		// takes one of them, and none of them is passed over for it.
+		left = noLeg
 		p.passedOver = slices.DeleteFunc(p.passedOver, func(id uint64) bool {
 			return slices.Contains(noLeg, id)
 		})
 	}
+	// AR5: of those, the one whose reports read the fewest legs in error,
+	// the smallest id between equals; each that reads more is passed over.
+	p.failoverCand, p.moreErrLegs = fewestErrLegs(left, p.judged.errLegs)
+	p.passedOver = append(p.passedOver, p.moreErrLegs...)
+	slices.Sort(p.passedOver)
 	if p.primary != nil {
 		p.info, p.infoRev = w.primaryInfo(p.primaryId)
 	}
 	return p
+}
+
+// logMoreErrLegs logs the standbys the pass passes over for more legs in
+// error than its candidate's (msgSpStandbyMoreErrLegs), when that set
+// changes, and its end (msgSpStandbyErrLegsEven).
+func (w *spWorker) logMoreErrLegs(ctx context.Context, p *spPass) {
+	if slices.Equal(p.moreErrLegs, w.moreErrLegsLogged) {
+		return
+	}
+	was := w.moreErrLegsLogged
+	w.moreErrLegsLogged = slices.Clone(p.moreErrLegs)
+	attrs := []any{
+		slog.Uint64("cluster_id", w.cid),
+		slog.Uint64("sp_id", w.spId),
+	}
+	if len(p.moreErrLegs) == 0 {
+		slog.InfoContext(ctx, msgSpStandbyErrLegsEven,
+			append(attrs, slog.Any("cntlr_ids", was))...)
+		return
+	}
+	counts := make([]int, 0, len(p.moreErrLegs))
+	for _, id := range p.moreErrLegs {
+		counts = append(counts, p.judged.errLegs[id])
+	}
+	slog.WarnContext(ctx, msgSpStandbyMoreErrLegs, append(attrs,
+		slog.Any("cntlr_ids", p.moreErrLegs),
+		slog.Any("err_leg_cnts", counts),
+		slog.Uint64("cand_cntlr_id", p.failoverCand),
+		slog.Int("cand_err_leg_cnt", p.judged.errLegs[p.failoverCand]))...)
+}
+
+// fewestErrLegs is AR5's choice among the candidates its other tests leave,
+// in ascending order: the one whose reports read the fewest legs in error
+// (verdictMemo.errLegs, model.ErrorLegs), the smallest id between equals,
+// and the ones that read more, which the failover passes over. A standby
+// that reads more legs in error than another reaches fewer of the arrays'
+// legs, and mdadm does not start an array from one leg whose superblock
+// still counts the other in sync, so the pool could serve nothing until the
+// role moves again. A single candidate is taken whatever it reads: starting
+// an array from such a leg is the operator's call, by a forced start.
+func fewestErrLegs(
+	cands []uint64,
+	errLegs map[uint64]int,
+) (uint64, []uint64) {
+	if len(cands) == 0 {
+		return 0, nil
+	}
+	best := cands[0]
+	for _, id := range cands[1:] {
+		if errLegs[id] < errLegs[best] {
+			best = id
+		}
+	}
+	var more []uint64
+	for _, id := range cands {
+		if errLegs[id] > errLegs[best] {
+			more = append(more, id)
+		}
+	}
+	return best, more
 }
 
 // failoverEligible is AR5's candidate test on one cntlr: not the primary, not

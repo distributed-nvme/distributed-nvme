@@ -42,6 +42,31 @@ func UnreachedGroups(info *pb.CntlrInfo, grps []*pb.Group) []uint64 {
 	return out
 }
 
+// ErrorLegs are the legs, by id and in ascending order, that read
+// RES_STATUS_ERROR in a cntlr's report (leg_id_to_leg) and do not have two
+// sides, counted as UnreachedGroups counts them: a leg with no row is not counted,
+// nor a leg with two sides, a migrating one. Of the standbys AR5 leaves, the
+// failover passes over each that reads more of them than another does
+// (dnv-worker.md AR5): a standby that reaches fewer legs of an array than
+// another may not start it, as mdadm does not start an array from a leg
+// whose superblock still counts the other in sync. grps are the pool's
+// groups, as UnreachedGroups reads them.
+func ErrorLegs(info *pb.CntlrInfo, grps []*pb.Group) []uint64 {
+	rows := info.GetLegIdToLeg()
+	var out []uint64
+	for _, grp := range grps {
+		for _, leg := range grp.GetLegList() {
+			row, ok := rows[leg.GetLegId()]
+			if ok && row.GetStatus() == pb.ResStatus_RES_STATUS_ERROR &&
+				len(leg.GetSideList()) < 2 {
+				out = append(out, leg.GetLegId())
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // PoolGroups are the groups of a pool's slices, meta and data, and of its
 // clones' clone meta groups, as UnreachedGroups reads them.
 func PoolGroups(slices []*pb.Slice, clones []*pb.Clone) []*pb.Group {

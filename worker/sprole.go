@@ -81,6 +81,13 @@ const (
 	// is the end of it, at Info.
 	msgSpStandbyNoLeg    = "standby reaches no leg"
 	msgSpStandbyLegsBack = "standby reaches its legs again"
+	// msgSpStandbyMoreErrLegs is a standby whose reports read more legs in
+	// error than the failover's candidate's, logged at Warn when the set of
+	// such standbys changes: the failover passes over it (AR5).
+	// msgSpStandbyErrLegsEven is the end of that set, whatever ended it, at
+	// Info: the standbys it named may still read their legs in error.
+	msgSpStandbyMoreErrLegs = "standby reads more legs in error"
+	msgSpStandbyErrLegsEven = "no standby passed over for legs in error"
 	// msgSpSubObjectMissing names the keys MD3 reported missing that the
 	// fan-out drives past: node records, which RW14 leaves to its endpoint
 	// rule, and any record of a latched SP. A live SP's missing listed record
@@ -819,6 +826,10 @@ type spWorker struct {
 	// reaction pass each refused on, so a steady bad conf costs one Error
 	// record rather than one per tick.
 	confRefusal spConfRefusal
+	// moreErrLegsLogged is the last set of standbys logMoreErrLegs logged as
+	// reading more legs in error than the failover's candidate, so a
+	// standing set logs once.
+	moreErrLegsLogged []uint64
 	// react is the reaction half of the coordinator (AR1-AR13): the model
 	// surface of the automatic reactions, the little memo their log records
 	// need, and the records AR5 and AR7 decide by, of the last failover and the
@@ -4762,6 +4773,11 @@ type cntlrDriver struct {
 	// reports in a row that read some such group (noteNoLeg).
 	noLegLogged []uint64
 	noLegRun    int
+	// errLegsLast are the legs the last report at the plan's revision read
+	// ERROR (model.ErrorLegs), so a count holds only the legs two reports in
+	// a row read so (noteNoLeg), and errLegsSeen whether there was one.
+	errLegsLast []uint64
+	errLegsSeen bool
 	// synced is the last revision a report handed the coordinator, so a
 	// standing reply does not report every round (RW22).
 	synced uint64
@@ -5343,10 +5359,12 @@ func planGroups(plan *cntlrPlan) []*pb.Group {
 // revision, the groups of which it reaches no leg (model.UnreachedGroups),
 // and marks the cntlr for AR5 once two such reports in a row read some: one
 // report can read so for a moment, as in a sysfs walk that did not answer
-// or while a disk node rewrites a path. A report at another revision
-// changes nothing; a report with no such group, and any report while the
-// plan is a primary's or a disabled cntlr's, clears the mark, the latter
-// with no record.
+// or while a disk node rewrites a path. It counts, the same way, the legs
+// that report and the one before it both read ERROR (model.ErrorLegs),
+// which AR5 compares the standbys by. A report at another revision changes
+// nothing; a report with no such group clears the mark, and any report
+// while the plan is a primary's or a disabled cntlr's clears the mark and
+// the count, with no record.
 func (d *cntlrDriver) noteNoLeg(
 	ctx context.Context,
 	r *replyState,
@@ -5356,12 +5374,28 @@ func (d *cntlrDriver) noteNoLeg(
 	if plan.primary || plan.req.GetCntlr().GetDisabled() {
 		d.noLegRun = 0
 		d.noLegLogged = nil
+		d.errLegsLast, d.errLegsSeen = nil, false
 		d.memo.noteNoLeg(d.cntlrId, false)
+		d.memo.noteErrLegs(d.cntlrId, 0)
 		return
 	}
 	if r.revision != plan.req.GetRevision() {
 		return
 	}
+	errLegs := model.ErrorLegs(info, planGroups(plan))
+	both := 0
+	for _, legId := range errLegs {
+		if _, ok := slices.BinarySearch(d.errLegsLast, legId); ok {
+			both++
+		}
+	}
+	// A child's first report has none before it to compare with, as after
+	// a restart of the child: it leaves the memo's count as it was, as the
+	// first of two reports leaves the no-leg mark.
+	if d.errLegsSeen {
+		d.memo.noteErrLegs(d.cntlrId, both)
+	}
+	d.errLegsLast, d.errLegsSeen = errLegs, true
 	grpIds := model.UnreachedGroups(info, planGroups(plan))
 	if len(grpIds) == 0 {
 		d.noLegRun = 0

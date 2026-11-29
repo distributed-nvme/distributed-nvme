@@ -641,9 +641,10 @@ const (
 	// The rows a pool's cap left out: how many, and where to read them.
 	StatusKind_STATUS_KIND_MORE StatusKind = 14
 	// An enabled standby with no health epoch whose latest report reads
-	// RES_STATUS_ERROR on every leg of a group: the failover passes over it
-	// while another candidate stands, once two of its reports in a row read
-	// so (dnv-worker.md AR5). Appended, never renumbered.
+	// RES_STATUS_ERROR on every leg of a group, or more legs in error than
+	// another candidate's: the failover passes over it while another
+	// candidate stands, once two of its reports in a row read so
+	// (dnv-worker.md AR5). Appended, never renumbered.
 	StatusKind_STATUS_KIND_STANDBY StatusKind = 15
 )
 

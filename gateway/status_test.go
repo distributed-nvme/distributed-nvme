@@ -2144,6 +2144,76 @@ func TestStatusSubsystemHostCutPending(t *testing.T) {
 	stWantAge(t, rows[0], 30*time.Second)
 }
 
+// TestStatusStandbyThatReadsMoreLegsInError pins the status read's second
+// standby row (dnv-worker.md AR5): of two enabled standbys with no health
+// epoch, the one whose report reads ERROR on one leg of a group, where the
+// other reads none, gives one STATUS_KIND_STANDBY row naming both counts,
+// and the other none; a standby alone gives none whatever it reads.
+func TestStatusStandbyThatReadsMoreLegsInError(t *testing.T) {
+	const standbyId, otherId = stCntlr + 1, stCntlr + 2
+	errRow := &pb.ResInfo{Status: pb.ResStatus_RES_STATUS_ERROR}
+	for _, tc := range []struct {
+		name string
+		two  bool
+		// other is the second standby's reply: its report, nil for a reply
+		// with none.
+		other *pb.CntlrInfo
+		want  int
+	}{
+		{"two standbys", true, &pb.CntlrInfo{
+			LegIdToLeg: map[uint64]*pb.ResInfo{stLeg: stOkRow(),
+				stLeg2: stOkRow()}}, 1},
+		{"one standby", false, nil, 0},
+		// The worker passes these over before it compares.
+		{"the other's node does not know it", true, nil, 0},
+		{"the other's sweep left a stack", true, &pb.CntlrInfo{
+			StackLeft: true,
+			LegIdToLeg: map[uint64]*pb.ResInfo{stLeg: stOkRow(),
+				stLeg2: stOkRow()}}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newStEnv(t)
+			cn, _ := env.addCn("cn")
+			cn2, fake2 := env.addCn("cn2")
+			cn3, fake3 := env.addCn("cn3")
+			fake2.setInfo(nil, nil, nil, &pb.CntlrInfo{
+				LegIdToLeg: map[uint64]*pb.ResInfo{stLeg: errRow,
+					stLeg2: stOkRow()},
+			})
+			fake3.setInfo(nil, nil, nil, tc.other)
+			if tc.two && tc.other == nil {
+				fake3.setCntlrReply(&pb.AgentReply{
+					Code: common.ReplyCodeUnknownObject})
+			}
+			p := env.newPool("p0", cn, stDns(env))
+			p.conf.CntlrIdList = append(p.conf.CntlrIdList, standbyId)
+			p.cntlrs[standbyId] = &pb.Cntlr{AddrPort: cn2,
+				NvmeTrConf: testTrConf(cn2)}
+			if tc.two {
+				p.conf.CntlrIdList = append(p.conf.CntlrIdList, otherId)
+				p.cntlrs[otherId] = &pb.Cntlr{AddrPort: cn3,
+					NvmeTrConf: testTrConf(cn3)}
+			}
+			env.put(p)
+			var got []*pb.StatusRow
+			for _, row := range stRowsOf(env.status(0, ""), "p0") {
+				if row.GetKind() == pb.StatusKind_STATUS_KIND_STANDBY {
+					got = append(got, row)
+				}
+			}
+			if len(got) != tc.want {
+				t.Fatalf("standby rows %v, want %d", got, tc.want)
+			}
+			if tc.want == 1 && (got[0].GetCntlrId() != standbyId ||
+				!strings.Contains(got[0].GetText(),
+					"reads more legs in error than another candidate, 1 to 0")) {
+				t.Fatalf("the row %v, want cntlr %d's naming 1 to 0", got[0],
+					standbyId)
+			}
+		})
+	}
+}
+
 // TestStatusStandbyThatReachesNoLeg pins the status read's standby row
 // (architecture.md, Clusters, GetClusterStatus): it asks each enabled
 // standby with no health epoch for its latest report, and lists one row of

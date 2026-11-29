@@ -273,7 +273,11 @@ status and the reason of the row it shows follow where it has them:
   disk nodes, and a failover passes over it while another standby can
   take the role, once two of its reports in a row read so; a row after
   only one such report can name a standby a failover would still choose.
-  Look at the paths between its controller node and those disk nodes.
+  Look at the paths between its controller node and those disk nodes. A
+  `standby` line also names an enabled standby with no health epoch whose
+  latest report reads more legs in error than another candidate's, with
+  both counts: a failover passes over it too, by the legs two of its
+  reports in a row read so. Look at its paths the same way.
 - `worker`: no worker of a role (dn, cn or sp) has its record in etcd,
   the record a running worker writes again every few seconds; or one
   worker has not written its record for twice the default time between
@@ -6236,8 +6240,9 @@ What dnv does alone:
   `primary_unhealthy`, 4 seconds at the default, is failed over to the
   pool's enabled cntlr with no health epoch whose agent does not refuse
   the worker's syncups, the one with the smallest id; it passes over a
-  standby that reaches no leg of some group (a `standby` line of the status
-  read) while another one can take the role. When the agent of
+  standby that reaches no leg of some group, and one that reads more legs
+  in error than another (each a `standby` line of the status read), while
+  another one can take the role. When the agent of
   each enabled standby with no health epoch refuses the worker's syncups,
   no failover comes, and the worker logs `reaction skipped` with the
   reason `candidate_refuses`. The worker holds an agent as refusing from
@@ -8935,8 +8940,9 @@ primary at its next pass over the pool, with no event threshold to wait
 out; it makes such a pass every check interval, 2 seconds at the default.
 It takes, of the other cntlrs that are enabled and have no health epoch,
 the one with the smallest id, and passes over one whose agent refuses its
-syncups, and one that reaches no leg of some group (a `standby` line of
-the status read) while another can take the role. It does not ask whether
+syncups, one that reaches no leg of some group, and one that reads more
+legs in error than another (each a `standby` line of the status read),
+while another can take the role. It does not ask whether
 the hosts reach that cntlr. It
 first gives the old primary its demotion and waits up to three seconds for
 it to report the demotion done; then the disk nodes fence the old primary,
