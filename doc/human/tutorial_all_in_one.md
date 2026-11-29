@@ -422,10 +422,10 @@ and `"placeable_bytes":"19327352832"`, 18 GiB.
 Check: the worker has made each node follow its record. The agent's own
 report shows every row OK: on a disk node the disk, the disk node's header
 on it with its record of which extents each side holds, the nvmet port and
-the agent's local files, four rows; on the controller node the port and the
-agent's local files, two rows. The worker reaches a new node within a few
-seconds, and until then the count is 0. Repeat until the counts are 4, 4, 4,
-4 and 2.
+the agent's local files, four rows; on the controller node the port, the
+agent's local files and its write cache device, three rows. The worker
+reaches a new node within a few seconds, and until then the count is 0.
+Repeat until the counts are 4, 4, 4, 4 and 3.
 
 <!-- test
 wait 60
@@ -433,7 +433,7 @@ out 4
 out 4
 out 4
 out 4
-out 2
+out 3
 -->
 ```
 ./dnvctl --gateway-address 127.0.0.1:29527 --cluster c0 dn inspect --addr 127.0.0.1:29900 | grep -o RES_STATUS_OK | wc -l
