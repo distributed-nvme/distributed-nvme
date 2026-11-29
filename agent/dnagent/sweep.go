@@ -885,7 +885,8 @@ func (s *DnAgentServer) sweepSide(
 	claims := s.collectClaims(plan.clusterId, plan.dnId)
 	wanted := sideWanted(plan)
 	chain := s.buildSideChain(ctx, plan, actual, claims, wanted, spKnown, res)
-	if !st.synced.Load() && s.migrHeldBack(ctx, actual, claims, plan.spId) {
+	if !st.synced.Load() && s.migrHeldBack(ctx, actual, claims,
+		plan.clusterId, plan.dnId, plan.spId) {
 		// The pool's migration objects that no held side claims wait for
 		// every side of the pool to be synced (spFullyKnown): this side's
 		// round names its wait, so the worker sends its SyncupSide (DN2).
@@ -949,15 +950,21 @@ var errSideAwaitsSyncup = errors.New("waits for its first SyncupSide of " +
 	"claims wait for every side of the pool to be synced")
 
 // migrHeldBack says whether the node holds a migration object of the pool
-// spId that no held side claims: a d2, d3 or d5 device, or a clone-metadata
-// record. Such an object is neither removed nor named while a side of the
-// pool is not synced (spFullyKnown), so an unsynced side names its own wait
-// instead. A record read that does not answer says no; the device test
-// stands alone.
+// spId that no held side claims: a d2, d3 or d5 device, a migration source
+// export of this disk node (a :3: NQN), or a clone-metadata record. Such an
+// object is neither removed nor named while a side of the pool is not
+// synced (spFullyKnown), so an unsynced side names its own wait instead. An
+// export is claimed apart from its d2 (sideClaims.migrSrcNqn), so at
+// SP_LEVEL_NO_SIDE, the one level that wants the d2 and no export, an export
+// left from a level below has nothing else beside it to name the wait. A record
+// read that does not answer says no, as does an nvmet listing that did not
+// answer (no export listed); the device test stands alone.
 func (s *DnAgentServer) migrHeldBack(
 	ctx context.Context,
 	actual *dnActual,
 	claims *sideClaims,
+	clusterId uint64,
+	dnId uint64,
 	spId uint64,
 ) bool {
 	for _, dn := range actual.ours {
@@ -974,6 +981,18 @@ func (s *DnAgentServer) migrHeldBack(
 			if _, held := claims.migrSrcDm[pair]; !held {
 				return true
 			}
+		}
+	}
+	for _, nqn := range actual.nvmetSubsys {
+		parts, ok := common.ParseNqn(nqn)
+		if !ok || parts.Kind != common.NqnKindMigrSrc ||
+			parts.Ids[0] != clusterId || parts.Ids[1] != dnId ||
+			parts.Ids[2] != spId {
+			continue
+		}
+		if _, held := claims.migrSrcNqn[[2]uint64{
+			parts.Ids[2], parts.Ids[3]}]; !held {
+			return true
 		}
 	}
 	recs, err := s.meta.CloneMetaRecords(ctx)
@@ -1066,8 +1085,8 @@ func sideIdAttrs(plan *sidePlan) []any {
 // strands the destination's dm-clone. The wait ends by itself: a side with no
 // file loaded answers its Check round "unknown side" until its SyncupSide
 // stores the request, and a side loaded from its file names its own wait
-// (migrHeldBack) while a migration device or record of its pool is not
-// claimed; from its SyncupSide on, the verdicts its reads store (SH29), which
+// (migrHeldBack) while a migration device, a source export of this disk
+// node or a record of its pool is not claimed; from its SyncupSide on, the verdicts its reads store (SH29), which
 // the Check rounds answer, name every unwanted one, which re-drives its
 // removal.
 func (s *DnAgentServer) buildSideChain(

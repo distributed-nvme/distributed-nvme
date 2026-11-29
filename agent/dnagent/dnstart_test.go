@@ -292,6 +292,94 @@ func TestAStartOnAnOlderSideFileKeepsItsMigration(t *testing.T) {
 	}
 }
 
+// TestAStartNamesTheWaitOfALeftoverSourceExport: a migration source whose
+// side file is at SP_LEVEL_NO_SIDE, which wants the source's device and no
+// export, while its export is still there — the converge of that request
+// removed the side's exports to the cns and failed to remove the source's,
+// and the agent restarted. The start removes nothing,
+// and the pool's migration objects wait for every side of the pool to be
+// synced (spFullyKnown), the export too. The side's round names its wait
+// (migrHeldBack), so the worker sends its SyncupSide, and the export goes
+// with that syncup while the device stays (DN2). Without the test of the
+// exports, the round read clean, and the export stayed until the pool's
+// next revision.
+func TestAStartNamesTheWaitOfALeftoverSourceExport(t *testing.T) {
+	srv, node := newTestServer(t)
+	ctx := context.Background()
+	nf := common.NewNameFmt(common.DefaultLocalStorPrefix)
+	srcDm := nf.DnMigrSrcName(testCluster, testDn, testSp, testMigrId)
+	srcNqn := nf.MigrSrcNqn(testCluster, testDn, testSp, testMigrId)
+	syncupBoth(t, srv, 1, testSide)
+	if reply, err := srv.SyncupSide(ctx, migrSrcReq(2)); err != nil ||
+		reply.GetAgentReply().GetCode() != 0 {
+		t.Fatalf("the source's SyncupSide: %v, %v",
+			reply.GetAgentReply(), err)
+	}
+	if !dmPresent(node, srcDm) || !subsysPresent(node, srcNqn) {
+		t.Fatal("fixture is wrong: the source role was never built")
+	}
+
+	// The worker's request at SP_LEVEL_NO_SIDE: its converge removes the
+	// side's exports to the cns, and the removal of the source's export
+	// fails. Then the agent restarts.
+	noSide := migrSrcReq(3)
+	noSide.SideConf.SpLevel = pb.SpLevel_SP_LEVEL_NO_SIDE
+	node.mu.Lock()
+	node.failCmdAlways[srcNqn] = "Device or resource busy"
+	node.mu.Unlock()
+	if _, err := srv.SyncupSide(ctx, noSide); err != nil {
+		t.Fatalf("the SyncupSide at NO_SIDE: %v", err)
+	}
+	node.mu.Lock()
+	delete(node.failCmdAlways, srcNqn)
+	node.mu.Unlock()
+	for _, cn := range []uint64{testCn0, testCn1} {
+		if nqn := nf.SideToCnNqn(testCluster, testSp, testLeg, cn); subsysPresent(node, nqn) {
+			t.Fatalf("fixture is wrong: %s still exported at NO_SIDE", nqn)
+		}
+	}
+	if !subsysPresent(node, srcNqn) || !dmPresent(node, srcDm) {
+		t.Fatal("fixture is wrong: the failed removal left no export")
+	}
+	stopTestServer(t, srv)
+	node.Reset()
+	srv = startTestServer(t, node)
+	if calls := removalCalls(node); len(calls) != 0 {
+		t.Fatalf("the startup pass removed: %v", calls)
+	}
+	if !subsysPresent(node, srcNqn) {
+		t.Fatal("fixture is wrong: the start removed the source's export")
+	}
+
+	// The side's round names its wait, though the file is at the worker's
+	// revision.
+	round, _ := checkSideNow(srv, traced("leftover export"),
+		&pb.CheckSideRequest{
+			ClusterId: testCluster, DnId: testDn,
+			SidePointer: sidePtr(testSide), Revision: 3, ShowInfo: true,
+		}, nil)
+	if got := round.GetAgentReply(); got.GetCode() !=
+		common.ReplyCodeLeftover || !strings.Contains(got.GetDetails(),
+		"waits for its first SyncupSide") {
+		t.Fatalf("the unsynced side's round = %v, want the leftover code "+
+			"naming its wait", got)
+	}
+
+	// Its SyncupSide removes the export and keeps the device.
+	node.Reset()
+	if reply, err := srv.SyncupSide(ctx, noSide); err != nil ||
+		reply.GetAgentReply().GetCode() != 0 {
+		t.Fatalf("the source's SyncupSide after the restart: %v, %v",
+			reply.GetAgentReply(), err)
+	}
+	if subsysPresent(node, srcNqn) {
+		t.Errorf("%s still exported after the SyncupSide", srcNqn)
+	}
+	if !dmPresent(node, srcDm) {
+		t.Errorf("the SyncupSide removed %s, which NO_SIDE keeps", srcDm)
+	}
+}
+
 // TestAStartRetiresAnUnnamedSuspendedLinear: the startup pass removes
 // nothing, but it still runs P0, which removes nothing: a per-CN linear left
 // suspended, of a side the stored list does not name, goes onto its dm-error

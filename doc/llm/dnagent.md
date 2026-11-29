@@ -2257,11 +2257,16 @@ which wait for every side of the pool to be synced (`spFullyKnown`), are
 neither removed nor named by any sweep, a `SyncupDn`'s included; the side's
 own pass then names its wait while the node holds a migration device
 (`DnMigrSrcName`, or a destination's dm-clone or its clone-metadata
-wrapper) or a clone-metadata record of its pool that no held side claims
-(`migrHeldBack`), which brings its `SyncupSide`. A migration source export
-whose side's stored level wants the source's device but no export
-(`SP_LEVEL_NO_SIDE` and up) names no wait, so it stays until a `SyncupSide`
-of the pool's sides comes for another reason (Known limits). What the start names is in the observations' codes, and the
+wrapper), a migration source export of this disk node, or a
+clone-metadata record of its pool that no held side claims
+(`migrHeldBack`), which brings its `SyncupSide`. The export is tested
+apart from its device, as they are claimed apart (DN6): a side whose
+stored level is `SP_LEVEL_NO_SIDE`, the one level that wants the source's device and no export, claims the device, and an
+export left from a level below would otherwise name no wait and stay until
+a `SyncupSide` of the pool's sides came for another reason. A
+destination's source connection is not tested: it has its unclaimed
+wrapper beside it, which names the wait, but where a teardown could not
+read its host NQN (Known limits). What the start names is in the observations' codes, and the
 revision of a file older than the worker's differs from the one it wants,
 so the worker's first round sends the `Syncup*` (`dnv-worker.md` RW4); a
 clean start stays clean. Reason: removal by an older list frees the
@@ -2596,8 +2601,8 @@ and the wait ends by itself: a side with no file loaded answers its Check
 round `ReplyCodeUnknownObject` until its `SyncupSide` stores the request, and
 that rejection is what brings the `SyncupSide` (`dnv-worker.md` RW4); a side
 loaded from its file names its own wait while the node holds a migration
-device or a clone-metadata record of its pool that no held side claims
-(`migrHeldBack`, DN2), so its rounds answer the leftover code, which brings
+device, a migration source export of this disk node or a clone-metadata
+record of its pool that no held side claims (`migrHeldBack`, DN2), so its rounds answer the leftover code, which brings
 it; once every side of the sp this node may host is synced, the next pass
 judges the object by the claim rule again. A destination's source connection waits with its
 dm-clone, not only behind L3's stop rule: with the clone out of the chain,
@@ -4790,16 +4795,15 @@ else reported through `agent_reply` is still a protocol-level refusal.
 
 ## Known limits
 
-* A migration source export is held back with its pool's migration
-  objects until every side of the pool is synced (DN2; DN6, Scope 1), but
-  names no wait of its own: the side's own pass names one only for a
-  migration device or a clone-metadata record (`migrHeldBack`), and a
-  source export always has its unclaimed source device beside it but where
-  its side's stored level wants that device and no export
-  (`SP_LEVEL_NO_SIDE` and up). Such an export stays until a `SyncupSide` of
-  the pool's sides comes for another reason, such as a new revision, while
-  the side's rounds read clean. A destination's source connection always
-  has its unclaimed wrapper beside it, which names the wait.
+* A migration destination's source connection names no wait of its own
+  while a side of its pool is not synced (DN2, `migrHeldBack`): it is held
+  back with the pool's migration objects, and its unclaimed wrapper beside
+  it names the wait. A teardown whose read of the connection's host NQN
+  failed leaves the connection out of its chain while it removes the
+  dm-clone and the wrapper (DN6), and if the agent then restarts before the
+  next pass, the connection stands alone: the side's rounds read clean,
+  and it stays until a `SyncupSide` of the pool's sides comes for another
+  reason. Nothing is lost by it.
 * The migration destination's connect to the migration source export
   (DN13) takes no connect place and dials nothing first, as the cn agent's
   connects do (`cnagent.md` CN10). A source disk node whose machine is down
