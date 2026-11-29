@@ -2191,7 +2191,12 @@ the connect attempted.
   seconds after it was sent, and in 11 none of the four did, held 0 of 4:
   the loss of `scope.md`'s entry "A host's fsync completes after the primary
   died with its writes". In every run every write whose fsync completed
-  before the reset read back. The stage counts the
+  before the reset read back. Of five runs at one slice with no delay, none
+  met a job in its fsync, each job in its write, and every write read
+  back, so they show the loss neither way; three runs with the delay and
+  the writer that sends each write with direct IO and O_DSYNC read back
+  every write, the one each job had in flight at the reset among them.
+  The stage counts the
   fsyncs in flight, held or lost, logs each lost one with its times and the
   longest write or fsync of any job, and asserts nothing of them; the loss is
   a known limit, to be fixed later. A commit slowed this way is not the lab's
