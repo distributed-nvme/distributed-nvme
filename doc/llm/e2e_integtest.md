@@ -460,8 +460,9 @@ allowance for its file system's tables; each stays allocated until the case
 ends, as a thin delete hands no block back to a backing file. The slack
 holds the rest a case writes, react's chunks across the grow mark and the
 cutoff case's writers among them, and what the ops case's file system takes
-past that allowance at more slices (Known limits, The new data checks ran at
-one slice). The many-pools case's disk nodes each carry sides of many
+past that allowance at more slices (Known limits, The new data checks'
+cost at more slices is not measured). The many-pools case's disk nodes
+each carry sides of many
 pools, and a guest's disk nodes fill one at a time once each has few
 extents left (`architecture.md`, Finding DN candidates), so each of its
 backing files has a cap of its own where that is above the default cases'
@@ -2194,12 +2195,15 @@ the connect attempted.
 (`architecture.md`, The write cache a path reads), so the fsyncs of the
 writes the host sends again to the new primary commit their mappings; the
 stage logs the median of those fsyncs.
-* **The new data checks ran at one slice.** The stamped writer, the status
-  check, the flush stage, the group cut, the fstrim step and the copy
-  case's two crashes of a disk-node guest have run at one slice only;
-  their cost at more slices, the copy case's crashes recovering every
-  group with a side on the reset guest and the fstrim step's file system
-  tables, is not measured, and the run cap's slack covers it untested.
+* **The new data checks' cost at more slices is not measured.** The
+  stamped writer, the status check, the flush stage, the group cut, the
+  fstrim step and the copy case's two crashes of a disk-node guest have
+  run in the suite at one slice and at the slice counts of its other
+  runs, where the react case's pool holds at most its own cap of slices
+  (`REACT_SLICE_CAP`); their cost at more slices, the copy case's
+  crashes recovering every group with a side on the reset guest and the
+  fstrim step's file system tables, is not measured, and the run cap's
+  slack covers it untested.
   Above one slice the group cut's writer writes every slice in turn, so the
   write that meets the 3 second cut on slice 0 can be sent late in it, and
   the cut's own proof, the pause, is logged there, not asserted; the cut's
