@@ -579,7 +579,9 @@ The base state is the agent's one nvmet port: `EnsurePort` (`dnagent.md`
 SH19: the agent's `--nvmet-port-id` port, default `NvmetPortId`, from the
 transport flags plus the three fixed ANA groups), whose outcome is
 `port_info`. `CnInfo` also carries the node's store row, `store_info`, as
-`dnagent.md` DN18 gives it (CN28). CN host-facing namespaces only ever use
+`dnagent.md` DN18 gives it, and its write cache row, `wcache_info`, from
+the last look or make of the write cache loop device, which the converge
+asks for while the agent does not know it to work (CN15, CN28). CN host-facing namespaces only ever use
 the optimized and the inaccessible group — the non-optimized group exists on
 every port (`architecture.md`, [D4]) but no cn code path assigns it. The CN
 keeps no clone's metadata: a clone's dm-clone keeps it on the clone's clone
@@ -3808,10 +3810,18 @@ checked again by its backing file and its write cache; with none, the
 converge looks for the one an earlier process of the agent made
 (`losetup -j`), and makes one where none is; a read that does not answer
 keeps the device last found, and a loop device the make put there that
-does not read as wanted is detached again. A look or a make that fails is
-logged at Warn and not tried again before `common.CnWcacheRetry`, and the
-dm-error then gets `agent.ErrorTable`; so is a two-target table whose load
-fails, and a writable dm-error that had the one-target table is resumed on
+does not read as wanted is detached again. A CN's converge asks for the
+device too while the agent does not know it to work, so a node has it, or
+shows that it cannot, from its first `SyncupCn` on, before any cntlr is
+placed there. A look or a make that fails is logged at Warn and not tried
+again before `common.CnWcacheRetry`, and so is a two-target table whose
+load fails; after either the node's write cache row (`CnInfo.wcache_info`,
+CN28) reads `RES_STATUS_ERROR` with its error until a look or a make finds
+or makes the device, which turns it OK, and once the retry wait has passed
+the CN's read names the device absent among its redrive pieces (CN30), so
+the worker re-sends the `SyncupCn` whose converge tries again. The
+dm-error then gets `agent.ErrorTable`, as it does after a two-target table
+whose load fails, and a writable dm-error that had the one-target table is resumed on
 it, while a failed create leaves none in that pass and a failed reload over
 any other table, or over a read-only device, leaves it suspended for the
 next pass (`Dm.Reload` fails closed). A read neither looks nor
@@ -6286,6 +6296,19 @@ The rows, each with its `res_name` and what its probe checks:
   runs `rm`. Reason: a quiet node whose store disk is full shows nothing
   until a save fails, and is offered for new cntlrs meanwhile, which it
   cannot save.
+* `CnInfo.wcache_info`, the write cache row, named by
+  `NameFmt.CnWcacheFile`: `RES_STATUS_ERROR` with the error of the last
+  look or make of the write cache loop device while it failed,
+  `RES_STATUS_OK` once one found or made it, and no row before any ended
+  (CN15; `wcacheRow`), on both channels; a read reports what the last
+  converge tried, as it never looks or makes. Reason: while the device
+  cannot be made, the td's dm-errors report no write cache, and a host that
+  connects meanwhile reads its path as having none and keeps that reading,
+  so after a failover onto it its fsyncs send no flush; the error row gives
+  the node a health epoch, so it takes no new cntlr (`dnv-worker.md` HL1),
+  and the status read lists it. The row marks the node alone: it moves no
+  cntlr off the node, and a failover can still choose a standby there
+  (`dnv-worker.md`, Known limits).
 * `ss_id_to_subsystem`, named by the subsystem NQN: configfs: present,
   "attr_allow_any_host" "0" (one found with it set reports
   `RES_STATUS_ERROR`), cntlid range, serial and model (trimmed,

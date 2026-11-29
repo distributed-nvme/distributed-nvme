@@ -431,7 +431,9 @@ func (s *CnAgentServer) syncupCnAdds(
 
 // convergeCn builds the once-per-CN base state of architecture.md, Controller
 // node, common, probe-first (CN5): the agent's nvmet port, whose outcome is
-// the CnInfo row. A failure is that row's and never aborts the pass (CN29).
+// the CnInfo's port row, beside the store row and the write cache row, which
+// report what the agent last saw (CN28). A failure is its row's and never
+// aborts the pass (CN29).
 //
 // CN6: QoS is accepted and not enforced (architecture.md, Controller node,
 // common, and Known limits): an `io.max` written from any agent-created cgroup
@@ -447,10 +449,18 @@ func (s *CnAgentServer) convergeCn(
 	// its own, as the CN's read writes (agent.ResTracker.In).
 	t := st.tracker.In(ctx)
 	// The store row (CN28): after a SyncupCn whose save held it reads OK,
-	// and at startup the store has refused no write yet.
+	// and at startup the store has refused no write yet. The write cache
+	// loop device is asked for here too while it is not known to work, so
+	// the write cache row reads from the node's first SyncupCn on, and the
+	// SyncupCn a read's redrive brings tries the device again (wcacheRow,
+	// wcacheRedrive; CN15).
+	if !s.wcacheWorks() {
+		s.wcacheDevNo(ctx, true)
+	}
 	return &pb.CnInfo{
-		StoreInfo: s.store.Row(t),
-		PortInfo:  s.ensurePort(ctx, t),
+		StoreInfo:  s.store.Row(t),
+		PortInfo:   s.ensurePort(ctx, t),
+		WcacheInfo: s.wcacheRow(t),
 	}
 }
 
@@ -603,7 +613,11 @@ func (s *CnAgentServer) probeCn(
 	_ = s.store.Probe(ctx,
 		s.nf.LocalCnProbePath(req.GetClusterId(), req.GetCnId()))
 	info.StoreInfo = s.store.Row(t)
+	info.WcacheInfo = s.wcacheRow(t)
 	var redrive []agent.BaseRedrive
+	if piece := s.wcacheRedrive(); piece != nil {
+		redrive = append(redrive, *piece)
+	}
 	portName := fmt.Sprintf("%d", s.port.PortId)
 	portState, details, err := s.nvmet.ProbePortState(
 		ctx, s.port.PortId, s.port)

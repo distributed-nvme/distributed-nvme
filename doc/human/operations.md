@@ -2287,7 +2287,9 @@ mount settings of steps 3, 4 and 6.
 Words: the **node check** is `dnv-agent check dn` or `dnv-agent check cn`,
 a run of the agent program that reads the node and reports, one line each,
 what the agent needs to work and what dnv's safety rests on. It starts no
-agent and changes nothing on the node. The **md replay** is the check's
+agent and changes nothing on the node, but for one small file and loop
+device on a controller node, which it makes to see that the agent can make
+its write cache device and removes again. The **md replay** is the check's
 `--md-replay` mode on a controller node: it runs md's start rules on two
 small loop devices with the node's mdadm and kernel.
 
@@ -2395,9 +2397,10 @@ report, an agent starts. It logs the version of the program, the kernel
 release and, on a controller node, the mdadm version once when it starts,
 as the record `agent node versions`.
 
-When to stop: the check exits 2 as root, or the md replay names something
-it could not remove. Ask for help; remove what the replay names by hand
-with `mdadm --stop`, `losetup -d` and `rm -rf`.
+When to stop: the check exits 2 as root, or the md replay or the write
+cache line names something it could not remove. Ask for help; remove what
+the replay names by hand with `mdadm --stop`, `losetup -d` and `rm -rf`,
+and what the write cache line names with `losetup -d` and `rm -f`.
 
 Tested: unit tests check each line of the report at each level on modelled
 nodes, the exit statuses, and the md replay against a stand-in mdadm,
@@ -5566,8 +5569,9 @@ How to read it:
    - `dn_info` holds a disk node's rows: `disk_info`, its disk; `meta_info`,
      the disk's header block and volume table, where dnv records the disk
      and its sides; `port_info`, its NVMe-oF port; and `store_info`, its
-     store folder. `cn_info` holds a controller node's `port_info` and
-     `store_info`. A row has its `status`, such as `RES_STATUS_OK` or
+     store folder. `cn_info` holds a controller node's `port_info`,
+     `store_info`, and `wcache_info`, the small device that gives the
+     devices of a volume that serves no data a write cache. A row has its `status`, such as `RES_STATUS_OK` or
      `RES_STATUS_ERROR`, its text in `details`, and in `epoch` the time its
      status last changed.
    - `dn_info.disk_counts` holds the disk node's own counts of its volume

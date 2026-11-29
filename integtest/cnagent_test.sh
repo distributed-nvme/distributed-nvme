@@ -523,12 +523,14 @@ assert_thin_ok() { # json td slice label
 		"$4 thin[$2][$3]"
 }
 
-# assert_cn_info_ok covers the two rows of CnInfo: the one base-state
+# assert_cn_info_ok covers the three rows of CnInfo: the one base-state
 # resource, the port (architecture.md, Controller node, common; cnagent.md
-# CN5), and the local store (cnagent.md CN28).
+# CN5), the local store, and the write cache loop device, which a CN's
+# converge asks for (cnagent.md CN15, CN28).
 assert_cn_info_ok() { # json label
 	assert_ok "$1" ".cn_info.port_info.status" "$2 port_info"
 	assert_ok "$1" ".cn_info.store_info.status" "$2 store_info"
+	assert_ok "$1" ".cn_info.wcache_info.status" "$2 wcache_info"
 }
 
 # assert_all_ok fails on any ResInfo under a reply subtree whose status is not

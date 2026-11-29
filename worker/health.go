@@ -719,8 +719,9 @@ func dnObservation(code uint32, info *pb.DnInfo) (healthObs, string) {
 }
 
 // cnObservation applies the HL1 table to one CheckCn/SyncupCn reply. The
-// ERROR sources are port_info and store_info, the two rows a CnInfo
-// carries; an agent that predates the store row sends none, which is no row.
+// ERROR sources are port_info, store_info and wcache_info, the three rows a
+// CnInfo carries; an agent that predates the store row or the write cache
+// row sends none, which is no row.
 func cnObservation(code uint32, info *pb.CnInfo) (healthObs, string) {
 	if !accepted(code) {
 		return healthNone, ""
@@ -728,6 +729,7 @@ func cnObservation(code uint32, info *pb.CnInfo) (healthObs, string) {
 	if resName, bad := firstErrorRow(
 		row{"port_info", info.GetPortInfo()},
 		row{"store_info", info.GetStoreInfo()},
+		row{"wcache_info", info.GetWcacheInfo()},
 	); bad {
 		return healthErrorRow, resName
 	}
@@ -756,7 +758,7 @@ func markCnUnknown(info *pb.CnInfo) {
 	if info == nil {
 		return
 	}
-	markUnknown(info.GetPortInfo(), info.GetStoreInfo())
+	markUnknown(info.GetPortInfo(), info.GetStoreInfo(), info.GetWcacheInfo())
 }
 
 // ---------------------------------------------------------------------------

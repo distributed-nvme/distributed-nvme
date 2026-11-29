@@ -1,7 +1,8 @@
 // Package nodecheck is the node check and the gather of `dnv-agent`
 // (dnagent.md CM5, CM6): `dnv-agent check dn|cn` reads, read-only but for
-// the cn's opt-in md replay, the facts an agent's work and dnv's safety rest
-// on, and reports each with a fix line for what fails or warns; `dnv-agent
+// the cn's opt-in md replay and the cn's write cache row, which makes a file
+// and a loop device and removes both, the facts an agent's work and dnv's
+// safety rest on, and reports each with a fix line for what fails or warns; `dnv-agent
 // collect` gathers a node's state into one archive for a bug report. Neither
 // starts a server, and an agent never runs either.
 package nodecheck

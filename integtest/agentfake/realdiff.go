@@ -153,6 +153,14 @@ var RealDiffs = []RealDiff{
 		Rule: "as CnInfo's store row",
 	},
 	{
+		Info: "CnInfo", Rows: []string{"wcache_info"}, Real: stateOk,
+		Rule: "HL1 of dnv-worker.md reads a node's write cache row for " +
+			"an ERROR alone and takes a missing one as no row, as of an " +
+			"agent that predates it; the fake makes no write cache loop " +
+			"device (cnagent.md CN15), so the node's verdict is the one an " +
+			"OK row gives",
+	},
+	{
 		Info: "SideInfo",
 		Rows: []string{"cn_id_to_dm_error", "cn_id_to_dm_linear",
 			"cn_id_to_nvmeof", "migr_dst_info"},

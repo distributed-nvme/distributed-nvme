@@ -12177,15 +12177,20 @@ dn_node_ready() { # <v> <k>
 		[ "$(jq_of "$CTL_OUT" '.dn_info.store_info.status')" = RES_STATUS_OK ]
 }
 
-# cn_node_ready is the CN twin. CnInfo's two rows: the nvmet port, the base
-# state of architecture.md, Controller node, common, and the local store
-# (probeCn (agent/cnagent/syncup_cn.go)).
+# cn_node_ready is the CN twin. CnInfo's three rows: the nvmet port, the
+# base state of architecture.md, Controller node, common, the local store,
+# and the write cache loop device (probeCn (agent/cnagent/syncup_cn.go)),
+# which an agent of a build before the row does not send, as in the upgrade
+# case, and which is then taken as OK.
 cn_node_ready() { # <v>
+	local wc
 	if ! ctl_try cn inspect --addr "$(cn_addr "$1")"; then
 		return 1
 	fi
+	wc=$(jq_of "$CTL_OUT" '.cn_info.wcache_info.status // "ABSENT"')
 	[ "$(jq_of "$CTL_OUT" '.cn_info.port_info.status')" = RES_STATUS_OK ] &&
-		[ "$(jq_of "$CTL_OUT" '.cn_info.store_info.status')" = RES_STATUS_OK ]
+		[ "$(jq_of "$CTL_OUT" '.cn_info.store_info.status')" = RES_STATUS_OK ] &&
+		{ [ "$wc" = RES_STATUS_OK ] || [ "$wc" = ABSENT ]; }
 }
 
 # sp_sides_provisioned is setup step 7's first wait. It reports progress when

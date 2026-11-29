@@ -1,9 +1,11 @@
 package cnagent
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/distributed-nvme/distributed-nvme/common"
 	pb "github.com/distributed-nvme/distributed-nvme/pb"
@@ -135,6 +137,80 @@ func TestNoLoopDeviceLeavesTheOneTargetTable(t *testing.T) {
 	if got := len(node.callsMatching("cmd losetup")); got != tries {
 		t.Errorf("losetup ran again within the retry wait: %d, then %d",
 			tries, got)
+	}
+}
+
+// TestALoopDeviceThatCannotBeMadeIsANodeErrorRow pins the node's write
+// cache row (CN15, CN28): a CN's converge asks for the loop device, so a
+// node whose losetup fails reports wcache_info RES_STATUS_ERROR with the
+// make's error from its first SyncupCn on, before any cntlr is placed
+// there, and the worker gives it a health epoch (dnv-worker.md HL1); the
+// td's dm-error stays on its one-target table with an OK row of its own.
+// Once common.CnWcacheRetry has passed, the CN's read names the device
+// absent, so the worker re-sends the SyncupCn, at the same revision, whose
+// converge tries again; once losetup works that makes the device, and the
+// row reads OK with no desired change. Before the row, nothing but a Warn
+// record told the fault.
+func TestALoopDeviceThatCannotBeMadeIsANodeErrorRow(t *testing.T) {
+	ctx := context.Background()
+	srv, node := newTestServer(t)
+	clock := withClock(srv)
+	node.mu.Lock()
+	node.failCmdAlways["cmd losetup"] = "losetup: not found"
+	node.mu.Unlock()
+	reply, err := srv.SyncupCn(ctx, cnReq(2, true))
+	if err != nil {
+		t.Fatalf("SyncupCn: %v", err)
+	}
+	row := reply.GetCnInfo().GetWcacheInfo()
+	if row.GetStatus() != pb.ResStatus_RES_STATUS_ERROR ||
+		!strings.Contains(row.GetDetails(), "losetup") {
+		t.Fatalf("the first SyncupCn's write cache row while losetup "+
+			"fails = %v, want an error naming losetup", row)
+	}
+	if got := row.GetResName(); got != srv.nf.CnWcacheFile() {
+		t.Errorf("the write cache row names %q, want the file %q", got,
+			srv.nf.CnWcacheFile())
+	}
+	syncupBoth(t, srv, reqOpts{revision: 2})
+	cnK := cnKey(testCluster, testCn)
+	round := func() *pb.CheckCnReply {
+		srv.refreshCn(ctx, cnK, fixtureCnState(t, srv))
+		return roundCn(srv, "round", 2)
+	}
+	got := round()
+	if got.GetCnInfo().GetWcacheInfo().GetStatus() !=
+		pb.ResStatus_RES_STATUS_ERROR {
+		t.Fatalf("the read's write cache row = %v, want ERROR",
+			got.GetCnInfo().GetWcacheInfo())
+	}
+	if code := got.GetAgentReply().GetCode(); code != 0 {
+		t.Errorf("a round within the retry wait = code %d (%s), want 0",
+			code, got.GetAgentReply().GetDetails())
+	}
+
+	// losetup works again. Past the retry wait the read names the device,
+	// and the re-sent SyncupCn, at the revision the agent holds, makes it.
+	node.mu.Lock()
+	delete(node.failCmdAlways, "cmd losetup")
+	node.mu.Unlock()
+	clock.advance(common.CnWcacheRetry + time.Second)
+	got = round()
+	if got.GetAgentReply().GetCode() != common.ReplyCodeLeftover ||
+		!strings.Contains(got.GetAgentReply().GetDetails(),
+			"write cache loop device") {
+		t.Fatalf("a round past the retry wait = %v, want the device named",
+			got.GetAgentReply())
+	}
+	if _, err := srv.SyncupCn(ctx, cnReq(2, true)); err != nil {
+		t.Fatalf("the re-sent SyncupCn: %v", err)
+	}
+	got = round()
+	if got.GetCnInfo().GetWcacheInfo().GetStatus() !=
+		pb.ResStatus_RES_STATUS_OK || got.GetAgentReply().GetCode() != 0 {
+		t.Errorf("the round after the re-sent SyncupCn = %v, %v; want the "+
+			"row OK and code 0", got.GetCnInfo().GetWcacheInfo(),
+			got.GetAgentReply())
 	}
 }
 

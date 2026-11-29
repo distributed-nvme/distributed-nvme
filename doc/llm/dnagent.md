@@ -1886,8 +1886,9 @@ when it could not run — not root, an output form it does not know, a flag
 it cannot parse, a word given as an argument, or a bare `check` or a word
 after it that names no role — by a `nodecheck.ExitError`, which `main`
 turns into the exit status in place of cobra's error print. It logs at Warn (`log.md`
-R6). Apart from the cn's md replay it changes nothing on the node. The
-rows, by role:
+R6). Apart from the cn's md replay, and the cn's write cache row, which
+makes a file and a loop device and removes both, it changes nothing on the
+node. The rows, by role:
 
 - the kernel release (`agent.KernelRelease`): below the oldest series with
   every feature both agents use fails, outside the tested series warns,
@@ -1994,6 +1995,16 @@ rows, by role:
   the agent refuses to start there, and warns when the check is given
   `--ignore-host-disconnection`, under which the agent starts without the
   cut;
+- cn only, the write cache loop device (`cnagent.md` CN15): the check makes
+  the agent's folder (`common.CnWcacheDir`) when it is not there, writes a
+  file of the device's size in it under a name the agent never uses, puts
+  a loop device over it with `losetup --find --show` and reads its number,
+  then detaches the device, removes the file, and the folder if it made
+  it; a step that fails, or a cleanup that fails, fails the row, naming the
+  step and what is left. Reason: while the agent cannot make that device,
+  its td's dm-errors report no write cache, so a host that connects
+  meanwhile reads its path as having none; a folder root cannot write or a
+  loop device the kernel will not give shows before the agent runs;
 - dn only, the disk's logical block size, read as the agent reads it
   (`Dm.DiskSizes`): any but `DnLogicalBlockSize` fails, as DN3 refuses it;
   and its best and minimum IO size (`Dm.IoSizes`): above

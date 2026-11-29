@@ -10147,8 +10147,10 @@ document and only pointed to here.
   connects again: an older build's (`operations.md`, Upgrade dnv), and
   one of this build that could not make its write cache loop device, which
   loads the one-target table and does not try again before
-  `CnWcacheRetry` (`cnagent.md` CN15); the later reload to the two-target
-  table does not make the host read again. A primary's leg path that
+  `CnWcacheRetry` (`cnagent.md` CN15), its node's write cache row reading
+  error meanwhile, so the node takes no new cntlr (`cnagent.md` CN28); the
+  later reload to the two-target table does not make the host read
+  again. A primary's leg path that
   reads "write through" over a target that reports a write cache is
   scanned again in the primary's converge; until the scan takes, its leg
   reads error and the primary's flushes stop at that path. Read in the

@@ -204,6 +204,26 @@ func TestHealthCnTable(t *testing.T) {
 			want: healthClean,
 		},
 		{
+			// The write cache loop device cannot be made (cnagent.md
+			// CN15).
+			name: "write cache error",
+			info: &pb.CnInfo{
+				PortInfo:   resOk("port"),
+				StoreInfo:  resOk("/var/lib/dnv"),
+				WcacheInfo: resErr("/run/dnv/wcache", "losetup: not found"),
+			},
+			want:    healthErrorRow,
+			wantRes: "/run/dnv/wcache",
+		},
+		{
+			name: "write cache ok",
+			info: &pb.CnInfo{
+				PortInfo:   resOk("port"),
+				WcacheInfo: resOk("/run/dnv/wcache"),
+			},
+			want: healthClean,
+		},
+		{
 			name: "provisioning is not an ERROR row: a clean round",
 			info: &pb.CnInfo{
 				PortInfo: resStatus(
@@ -1539,6 +1559,12 @@ func TestHealthMarkUnknownClearsStaleErrors(t *testing.T) {
 	markCnUnknown(cnStore)
 	if obs, _ := cnObservation(0, cnStore); obs != healthClean {
 		t.Fatalf("cn store obs after markUnknown = %v, want clean", obs)
+	}
+	// And the write cache row (cnagent.md CN15).
+	cnWc := &pb.CnInfo{WcacheInfo: resErr("/run/dnv/wcache", "losetup")}
+	markCnUnknown(cnWc)
+	if obs, _ := cnObservation(0, cnWc); obs != healthClean {
+		t.Fatalf("cn write cache obs after markUnknown = %v, want clean", obs)
 	}
 	side := &pb.SideInfo{
 		SideDevInfo:   resErr("side", "x"),

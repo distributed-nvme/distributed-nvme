@@ -159,6 +159,9 @@ func (t *tree) fileCommand(name string, args []string) (string, int,
 	switch name {
 	case "rm", "rmdir":
 		return "", 0, true
+	case "mkdir":
+		t.dirs[args[len(args)-1]] = true
+		return "", 0, true
 	case "mktemp":
 		return strings.Replace(args[len(args)-1], "XXXXXX", "abc123", 1) +
 			"\n", 0, true
@@ -244,6 +247,9 @@ func (t *tree) osClient() *common.FakeOsClient {
 		WriteFileFn: func(_ context.Context, path, data string) error {
 			t.mu.Lock()
 			defer t.mu.Unlock()
+			if err := t.errs[path]; err != nil {
+				return err
+			}
 			t.written[path] = data
 			t.writtenAt = append(t.writtenAt, path)
 			return nil
@@ -283,9 +289,11 @@ var (
 )
 
 const (
-	labRelease = "7.0.0-42-generic"
-	labDisk    = "/dev/loop0"
-	labDiskNo  = "7:0"
+	labRelease      = "7.0.0-42-generic"
+	labDisk         = "/dev/loop0"
+	labDiskNo       = "7:0"
+	labWcacheLoop   = "/dev/loop9"
+	labWcacheLoopNo = "7:9"
 )
 
 // stockAssemblyRule is mdadm's stock udev rule, as Ubuntu ships it, in the
@@ -375,5 +383,17 @@ func labTree() *tree {
 	f[disk+"/queue/logical_block_size"] = "512\n"
 	f[disk+"/queue/optimal_io_size"] = "0\n"
 	f[disk+"/queue/minimum_io_size"] = "512\n"
+	// The write cache row's loop device (wcacheRow), as the kernel shows
+	// it.
+	t.cmd("losetup --find --show "+wcacheCheckFile, labWcacheLoop+"\n", "",
+		0)
+	t.cmd("losetup -j "+wcacheCheckFile+" --noheadings --output NAME",
+		labWcacheLoop+"\n", "", 0)
+	t.cmd("losetup -d "+labWcacheLoop, "", "", 0)
+	t.devNos[labWcacheLoop] = labWcacheLoopNo
+	loop := "/sys/dev/block/" + labWcacheLoopNo
+	f[loop+"/loop/backing_file"] = wcacheCheckFile + "\n"
+	f[loop+"/size"] = "8\n"
+	f[loop+"/queue/write_cache"] = "write back\n"
 	return t
 }

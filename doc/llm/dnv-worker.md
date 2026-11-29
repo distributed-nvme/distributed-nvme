@@ -2991,11 +2991,14 @@ missed round on `DnConf.err_epoch` or `CnConf.err_epoch`:
   `RES_STATUS_UNKNOWN` (what the worker records itself while the stream is
   dead, `architecture.md`, Live-state reporting — never written to etcd);
 * any `RES_STATUS_ERROR` row in `DnInfo` (`disk_info`, `meta_info`,
-  `port_info`, `store_info`) or `CnInfo` (`port_info`, `store_info`), save
+  `port_info`, `store_info`) or `CnInfo` (`port_info`, `store_info`,
+  `wcache_info`), save
   on a round that answers from an observation no round asked for (below):
   set to now if zero; the store row's error marks the node alone, so a node
   whose local store refuses writes gets no new side or cntlr, and no
-  failover, leg repair or cntlr replacement starts from it — the failover
+  failover, leg repair or cntlr replacement starts from it, and so does a
+  cn's write cache row's (`cnagent.md` CN15), which a failover's choice of
+  a standby does not read (Known limits) — the failover
   of a primary there whose `SyncupCntlr` is refused starts from that
   cntlr's own verdict (HL9); it alone
   withdraws no stuck grow, though it completes AR6's condition for a side
@@ -7226,6 +7229,14 @@ caught.
 
 ## Known limits
 
+* **A failover can choose a standby on a node whose write cache row reads
+  error.** AR5's election (`failoverCandidate`) reads each standby's own
+  `err_epoch`, not its node's, so a cntlr on a controller node that cannot
+  make its write cache loop device (`cnagent.md` CN15) stays a candidate.
+  A host that connected to that standby meanwhile read its path as having
+  no write cache, and after the failover its fsyncs through it send no
+  flush. The row keeps new cntlrs off the node (HL1) and the status read
+  lists it; nothing moves the cntlrs already there.
 * **An agent that is alive but slow holds its object's rounds.** A syncup
   holds its object's loop (RW1) until the agent answers or the syncup
   timeout ends it. The keepalive ends it early only when the agent stops

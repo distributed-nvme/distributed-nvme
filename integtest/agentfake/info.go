@@ -189,7 +189,8 @@ func (a *Agent) dnInfoLocked() *pb.DnInfo {
 }
 
 // cnInfoLocked reports CnInfo's port row (architecture.md, Controller node,
-// common; cnagent.md CN5), and no store row.
+// common; cnagent.md CN5), and no store row and no write cache row
+// (RealDiffs).
 func (a *Agent) cnInfoLocked() *pb.CnInfo {
 	if a.requestLocked(CnKey) == nil {
 		return nil

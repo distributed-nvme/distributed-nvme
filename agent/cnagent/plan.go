@@ -13,7 +13,8 @@ import (
 // per-cntlr ones — one format per CntlrInfo map, keyed by the map's own id so
 // the SH14 epochs follow a resource across converges.
 const (
-	resKeyPort = "port"
+	resKeyPort   = "port"
+	resKeyWcache = "wcache"
 
 	resKeySubsysFmt    = "subsystem/%016x"
 	resKeyNamespaceFmt = "namespace/%016x"

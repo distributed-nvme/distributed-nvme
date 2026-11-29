@@ -249,7 +249,8 @@ sudo -v
 
 First, the node check: the agent program reads the machine as a disk node
 and as a controller node and reports what an agent needs, one line each.
-It starts no agent and changes nothing.
+It starts no agent and changes nothing, but for one small file and loop
+device it makes and removes again as a controller node.
 
 <!-- test
 has 0 failures

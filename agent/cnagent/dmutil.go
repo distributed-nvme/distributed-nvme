@@ -343,6 +343,12 @@ func (s *CnAgentServer) wcacheLoadFailed(
 	s.wcache.mu.Lock()
 	s.wcache.devNo = ""
 	s.wcache.failedAt = s.now()
+	// The write cache row reads the failed load until a find or a make
+	// holds again (wcacheRow).
+	s.wcache.state.Store(&wcacheState{
+		failed: "loading the two-target table of " + name + ": " +
+			err.Error(),
+		at: s.wcache.failedAt})
 	s.wcache.mu.Unlock()
 }
 

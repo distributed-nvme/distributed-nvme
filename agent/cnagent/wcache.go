@@ -10,10 +10,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/distributed-nvme/distributed-nvme/agent"
 	"github.com/distributed-nvme/distributed-nvme/common"
+	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
 // ---------------------------------------------------------------------------
@@ -52,6 +54,19 @@ type wcacheLoop struct {
 	// failedAt is when the last make failed: no make starts again until
 	// common.CnWcacheRetry has passed.
 	failedAt time.Time
+	// state is what the last find, make or two-target load ended with, nil
+	// before any ended: the node's write cache row (wcacheRow) and its
+	// redrive (wcacheRedrive). One atomic value, so a read takes it whole
+	// and without mu, which a find or a make holds across its OS calls.
+	state atomic.Pointer[wcacheState]
+}
+
+// wcacheState is one outcome of the write cache loop device: failed is the
+// error of a find, a make or a load of the two-target table that failed,
+// "" for a find or a make that found or made the device; at is when.
+type wcacheState struct {
+	failed string
+	at     time.Time
 }
 
 // wcacheDevNo answers the number of this agent's write cache loop device,
@@ -85,14 +100,65 @@ func (s *CnAgentServer) wcacheDevNo(ctx context.Context, make bool) string {
 	}
 	if err != nil {
 		s.wcache.failedAt = s.now()
+		s.wcache.state.Store(&wcacheState{failed: err.Error(),
+			at: s.wcache.failedAt})
 		slog.WarnContext(ctx, msgWcacheLoopFailed,
 			slog.String("file", file),
 			slog.String("error", err.Error()))
 		return ""
 	}
 	s.wcache.failedAt = time.Time{}
+	s.wcache.state.Store(&wcacheState{at: s.now()})
 	s.wcache.devNo = devNo
 	return devNo
+}
+
+// wcacheWorks says whether the last find or make found or made the device,
+// with nothing read: a CN's converge then leaves the device to the cntlrs'
+// converges, which check it again (convergeCn).
+func (s *CnAgentServer) wcacheWorks() bool {
+	st := s.wcache.state.Load()
+	return st != nil && st.failed == ""
+}
+
+// wcacheRow is the node's write cache row (CnInfo.wcache_info; CN15, CN28),
+// named by the write cache file: RES_STATUS_ERROR with the error of the
+// last find, make or two-target load while it failed, RES_STATUS_OK once a
+// find or a make has found or made the device, and none before any has
+// ended. A CN's converge asks for the device, so a node reports the row from
+// its first SyncupCn on, before any cntlr is placed there. It reads what the
+// last converge tried, as a read never finds or makes (wcacheDevNo). Reason:
+// while the device cannot be made the td's dm-errors report no write cache,
+// and a host that connects meanwhile reads its path as having none and
+// keeps that reading, so after a failover onto it its fsyncs send no flush;
+// the row gives the node a health epoch, so it takes no new cntlr, and the
+// status read lists it (dnv-worker.md HL1).
+func (s *CnAgentServer) wcacheRow(t *agent.ResTracker) *pb.ResInfo {
+	st := s.wcache.state.Load()
+	switch {
+	case st == nil:
+		return nil
+	case st.failed != "":
+		return t.Err(resKeyWcache, s.nf.CnWcacheFile(), st.failed)
+	}
+	return t.Ok(resKeyWcache, s.nf.CnWcacheFile(), "")
+}
+
+// wcacheRedrive is the write cache device's piece of a CN read's redrive
+// (probeCn, sweepCn): while the row reads its error and common.CnWcacheRetry
+// has passed since, the read names the device absent, so the worker
+// re-sends the SyncupCn, whose converge tries again (convergeCn). Without
+// it the row could clear only with a desired change that reaches a cntlr
+// of the node, as the read never tries and a clean round brings no syncup.
+func (s *CnAgentServer) wcacheRedrive() *agent.BaseRedrive {
+	st := s.wcache.state.Load()
+	if st == nil || st.failed == "" ||
+		s.now().Sub(st.at) < common.CnWcacheRetry {
+		return nil
+	}
+	return &agent.BaseRedrive{What: "write cache loop device " +
+		s.nf.CnWcacheFile(),
+		Err: fmt.Errorf("%w: %s", agent.ErrBaseStateAbsent, st.failed)}
 }
 
 // wcacheKnown is the number of the write cache loop device the agent last

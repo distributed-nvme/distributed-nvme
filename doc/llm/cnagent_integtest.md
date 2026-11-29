@@ -540,7 +540,7 @@ that asks for the counters, which reads them at the call as
   first polling with rounds until no leg row reads pending, as a primary's
   legs do until their probers' first round (CN11). The teardown case runs no
   `CheckCntlr` round, since its cntlrs are gone; each of its stages ends with
-  the fresh `CheckCn` round per CN, code zero and the CN's two rows OK.
+  the fresh `CheckCn` round per CN, code zero and the CN's three rows OK.
 * **Mutation-free.** The mutation reader lists every mutating command, every
   configfs or block write ("os write block" by name) and every discard tried
   ("os discard ranges", one line per range it lists, a range past the

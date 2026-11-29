@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/distributed-nvme/distributed-nvme/agent"
+	"github.com/distributed-nvme/distributed-nvme/common"
 )
 
 func runCheck(t *testing.T, tr *tree, role string) *Report {
@@ -923,19 +925,44 @@ func TestCheckExitsAndPrints(t *testing.T) {
 	}
 }
 
-// The node check reads; it changes nothing on the node.
+// The node check reads; it changes nothing on the node that outlasts it. On
+// a controller node the write cache row makes a file and a loop device and
+// removes both (wcacheRow), and nothing else is written.
 func TestCheckChangesNothing(t *testing.T) {
 	for _, role := range both {
 		tr := labTree()
 		runCheck(t, tr, role)
-		if len(tr.written) != 0 || len(tr.detached) != 0 {
-			t.Errorf("%s: wrote %v, started %v", role, tr.written,
+		written := tr.written
+		if role == RoleCn {
+			wantRemoved := []string{"rm -f " + wcacheCheckFile,
+				"losetup -d " + labWcacheLoop}
+			for _, line := range wantRemoved {
+				if !slices.Contains(tr.commands, line) {
+					t.Errorf("cn: the write cache row did not run %q", line)
+				}
+			}
+			written = map[string]string{}
+			for path, data := range tr.written {
+				if path != wcacheCheckFile {
+					written[path] = data
+				}
+			}
+		}
+		if len(written) != 0 || len(tr.detached) != 0 {
+			t.Errorf("%s: wrote %v, started %v", role, written,
 				tr.detached)
 		}
 		for _, line := range tr.commands {
 			if strings.HasPrefix(line, "sh -c for t in ") {
 				// The commands row's presence check, which names each
 				// command it looks up, losetup among them, and runs none.
+				continue
+			}
+			if role == RoleCn && (line == "losetup --find --show "+
+				wcacheCheckFile || line == "losetup -d "+labWcacheLoop ||
+				line == "losetup -j "+wcacheCheckFile+
+					" --noheadings --output NAME") {
+				// The write cache row's loop device, detached again.
 				continue
 			}
 			for _, verb := range []string{"--create", "--assemble",
@@ -1053,5 +1080,88 @@ func TestHostCutRowSaysAMissingLockdownFile(t *testing.T) {
 			"no lockdown file") {
 			t.Errorf("missing %v: detail %q", missing, res.Detail)
 		}
+	}
+}
+
+// TestTheWriteCacheRow pins the cn's write cache row (cnagent.md CN15): it
+// passes where root can make a loop device over a file in the agent's
+// folder, and removes both, and the folder when it made it; a losetup that
+// fails, a file it cannot write, or a device it cannot detach fails it,
+// naming the step and what is left. A disk node has no such row.
+func TestTheWriteCacheRow(t *testing.T) {
+	rowOf := func(t *testing.T, tr *tree, role string) Result {
+		t.Helper()
+		rep := runCheck(t, tr, role)
+		for _, res := range rep.Results {
+			if res.Name == wcacheName {
+				return res
+			}
+		}
+		return Result{}
+	}
+	if got := rowOf(t, labTree(), RoleDn); got.Name != "" {
+		t.Errorf("a disk node has a write cache row: %+v", got)
+	}
+
+	tr := labTree()
+	if got := rowOf(t, tr, RoleCn); got.Level != LevelOk {
+		t.Fatalf("the lab node's write cache row is %+v, want ok", got)
+	}
+	if !slices.Contains(tr.commands, "rmdir "+common.CnWcacheDir) {
+		t.Errorf("the row made %s and left it", common.CnWcacheDir)
+	}
+
+	there := labTree()
+	there.dirs[common.CnWcacheDir] = true
+	rowOf(t, there, RoleCn)
+	if slices.Contains(there.commands, "rmdir "+common.CnWcacheDir) {
+		t.Errorf("the row removed %s, which was there before it",
+			common.CnWcacheDir)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		setup func(tr *tree)
+		want  string
+	}{
+		{"losetup fails", func(tr *tree) {
+			tr.cmd("losetup --find --show "+wcacheCheckFile, "",
+				"losetup: cannot find an unused loop device", 1)
+		}, "cannot find an unused loop device"},
+		{"the file cannot be written", func(tr *tree) {
+			tr.errs[wcacheCheckFile] = errors.New(
+				"open " + wcacheCheckFile + ": read-only file system")
+		}, "read-only file system"},
+		{"the device cannot be detached", func(tr *tree) {
+			tr.cmd("losetup -d "+labWcacheLoop, "", "busy", 1)
+		}, "left: " + labWcacheLoop},
+		{"the loop device reads write through", func(tr *tree) {
+			tr.files["/sys/dev/block/"+labWcacheLoopNo+
+				"/queue/write_cache"] = "write through\n"
+		}, `want "write back"`},
+		{"a make whose device was not printed", func(tr *tree) {
+			// losetup failed after it attached a device, which the sweep
+			// of the devices over the file finds and detaches.
+			tr.cmd("losetup --find --show "+wcacheCheckFile, "", "killed",
+				1)
+		}, "killed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := labTree()
+			tc.setup(tr)
+			got := rowOf(t, tr, RoleCn)
+			if got.Level != LevelFail || !strings.Contains(got.Detail,
+				tc.want) || got.Fix == "" {
+				t.Errorf("row = %+v, want a failure naming %q and a fix",
+					got, tc.want)
+			}
+			if !slices.Contains(tr.commands, "rm -f "+wcacheCheckFile) {
+				t.Errorf("the row left its file after the failure")
+			}
+			if tc.name != "the device cannot be detached" &&
+				!slices.Contains(tr.commands, "losetup -d "+labWcacheLoop) {
+				t.Errorf("the row left the loop device over its file")
+			}
+		})
 	}
 }

@@ -517,7 +517,10 @@ the bad leg of a cancelled repair that comes back with old data (section
   error devices a write cache (a missing tool, a directory it cannot
   write) uses error devices with no write cache until a later try works,
   and a host that connects meanwhile keeps reading its path as having
-  none, as in the second case. Fourth,
+  none, as in the second case; the node reports a write cache row in
+  error meanwhile, so it takes no new cntlr and the status read lists it,
+  and the node check tries to make such a device and fails where it
+  cannot, but a failover can still choose a standby on that node. Fourth,
   a new primary's path to a leg can read no write cache for a few seconds
   until its rescan takes: the leg's row then reads error, and the worker
   sends the syncup again, which scans it again; until then the primary's

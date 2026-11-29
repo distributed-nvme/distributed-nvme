@@ -149,6 +149,7 @@ func Check(ctx context.Context, env Env, opts CheckOptions) (*Report, error) {
 	c.rep.add(c.ioTimeoutRow(ctx))
 	if cn {
 		c.rep.add(c.hostCutRow(ctx))
+		c.rep.add(c.wcacheRow(ctx))
 	} else {
 		c.rep.add(c.diskBlockRow(ctx))
 		c.rep.add(c.diskIoSizeRow(ctx))

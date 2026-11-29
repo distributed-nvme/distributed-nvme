@@ -853,14 +853,23 @@ func TestFreshSyncupCn(t *testing.T) {
 	)
 	// [D14]: the CN runs no LVM, and CN5's base state is the port alone.
 	// This is the unit-test form of the repo-wide "no LVM command anywhere"
-	// acceptance grep.
+	// acceptance grep. The one loop device a CN's converge asks for is the
+	// write cache loop device (CN15), made with `losetup --find --show`
+	// over its file, so that the node's write cache row reads before any
+	// cntlr is placed there.
 	for _, verb := range []string{
 		"cmd pvcreate", "cmd vgcreate", "cmd vgs", "cmd lvcreate",
 		"cmd lvremove", "cmd lvs", "cmd lvchange", "cmd pvs",
-		"cmd mount", "cmd losetup", "cmd truncate",
+		"cmd mount", "cmd truncate",
 	} {
 		assertNoCall(t, node, verb)
 	}
+	for _, call := range node.callsMatching("cmd losetup") {
+		if !strings.Contains(call, srv.nf.CnWcacheFile()) {
+			t.Errorf("a loop device other than the write cache's: %q", call)
+		}
+	}
+	assertOk(t, reply.GetCnInfo().GetWcacheInfo(), "write cache")
 
 	// CN6: QoS is accepted and programmed nowhere.
 	for _, call := range node.Calls() {
