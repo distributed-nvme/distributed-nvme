@@ -700,7 +700,8 @@ func (nf *NameFmt) LocalDnPath(
 }
 
 // LocalDnProbePath names the probe file of a dn agent's local store, which
-// the agent writes only while its store refuses writes (dnagent.md DN18).
+// the agent's reads write while its store refuses writes, and its store test
+// while it does not (dnagent.md DN18).
 func (nf *NameFmt) LocalDnProbePath(
 	clusterId uint64,
 	dnId uint64,
@@ -745,7 +746,8 @@ func (nf *NameFmt) LocalCnPath(
 }
 
 // LocalCnProbePath names the probe file of a cn agent's local store, which
-// the agent writes only while its store refuses writes (cnagent.md CN28).
+// the agent's reads write while its store refuses writes, and its store test
+// while it does not (cnagent.md CN28).
 func (nf *NameFmt) LocalCnProbePath(
 	clusterId uint64,
 	cnId uint64,

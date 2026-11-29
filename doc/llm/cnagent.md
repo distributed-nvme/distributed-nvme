@@ -6275,7 +6275,17 @@ The rows, each with its `res_name` and what its probe checks:
   `DnInfo.store_info`, on both channels, the `SyncupCn` converge and the
   CN's read; the probe file the CN's read writes while the store refuses
   writes, the one file a read writes itself, is `LocalCnProbePath`. A
-  cntlr's refused save marks the node and no cntlr.
+  cntlr's refused save marks the node and no cntlr. The agent tests its
+  store disk as a dn agent does (`dnagent.md` DN18, The store test), at the
+  dn agent's interval and size: from the end of its startup pass, a loop
+  writes and removes the probe file of the first CN it holds while no
+  refusal holds (`startStoreTest`), and a refused write marks the node as
+  a refused save does, until a read's probe or a save holds. The loop takes
+  no node lock and is joined at the stop with the thin-pool metadata
+  checks (`WaitBackground`; `dnagent.md` SH27), as its removal of the file
+  runs `rm`. Reason: a quiet node whose store disk is full shows nothing
+  until a save fails, and is offered for new cntlrs meanwhile, which it
+  cannot save.
 * `ss_id_to_subsystem`, named by the subsystem NQN: configfs: present,
   "attr_allow_any_host" "0" (one found with it set reports
   `RES_STATUS_ERROR`), cntlid range, serial and model (trimmed,

@@ -1940,8 +1940,10 @@ Measured times are in [the introduction](introduction.md#status-and-limits).
   agents; not seen in the lab.
 - **A cntlr or a side that its node never came to know waits for the
   start hold.** A controller node whose store disk, the disk that holds
-  its agent's local files, is full has saved nothing since, so it still
-  reads healthy, and a new cntlr can be placed on it. The node cannot save
+  its agent's local files, has just filled reads healthy until its agent's
+  test of the disk, a small write every minute, is refused, and a new
+  cntlr can be placed on it within that minute. Once the test is refused
+  the node shows the fault and gets no new cntlr. The node cannot save
   its new list of cntlrs and keeps the old one, so every check round of
   the new cntlr gets the answer that the object is unknown. The worker
   gives no health verdict for that answer during the cluster's start hold,
@@ -2757,14 +2759,6 @@ failover's among them.
   it left the array. The worker's repair at the bound can then give back
   the only whole older copy; the leg md keeps in sync still holds the data.
   State: accepted. Not seen in the lab.
-- **A controller node's full store disk is offered until a save fails.**
-  A quiet controller node with a full store disk reads ok and is offered
-  for new cntlrs. The first refused request marks it, and a cntlr placed
-  there before that waits for the start hold before it gets a health epoch
-  (section 6.1). A disk node no longer has this limit: its agent tests its
-  store disk with a small write every minute, and a refused write marks
-  the node. State: fix later for a controller node: no like test is
-  planned there yet. Not seen in the lab.
 - **A row's text shows only the start and the end of a long error.** An
   agent cuts every text it puts in a row of its report, or beside one, to
   a fixed length, so that the largest report still fits in one message.

@@ -691,11 +691,12 @@ const (
 	DnZeroBatchMaxBytes = 64 * 1024 * 1024
 	DnZeroRetryInterval = 5
 
-	// DnStoreTestInterval is how often a dn agent's store test loop tests
-	// its local store's disk with a small write while no refusal holds
-	// (agent.Store.Test; dnagent.md DN18), so a full disk marks the node
-	// before a save is needed. DnStoreTestSize is that write's size in
-	// bytes. A time.Duration and a count.
+	// DnStoreTestInterval is how often an agent's store test loop tests its
+	// local store's disk with a small write while no refusal holds
+	// (agent.Store.Test; dnagent.md DN18, cnagent.md CN28), so a full disk
+	// marks the node before a save is needed; the cn agent's loop runs at
+	// the dn agent's values. DnStoreTestSize is that write's size in bytes.
+	// A time.Duration and a count.
 	DnStoreTestInterval = 60 * time.Second
 	DnStoreTestSize     = 4096
 	// DnZeroBatchMinBytes is the floor a side's batch backs off to. A batch

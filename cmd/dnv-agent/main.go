@@ -619,7 +619,9 @@ func runCn(cmd *cobra.Command, args []string) error {
 			pb.RegisterControllerNodeAgentServer(grpcServer, srv)
 		},
 		// The cn joins its thin-pool metadata checks, whose `thin_check`
-		// child holds a meta concat open (cnagent.md CN13; dnagent.md SH27).
+		// child holds a meta concat open (cnagent.md CN13; dnagent.md SH27),
+		// and its store test loop, whose removal of its file runs `rm`
+		// (cnagent.md CN28).
 		// Its CN11 leg probers are stopped by cancelling rootCtx and are
 		// deliberately never joined — a probe wedged in an uninterruptible
 		// pread would hang shutdown forever, which is the very starvation the

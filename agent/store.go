@@ -387,6 +387,11 @@ const ResKeyStore = "store"
 // file a probe left failed, in both roles; the next startup tries again.
 const MsgProbeRemoveFailed = "removing the local store's probe file failed"
 
+// MsgStoreTestFailed is the record of a store test that failed, its write or
+// its removal of the file, in both roles: Error, or Info for one cut off
+// (Test; log.md, The store test).
+const MsgStoreTestFailed = "local store test failed"
+
 // Row is the node's store row (dnagent.md DN18, cnagent.md CN28), named after
 // the store's directory, the --local-store flag: RES_STATUS_ERROR with the
 // latest refused write's error while Refusal holds, RES_STATUS_OK otherwise,
@@ -450,8 +455,8 @@ func (s *Store) Probe(ctx context.Context, path string) error {
 	return s.Remove(ctx, path)
 }
 
-// Test is a dn agent's test of its store disk (dnagent.md DN18), which its
-// store test loop runs at a fixed interval: while no refusal holds (while
+// Test is an agent's test of its store disk (dnagent.md DN18, cnagent.md
+// CN28), which its store test loop runs at a fixed interval: while no refusal holds (while
 // one holds, Probe writes on every read), it writes the probe file at path, the write a
 // Save makes (a temp file, its fsync, the rename and the directory's fsync,
 // under the same bound) of size random bytes, and removes it. A write the

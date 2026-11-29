@@ -370,15 +370,10 @@ func (s *DnAgentServer) testStore(ctx context.Context) {
 			errors.Is(err, context.DeadlineExceeded) {
 			level = slog.LevelInfo
 		}
-		slog.Log(attemptCtx, level, msgStoreTestFailed,
+		slog.Log(attemptCtx, level, agent.MsgStoreTestFailed,
 			slog.String("error", err.Error()))
 	}
 }
-
-// msgStoreTestFailed is the record of a store test that failed, its write
-// or its removal of the file: Error, or Info for one cut off (testStore;
-// log.md, The store test).
-const msgStoreTestFailed = "local store test failed"
 
 // sweepOrphanRecords is the record half of the node-level pass: it releases
 // the allocation records whose owners the authoritative pointer lists prove

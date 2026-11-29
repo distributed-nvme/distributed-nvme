@@ -109,6 +109,9 @@ func newCnServerOnPort(node *fakeNode, portId int) *CnAgentServer {
 	// second, which would add calls to the lists the tests count; its tests
 	// drive it one tick at a time (fenceTickAll).
 	srv.fenceInterval = time.Hour
+	// The store test loop (startStoreTest) writes on its own pace, which
+	// would add calls to the lists the tests count; its tests shorten it.
+	srv.storeTestInterval = time.Hour
 	// The CN10 pass budget's pauses do not really sleep here: a fixture whose
 	// connect fails for good would otherwise spend the whole
 	// CnConnectPassBudget of wall time on every pass. The budget still draws

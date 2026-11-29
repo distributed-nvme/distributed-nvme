@@ -236,6 +236,7 @@ func (s *CnAgentServer) Reconcile(ctx context.Context) error {
 	// that dies before here leaves the next one to report the reboot too.
 	agent.KeepBoot(ctx, s.store, agent.StoreFileBootCn, s.bootId)
 	s.startup.End()
+	s.startStoreTest()
 	return nil
 }
 

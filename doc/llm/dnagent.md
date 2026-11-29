@@ -201,7 +201,8 @@ The constants this document relies on, whose values and comments
   mtime, read from the node in the agent's own process (SH18).
 * `DnStoreTestInterval` and `DnStoreTestSize`, the store test (DN18, The
   store test): how often the agent tests its local store's disk with a
-  write while no refusal holds, and how big that write is.
+  write while no refusal holds, and how big that write is; the cn agent's
+  test runs at them too (`cnagent.md` CN28).
 * `DnZeroBatchMaxBytes`, `DnZeroBatchMinBytes`, `DnZeroAlign`,
   `DnZeroRetryInterval`, `DnZeroConcurrency` and `DnZeroKillBackoff`, the
   side provisioning knobs ([D15], DN9): the background zeroing goroutine
@@ -322,9 +323,9 @@ workers, the background reads the check rounds start (SH29), the CN11 leg
 probers, the CN10 path watchers, the cn sweep's background
 `nvme disconnect` (`cnagent.md` CN10), CN34's fence watch loop, the cn's
 checks of a thin pool's metadata (`cnagent.md` CN13, The needs-check
-mark) and the dn's store test loop (DN18, The store test), which the join
-also stops through a channel of its own, as a test may join a server whose
-`rootCtx` stays open. The DN12 fence timer is the one of
+mark) and each role's store test loop (DN18, The store test; `cnagent.md`
+CN28), which the join also stops through a channel of its own, as a test
+may join a server whose `rootCtx` stays open. The DN12 fence timer is the one of
 them that runs a converge. Every one of them derives its ctx from the
 server's **`rootCtx`** — the process-lifetime ctx, which `Serve` derives
 from its own ctx, hands the server before the gRPC listener opens (SH33)
@@ -345,14 +346,15 @@ A background task may additionally run a **child process**: DN9's
 `blkdiscard --zeroout` batches do, so can the converge the DN12 fence
 timer runs, so do the
 background reads, whose probes run commands (SH17),
-the dn's store test runs `rm` (DN18, The store test),
+each role's store test runs `rm` (DN18, The store test; `cnagent.md`
+CN28),
 the cn's metadata checks run `thin_check`,
 and the cn sweep's background `nvme disconnect` is one.
 Such a child must not outlive the agent — the cn sweep's background
 `nvme disconnect` (below) is allowed to — so the dn server registers every
 goroutine that owns one, its background reads included, in a wait group
 before it starts and exposes a `WaitBackground` that waits for them, and
-the cn server does so for its metadata checks; a
+the cn server does so for its metadata checks and its store test loop; a
 registration and the start of that wait take one lock, so the join waits
 for every task that registered before it and none registers once it has
 begun — a task that would start then is refused, and the next process's
@@ -370,9 +372,10 @@ once and skips the join (CM4): a zeroing child can then outlive the agent,
 holding its side device open until its batch ends, and the next start's
 reconcile meets it as after a kill (below).
 
-**Only child-owning tasks are waited for.** The cn's `waitBackground`
-joins its metadata checks alone, whose `thin_check` holds the meta concat
-open: a CN11 prober's IO is a direct, uninterruptible syscall
+**Only child-owning tasks are waited for.** The cn's `WaitBackground`
+joins its metadata checks, whose `thin_check` holds the meta concat open,
+and its store test loop, whose removal of its file runs `rm` (`cnagent.md`
+CN28), alone: a CN11 prober's IO is a direct, uninterruptible syscall
 (`cnagent.md`, Leg-probe IO leaves the `OsClient`), so joining it could hang
 shutdown forever — cancelling is the whole contract there. Nor is the child
 of the cn sweep's background `nvme disconnect` joined (`cnagent.md` CN10):
@@ -462,8 +465,8 @@ cn, a cntlr's torn marks file (`cnagent.md` CN14) and its term file
 the gates: their saves and removals follow the marks and the kept term,
 not a request. The
 probe file of DN18 is written the same way while the store refuses writes,
-and by the dn's store test while it does not (DN18, The store test), and
-never read. Both calls, `WriteProto` and `ReadProto`, run on a ctx
+and by each role's store test while it does not (DN18, The store test;
+`cnagent.md` CN28), and never read. Both calls, `WriteProto` and `ReadProto`, run on a ctx
 carrying the SH15 soft timeout, as the store's listing and `rm` do (SH6,
 SH7): the calls are in-process, so the bound ends only a wait for an
 `OsClient` slot. A save takes its slot under the locks its RPC holds (SH10,
@@ -478,8 +481,8 @@ marks file, whatever its object. The first is whether its latest save failed, un
 succeeds (`Store.SaveFailing`); SH30 says what a syncup does while it holds.
 The second is whether the disk refused a save: a save that fails with an
 error of the write itself, such as no space left, a read-only file system or
-an IO error, sets it, with that error, and so does the dn's store test write
-that fails so (DN18, The store test); the next save that succeeds clears
+an IO error, sets it, with that error, and so does a store test write that
+fails so (DN18, The store test; `cnagent.md` CN28); the next save that succeeds clears
 both, and a probe of DN18 that holds clears the second alone (DN18 says when
 it does not); a save its ctx cut off — the bound, the call's deadline or a
 cancel — leaves it as it is (`Store.Refusal`). The node's store row reads
@@ -1525,8 +1528,9 @@ then says. A cancelled read stores nothing. At most one read of an object
 runs at a time: a read counts as running until it stores its observation
 or, storing none, until it ends. The dn enrolls
 each read in its wait group, because a read runs child processes (SH27);
-the cn joins none, as it joins only its checks of thin-pool metadata: a
-read's children hold nothing a restarted agent needs. Reason: the worker stays the only driver
+the cn joins none, as it joins only its checks of thin-pool metadata and
+its store test loop: a read's children hold nothing a restarted agent
+needs. Reason: the worker stays the only driver
 of node reads, so the agent needs no period of its own and never learns the
 cluster's interval. Cost: a round answers what an earlier read or converge
 found, so a change on the node reaches the worker one round later than a
@@ -1846,7 +1850,8 @@ the cut mode (`cnagent.md` CN-CM2); build the role server
 func that calls `pb.RegisterDiskNodeAgentServer` (resp.
 `pb.RegisterControllerNodeAgentServer`), and the role's SH27 background
 waiter — the dn passes its `WaitBackground`, the cn its `WaitBackground`,
-which joins its checks of thin-pool metadata alone (its probers are
+which joins its checks of thin-pool metadata and its store test loop alone
+(its probers are
 cancelled, never joined, and neither its sweep's background
 `nvme disconnect` nor its background reads are joined — SH27). Transport is
 plaintext (`grpc.md`, Wiring). No flag is marked required through cobra:
@@ -5155,17 +5160,15 @@ else reported through `agent_reply` is still a protocol-level refusal.
   of each failed save, and the worker's record of each rejection, on each
   round that re-sends the refused request (SH5; `dnv-worker.md`, Log
   records).
-* A controller node whose store disk fills, or turns read-only, while
-  nothing is saved is offered for new cntlrs until a save is refused: the
-  store row reads the saves, the probe of DN18 runs only once one was
-  refused, and no save runs on a quiet node whose rounds answer code zero;
-  a disk node's store test marks the node within `DnStoreTestInterval` and
-  the time its next read takes to reach the worker instead, after a restart
-  too (DN18, The store test). The first request
-  refused marks the node, and that one object waits on the node until the
+* A node whose store disk fills, or turns read-only, while nothing is
+  saved reads healthy until its store test is refused: the store row reads
+  the saves and the tests, and each role's store test marks the node within
+  `DnStoreTestInterval` and the time its next read takes to reach the
+  worker, after a restart too (DN18, The store test; `cnagent.md` CN28). A
+  request whose save is refused in that time waits on the node until the
   disk takes writes again. A store with room for small saves only can read
-  OK while a larger request is refused: a smaller save that holds clears the
-  refusal, and the row reads ERROR again only once the larger request's next
-  re-send is refused. A restart forgets the refusal, so the row reads OK
-  until a save of the new process, or on a disk node its store test, is
+  OK while a larger request is refused: a smaller save that holds clears
+  the refusal, and the row reads ERROR again only once the larger
+  request's next re-send is refused. A restart forgets the refusal, so the
+  row reads OK until a save of the new process, or its store test, is
   refused.

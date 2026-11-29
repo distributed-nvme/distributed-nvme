@@ -1366,7 +1366,7 @@ and {bm_idx} are both rendered with `BmIdxFmt`.
 | `LocalDnProbePath` | {prefix}/probe-dn-{cluster}-{dn} | the probe a dn agent's read saves while its store's disk refuses writes, and its store test saves at a fixed interval while it does not (`dnagent.md` DN18); never loaded |
 | `StoreFileBootDn` | {prefix}/boot-dn | the kernel's boot id at the dn agent's last start, a wrapped string (`dnagent.md` SH33) |
 | `StoreFileBootCn` | {prefix}/boot-cn | the kernel's boot id at the cn agent's last start, a wrapped string (`dnagent.md` SH33) |
-| `LocalCnProbePath` | {prefix}/probe-cn-{cluster}-{cn} | the probe a cn agent's read saves while its store's disk refuses writes (`cnagent.md` CN28); never loaded |
+| `LocalCnProbePath` | {prefix}/probe-cn-{cluster}-{cn} | the probe a cn agent's read saves while its store's disk refuses writes, and its store test saves at a fixed interval while it does not (`cnagent.md` CN28); never loaded |
 | `LocalTornPath` | {prefix}/torn-{cluster}-{cn}-{sp}-{cntlr} | a cntlr's torn marks (`TornMarks`, `cnagent.md` CN14), saved while the cntlr holds one and removed once it holds none |
 | `LocalStackTermPath` | {prefix}/term-{cluster}-{cn}-{sp}-{cntlr} | the term a cntlr's primary stack was built under (`StackTerm`, `cnagent.md` CN35), saved when a primary builds under a new term and removed once a standby's sweep left nothing |
 | `LocalCloneBmPath` | {prefix}/clone-bm-{cluster}-{cn}-{sp}-{clone}-{src_slice_idx}-{bm_idx} | one received `PushCloneBitmapRequest` chunk (Bitmap push protocol); a clone chunk is addressed by the PAIR, so the name carries two index segments where the migration name carries one |
@@ -8884,9 +8884,11 @@ units assume:
 * An agent's stop signal goes to its main process alone. The dn's unit
   then kills what of the unit is left, since the dn's stop waits for its
   background tasks that run children, a fence timer's callback aside
-  (`dnagent.md` SH27). The cn's unit kills nothing else: the cn joins no
-  background task, and its sweep's background `nvme disconnect` may outlive
-  it (`dnagent.md` SH27, `cnagent.md` CN10). Reason: that disconnect can
+  (`dnagent.md` SH27). The cn's unit kills nothing else: the cn's stop
+  waits for its background tasks that run children, its checks of
+  thin-pool metadata and its store test loop, and its sweep's background
+  `nvme disconnect` may outlive it (`dnagent.md` SH27, `cnagent.md` CN10,
+  CN13, CN28). Reason: that disconnect can
   wait out the kernel's admin timeout inside a controller's delete, which
   no signal ends, and a unit that killed the rest of itself would count its
   stop as done only once the disconnect had returned, so a restart of a cn

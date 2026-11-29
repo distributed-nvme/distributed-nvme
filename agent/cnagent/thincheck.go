@@ -321,14 +321,19 @@ func (s *CnAgentServer) stopThinCheck(run *thinCheckRun) {
 }
 
 // WaitBackground joins the cn agent's thin-pool metadata checks
-// (startThinCheck), the background tasks of this role that own a child
-// process (dnagent.md SH27): it marks the join begun under thinMu, so a run
-// either enrolled before it and is waited for, or never starts, and waits
-// for every enrolled run, which rootCtx's cancel, as the stop begins, has
+// (startThinCheck) and its store test loop (startStoreTest), the background
+// tasks of this role that own a child process (dnagent.md SH27): it marks
+// the join begun under thinMu, so a task either enrolled before it and is
+// waited for, or never starts, stops the store test loop, and waits for
+// every enrolled task, which rootCtx's cancel, as the stop begins, has
 // ended. cmd/dnv-agent passes it to agent.Serve.
 func (s *CnAgentServer) WaitBackground() {
 	s.thinMu.Lock()
 	s.thinClosed = true
+	if s.storeTestStop != nil {
+		close(s.storeTestStop)
+		s.storeTestStop = nil
+	}
 	s.thinMu.Unlock()
 	s.thinBg.Wait()
 }

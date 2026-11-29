@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -254,5 +255,82 @@ func TestReconcileRemovesTheProbeFiles(t *testing.T) {
 	}
 	if left {
 		t.Errorf("the probe's temp file survived the restart")
+	}
+}
+
+// TestTheStoreTestMarksAQuietNode pins CN28's store test: a controller node
+// that saves nothing still tests its store disk on its own pace
+// (startStoreTest), so a disk that refuses the test's write turns the store
+// row ERROR on the next read, with the write's error, before any save is
+// needed, and the worker gives the node no new cntlr. Once the disk takes
+// writes again, a read's probe turns the row OK. Without the test the row
+// read OK until a save failed.
+func TestTheStoreTestMarksAQuietNode(t *testing.T) {
+	ctx := context.Background()
+	node := newFakeNode()
+	node.dirs[agent.NvmetRoot] = true
+	srv := newCnServer(node)
+	d := useStoreDisk(srv, node)
+	srv.storeTestInterval = 5 * time.Millisecond
+	reconcileForTest(t, srv)
+	syncupBoth(t, srv, reqOpts{revision: 2})
+	probe := srv.nf.LocalCnProbePath(testCluster, testCn)
+	cnK := cnKey(testCluster, testCn)
+	readRow := func() *pb.ResInfo {
+		srv.refreshCn(ctx, cnK, fixtureCnState(t, srv))
+		return roundCn(srv, "round", 2).GetCnInfo().GetStoreInfo()
+	}
+	ok, bad := pb.ResStatus_RES_STATUS_OK, pb.ResStatus_RES_STATUS_ERROR
+	assertStoreRow(t, "a healthy store", readRow(), ok, "")
+
+	// The disk fills: the next test's write is refused. The wait is for the
+	// refusal itself, which the test sets after its write returns.
+	const full = "no space left on device"
+	d.fail(fmt.Errorf("write %s: %s", probe, full))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, refused := srv.store.Refusal(); refused {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no store test was refused within 5 s (%d writes of "+
+				"%s); the row reads %v", d.count(probe), probe, readRow())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	assertStoreRow(t, "a store whose test write was refused", readRow(), bad,
+		full)
+
+	// The disk takes writes again: a read's probe holds and clears the row.
+	d.fail(nil)
+	assertStoreRow(t, "a store that takes writes again", readRow(), ok, "")
+}
+
+// TestTheStoreTestLoopStopsAtTheJoin: the cn's store test loop writes on
+// its own pace once the startup pass has ended, and WaitBackground stops it
+// (dnagent.md SH27): no test writes after the join, though rootCtx stays
+// open.
+func TestTheStoreTestLoopStopsAtTheJoin(t *testing.T) {
+	node := newFakeNode()
+	node.dirs[agent.NvmetRoot] = true
+	srv := newCnServer(node)
+	d := useStoreDisk(srv, node)
+	srv.storeTestInterval = 5 * time.Millisecond
+	reconcileForTest(t, srv)
+	syncupBoth(t, srv, reqOpts{revision: 2})
+	probe := srv.nf.LocalCnProbePath(testCluster, testCn)
+	deadline := time.Now().Add(5 * time.Second)
+	for d.count(probe) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the store test loop never wrote")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	srv.WaitBackground()
+	writes := d.count(probe)
+	time.Sleep(20 * time.Millisecond)
+	if got := d.count(probe); got != writes {
+		t.Fatalf("the store test loop wrote %d times after the join",
+			got-writes)
 	}
 }

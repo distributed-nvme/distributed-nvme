@@ -339,7 +339,8 @@ CM3). An agent whose check finds no cause logs neither.
 
 ### The store test
 
-A dn agent's store test (`dnagent.md` DN18, The store test) logs, under
+An agent's store test (`dnagent.md` DN18, The store test; `cnagent.md`
+CN28) logs, under
 the trace id of its own each test takes, one Error record `local store
 test failed` with `error` for a test whose write was refused or whose
 removal of the file failed, and the same record at Info for a test whose

@@ -118,6 +118,13 @@ type CnAgentServer struct {
 	thinMu           sync.Mutex
 	thinClosed       bool
 	thinCheckBackoff time.Duration
+	// storeTestInterval paces the store test loop (startStoreTest), at the
+	// dn agent's interval (common.DnStoreTestInterval); a field so a test
+	// can shorten it. storeTestStop ends the loop: nil until the loop
+	// starts, closed by WaitBackground. Guarded by thinMu, as the loop is
+	// enrolled in thinBg.
+	storeTestInterval time.Duration
+	storeTestStop     chan struct{}
 
 	// rootCtx is the process lifetime ctx, captured by Prepare before the
 	// gRPC listener opens, or at Reconcile when nothing prepared the server
@@ -401,13 +408,14 @@ func NewCnAgentServer(
 		connectSlots:    make(chan struct{}, connectConcurrency),
 		thinSlots: make(chan struct{},
 			common.ThinCheckConcurrency),
-		thinCheckBackoff: common.ThinCheckRetrySeconds * time.Second,
-		rootCtx:          context.Background(),
-		probeInterval:    common.CnLegProbeInterval * time.Second,
-		fenceInterval:    common.CnFenceCheckInterval,
-		probeStall:       common.CnLegProbeStallSeconds * time.Second,
-		now:              time.Now,
-		sleep:            agent.SleepCtx,
+		thinCheckBackoff:  common.ThinCheckRetrySeconds * time.Second,
+		storeTestInterval: common.DnStoreTestInterval,
+		rootCtx:           context.Background(),
+		probeInterval:     common.CnLegProbeInterval * time.Second,
+		fenceInterval:     common.CnFenceCheckInterval,
+		probeStall:        common.CnLegProbeStallSeconds * time.Second,
+		now:               time.Now,
+		sleep:             agent.SleepCtx,
 	}
 }
 

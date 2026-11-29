@@ -541,6 +541,9 @@ func startCrashInc(node *fakeNode) *crashInc {
 		return ctx.Err()
 	}
 	probing(srv, crashProbeInterval)
+	// No store test (startStoreTest) inside a walk: its writes would come
+	// at their own pace, not the walk's.
+	srv.storeTestInterval = time.Hour
 	root, cancel := context.WithCancel(context.Background())
 	srv.Prepare(root)
 	return &crashInc{srv: srv, gate: gate, root: root, cancel: cancel}
