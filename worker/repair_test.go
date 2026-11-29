@@ -326,8 +326,9 @@ func TestRepairStageMovedFromTheVerdict(t *testing.T) {
 // back by a whole copy (MD6's SetRepairStage). A bad leg md holds in sync
 // never left the array and is not marked; an abort the primary confirmed
 // with no running array, no group reading, marks none; and so does one
-// whose new leg md never held: a fresh leg that still provisions, or a
-// taken-back leg with no partial mark.
+// whose new leg still provisions. A taken-back leg is marked with or without
+// its partial mark: md may have held it between two reads, which leaves no
+// mark.
 func TestAnAbortMarksTheBadLegsMdDoesNotHold(t *testing.T) {
 	others := func(h *reactHarness) []uint64 {
 		var out []uint64
@@ -362,11 +363,13 @@ func TestAnAbortMarksTheBadLegsMdDoesNotHold(t *testing.T) {
 			reading: notInSync, newLeg: func(rep *pb.Repair) {
 				rep.GetNewLegList()[0].GetSideList()[0].Provisioned = false
 			}},
-		{name: "a taken-back leg md never held marks none",
+		// md may have held it between two reads, which leaves no partial
+		// mark, and the worker cannot tell that from a refused take-back.
+		{name: "a taken-back leg with no partial mark is marked too",
 			reading: notInSync, newLeg: func(rep *pb.Repair) {
 				rep.NewLegIdToRetiredEpoch = map[uint64]uint64{
 					reactNewLeg: 1}
-			}},
+			}, want: []uint64{reactDataLegA}},
 		{name: "a taken-back leg with its partial mark is held",
 			reading: notInSync, newLeg: func(rep *pb.Repair) {
 				rep.NewLegIdToRetiredEpoch = map[uint64]uint64{

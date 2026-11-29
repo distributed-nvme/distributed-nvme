@@ -7466,9 +7466,9 @@ the other parts rely on this much of them.
 * The move of a repair to ABORTED sets the recopy mark
   (`Leg.recopy_revision`, Migrations, The forced cancel) on each of its
   bad legs that the primary's confirming report does not hold in sync,
-  when md may have held a new leg of it: a fresh new leg whose side is
-  provisioned, or a taken-back leg with its partial mark (`dnv-worker.md`
-  AR11). The primary then adds such a bad leg, once it serves again and
+  when md may have held a new leg of it: a new leg whose side is
+  provisioned, fresh or taken back, with or without its partial mark
+  (`dnv-worker.md` AR11). The primary then adds such a bad leg, once it serves again and
   its repair is no longer open, fresh, its md superblock zeroed, so md
   copies it whole, and never by a plain add; a marked leg of another
   identity than the running array's is neither zeroed nor added, as the
@@ -7478,9 +7478,8 @@ the other parts rely on this much of them.
   so a plain add would take the bad leg back by a short copy of what that
   record still names and leave it holding old bytes where the copy had
   passed, which md then serves. An abort with no running array, one whose
-  new leg md cannot have held (a fresh new leg whose side is not
-  provisioned, a taken-back one with no partial mark), and a bad leg md
-  holds in sync mark nothing: md
+  new leg md cannot have held (its side not yet provisioned), and a bad
+  leg md holds in sync mark nothing: md
   copied nothing, and a whole copy would leave the group on one copy for
   as long as it ran.
 * A step of a repair that fails is re-driven by the primary's read-only
@@ -8926,9 +8925,9 @@ units assume:
   then kills what of the unit is left, since the dn's stop waits for its
   background tasks that run children, a fence timer's callback aside
   (`dnagent.md` SH27). The cn's unit kills nothing else: the cn's stop
-  waits for its background tasks that run children, its checks of
-  thin-pool metadata and its store test loop, and its sweep's background
-  `nvme disconnect` may outlive it (`dnagent.md` SH27, `cnagent.md` CN10,
+  waits for two of its background tasks that run children, its checks of
+  thin-pool metadata and its store test loop, and its background reads and
+  its sweep's background `nvme disconnect` may outlive it (`dnagent.md` SH27, `cnagent.md` CN10,
   CN13, CN28). Reason: that disconnect can
   wait out the kernel's admin timeout inside a controller's delete, which
   no signal ends, and a unit that killed the rest of itself would count its

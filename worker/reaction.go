@@ -4971,15 +4971,17 @@ func (w *spWorker) markPartialLegs(
 // abortRecopyLegs are the bad legs of rep that the move to ABORTED marks
 // for a recopy (AR11; MD6's SetRepairStage): those the primary's report
 // that confirmed the abort does not list in sync in the group's reading,
-// when md may have held a new leg of the repair: a fresh new leg whose side
-// is provisioned, as the primary adds a new leg only then, or a new leg
-// taken from a retired leg that carries its partial mark (AR11), which md
-// held. md copied onto that new leg while the bad leg was away and cleared,
-// behind its copy, its record of the regions written meanwhile, so the bad
-// leg must come back by a whole copy. None when md cannot have held a new
-// leg, as when the repair is aborted while its new leg still provisions or
-// its take-back is refused: md copied nothing, and the bad leg's bitmap
-// re-add takes it back in seconds. None either when the group has no
+// when md may have held a new leg of the repair: one whose side is
+// provisioned, as the primary adds a new leg only then. md copied onto that
+// new leg while the bad leg was away and cleared, behind its copy, its
+// record of the regions written meanwhile, so the bad leg must come back by
+// a whole copy. A new leg taken from a retired leg counts so whether or not
+// it carries its partial mark: md may have held it only between two of the
+// worker's reads, which leaves no mark (AR11), and the worker cannot tell
+// that from a take-back the primary refused, which costs a whole copy for
+// nothing. None when the repair is aborted while its new leg still
+// provisions: md copied nothing, and the bad leg's bitmap re-add takes it
+// back in seconds. None either when the group has no
 // reading: the primary confirms an abort with no running array only once
 // md holds nothing on the new legs (cnagent.md CN12). A bad leg in sync
 // never left the array. A whole copy of any of these would leave the
@@ -5000,15 +5002,12 @@ func abortRecopyLegs(info *pb.CntlrInfo, rep *pb.Repair) []uint64 {
 }
 
 // repairNewLegMayBeHeld says whether md may have held a new leg of rep: one
-// taken from a retired leg that carries the partial mark, or a fresh one
-// whose side is provisioned.
+// whose side is provisioned, a fresh one or one taken from a retired leg
+// (abortRecopyLegs).
 func repairNewLegMayBeHeld(rep *pb.Repair) bool {
 	for _, leg := range rep.GetNewLegList() {
-		if _, taken := rep.GetNewLegIdToRetiredEpoch()[leg.GetLegId()]; taken {
-			if rep.GetNewLegIdToPartial()[leg.GetLegId()] {
-				return true
-			}
-			continue
+		if rep.GetNewLegIdToPartial()[leg.GetLegId()] {
+			return true
 		}
 		for _, side := range leg.GetSideList() {
 			if side.GetProvisioned() {

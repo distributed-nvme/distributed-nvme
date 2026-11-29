@@ -2159,7 +2159,8 @@ the connect attempted.
   a guest that way, which drops every kernel object as a power loss does but
   leaves the hypervisor's machine running, and what reached the guest's
   disk stays: react resets the primary's controller-node guest twice, at
-  react's slice count only, and the copy case one disk-node guest twice,
+  react's slice count only, the reboot case the primary's controller-node
+  guest once, and the copy case one disk-node guest twice,
   its migration's destination once host0's writes have stopped and md has
   flushed them, and the same guest once more under host writes md has not
   flushed. A disk that loses what its own cache held is not exercised.

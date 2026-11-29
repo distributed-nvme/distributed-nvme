@@ -319,7 +319,8 @@ write to that pool.
 What the read does not show: a standby's or a side's own trouble before the
 worker sets its health epoch, since the read asks only the primaries, the
 standbys that could take the role, of which it shows only that one reaches
-no leg of a group, and a migration's new side; why the worker does not react: a failover of an
+no leg of a group or reads more legs in error than another, and a
+migration's new side; why the worker does not react: a failover of an
 unhealthy primary with no enabled standby to take the role, a leg repair the
 worker cannot create, for want of a disk node with room or of a healthy leg,
 and a cntlr replacement that finds no controller node show only as a
@@ -6242,9 +6243,10 @@ What dnv does alone:
   `primary_unhealthy`, 4 seconds at the default, is failed over to the
   pool's enabled cntlr with no health epoch whose agent does not refuse
   the worker's syncups, the one with the smallest id; it passes over a
-  standby that reaches no leg of some group, and one that reads more legs
-  in error than another (each a `standby` line of the status read), while
-  another one can take the role. When the agent of
+  standby its node does not know and one whose node left an old stack
+  behind, and, while another one can take the role, one that reaches no
+  leg of some group and one that reads more legs in error than another
+  (each a `standby` line of the status read). When the agent of
   each enabled standby with no health epoch refuses the worker's syncups,
   no failover comes, and the worker logs `reaction skipped` with the
   reason `candidate_refuses`. The worker holds an agent as refusing from
@@ -9074,9 +9076,10 @@ primary at its next pass over the pool, with no event threshold to wait
 out; it makes such a pass every check interval, 2 seconds at the default.
 It takes, of the other cntlrs that are enabled and have no health epoch,
 the one with the smallest id, and passes over one whose agent refuses its
-syncups, one that reaches no leg of some group, and one that reads more
-legs in error than another (each a `standby` line of the status read),
-while another can take the role. It does not ask whether
+syncups, one its node does not know, one whose node left an old stack
+behind, and, while another can take the role, one that reaches no leg of
+some group and one that reads more legs in error than another (each a
+`standby` line of the status read). It does not ask whether
 the hosts reach that cntlr. It
 first gives the old primary its demotion and waits up to three seconds for
 it to report the demotion done; then the disk nodes fence the old primary,

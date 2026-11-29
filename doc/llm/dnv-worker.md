@@ -4364,8 +4364,10 @@ count), the smallest `cntlr_id` deciding only between equals; each that
 reads more is passed over and logged `standby reads more legs in error`
 at Warn when that set changes, and `no standby passed over for legs in
 error` at Info when it empties, whatever emptied it: a promotion, a
-health epoch or a disable of the candidate empties it too, and the
-standbys it named may still read their legs in error. Reason: a standby cut off from a disk node
+health epoch or a disable of the candidate can empty it too, where no
+other candidate is left to compare, and the standbys it named may still
+read their legs in error; where others are left, the set changes and is
+logged at Warn again. Reason: a standby cut off from a disk node
 another standby reaches reaches one leg fewer of a RAID1 group, and mdadm
 does not start the array from one leg whose superblock still counts the
 other in sync, so the pool would serve nothing until the role moved again
@@ -5314,9 +5316,9 @@ confirmed and the snapshot's record carries the flag. The op is handed the
 the flag again in its STM (MD6). A move to ABORTED is also handed the
 repair's bad legs that the same report's reading of the group
 (`grp_id_to_grp_info`) does not list in sync, when md may have held a new
-leg of the repair (a fresh new leg whose side is provisioned, as the
-primary adds a new leg only then, or a taken-back leg with its partial
-mark), and its write sets the recopy mark (`Leg.recopy_revision`) on each
+leg of the repair (a new leg whose side is provisioned, as the primary
+adds a new leg only then, fresh or taken back, with or without its
+partial mark), and its write sets the recopy mark (`Leg.recopy_revision`) on each
 (`abortRecopyLegs`); with no reading of the group, an abort the primary
 confirms while no array of the group runs, or with no new leg md may have
 held, it is handed none (`cnagent.md` CN12). Reason: md copied onto the
@@ -5326,10 +5328,13 @@ cancel or after it, would be taken back by a short copy of what that record
 still names and hold old bytes where the copy had passed; the mark has the
 primary add it fresh, and md copies it whole (`cnagent.md` CN12, The
 recopy). A bad leg md holds in sync never left the array, the abort with
-no array is confirmed only once md holds nothing on the new legs, and a new
-leg that still provisions or a refused take-back md never held, so md
-copied nothing; a whole copy would leave the group on one copy for as long
-as it ran. AR13 clears the mark as it clears a forced cancel's. A verdict under another `rep_id` — one of
+no array is confirmed only once md holds nothing on the new legs, and md
+never held a new leg that still provisions, so md copied nothing; a whole
+copy would leave the group on one copy for as long as it ran. A take-back
+with no partial mark is marked all the same: md may have held it only
+between two of the worker's reads, which leaves no mark, and the worker
+cannot tell that from a take-back the primary refused, which then costs a
+whole copy for nothing. AR13 clears the mark as it clears a forced cancel's. A verdict under another `rep_id` — one of
 a repair finished or cancelled and created again under its name — matches
 no repair and moves nothing, and neither does a verdict that says neither,
 a repair past CREATED, or a primary that has reported none. A verdict on

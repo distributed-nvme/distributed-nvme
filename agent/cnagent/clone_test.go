@@ -1698,8 +1698,9 @@ func TestCloneDmBuildRule(t *testing.T) {
 
 // TestCloneSourceReadyRule pins CN18 step 1's test on one read of the source
 // (cloneSource.ready), which decides on both channels whether the row of an
-// absent dm-clone names the source: every configured endpoint has a
-// controller, in whatever state, and the source namespace is there. It pins
+// absent dm-clone names the source: the source namespace is there, and
+// every configured endpoint has a controller, in whatever state, or one has
+// a live controller (cloneSource.reachable). It pins
 // beside it the read that marks a source headPending after a connect of the
 // pass (cloneSource.headToCome): the same read, but with no namespace.
 func TestCloneSourceReadyRule(t *testing.T) {

@@ -261,10 +261,10 @@ config file's YAML number is taken by the value YAML decodes, and one that
 is no whole number is refused (`capacityFromViper`, `dnagent.md` CM3). And
 `agent.Serve` gets the `dnagent.md` SH27 background waiter
 (`WaitBackground`): the cn joins its store test loop and its checks of a
-thin pool's metadata (CN13, CN28), the tasks that run a child process;
-its CN11 probers, its CN10 path watchers, its sweep's background `nvme
-disconnect` (CN10) and its background reads are cancelled at `rootCtx`
-and never joined, for the reasons `dnagent.md` SH27 gives.
+thin pool's metadata (CN13, CN28); its CN11 probers, its CN10 path
+watchers, its sweep's background `nvme disconnect` (CN10) and its
+background reads, those last two running children too, are cancelled at
+`rootCtx` and never joined, for the reasons `dnagent.md` SH27 gives.
 
 ## The cn role — package `cnagent`
 
@@ -6922,8 +6922,9 @@ state (CN5) the read's own probe read wrong in a way a `SyncupCn` would
 cure: of the node's nvmet port, a missing port directory or ANA group, an
 ANA group in a state other than its fixed one, and a transport attribute
 that differs while no subsystem is linked to the port, under the rule both
-roles share (`dnagent.md` SH31); and the write cache loop device while the
-agent's last look, make or table load of it failed and the retry wait has
+roles share (`dnagent.md` SH31); and, beside the base state, the write
+cache loop device while the agent's last look, make or table load of it
+failed and the retry wait has
 passed (CN15, `wcacheRedrive`). That rule also says how each is
 rendered, why a probe that did not answer and a transport attribute that
 differs while a subsystem is linked name nothing, and why neither the
