@@ -42,8 +42,9 @@ func registerClone(root *cobra.Command) {
 // address and the i-th port; a list of one item goes to every entry, so one
 // port serves every address, and a list of two or more items that is
 // shorter than the other leaves the missing items empty, which the gateway
-// refuses, as dnvctl fills in no missing item of a list; --src-tr-type and --src-adr-fam go to
-// every entry. Nothing is refused here (CT8): every parsed value is sent.
+// refuses, as dnvctl fills in no missing item of a list of two or more;
+// --src-tr-type and --src-adr-fam go to every entry. Nothing is refused
+// here (CT8): every parsed value is sent, an empty list included (below).
 //
 // The list is EMPTY — never nil — when all four parts were given as empty
 // strings. That distinction is the point: the gateway's "src_tr_conf must

@@ -6976,9 +6976,9 @@ does by itself once the cdc lists the subsystem to it, and what writes on it
 then writes beside the host that uses the volume now. Step 6 before step 3, or
 a worker started before step 3, can give a new object the remains of one made
 after the backup, data included. Step 1 keeps every cdc stopped until
-step 7: for more than 900 seconds that is not tested, and a host that uses
-nvme-stas might then drop its paths (What dnv does alone): their IO would
-fail, and writes not yet flushed would be lost. Step 8
+step 7. A stop of more than 900 seconds is not tested. In one so long, a
+host that uses nvme-stas might drop its paths (What dnv does alone): their
+IO would fail, and writes not yet flushed would be lost. Step 8
 deletes again the volumes and the pools that came back, with any data they
 hold: a volume that came back working
 holds its old data. A volume made in a cluster created after the backup is
@@ -7214,7 +7214,12 @@ Safe steps, in this order, the order the e2e suite's upgrade case ran
    that is off a subsystem's list but still connected loses its connection
    at the new agent's first converge, where the controller node's cn agent
    ends connections; stop the volume's users on it and run
-   `nvme disconnect -n <subsystem nqn>` first.
+   `nvme disconnect -n <subsystem nqn>` first. Before an upgrade from 0.1,
+   finish or cancel every migration, so that every pool's
+   `migr_name_list` in `dnvctl --sp <pool> sp get` is empty: a migration
+   record 0.1 wrote lets a host's discard reach the new side during its
+   copy once the new build runs ([the scope
+   page](scope.md#53-transfers-clones-and-migrations)).
 2. Stop every worker first: `systemctl stop dnv-worker.service` on each
    control-plane machine. It returns once the worker has ended. Check with
    `systemctl is-active dnv-worker.service` that none still runs.
@@ -8879,9 +8884,10 @@ What dnv does alone:
 - When the last pod of a mount that waits is gone, the unmount waits too:
   it must first write what the pods had not flushed. The node plugin keeps
   every path of the volume until nothing holds the volume's device: while
-  something holds it, the kernel refuses to open it for exclusive use. It
-  does so however often the kubelet asks it again to let go: it answers each such request with an
-  error. So the writes reach the volume once a cntlr serves again.
+  something holds it, the kernel refuses to open it for exclusive use. The
+  plugin keeps them however often the kubelet asks it again to let go: it
+  answers each such request with an error. So the writes reach the volume
+  once a cntlr serves again.
   Anything else on the node that holds the device does the same: a copy of
   the node's mount that another container keeps, or a device that the
   node's own tools built over a raw block volume, such as an LVM volume or

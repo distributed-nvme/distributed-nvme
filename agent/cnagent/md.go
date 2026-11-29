@@ -22,7 +22,8 @@ import (
 // role code.
 //
 // The agent runs `mdadm --zero-superblock` only in CN12's forced start and in
-// its recopy. The recopy, which a forced migration cancel or a repair's move
+// its recopy, and the node check's md replay (replay.go) in its own forced
+// start, on loop devices it makes for the run (dnagent.md CM5). The recopy, which a forced migration cancel or a repair's move
 // to ABORTED asks for by its mark, zeroes the marked leg's superblock, when
 // it carries the running array's identity, before it adds the leg fresh
 // (recopyLegs). The forced start zeroes every other

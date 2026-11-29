@@ -10876,9 +10876,13 @@ document and only pointed to here.
   inactive with the members added. The same converge reads the array
   again and stops it when every member is a leg wrapper of this pool, and
   the next read names the absent array, so the worker's re-send assembles
-  it from both legs; an inactive array the converge could not stop is
-  named only where CN12's re-assembly would take it (`cnagent.md` CN12,
-  The re-assembly; CN30), and one held open by another device is not.
+  it from both legs, or, while the group's forced-start mark stands,
+  starts it from the one leg the mark names (`cnagent.md` CN12, The forced
+  start); an inactive array the converge could not stop is named only
+  where CN12's re-assembly would take it, never with a forced-start mark
+  in its group's record or the group's `operator_in_charge` flag set
+  (`cnagent.md` CN12, The re-assembly; CN30), and one held open by
+  another device is not.
   That limit is longer than the soft timeout, so the stop is rare; it
   still costs a round and a converge. Seen once in the
   e2e suite's many-pools case at 64 pools, on a pool failed over twice in

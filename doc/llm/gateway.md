@@ -2046,7 +2046,7 @@ The complete call matrix:
 | `FinishMigration` with `force` false | `GetSideInfo` | between the STMs |
 | `ForceStartGroup` without `cancel` | `GetCntlrInfo` | between the STMs |
 | `CreateRepair`, when the pool has a primary | `GetCntlrInfo` | between the snapshot and the op, every round |
-| `CancelMigration` with `force`, after the cutover | `GetCntlrInfo` | between the snapshot and the STM when the pool has a primary, then after the STM once a second until the primary's report shows the old side alone and, for a leg copied again, names the recopy, or a try finds the leg's mark gone and calls none, up to the wait's bound |
+| `CancelMigration` with `force`, after the cutover | `GetCntlrInfo` | between the snapshot and the STM when the pool has a primary, then after the STM once a second until the primary's report shows the old side alone and, for a leg copied again beside another leg in sync, names the recopy, or a try finds the leg's mark gone and calls none, up to the wait's bound |
 | `InspectGroup` | `GetCntlrInfo`, then `InspectGrp` | after the snapshot |
 | `GetThinDeviceBitmap` | `GetCntlrInfo`, when a namespace exports the td, then `GetThinDeviceBm` | after the STM |
 | `GetClusterStatus` | `GetCntlrInfo` of each pool's primary and of each enabled standby with no health epoch, and `GetSideInfo` of each migration's destination past its cutover | after each pool's snapshot |

@@ -1748,7 +1748,8 @@ dm-clone (CN18).
      least its meta region and its first data block and the side's
      `provisioned` flag has opened the gate (`architecture.md`, Side
      provisioning protocol), ids are never reused, and the agent zeroes a
-     superblock only in the forced start — so a superblock-free leg is
+     leg's superblock only in the forced start and the recopy — so a
+     superblock-free leg is
      otherwise a freshly provisioned side (a host's md superblock of
      another format at a fresh leg's end is no superblock here, The
      superblock format, below).
@@ -2297,8 +2298,11 @@ dm-clone (CN18).
   does not keep is never named itself. Nothing remembers the failure.
 
   The cn agent runs mdadm --zero-superblock only in the forced start
-  (below) and in the recopy (The recopy, below), each of which an
-  operator's call asks for, the recopy a forced migration cancel's.
+  (below), which an operator's call asks for, and in the recopy (The
+  recopy, below), which a forced migration cancel's mark or a repair's
+  move to ABORTED asks for, and the node check's md replay runs it in its
+  own forced start, on loop devices it makes for the run (`dnagent.md`
+  CM5), never on a leg.
   Otherwise a leg leaves an
   array only as a repair's bad leg, which the finish keeps as a retired
   leg and an abort leaves in `leg_list`; as a repair's new
@@ -3292,9 +3296,11 @@ pool. Reason: a refusal can also come from a cause of the moment that
 damaged reason stops every failover for the pool.
 
 The runs live in this incarnation's memory (`cntlrState.thinChecks`), and,
-unlike a disk node's zeroing (`dnagent.md` DN9), nothing of a run is
-saved: an agent restart checks again from the start, at the next converge
-that finds the mark. A pass that builds no pool for
+unlike a disk node's zeroing (`dnagent.md` DN9), neither a run's progress
+nor its count of refusals is saved: an agent restart checks again from
+the start, at the next converge that finds the mark. What a check that
+passes does lands on the disk itself, as it clears the mark in the
+metadata superblock (above). A pass that builds no pool for
 a slice, as a demotion's, a level below the pools, a request that no longer
 lists the slice or a cntlr the agent drops, stops the slice's run, waits
 for it to end and forgets it (`keepThinChecks`), before the pass's sweep, so
@@ -6294,9 +6300,11 @@ array read of CN10's cut test (`otherMemberInSync`), taken afresh for each
 leg whose paths `pathsToCut` names, its answer deciding whether the
 verdict names them; and the reads CN28's list above adds, the superblock
 reads of the new legs of a repair whose abort waits with no array and the
-direct read of a slice's metadata superblock for the needs-check mark, and,
-for a shared NQN, the "device_path" read of each namespace under the
-kernel subsystem (`ownNs`, `foreignNs`; CN16, A shared NQN).
+direct read of a slice's metadata superblock for the needs-check mark, and
+the "device_path" reads under a kernel subsystem: for a shared NQN, of each
+of the pool's own namespaces (`markOwnShared`, `ownNs`), and for a
+subsystem that is not shared, of every namespace under it, for one over
+another pool's ns-dev (`foreignNs`; CN16, A shared NQN).
 
 **Device numbers.** A dm table names each device it maps by its number.
 The number the agent writes into a table, or checks a live table

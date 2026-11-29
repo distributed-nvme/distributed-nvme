@@ -183,8 +183,8 @@ dnvctl always sends a piece's position.
   types at the clone's create, and through the slice and the place in the
   list that the operator types for each piece. The gateway checks each
   number against its limits only, with one exception: for a source that
-  is a transfer of the same cluster, it reads the source pool and refuses
-  three numbers other than the pool's. With `--src-start-block`, the
+  is a transfer of the same cluster whose pool still exists, it reads the
+  source pool and refuses three numbers other than the pool's. With `--src-start-block`, the
   first block the list read printed, the gateway works out where in the
   list the piece goes, but the slice and that block are still typed, and
   nothing ties them to the read the piece came from. Nothing checks: the
@@ -753,6 +753,16 @@ The entries:
   doc](operations.md#move-a-volume-to-another-pool) stops the hosts'
   discards during the copy. Read from the kernel's code; not seen in the
   lab.
+- **A migration that dnv 0.1 started lets a host's discard reach its new
+  side.** Silent. A migration's new side copies its leg while the hosts
+  write, and dnv waits, before the new side serves, until the pool keeps
+  the hosts' discards from the leg. A migration record that 0.1 wrote
+  carries no mark of that wait, so after an upgrade it moves to the new
+  side as soon as that side is ready, and a host's discard can still reach
+  the new side during its copy and undo a later write, as in the entry
+  above. State: procedure written: [the upgrade](operations.md#upgrade-dnv)
+  finishes or cancels every migration first. Read from dnv's code; not
+  seen in the lab.
 
 ### 5.4 Hosts and the Kubernetes driver
 
@@ -817,12 +827,13 @@ The entries:
   can act for a few seconds, and a detach that the old leader began can run
   after Kubernetes attached the volume to the same machine again. The
   detach takes that machine off the volume's list. The cdcs then stop
-  listing the volume to that machine, so its node plugin, the Kubernetes
-  driver's part on that machine, drops every path of it at its next pass, and the controller node also ends the machine's
-  connection where its kernel lets it (the first entry of this section).
-  The mount dies under a running pod: its IO fails, and the writes it had not flushed are lost. State: fix later: no way to fix
-  it is known, since a detach names only the volume and the machine. Read
-  from dnv's code; not seen in the lab.
+  listing the volume to that machine. Its node plugin, the Kubernetes
+  driver's part on that machine, then drops every path of it at its next
+  pass. The controller node also ends the machine's connection where its
+  kernel lets it (the first entry of this section). The mount dies under a
+  running pod: its IO fails, and the writes it had not flushed are lost.
+  State: fix later: no way to fix it is known, since a detach names only
+  the volume and the machine. Read from dnv's code; not seen in the lab.
 - **A Kubernetes node plugin that starts under a new host NQN drops the
   paths of every volume in use.** The host NQN is a Kubernetes machine's
   name to dnv, and the node plugin is the driver's part on each machine. A
@@ -1633,8 +1644,9 @@ Measured times are in [the introduction](introduction.md#status-and-limits).
   starts a failover at once, unless the agent of each such standby
   refuses the worker's syncups. The failover takes, of the enabled
   standbys with no health epoch, the one with the smallest id, whatever
-  the hosts see, and passes over one whose agent refuses the worker's
-  syncups and, while another candidate is left, one that reaches no leg
+  the hosts see, and passes over one its node does not know, one whose
+  agent refuses the worker's syncups, one whose node left an old stack
+  behind and, while another candidate is left, one that reaches no leg
   of some group or that reads more legs in error than another. So first
   disable each enabled standby with no health
   epoch that the hosts cannot reach; the disable of a standby starts no

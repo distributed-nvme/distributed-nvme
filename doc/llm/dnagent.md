@@ -321,7 +321,8 @@ because rule ids never shift: code comments cite them.) A role server MAY
 run goroutines outside any RPC: the DN12 fence timer, the DN9 side-zeroing
 workers, the background reads the check rounds start (SH29), the CN11 leg
 probers, the CN10 path watchers, the cn sweep's background
-`nvme disconnect` (`cnagent.md` CN10), CN34's fence watch loop, the cn's
+`nvme disconnect` (`cnagent.md` CN10), the cn's fence watch loop
+(`cnagent.md` CN34), the cn's
 checks of a thin pool's metadata (`cnagent.md` CN13, The needs-check
 mark) and each role's store test loop (DN18, The store test; `cnagent.md`
 CN28), which the join also stops through a channel of its own, as a test
@@ -939,11 +940,13 @@ every command: on a node that builds many arrays at once an assembly can
 outlast the soft timeout, and a stop once md holds a member leaves the
 array inactive (`cnagent.md` CN12); the node check's md replay runs its
 create and assembly through the same wrapper, under the same bound. The
-md wrapper passes its caller's ctx on unchanged to its in-process calls,
+md wrapper passes its caller's ctx on unchanged to three in-process calls,
 as `Dm.DiscardRanges` does — the superblock reads of `Md.ReadMember` and
 the md sysfs writes of `Md.SetSyncAction` and `Md.SetSyncMin` (`cnagent.md`
 CN12) — where a deadline would bound only the wait before the syscall
-starts (below). The bound holds in full only for a child the signals end. A
+starts (below); its sysfs reads, of `Md.Gone`, `Md.Holders`, `Md.ArrayUuid`
+and the walk, go through `agent.Cmd`'s attribute and directory reads, which
+take the command bound (`cmdCtx`) as every such read does. The bound holds in full only for a child the signals end. A
 dial (`NvmeHost.Dial`) runs in the agent's own process and ends at the
 timeout its caller passes or at the deadline, whichever comes first
 (`osclient.md`, DialTcp). The node check and the gather take the same bound
