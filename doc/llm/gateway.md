@@ -1362,10 +1362,10 @@ are those of `architecture.md`, Subsystems, namespaces.
   validation, the dnv-namespace rule included; the discovery NQN can never
   validate) and absent; the shared-NQN check (`sharedNqnCheck`): the names
   of the cluster's other pools that hold the NQN from one range of the pool
-  records before the STM (`sharingPoolNames`), two or more of them
-  `FAILED_PRECONDITION` there — ahead of the pool's lookup and the token
-  check, so a stale token or an unknown pool gets that answer first, an
-  exception to GW6's first read — and in the STM the one pool's record again,
+  records before the STM (`sharingPoolNames`), after a snapshot that opens
+  the pool and checks the token (`openSp`, GW5 and GW6's first read), two
+  or more of them `FAILED_PRECONDITION` in the range's check, and in the
+  STM the one pool's record again,
   the NQN it still holds `FAILED_PRECONDITION` naming it without
   `share_nqn`, and with it a CN of a cntlr of both pools
   `FAILED_PRECONDITION` naming the CN (`architecture.md`, Subsystems,

@@ -1897,6 +1897,69 @@ func TestCreateSubsystemSharedNqn(t *testing.T) {
 	}
 }
 
+// TestCreateSubsystemChecksTheTokenFirst pins GW5's and GW6's order in the
+// create of a subsystem whose NQN two other pools hold: a stale token
+// answers ABORTED "stale revision", an unknown pool NOT_FOUND and a deleting
+// pool FAILED_PRECONDITION naming its delete, each ahead of the refusal of
+// a third pool, which a fresh token, or none, meets.
+func TestCreateSubsystemChecksTheTokenFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sp       string
+		stale    bool
+		none     bool
+		deleting bool
+		want     codes.Code
+		// text is what the answer must name.
+		text string
+	}{
+		{"a stale token", volSpName, true, false, false, codes.Aborted,
+			msgStaleRevision},
+		{"an unknown pool", "sp-unknown", false, false, false,
+			codes.NotFound, "sp-unknown"},
+		{"a deleting pool", volSpName, false, false, true,
+			codes.FailedPrecondition, "being deleted"},
+		{"a fresh token", volSpName, false, false, false,
+			codes.FailedPrecondition, "at most two pools hold"},
+		{"no token", volSpName, false, true, false,
+			codes.FailedPrecondition, "at most two pools hold"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newVolEnv(t)
+			for i, name := range []string{"sp-other", "sp-third"} {
+				spId := uint64(77 + 10*i)
+				mustPut(t, env.cli, model.SpConfKey(env.cid, name),
+					&pb.SpConf{SpId: spId, NqnList: []string{volNqn},
+						CntlrIdList: []uint64{spId + 1}})
+				mustPut(t, env.cli, model.CntlrKey(env.cid, spId, spId+1),
+					&pb.Cntlr{AddrPort: fmt.Sprintf("cn-%d:9000", i)})
+			}
+			if tc.deleting {
+				conf := env.spConf()
+				conf.Deleting = true
+				mustPut(t, env.cli, model.SpConfKey(env.cid, volSpName), conf)
+			}
+			tok := env.token()
+			if tc.stale {
+				tok.Revision++
+			}
+			if tc.none {
+				tok = nil
+			}
+			_, err := env.srv.CreateSubsystem(env.ctx,
+				&pb.CreateSubsystemRequest{
+					ClusterName: env.cluster, SpName: tc.sp, SpRev: tok,
+					Nqn: volNqn, ShareNqn: true,
+				})
+			if status.Code(err) != tc.want ||
+				!strings.Contains(err.Error(), tc.text) {
+				t.Fatalf("CreateSubsystem = %v, want %v naming %q", err,
+					tc.want, tc.text)
+			}
+		})
+	}
+}
+
 // TestCreateSubsystemAdvertisesOnlyListedCntlrs pins the listing rule of
 // architecture.md [D18] on the entry CreateSubsystem writes, the rule that
 // makes the CdcEntry more than a copy of the cntlr list: a cntlr is advertised

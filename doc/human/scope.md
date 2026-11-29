@@ -2782,6 +2782,16 @@ design:
   [The introduction](introduction.md#status-and-limits) gives the
   guests' sizes and the times. State: accepted; larger machines and pools
   with RAID1 come with the performance run.
+- **A subsystem create reads every pool's record.** To find the pools
+  that hold the new subsystem's name, each create reads the record of
+  every pool of the cluster. Under the CSI driver every volume is a pool
+  (the entry "A CSI volume costs a pool" below), so a volume create costs
+  more as the cluster grows. A cntlr's create and the worker's cntlr
+  replacement read every pool's record the same way while the pool holds
+  a subsystem, to keep a cntlr off a controller node of another pool of
+  the same name. State: fix later: one small key for each subsystem name,
+  naming its pools, read and written in the create's own transaction,
+  would end it.
 - **Every change of a pool sends the whole desired state to its sides and
   cntlrs.** A volume
   create sends the whole desired state to every side and cntlr twice: once

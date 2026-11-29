@@ -121,18 +121,26 @@ func newDevNguid() (string, error) {
 // (sharedNqnCheck) and its reads do not grow with the pool count, which the
 // transaction budget bounds (architecture.md, Common validation). A pool
 // that takes the NQN after the range is met by the cn agent's own refusal
-// (cnagent.md CN16, A shared NQN).
+// (cnagent.md CN16, A shared NQN). The range comes after a snapshot that
+// opens spName and checks tok (openSp: GW5, GW6), so a stale token is
+// ABORTED and an unknown pool NOT_FOUND before any answer computed from the
+// other pools, as GW6 orders a token-carrying mutator's first read. The
+// range reads every pool's record at each create.
 func (s *Server) sharingPoolNames(
 	ctx context.Context,
 	clusterName string,
 	spName string,
+	tok *pb.SpRev,
 	nqn string,
 ) ([]string, error) {
 	var cid uint64
 	err := s.cli.Snapshot(ctx, func(stm etcdutil.STM) error {
-		resolved, _, err := resolveCluster(stm, clusterName)
-		cid = resolved
-		return err
+		sc, err := openSp(stm, clusterName, spName, tok)
+		if err != nil {
+			return err
+		}
+		cid = sc.Cid
+		return nil
 	})
 	if err != nil {
 		return nil, mapStmErr(err)
@@ -254,7 +262,7 @@ func (s *Server) CreateSubsystem(
 		return nil, err
 	}
 	others, err := s.sharingPoolNames(ctx, req.GetClusterName(),
-		req.GetSpName(), req.GetNqn())
+		req.GetSpName(), req.GetSpRev(), req.GetNqn())
 	if err != nil {
 		return nil, err
 	}
