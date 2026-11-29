@@ -2981,7 +2981,13 @@ node a sweep stops is the one sysfs named — never the `CnMdDevName` link under
 **The recopy.** A forced migration cancel after the cutover marks the
 migration's leg (`Leg.recopy_revision`, `architecture.md`, Migrations, The
 forced cancel): its one side, the migration's source, serves the leg's
-content as of the cutover, which md counts whole. Every primary's pass
+content as of the cutover, which md counts whole. A repair's move to
+ABORTED marks each of its bad legs md did not hold in sync the same way
+(`architecture.md`, Repair; `dnv-worker.md` AR11): md may have copied part
+of the new leg and cleared its record of the regions written meanwhile,
+so the bad leg, once it serves again and its repair is no longer open, is
+a marked leg like any other here, added fresh and copied whole rather than
+taken back by a plain add. Every primary's pass
 looks such a leg up in its walk, on both channels, and reads whether its side alone
 serves it on this node (`legServingSide`, `subsysView.servingSide`): every
 live controller of the leg's subsystem has that side's address and one
@@ -2997,8 +3003,16 @@ beside a member in sync on a leg that is a copy source (`hasCopySource`),
 it fails and removes the leg's member if md holds it, zeroes its md
 superblock where a reading shows one (a member read blank counts as
 zeroed), and adds the leg fresh (`Md.AddFresh`), so md copies it whole
-from that member; it logs `leg copied again after a forced migration
-cancel` and records the mark's revision. A second marked leg of the group,
+from that member; it logs `leg copied again for its recopy mark` and
+records the mark's revision. A marked leg md does not hold whose
+superblock carries another identity than the running array's is no
+recopy: nothing zeroes it, the add loop's identity check refuses it as it
+refuses a plain add (`legListAddRefusal`), and its mark stands, so a
+forced start's kept bad leg or an operator's leg of another identity keeps
+what it holds. A marked leg the recopy does not take up in a pass is not
+added by a plain add either: it waits for the recopy. Reason: the leg of
+an aborted repair's mark is out of the array, and a plain add would take
+it back by a short copy. A second marked leg of the group,
 as two forced cancels leave, waits for a later pass, once the first is
 back in sync, so the recopy never fails the group's last member in sync. Both channels report that
 revision in the group's reading while the request's mark carries it
@@ -7295,20 +7309,6 @@ stores instead is CN23's.
 
 ## Known limits
 
-* A `leg_list` member is put back by a re-add from md's write-intent
-  bitmap (CN12, The put-back), and md clears that bitmap behind a copy
-  onto another new leg. A CREATED repair whose bad leg is dead adds its
-  new leg, and md copies onto it at once; when the new leg dies before a
-  report of the primary gives the repair's started verdict (the new leg
-  holds a place while md copies onto it), the worker aborts and cancels
-  the repair, and the bad leg stays in `leg_list`; a repair reported
-  started is finished instead, its bad leg retired. An array built anew before that leg returns, as after a
-  failover or a reboot of the controller node, puts the leg back with a
-  plain `mdadm --add`, a re-add from the bitmap that lacks the regions the
-  copy passed: md holds the leg in sync with old bytes there, and serves
-  them. A fix needs a mark on the leg the agent can read, such as one the
-  cancel writes, so the primary adds it fresh (`scope.md` entry "The bad
-  leg of a cancelled repair can come back with old data").
 * A leg's wrapper can still map another device in a window of a few reads
   (CN10, The head is looked up again around its number): the second
   lookup proves the head's name, and the number read by it, up to that

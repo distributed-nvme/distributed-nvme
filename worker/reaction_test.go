@@ -268,6 +268,8 @@ type reactionCall struct {
 	repId     uint64
 	stage     pb.RepStage
 	expectRev uint64
+	// The bad legs a stage move to ABORTED marks for a recopy (AR11).
+	recopy []uint64
 	// The mark the forced-start clear (AR13) was handed: the group's parent
 	// and id, and the mark's leg and revision as the snapshot read them.
 	mark model.ForcedStartRef
@@ -691,12 +693,13 @@ func (o *fakeReactionOps) setRepairStage(
 	repName string,
 	repId uint64,
 	stage pb.RepStage,
+	recopy []uint64,
 ) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.calls = append(o.calls, reactionCall{
 		op: "set_repair_stage", repName: repName, repId: repId,
-		stage: stage,
+		stage: stage, recopy: recopy,
 	})
 	if o.stageErr != nil {
 		return o.stageErr

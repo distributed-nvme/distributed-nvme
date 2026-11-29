@@ -22,9 +22,10 @@ import (
 // role code.
 //
 // The agent runs `mdadm --zero-superblock` only in CN12's forced start and in
-// its recopy, each of which an operator's call asks for. The recopy, which a
-// forced migration cancel asks for, zeroes the marked leg's superblock before
-// it adds the leg fresh (recopyLegs). The forced start zeroes every other
+// its recopy. The recopy, which a forced migration cancel or a repair's move
+// to ABORTED asks for by its mark, zeroes the marked leg's superblock, when
+// it carries the running array's identity, before it adds the leg fresh
+// (recopyLegs). The forced start zeroes every other
 // member it keeps (forcedStartLegs) but the open repair's bad leg, each one
 // that carries a superblock, before the array starts from the named leg
 // alone, so that each of them is added back later as a fresh member, which md copies whole, and is no candidate of a later
@@ -3075,11 +3076,26 @@ func (s *CnAgentServer) reconcileMembers(
 		}
 		delete(held, lp.name)
 	}
-	// The recopy (CN12): a leg a forced migration cancel marked leaves the
-	// array, if md holds it, and loses its md superblock, so the add loop
-	// below adds it fresh and md copies it whole from a member in sync.
+	// The recopy (CN12): a leg a forced migration cancel or a repair's move
+	// to ABORTED marked leaves the array, if md holds it, and loses its md
+	// superblock, so the add loop below adds it fresh and md copies it whole
+	// from a member in sync. A leg md does not hold whose superblock carries
+	// another identity than the running array's is no recopy: the add loop's
+	// identity check refuses it, as it refuses a plain add of such a leg, and
+	// its mark stands, so nothing zeroes a copy the design keeps (a forced
+	// start's kept bad leg, an operator's leg of another identity).
+	arrayUuid := s.arrayUuidOnce(detail)
 	fresh := make(map[string]bool)
 	for _, lp := range recopyLegs(gp, recopies, available, sources, held) {
+		if _, ok := held[lp.name]; !ok {
+			why, err := s.legListAddRefusal(ctx, gp, lp, arrayUuid)
+			if err != nil {
+				return changed, grpRefusals{}, err
+			}
+			if why != "" {
+				continue
+			}
+		}
 		if _, ok := held[lp.name]; ok {
 			if err := run(s.md.Fail, lp.path); err != nil {
 				return changed, grpRefusals{}, err
@@ -3110,7 +3126,6 @@ func (s *CnAgentServer) reconcileMembers(
 			slog.Uint64("recopy_revision", lp.leg.GetRecopyRevision()),
 			slog.String("member", lp.path))
 	}
-	arrayUuid := s.arrayUuidOnce(detail)
 	for _, lp := range gp.legs {
 		if _, ok := held[lp.name]; ok || !available[lp.legId] ||
 			gp.isBadLeg(lp.legId) ||
@@ -3139,6 +3154,14 @@ func (s *CnAgentServer) reconcileMembers(
 				refusals.otherIdentity = append(refusals.otherIdentity,
 					lp.legId)
 			}
+			continue
+		}
+		// A marked leg the recopy did not take up this pass, as while
+		// another side of it may serve or no copy source stands, waits for
+		// it: a plain add would take it back by a short copy (CN12, The
+		// recopy).
+		if revision := lp.leg.GetRecopyRevision(); revision != 0 &&
+			recopies[lp.legId] != revision {
 			continue
 		}
 		if err := run(s.md.Add, lp.path); err != nil {
@@ -3542,7 +3565,7 @@ func deadMembers(
 }
 
 // msgRecopy is the record of a recopy's start (CN12, The recopy).
-const msgRecopy = "leg copied again after a forced migration cancel"
+const msgRecopy = "leg copied again for its recopy mark"
 
 // recopyDue is a cntlr's read of a group's recopy (CN12, The recopy): the
 // member name of the first leg the converge's recopy would take

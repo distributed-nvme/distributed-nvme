@@ -1464,12 +1464,23 @@ func RepairWaitReason(info *pb.CntlrInfo, rep *pb.Repair) string {
 // flag set: the primary confirms an abort only for a repair whose flag its
 // request carried, and the flag is never cleared.
 //
+// A move to ABORTED also sets the recopy mark (Leg.recopy_revision) on each
+// leg of recopy that is a bad leg of the repair in its group's leg_list, to
+// the SpRev revision this write bumps, as a forced CancelMigration marks its
+// leg (architecture.md, Repair): md may have copied part of the new leg and
+// cleared its record of the regions written while the bad leg was away, so
+// a bad leg that comes back is copied whole instead of being taken back by
+// a short copy of what that record still names. The sp worker names the bad
+// legs the primary's report does not hold in sync (dnv-worker.md AR11); a
+// move to STARTED takes none.
+//
 // It takes a pool at any level that is not being deleted
 // (loadSpConfAnyLevel), since it only follows the primary's report and an
 // operator may need to finish a repair at a level where reactions stop, and
-// a repair that is not a deleting clone's. It writes the Repair and bumps
-// SpRev, since the cn agent acts on the stage. It takes no expected revision:
-// the worker converges on what etcd holds.
+// a repair that is not a deleting clone's. It writes the Repair, and the
+// group of a leg it marks, and bumps SpRev, since the cn agent acts on the
+// stage. It takes no expected revision: the worker converges on what etcd
+// holds.
 func SetRepairStage(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -1480,6 +1491,7 @@ func SetRepairStage(
 	repName string,
 	repId uint64,
 	stage pb.RepStage,
+	recopy ...uint64,
 ) error {
 	return cli.RunSTM(ctx, func(s etcdutil.STM) error {
 		conf, err := loadSpConfAnyLevel(
@@ -1506,9 +1518,34 @@ func SetRepairStage(
 		default:
 			return fail(opSetRepairStage, "not a stage move")
 		}
+		if len(recopy) > 0 && stage != pb.RepStage_REP_STAGE_ABORTED {
+			return fail(opSetRepairStage,
+				"a recopy mark comes with a move to ABORTED alone")
+		}
 		rep.RepStage = stage
 		s.Put(RepairKey(cid, spId, repName), rep)
-		return BumpSpRev(s, opSetRepairStage, shard, cid, spId)
+		if len(recopy) == 0 {
+			return BumpSpRev(s, opSetRepairStage, shard, cid, spId)
+		}
+		// STM.Put marshals at the call, so the revision goes into the mark
+		// before the group is staged.
+		revision, err := bumpSpRevTo(s, opSetRepairStage, shard, cid, spId)
+		if err != nil {
+			return err
+		}
+		holder, grp, err := loadGrpOf(s, opSetRepairStage, cid, spId,
+			repairParent(rep), rep.GetGrpId())
+		if err != nil {
+			return err
+		}
+		for _, leg := range grp.GetLegList() {
+			if containsId(recopy, leg.GetLegId()) &&
+				containsId(rep.GetBadLegIdList(), leg.GetLegId()) {
+				leg.RecopyRevision = revision
+			}
+		}
+		holder.put(s)
+		return nil
 	})
 }
 

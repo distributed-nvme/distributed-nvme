@@ -319,6 +319,88 @@ func TestRepairStageMovedFromTheVerdict(t *testing.T) {
 	})
 }
 
+// TestAnAbortMarksTheBadLegsMdDoesNotHold pins AR11's recopy mark: the move
+// to ABORTED hands its op each bad leg of the repair that the primary's
+// report, the one that confirmed the abort, does not list in sync in the
+// group's reading, when md may have held a new leg, so the bad leg comes
+// back by a whole copy (MD6's SetRepairStage). A bad leg md holds in sync
+// never left the array and is not marked; an abort the primary confirmed
+// with no running array, no group reading, marks none; and so does one
+// whose new leg md never held: a fresh leg that still provisions, or a
+// taken-back leg with no partial mark.
+func TestAnAbortMarksTheBadLegsMdDoesNotHold(t *testing.T) {
+	others := func(h *reactHarness) []uint64 {
+		var out []uint64
+		for _, leg := range h.dataGrp().GetLegList() {
+			if leg.GetLegId() != reactDataLegA {
+				out = append(out, leg.GetLegId())
+			}
+		}
+		return out
+	}
+	notInSync := func(h *reactHarness) *pb.CntlrInfo_GrpInfo {
+		return &pb.CntlrInfo_GrpInfo{InSyncLegIdList: others(h)}
+	}
+	for _, tc := range []struct {
+		name    string
+		reading func(h *reactHarness) *pb.CntlrInfo_GrpInfo
+		// newLeg edits the repair's new leg: a side still provisioning,
+		// or a leg taken from a retired leg, with or without its partial
+		// mark.
+		newLeg func(rep *pb.Repair)
+		want   []uint64
+	}{
+		{name: "a bad leg md does not hold in sync is marked",
+			reading: notInSync, want: []uint64{reactDataLegA}},
+		{name: "a bad leg md holds in sync is not",
+			reading: func(h *reactHarness) *pb.CntlrInfo_GrpInfo {
+				return &pb.CntlrInfo_GrpInfo{Whole: true,
+					InSyncLegIdList: append(others(h), reactDataLegA)}
+			}},
+		{name: "an abort with no running array marks none"},
+		{name: "a new leg that still provisions marks none",
+			reading: notInSync, newLeg: func(rep *pb.Repair) {
+				rep.GetNewLegList()[0].GetSideList()[0].Provisioned = false
+			}},
+		{name: "a taken-back leg md never held marks none",
+			reading: notInSync, newLeg: func(rep *pb.Repair) {
+				rep.NewLegIdToRetiredEpoch = map[uint64]uint64{
+					reactNewLeg: 1}
+			}},
+		{name: "a taken-back leg with its partial mark is held",
+			reading: notInSync, newLeg: func(rep *pb.Repair) {
+				rep.NewLegIdToRetiredEpoch = map[uint64]uint64{
+					reactNewLeg: 1}
+				rep.NewLegIdToPartial = map[uint64]bool{reactNewLeg: true}
+			}, want: []uint64{reactDataLegA}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newReactHarness(t, reactFixture(t))
+			rep := withReactRepair(h, pb.RepStage_REP_STAGE_CREATED, true)
+			if tc.newLeg != nil {
+				tc.newLeg(rep)
+			}
+			h.setVerdict(reactRepId, false, true)
+			if tc.reading == nil {
+				h.inSyncAll = false
+			} else {
+				h.w.cntlrs[reactCntlrA].driver.lastInfo.GrpIdToGrpInfo =
+					map[uint64]*pb.CntlrInfo_GrpInfo{
+						reactDataGrp: tc.reading(h)}
+			}
+			h.pass()
+			calls := h.wantOps("set_repair_stage")
+			if calls[0].stage != pb.RepStage_REP_STAGE_ABORTED {
+				t.Fatalf("stage move = %+v, want ABORTED", calls[0])
+			}
+			if !slices.Equal(calls[0].recopy, tc.want) {
+				t.Errorf("the move marks %v for a recopy, want %v",
+					calls[0].recopy, tc.want)
+			}
+		})
+	}
+}
+
 // TestRepairStageSkippedOnATakeBackRefusal pins AR11 on a verdict that
 // carries the primary's refusal of a take-back: the repair moves no stage,
 // and every pass while the verdict stands logs `repair stage skipped` with

@@ -619,8 +619,9 @@ timer runs (AR12); `LatchClone`, the latch `DeleteClone` stages, which
 this worker's `LatchCopiedClone` stages in a transaction of its own
 (CLD13); and `EndMigrationIn`, the write the gateway's `CancelMigration`
 and `FinishMigration` stage, which this worker's ops of those names stage
-in theirs (AR8), and whose recopy mark for the gateway's forced cancel the
-worker clears with `ClearRecopy` (AR13) — each a body staged into its
+in theirs (AR8), and whose recopy mark, of the gateway's forced cancel or
+of a repair's move to ABORTED (AR11), the worker clears with `ClearRecopy`
+(AR13) — each a body staged into its
 caller's transaction, not an op, so it takes no expected revision, the
 gateway checking the token itself (`gateway.md` GW6); save
 `ForceStartGroup`, the body of the gateway's call of that name, which this
@@ -5273,7 +5274,25 @@ repairs in `repair_name_list` order and moves each CREATED one whose
 repair's abort flag says, and otherwise to ABORTED when it says abort
 confirmed and the snapshot's record carries the flag. The op is handed the
 `rep_id` the verdict was keyed by and checks the stage, that `rep_id` and
-the flag again in its STM (MD6). A verdict under another `rep_id` — one of
+the flag again in its STM (MD6). A move to ABORTED is also handed the
+repair's bad legs that the same report's reading of the group
+(`grp_id_to_grp_info`) does not list in sync, when md may have held a new
+leg of the repair (a fresh new leg whose side is provisioned, as the
+primary adds a new leg only then, or a taken-back leg with its partial
+mark), and its write sets the recopy mark (`Leg.recopy_revision`) on each
+(`abortRecopyLegs`); with no reading of the group, an abort the primary
+confirms while no array of the group runs, or with no new leg md may have
+held, it is handed none (`cnagent.md` CN12). Reason: md copied onto the
+new leg while the bad leg was away and cleared, behind its copy, its record
+of the regions written meanwhile, so a bad leg that comes back, before the
+cancel or after it, would be taken back by a short copy of what that record
+still names and hold old bytes where the copy had passed; the mark has the
+primary add it fresh, and md copies it whole (`cnagent.md` CN12, The
+recopy). A bad leg md holds in sync never left the array, the abort with
+no array is confirmed only once md holds nothing on the new legs, and a new
+leg that still provisions or a refused take-back md never held, so md
+copied nothing; a whole copy would leave the group on one copy for as long
+as it ran. AR13 clears the mark as it clears a forced cancel's. A verdict under another `rep_id` — one of
 a repair finished or cancelled and created again under its name — matches
 no repair and moves nothing, and neither does a verdict that says neither,
 a repair past CREATED, or a primary that has reported none. A verdict on
@@ -5469,7 +5488,8 @@ reads the mark in the pass's snapshot, still holds the group in that pass
 
 Right after it, over the same groups in the same order, the pass clears
 each recopy mark (`Leg.recopy_revision`, `architecture.md`, Migrations, The
-forced cancel) of a group's `leg_list` leg that the same report, of an
+forced cancel, and Repair; AR11's mark at a repair's move to ABORTED) of a
+group's `leg_list` leg that the same report, of an
 observation made at the mark's revision or later, shows done. In an
 md-raid1 pool, for a group of more than one leg, done is the group's
 reading naming the mark's revision as the recopy the primary ran on the
@@ -5477,7 +5497,8 @@ leg (`leg_id_to_recopy_revision`) and holding the leg in sync
 (`in_sync_leg_id_list`): the primary's own fresh add of this mark copied
 the leg, and the copy ended (`cnagent.md` CN12, The recopy). Reason for the
 acted revision: the leg read in sync before the recopy too, with its
-content as of the cutover. For any other leg, which nothing copies, done is
+content as of the cutover, or, for a repair's bad leg, with the old bytes
+a bitmap re-add would have left. For any other leg, which nothing copies, done is
 the leg's row reading `RES_STATUS_OK` with no reason: its own side alone
 serves it on the primary's node (`RES_REASON_LEG_PATH_NOT_SOLE` absent,
 `cnagent.md` CN28), all the mark waits for there. The op,

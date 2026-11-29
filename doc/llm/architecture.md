@@ -263,7 +263,8 @@ always means the SP's `DmPoolConf.data_block_size`.
   `leg_list` until then. A group has at most one repair, which its
   `rep_name` names, and a repair has one bad leg and one new leg. Its
   stage, `rep_stage`, moves from CREATED to STARTED or to ABORTED
-  (Repair). It records the parent of its group, the slice by `slice_id`
+  (Repair); the move to ABORTED marks the bad leg for a whole copy when md
+  did not hold it in sync (`Leg.recopy_revision`; `dnv-worker.md` AR11). It records the parent of its group, the slice by `slice_id`
   or the clone by `clone_name`, exactly one of the two, which stays true
   for its life because a group never moves to another parent (Repairs).
   A repair whose `rep_name` starts with the reserved prefix is the sp
@@ -7447,6 +7448,24 @@ the other parts rely on this much of them.
   can hold the newest data. The members a forced start zeroes include a
   repair's new leg taken from a retired leg, so the forced start, unlike the
   add, loses what such a leg held (Known limits).
+* The move of a repair to ABORTED sets the recopy mark
+  (`Leg.recopy_revision`, Migrations, The forced cancel) on each of its
+  bad legs that the primary's confirming report does not hold in sync,
+  when md may have held a new leg of it: a fresh new leg whose side is
+  provisioned, or a taken-back leg with its partial mark (`dnv-worker.md`
+  AR11). The primary then adds such a bad leg, once it serves again and
+  its repair is no longer open, fresh, its md superblock zeroed, so md
+  copies it whole, and never by a plain add; a marked leg of another
+  identity than the running array's is neither zeroed nor added, as the
+  identity check above refuses it (`cnagent.md` CN12, The recopy).
+  Reason: md copied onto the new leg while the bad leg was away and
+  cleared, behind its copy, its record of the regions written meanwhile,
+  so a plain add would take the bad leg back by a short copy of what that
+  record still names and leave it holding old bytes where the copy had
+  passed, which md then serves. An abort with no running array, one whose
+  new leg md never held, and a bad leg md holds in sync mark nothing: md
+  copied nothing, and a whole copy would leave the group on one copy for
+  as long as it ran.
 * A step of a repair that fails is re-driven by the primary's read-only
   verdict, which names the member a converge would add or remove for the
   repair, so the sp worker sends the syncup again (`cnagent.md` CN30).

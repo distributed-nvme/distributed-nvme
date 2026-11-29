@@ -217,3 +217,94 @@ func TestTheServingSideIsTheOnlyLiveController(t *testing.T) {
 		})
 	}
 }
+
+// TestAnAbortedRepairsMarkedBadLegComesBackWhole pins CN12's recopy of a
+// repair's bad leg (architecture.md, Repair; dnv-worker.md AR11): the move
+// to ABORTED marks each bad leg md did not hold in sync, as md may have
+// copied part of the new leg and cleared its record of the regions written
+// meanwhile. A marked bad leg that comes back, while its repair is ABORTED
+// and after the cancel took the repair away, out of the array or still held
+// as faulty, is added fresh, its md superblock zeroed, so md copies it
+// whole; with no mark it is a plain add, a short copy of what md's record
+// still names. A marked leg of another identity is no recopy: nothing is
+// zeroed, the add is refused as a plain one is, and the mark stands. A
+// marked leg the recopy passes over this pass, as while another side may
+// serve it, is not added at all.
+func TestAnAbortedRepairsMarkedBadLegComesBackWhole(t *testing.T) {
+	marked := func(req *pb.SyncupCntlrRequest, mark uint64) *pb.SyncupCntlrRequest {
+		for _, leg := range dataGrpOf(req).GetLegList() {
+			if leg.GetLegId() == testDataLeg {
+				leg.RecopyRevision = mark
+			}
+		}
+		return req
+	}
+	out := func(f *repFix) {
+		f.node.mu.Lock()
+		f.node.mdFail([]string{f.mdDev, f.leg1})
+		f.node.mdRemove([]string{f.mdDev, f.leg1})
+		f.node.mu.Unlock()
+	}
+	faulty := func(f *repFix) {
+		f.node.mu.Lock()
+		f.node.mdFail([]string{f.mdDev, f.leg1})
+		f.node.mu.Unlock()
+	}
+	aborted := func() *pb.SyncupCntlrRequest {
+		return marked(repairReq(3, pb.RepStage_REP_STAGE_ABORTED, true), 3)
+	}
+	for _, tc := range []struct {
+		name  string
+		set   func(f *repFix)
+		req   *pb.SyncupCntlrRequest
+		fresh int
+		plain int
+		// refused is text the group's reading carries.
+		refused string
+	}{
+		{name: "while the repair is ABORTED", set: out, req: aborted(),
+			fresh: 1},
+		{name: "after the cancel", set: out,
+			req: marked(noRepairReq(3), 3), fresh: 1},
+		{name: "held as faulty", set: faulty, req: aborted(), fresh: 1},
+		{name: "with no mark, a plain add", set: out,
+			req:   repairReq(3, pb.RepStage_REP_STAGE_ABORTED, true),
+			plain: 1},
+		{name: "of another identity", set: func(f *repFix) {
+			out(f)
+			f.identity(f.leg1, "older")
+		}, req: aborted(), refused: "carries another array's superblock"},
+		{name: "while another side may serve it", set: func(f *repFix) {
+			out(f)
+			f.node.mu.Lock()
+			subsys := f.node.subsystems[legNqn(f.srv, testDataLeg)]
+			f.node.addCtrl(subsys, "10.9.9.9", testSvcId, "")
+			f.node.mu.Unlock()
+		}, req: aborted()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRepFix(t, allLegs...)
+			tc.set(f)
+			f.node.Reset()
+			info := f.syncup(t, tc.req)
+			if got := len(f.node.callsMatching(f.addFresh(f.leg1))); got !=
+				tc.fresh {
+				t.Errorf("fresh adds of the bad leg: %d, want %d; md calls %v",
+					got, tc.fresh, f.mdCalls())
+			}
+			if got := len(f.node.callsMatching(f.add(f.leg1))); got !=
+				tc.plain {
+				t.Errorf("plain adds of the bad leg: %d, want %d; md calls %v",
+					got, tc.plain, f.mdCalls())
+			}
+			if tc.fresh == 0 && f.zeroCalls(f.leg1) != 0 {
+				t.Errorf("the bad leg's superblock was zeroed with no recopy")
+			}
+			if tc.refused != "" && !strings.Contains(info.GetGrpIdToGrpInfo()[testDataGrp].GetRefusal(), tc.refused) {
+				t.Errorf("the group's refusal is %q, want %q",
+					info.GetGrpIdToGrpInfo()[testDataGrp].GetRefusal(),
+					tc.refused)
+			}
+		})
+	}
+}

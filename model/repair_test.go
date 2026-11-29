@@ -1830,6 +1830,70 @@ func TestSetRepairStage(t *testing.T) {
 	}
 }
 
+// TestAnAbortMarksItsBadLegsForARecopy: a move to ABORTED sets the recopy
+// mark on each bad leg it is handed, to the SpRev revision its own write
+// bumps, as a forced migration cancel marks its leg (architecture.md,
+// Repair); a leg it is handed that is no bad leg of the repair, and every
+// other leg, stays unmarked, and SpRev moves once. A move to STARTED is
+// refused a mark, and writes nothing.
+func TestAnAbortMarksItsBadLegsForARecopy(t *testing.T) {
+	legOf := func(env *opsEnv, legId uint64) *pb.Leg {
+		env.t.Helper()
+		for _, leg := range findGroup(env.slice(), opsDataGrpId).GetLegList() {
+			if leg.GetLegId() == legId {
+				return leg
+			}
+		}
+		env.t.Fatalf("leg %d is not in the group", legId)
+		return nil
+	}
+	env := newOpsEnv(t)
+	repId, _ := env.createRepair(func() RepairNewLeg {
+		return env.freshLeg(opsDnC)
+	})
+	if _, err := SetRepairAbort(env.ctx, env.cli, env.cid, opsShard,
+		opsSpId, opsSpName, noExpectRev, opsRepName); err != nil {
+		t.Fatalf("SetRepairAbort: %v", err)
+	}
+	other := uint64(0)
+	for _, leg := range findGroup(env.slice(), opsDataGrpId).GetLegList() {
+		if leg.GetLegId() != opsDataLegB {
+			other = leg.GetLegId()
+		}
+	}
+	if other == 0 {
+		t.Fatal("fixture is wrong: the group has no leg but the bad one")
+	}
+
+	before, revBefore := env.storeRev(), env.spRev()
+	err := SetRepairStage(env.ctx, env.cli, env.cid, opsShard, opsSpId,
+		opsSpName, opsRepName, repId, pb.RepStage_REP_STAGE_STARTED,
+		opsDataLegB)
+	env.wantNoWrite(err, opSetRepairStage,
+		"a recopy mark comes with a move to ABORTED alone", before)
+
+	if err := SetRepairStage(env.ctx, env.cli, env.cid, opsShard, opsSpId,
+		opsSpName, opsRepName, repId, pb.RepStage_REP_STAGE_ABORTED,
+		opsDataLegB, other); err != nil {
+		t.Fatalf("SetRepairStage to ABORTED: %v", err)
+	}
+	if got := env.spRev(); got != revBefore+1 {
+		t.Fatalf("SpRev: got %d, want %d", got, revBefore+1)
+	}
+	if got := legOf(env, opsDataLegB).GetRecopyRevision(); got != revBefore+1 {
+		t.Errorf("the bad leg's recopy mark: got %d, want the write's "+
+			"revision %d", got, revBefore+1)
+	}
+	if got := legOf(env, other).GetRecopyRevision(); got != 0 {
+		t.Errorf("leg %d, no bad leg of the repair, is marked at %d",
+			other, got)
+	}
+	if got := env.repair(opsRepName).GetRepStage(); got !=
+		pb.RepStage_REP_STAGE_ABORTED {
+		t.Errorf("the repair's stage is %v, want ABORTED", got)
+	}
+}
+
 // TestDeleteRetiredLeg: the side gives its DN back the group's ext_cnt and
 // its pointer, the record and its two list entries go, and SpRev is bumped
 // once; the other retired leg of the group stays.

@@ -561,7 +561,8 @@ type reactionOps interface {
 	// setRepairStage is the stage move of a repair (architecture.md, Repair;
 	// MD6's SetRepairStage): the CREATED repair repName that still carries
 	// repId, the rep_id the primary's verdict named, moves to stage, STARTED
-	// or ABORTED.
+	// or ABORTED; a move to ABORTED sets the recopy mark on the bad legs of
+	// recopy (AR11).
 	setRepairStage(
 		ctx context.Context,
 		cid uint64,
@@ -571,6 +572,7 @@ type reactionOps interface {
 		repName string,
 		repId uint64,
 		stage pb.RepStage,
+		recopy []uint64,
 	) error
 	// setNewLegsPartial is AR11's partial mark (MD6's SetNewLegsPartial):
 	// each leg of mark that the repair repName, still carrying repId, took
@@ -1011,9 +1013,11 @@ func (o *modelReactionOps) setRepairStage(
 	repName string,
 	repId uint64,
 	stage pb.RepStage,
+	recopy []uint64,
 ) error {
 	return model.SetRepairStage(
 		ctx, o.cli, cid, shard, spId, spName, repName, repId, stage,
+		recopy...,
 	)
 }
 
@@ -4853,6 +4857,57 @@ func (w *spWorker) markPartialLegs(
 	}
 }
 
+// abortRecopyLegs are the bad legs of rep that the move to ABORTED marks
+// for a recopy (AR11; MD6's SetRepairStage): those the primary's report
+// that confirmed the abort does not list in sync in the group's reading,
+// when md may have held a new leg of the repair: a fresh new leg whose side
+// is provisioned, as the primary adds a new leg only then, or a new leg
+// taken from a retired leg that carries its partial mark (AR11), which md
+// held. md copied onto that new leg while the bad leg was away and cleared,
+// behind its copy, its record of the regions written meanwhile, so the bad
+// leg must come back by a whole copy. None when md held no new leg, as when
+// the repair is aborted while its new leg still provisions or its
+// take-back is refused: md copied nothing, and the bad leg's bitmap
+// re-add takes it back in seconds. None either when the group has no
+// reading: the primary confirms an abort with no running array only once
+// md holds nothing on the new legs (cnagent.md CN12). A bad leg in sync
+// never left the array. A whole copy of any of these would leave the
+// group on one copy for as long as it ran.
+func abortRecopyLegs(info *pb.CntlrInfo, rep *pb.Repair) []uint64 {
+	grp, ok := info.GetGrpIdToGrpInfo()[rep.GetGrpId()]
+	if !ok || !repairNewLegMayBeHeld(rep) {
+		return nil
+	}
+	var out []uint64
+	for _, legId := range rep.GetBadLegIdList() {
+		if !slices.Contains(grp.GetInSyncLegIdList(), legId) {
+			out = append(out, legId)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// repairNewLegMayBeHeld says whether md may have held a new leg of rep: one
+// taken from a retired leg that carries the partial mark, or a fresh one
+// whose side is provisioned.
+func repairNewLegMayBeHeld(rep *pb.Repair) bool {
+	for _, leg := range rep.GetNewLegList() {
+		if _, taken := rep.GetNewLegIdToRetiredEpoch()[leg.GetLegId()]; taken {
+			if rep.GetNewLegIdToPartial()[leg.GetLegId()] {
+				return true
+			}
+			continue
+		}
+		for _, side := range leg.GetSideList() {
+			if side.GetProvisioned() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // moveRepairStages is the stage move of architecture.md, Repair: each
 // CREATED repair, in repair_name_list order, whose rep_id keys a verdict in
 // the current primary's latest report (rep_id_to_repair_info) moves to
@@ -4930,9 +4985,16 @@ func (w *spWorker) moveRepairStages(ctx context.Context, p *spPass) {
 			w.repairStageSkipped(ctx, reasonAbortFlagClear, ids...)
 			continue
 		}
+		var recopy []uint64
+		if stage == pb.RepStage_REP_STAGE_ABORTED {
+			recopy = abortRecopyLegs(p.info, rep)
+			if len(recopy) > 0 {
+				ids = append(ids, slog.Any("recopy_leg_ids", recopy))
+			}
+		}
 		err := w.reactor().ops.setRepairStage(
 			ctx, w.cid, w.shard, w.spId, w.desired.handle,
-			repName, rep.GetRepId(), stage,
+			repName, rep.GetRepId(), stage, recopy,
 		)
 		if err != nil {
 			w.stepFailed(ctx, msgRepairStageSkipped, err, ids...)
