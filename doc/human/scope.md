@@ -902,18 +902,6 @@ The entries:
   such a pool stopped before any worker starts, since the check is the
   only record of who served, and says when it may start again. Not seen
   in the lab.
-- **A disk changed under a running disk node's agent can be read from
-  the page cache.** When the device under a disk node agent's disk path
-  changes while a side holds it open — a device-mapper device pointed at
-  another device, or the disk written through another device node — the
-  agent's check round reads the new disk's header block, where dnv records
-  which node the disk belongs to, past the page cache, and reports the
-  node in error, so it takes no new side; but the agent then reads the
-  disk's own record of which extents each side holds again through the
-  page cache, which can still hold the old disk's header and record, and
-  its sides' converges can use that old record and save it on the new
-  disk. It needs an operator's step outside
-  dnv. State: fix later. Read from dnv's code; not seen in the lab.
 - **A disk node's agent that starts on older local files builds old sides
   until the worker's first round.** At its start a disk node's agent
   builds again from its local files, before the worker can send it
@@ -2058,7 +2046,10 @@ Measured times are in [the introduction](introduction.md#status-and-limits).
   after a failover the new primary still sees 512-byte blocks over the
   larger ones, so md fails the leg on its first write that the disk
   refuses. Leg repair then replaces each leg with a new leg, on another
-  disk node. State: accepted: the data stays in place for the fix
+  disk node. At blocks larger than 4 KiB the agent cannot read its own
+  record of the disk either, so it builds none of the disk's sides until
+  the device reads 512-byte blocks again. State: accepted: the data stays
+  in place for the fix
   and for a recovery by hand, and refusing the disk would stop the same
   legs. Read from the kernel's code; not seen in the lab.
 

@@ -406,7 +406,7 @@ func TestFreshSyncupDn(t *testing.T) {
 		// converged or swept — a crash in the middle is then a startup sweep
 		// rather than a rebuild against the old list.
 		"writeproto "+nf.LocalDnPath(testCluster, testDn),
-		fmt.Sprintf("readblock %s off=%d len=%d",
+		fmt.Sprintf("readblockdirect %s off=%d len=%d",
 			testDisk, common.DnHeaderOffset, common.DnHeaderSize),
 		fmt.Sprintf("writeblock %s off=%d",
 			testDisk, common.DnTableSlotAOffset),
@@ -3284,7 +3284,7 @@ func TestOrphanSweepFreesTornDownSide(t *testing.T) {
 // ids restart in every cluster. Handing one out would put that node's extents
 // behind this node's devices and export them.
 func TestForeignDiskIsNeverWritten(t *testing.T) {
-	header := fmt.Sprintf("readblock %s off=%d len=%d",
+	header := fmt.Sprintf("readblockdirect %s off=%d len=%d",
 		testDisk, common.DnHeaderOffset, common.DnHeaderSize)
 	for _, tc := range []struct {
 		name string
@@ -3397,7 +3397,7 @@ func TestATransientHeaderReadDoesNotFreezeTheSides(t *testing.T) {
 	ctx := context.Background()
 	syncupBoth(t, srv, 1, testSide)
 	stopTestServer(t, srv)
-	header := fmt.Sprintf("readblock %s off=%d len=%d",
+	header := fmt.Sprintf("readblockdirect %s off=%d len=%d",
 		testDisk, common.DnHeaderOffset, common.DnHeaderSize)
 
 	checkDn := func(srv *DnAgentServer) *pb.CheckDnReply {
@@ -3531,7 +3531,7 @@ func TestATransientHeaderReadKeepsALiveCloneServing(t *testing.T) {
 			node.dms[linName].table, cloneNo)
 	}
 
-	header := fmt.Sprintf("readblock %s off=%d len=%d",
+	header := fmt.Sprintf("readblockdirect %s off=%d len=%d",
 		testDisk, common.DnHeaderOffset, common.DnHeaderSize)
 	setHook(node, node.killRead, header)
 	node.Reset()
@@ -3596,7 +3596,7 @@ func TestATransientHeaderReadKeepsZeroing(t *testing.T) {
 
 	// A fresh process over the same disk and store, whose first read of the
 	// disk header — the startup DN converge's — the soft timeout cuts off.
-	header := fmt.Sprintf("readblock %s off=%d len=%d",
+	header := fmt.Sprintf("readblockdirect %s off=%d len=%d",
 		testDisk, common.DnHeaderOffset, common.DnHeaderSize)
 	node.Reset()
 	setHook(node, node.killRead, header)
@@ -3649,7 +3649,7 @@ func TestASideLeftWithNothingZeroingIsReDriven(t *testing.T) {
 
 	// A fresh process over the same disk and store, none of whose reads of
 	// the disk header answers until the startup reconcile is over.
-	header := fmt.Sprintf("readblock %s off=%d len=%d",
+	header := fmt.Sprintf("readblockdirect %s off=%d len=%d",
 		testDisk, common.DnHeaderOffset, common.DnHeaderSize)
 	node.Reset()
 	setHook(node, node.killReadAlways, header)

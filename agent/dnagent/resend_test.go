@@ -97,7 +97,8 @@ const quietWait = 100 * time.Millisecond
 // bare context. Such an id is one the agent made up itself (SH2) — a
 // background converge's (reconvergeSide) or a round's read that carries no
 // id — save the zeroing loop's batches, which run under ids of their own by
-// design (DN9) and are left out: a read of the record, a discard.
+// design (DN9) and are left out: a read of the record (a load of the table,
+// a direct block read, DN18), a discard.
 func agentMadeCalls(node *fakeNode, own ...string) map[string][]string {
 	known := map[string]bool{"": true}
 	for _, id := range own {
@@ -111,7 +112,7 @@ func agentMadeCalls(node *fakeNode, own ...string) map[string][]string {
 			continue
 		}
 		for _, call := range calls {
-			if strings.HasPrefix(call, "readblock ") ||
+			if strings.HasPrefix(call, "readblockdirect ") ||
 				strings.HasPrefix(call, "discard ") ||
 				strings.Contains(call, "blkdiscard") {
 				continue

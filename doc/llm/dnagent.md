@@ -919,8 +919,8 @@ before calling the `OsClient` (the soft/hard timeout contract of
 `architecture.md`, Common validation; `osclient.md`, RunCommand, handles
 SIGTERM and SIGKILL). A role package that calls the `OsClient` directly
 instead of through a wrapper — `cnagent.md` CN25's read of the `thin_dump`
-file, and the dn's raw-device `ReadBlock`/`ReadBlockDirect`/`WriteBlock`
-calls of the [D13] disk metadata (`DiskMeta`) — takes the same bound from
+file, and the dn's raw-device `ReadBlockDirect`/`WriteBlock` calls of the
+[D13] disk metadata (`DiskMeta`) — takes the same bound from
 the exported
 `agent.CmdCtx`. Of the shared wrappers, `Dm.DiscardRanges` is the one call
 that passes its caller's ctx on unchanged, and `cnagent.md` CN14's discard
@@ -1092,8 +1092,8 @@ of "/sys/class/nvme-subsystem" and "/sys/class/nvme" for every nvme host fact �
 the namespace device, controller liveness and ANA state alike (SH20,
 `cnagent.md` CN12 and CN28) — configfs **reads** for nvmet, and for the
 DN's [D13] metadata a read of the disk header with O_DIRECT
-(`ReadBlockDirect`), beside the buffered `ReadBlock` of the header and both
-slots that a load of the table makes when none is loaded (DN18). No LVM report is probed
+(`ReadBlockDirect`), as is the read of the header and both slots that a
+load of the table makes when none is loaded (DN18). No LVM report is probed
 anywhere ([D14]). A partition has no `queue/`, and a `partition` file under
 the number marks one: its block size read goes on through `..`, which the
 kernel resolves in the disk's directory once it has followed the number's
@@ -2382,7 +2382,8 @@ probe-first (SH16), building `DnInfo` as it goes:
   converge whose read answers 512 formats it. Reason: the format is where a
   disk enters use, and DN3's reason holds for every side carved from it. A
   disk already formatted converges as it would at 512, whatever its block
-  size reads now, and nothing of it is removed: a loop device set up again
+  size reads now up to 4 KiB (above it, no read of its table answers: DN18,
+  Known limits), and nothing of it is removed: a loop device set up again
   with `-b` over the same file holds the same table and the same sides'
   data, which stay in place with the sides' devices for the operator's fix
   and for a by-hand recovery. Until the device reads 512 again, by DN3's
@@ -4538,8 +4539,10 @@ needed, and the worker never turns one into an `err_epoch`
   identity (`DiskMeta.ProbeHeader`) — a header other than the one the loaded
   volume table came from (blank, corrupt, of another layout, or valid with
   another identity or another `format_uuid`) also drops that table, so
-  whatever uses the table next re-reads the disk and nothing is handed out
-  or written from the old one, and a blank disk is then formatted only as
+  whatever uses the table next re-reads the disk, its header and both
+  slots with O_DIRECT too, since the page cache a side device keeps alive
+  can still hold the old disk's header and table, and nothing is handed
+  out or written from the old one, and a blank disk is then formatted only as
   DN5 allows — until then every side's lookup finds no record (the
   `side_dev_info` row below); a header read that did not answer changes
   nothing. The details when OK are `DiskMeta.Describe`'s summary (the table
@@ -4820,7 +4823,11 @@ else reported through `agent_reply` is still a protocol-level refusal.
   legs (`dnv-worker.md` AR8); a `RedundNone` pool's leg, which no leg repair
   moves (`dnv-worker.md`, Known limits), serves unreliably until the
   operator sets the device up at 512 again. The disk row's error names the
-  fix, and the node takes no new side meanwhile (DN5).
+  fix, and the node takes no new side meanwhile (DN5). A device whose
+  logical blocks read above 4 KiB refuses the agent's 4 KiB direct reads of
+  its header and table (DN18) too, so its check round and every load of
+  its table fail, and its sides' converges fail with them until the device
+  reads 512 again; the table and the data stay in place.
 * A migration's bitmap apply takes time that grows with its ranges: each
   push of a piece not held byte for byte applies the whole skip set under
   the side's DN1 locks (DN15), each

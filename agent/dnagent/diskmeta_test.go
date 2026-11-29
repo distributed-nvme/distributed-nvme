@@ -77,7 +77,7 @@ func TestDiskMetaFormatRoundTrip(t *testing.T) {
 	// Slot A with the first (empty) table, and only then the header: a valid
 	// header must imply a valid table slot.
 	assertOrder(t, node,
-		fmt.Sprintf("readblock %s off=%d len=%d",
+		fmt.Sprintf("readblockdirect %s off=%d len=%d",
 			metaDisk, common.DnHeaderOffset, common.DnHeaderSize),
 		fmt.Sprintf("writeblock %s off=%d", metaDisk, common.DnTableSlotAOffset),
 		fmt.Sprintf("writeblock %s off=%d", metaDisk, common.DnHeaderOffset),
@@ -240,7 +240,7 @@ func TestDiskMetaIdentityGateComparesTheLoadedHeader(t *testing.T) {
 	if _, err := meta.AllocCloneMeta(ctx, testCluster, testDn, testSp, testMigrId, 1); err != nil {
 		t.Fatalf("AllocCloneMeta: %v", err)
 	}
-	header := fmt.Sprintf("readblock %s off=%d len=%d",
+	header := fmt.Sprintf("readblockdirect %s off=%d len=%d",
 		metaDisk, common.DnHeaderOffset, common.DnHeaderSize)
 	// restarted opens the disk the way a restarted agent does: its DN
 	// converge asks for dnId's identity, and the soft timeout cuts that
@@ -535,12 +535,11 @@ func TestDiskMetaProbeHeader(t *testing.T) {
 // not answer proves nothing and keeps both.
 func TestDiskMetaProbeDropsATableTheDiskNoLongerHolds(t *testing.T) {
 	ctx := context.Background()
-	// The probe reads the header with O_DIRECT (DN18); a table's load reads
-	// it buffered.
+	// The probe and a table's load both read the header with O_DIRECT
+	// (DN18).
 	probeHeader := fmt.Sprintf("readblockdirect %s off=%d len=%d",
 		metaDisk, common.DnHeaderOffset, common.DnHeaderSize)
-	header := fmt.Sprintf("readblock %s off=%d len=%d",
-		metaDisk, common.DnHeaderOffset, common.DnHeaderSize)
+	header := probeHeader
 	wipe := func(node *fakeNode) {
 		node.corruptBlock(metaDisk, common.DnHeaderOffset,
 			make([]byte, common.DnHeaderSize))
@@ -2053,8 +2052,9 @@ func TestDiskMetaBlockCallsCarryTheSoftTimeout(t *testing.T) {
 	ctx := context.Background()
 
 	// EnsureFormatted's header read and its slot and header writes, a table
-	// write, the clone-metadata zeroing, a header probe (a direct read), and
-	// a fresh load of the header and both slots.
+	// write, the clone-metadata zeroing, a header probe, and a fresh load of
+	// the header and both slots: every read is a direct one (DN18), so a
+	// buffered read is a fault too.
 	meta := open()
 	if err := meta.EnsureFormatted(
 		ctx, testCluster, testDn, metaExtentSize, mayFormat); err != nil {
@@ -2076,9 +2076,13 @@ func TestDiskMetaBlockCallsCarryTheSoftTimeout(t *testing.T) {
 		t.Fatalf("SideRecords after a reload: %v", err)
 	}
 
-	if reads == 0 || directReads == 0 || writes == 0 {
-		t.Fatalf("%d block reads, %d direct reads and %d block writes: the "+
-			"check is vacuous", reads, directReads, writes)
+	if directReads == 0 || writes == 0 {
+		t.Fatalf("%d direct reads and %d block writes: the check is "+
+			"vacuous", directReads, writes)
+	}
+	if reads != 0 {
+		t.Errorf("%d buffered block reads, want none: the disk is read "+
+			"past the page cache alone", reads)
 	}
 	if len(unbounded) != 0 {
 		t.Errorf("block calls without the SH15 soft timeout: %v",
@@ -2286,4 +2290,112 @@ func TestDiskMetaCountsMatchTheSideList(t *testing.T) {
 				tc.name, got, tc.want)
 		}
 	}
+}
+
+// TestATableDroppedForAChangedDiskIsLoadedFromTheDisk pins DN18's cache
+// against the page cache: the device under the agent's disk path changes
+// while a side holds it open, so the kernel's page cache still holds the
+// old disk's header and table. The check round's direct read of the header
+// sees the new disk and drops the table (ProbeHeader), and the next load
+// must read the new disk too, past the cache: another node's disk is then
+// refused, and a disk of this node formatted again gives its own table.
+// Through the cache, the load took the old disk's header and table again
+// and handed the old record out.
+func TestATableDroppedForAChangedDiskIsLoadedFromTheDisk(t *testing.T) {
+	ctx := context.Background()
+	// newDisk formats a disk of its own for dnId and gives it a record of
+	// testSide after a first side, so its extents are not the old disk's.
+	newDisk := func(t *testing.T, dnId uint64) ([]fakeSegment,
+		*pb.DnDiskTable_SideRecord) {
+		t.Helper()
+		meta, node := newTestMeta(t)
+		if err := meta.EnsureFormatted(
+			ctx, testCluster, dnId, metaExtentSize, mayFormat); err != nil {
+			t.Fatalf("formatting the new disk: %v", err)
+		}
+		if _, err := meta.AllocSide(ctx, testCluster, dnId, testSp,
+			testSide+1, 2, metaExtentSize); err != nil {
+			t.Fatalf("the new disk's first side: %v", err)
+		}
+		rec, err := meta.AllocSide(ctx, testCluster, dnId, testSp,
+			testSide, 1, metaExtentSize)
+		if err != nil {
+			t.Fatalf("the new disk's side: %v", err)
+		}
+		node.mu.Lock()
+		defer node.mu.Unlock()
+		return append([]fakeSegment(nil), node.blocks[metaDisk]...), rec
+	}
+	// swapped formats the agent's disk for testDn with a record of
+	// testSide, then puts blocks on the device while the page cache keeps
+	// the old disk.
+	swapped := func(t *testing.T, blocks []fakeSegment) (*DiskMeta,
+		*pb.DnDiskTable_SideRecord) {
+		t.Helper()
+		meta, node := newTestMeta(t)
+		if err := meta.EnsureFormatted(
+			ctx, testCluster, testDn, metaExtentSize, mayFormat); err != nil {
+			t.Fatalf("EnsureFormatted: %v", err)
+		}
+		old, err := meta.AllocSide(ctx, testCluster, testDn, testSp,
+			testSide, 1, metaExtentSize)
+		if err != nil {
+			t.Fatalf("AllocSide: %v", err)
+		}
+		node.mu.Lock()
+		node.pageCache[metaDisk] = append([]fakeSegment(nil),
+			node.blocks[metaDisk]...)
+		node.blocks[metaDisk] = blocks
+		node.mu.Unlock()
+		return meta, old
+	}
+
+	t.Run("another node's disk is refused", func(t *testing.T) {
+		blocks, _ := newDisk(t, testDn+1)
+		meta, old := swapped(t, blocks)
+		if _, err := meta.ProbeHeader(ctx, testCluster, testDn,
+			metaExtentSize); err == nil ||
+			!strings.Contains(err.Error(), "foreign disk") {
+			t.Fatalf("ProbeHeader on another node's disk = %v, want a "+
+				"foreign-disk error", err)
+		}
+		rec, ok, err := meta.LookupConfirmedSide(ctx, testCluster, testDn,
+			testSp, testSide)
+		if err == nil || !strings.Contains(err.Error(), "foreign disk") {
+			t.Fatalf("the lookup after the dropped table = %v/%v (the old "+
+				"disk's record: %v), want a foreign-disk error", ok, err,
+				proto.Equal(rec, old))
+		}
+	})
+
+	t.Run("a disk of this node formatted again gives its own table",
+		func(t *testing.T) {
+			blocks, fresh := newDisk(t, testDn)
+			meta, old := swapped(t, blocks)
+			if proto.Equal(fresh, old) {
+				t.Fatal("fixture is wrong: the two disks' records match")
+			}
+			if _, err := meta.ProbeHeader(ctx, testCluster, testDn,
+				metaExtentSize); err == nil ||
+				!strings.Contains(err.Error(), "re-formatted") {
+				t.Fatalf("ProbeHeader on a disk formatted again = %v, want "+
+					"the re-formatted error", err)
+			}
+			rec, ok, err := meta.LookupConfirmedSide(ctx, testCluster,
+				testDn, testSp, testSide)
+			if err != nil || !ok {
+				t.Fatalf("the lookup after the dropped table = %v/%v", ok,
+					err)
+			}
+			if !proto.Equal(rec, fresh) {
+				t.Errorf("the lookup gave %v (the old disk's: %v), want the "+
+					"new disk's %v", rec, proto.Equal(rec, old), fresh)
+			}
+			// The next round finds the table it loaded the header of: it
+			// drops nothing.
+			if _, err := meta.ProbeHeader(ctx, testCluster, testDn,
+				metaExtentSize); err != nil {
+				t.Errorf("the round after the load = %v, want clean", err)
+			}
+		})
 }

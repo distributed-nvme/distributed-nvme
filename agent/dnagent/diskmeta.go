@@ -26,16 +26,17 @@ import (
 // same layout.
 //
 // Every method loads lazily on first use and is safe for concurrent callers;
-// all raw-device IO goes through OsClient.ReadBlock/WriteBlock, but the check
-// round's header read, which goes through OsClient.ReadBlockDirect so that no
-// page cache answers it (ProbeHeader, DN18) ([D13]).
+// every raw-device read, the load's and the check round's header read
+// (ProbeHeader), goes through OsClient.ReadBlockDirect, so that no page cache
+// answers it (DN18), and every write through OsClient.WriteBlock, which ends
+// with a sync ([D13]).
 type DiskMeta struct {
 	oc   common.OsClient
 	disk string
 
 	// mu guards everything below. It is a leaf lock: the OS calls it covers
 	// all carry the SH15 soft timeout, which bounds a block read or write
-	// only until its syscall starts (readBlock).
+	// only until its syscall starts (readBlockDirect, writeBlock).
 	mu sync.Mutex
 	// loaded is set once a load succeeded; a load that fails is simply not
 	// remembered, so the next call retries it and a transient read error
@@ -106,31 +107,23 @@ func NewDiskMeta(oc common.OsClient, disk string) *DiskMeta {
 		wants: make(map[[2]uint64]diskIdentity)}
 }
 
-// readBlock / writeBlock bound every raw-device call by the soft timeout
-// (architecture.md, Common validation; SH15), taken from agent.CmdCtx, the
-// same bound the osBase wrappers put on their calls. Like that of any
-// in-process OsClient call, the bound holds only until the syscall starts
-// (SH15): it ends a wait for an OsClient slot, which would otherwise hold the
-// DiskMeta mutex — and, through it, a converge pass — for as long as the
-// slots stay taken, but a read or write the kernel holds returns only when
-// the kernel does.
-func (d *DiskMeta) readBlock(
-	ctx context.Context,
-	offset uint64,
-	length uint64,
-) ([]byte, error) {
-	cctx, cancel := agent.CmdCtx(ctx)
-	defer cancel()
-	return d.oc.ReadBlock(cctx, d.disk, offset, length)
-}
-
-// readBlockDirect is readBlock with O_DIRECT (OsClient.ReadBlockDirect): no
-// page cache answers it, so it reads what the device holds now. The kernel
-// keeps the disk's cache while a side device holds the disk open, so a
-// buffered read of a disk that fails every read can still answer (DN18). The
-// soft timeout bounds only its wait for an OsClient slot: once started, the
-// read waits for as long as the device holds the IO. It reads only immutable
-// fields, so a caller need not hold d.mu.
+// readBlockDirect / writeBlock bound every raw-device call by the soft
+// timeout (architecture.md, Common validation; SH15), taken from
+// agent.CmdCtx, the same bound the osBase wrappers put on their calls. Like
+// that of any in-process OsClient call, the bound holds only until the
+// syscall starts (SH15): it ends a wait for an OsClient slot, which would
+// otherwise hold the DiskMeta mutex — and, through it, a converge pass — for
+// as long as the slots stay taken, but a read or write the kernel holds
+// returns only when the kernel does.
+//
+// readBlockDirect reads with O_DIRECT (OsClient.ReadBlockDirect): no page
+// cache answers it, so it reads what the device holds now, which takes
+// whole 4 KiB blocks at 4 KiB offsets. The kernel keeps the disk's cache
+// while a side device holds the disk open, so a buffered read of a disk
+// that fails every read can still answer, and one of a disk changed under
+// the agent can answer with the old disk's blocks (DN18). The table's own
+// writes end with a sync (writeBlock), so a direct read after them reads
+// them. It reads only immutable fields, so a caller need not hold d.mu.
 func (d *DiskMeta) readBlockDirect(
 	ctx context.Context,
 	offset uint64,
@@ -156,14 +149,18 @@ func (d *DiskMeta) writeBlock(
 // ---------------------------------------------------------------------------
 
 // load reads the header and, when it is valid, the newer of the two table
-// slots. Rule 1: a header whose magic is absent means "unformatted"; a header
-// whose magic matches but whose version or CRC does not is an error and is
-// never overwritten.
+// slots, past the page cache (readBlockDirect): after ProbeHeader dropped a
+// table for a header that changed, the cache can still hold the old disk's
+// header and table, which a buffered read would load again (DN18). Rule 1: a
+// header whose magic is absent means "unformatted"; a header whose magic
+// matches but whose version or CRC does not is an error and is never
+// overwritten.
 func (d *DiskMeta) load(ctx context.Context) error {
 	if d.loaded {
 		return nil
 	}
-	raw, err := d.readBlock(ctx, common.DnHeaderOffset, common.DnHeaderSize)
+	raw, err := d.readBlockDirect(ctx, common.DnHeaderOffset,
+		common.DnHeaderSize)
 	if err != nil {
 		return fmt.Errorf("reading the disk header: %w", err)
 	}
@@ -230,7 +227,8 @@ var dnSlotOffsets = [2]uint64{
 }
 
 // readSlot fetches a slot's first block, validates the envelope, then pulls
-// the remainder the length field asks for. ok is false for any slot that
+// the remainder the length field asks for, in whole blocks, both past the
+// page cache as load reads the header. ok is false for any slot that
 // fails magic, format_uuid, CRC or the size bound — a torn or stale slot is
 // simply not a candidate.
 func (d *DiskMeta) readSlot(
@@ -238,7 +236,7 @@ func (d *DiskMeta) readSlot(
 	offset uint64,
 	formatUuid uint64,
 ) (*pb.DnDiskTable, uint64, bool, error) {
-	head, err := d.readBlock(ctx, offset, dnSlotBlock)
+	head, err := d.readBlockDirect(ctx, offset, dnSlotBlock)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf(
 			"reading the table slot at %d: %w", offset, err)
@@ -260,7 +258,7 @@ func (d *DiskMeta) readSlot(
 
 	body := head[dnSlotProtoOff:]
 	if dnSlotProtoOff+size > uint64(len(head)) {
-		rest, err := d.readBlock(ctx, offset+dnSlotBlock,
+		rest, err := d.readBlockDirect(ctx, offset+dnSlotBlock,
 			dnSlotRoundUp(dnSlotProtoOff+size)-dnSlotBlock)
 		if err != nil {
 			return nil, 0, false, fmt.Errorf(

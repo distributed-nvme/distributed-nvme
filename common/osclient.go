@@ -669,14 +669,14 @@ func writeExisting(path string, data []byte) error {
 	return err
 }
 
-// ReadBlock / WriteBlock are the raw-device metadata path of
-// architecture.md [D13]: buffered pread/pwrite plus an fsync on the write
-// side. No O_DIRECT — of the regions they touch only a clone-metadata slot is
-// ever part of a dm table, and there the agent only ever WRITES, before the
-// slot's wrapper dm-linear exists, so page-cache aliasing cannot occur
-// (osclient.md, ReadBlock / WriteBlock) — and never a shell-out to dd, whose
-// uutils build silently mishandles iflag=/oflag=direct (dnagent_integtest.md,
-// Assumptions and preflight checks).
+// ReadBlock / WriteBlock are buffered pread/pwrite plus an fsync on the write
+// side. WriteBlock is the write half of the raw-device metadata path of
+// architecture.md [D13]; its reads go through ReadBlockDirect, since the page
+// cache a side device keeps alive can hold another disk's blocks once the
+// device under the path changes (osclient.md, ReadBlock / WriteBlock;
+// dnagent.md DN18), and ReadBlock has no caller in the agents. Never a
+// shell-out to dd, whose uutils build silently mishandles iflag=/oflag=direct
+// (dnagent_integtest.md, Assumptions and preflight checks).
 func (c *LimitedOsClient) ReadBlock(
 	ctx context.Context,
 	path string,

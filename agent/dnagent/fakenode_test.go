@@ -56,6 +56,12 @@ type fakeNode struct {
 	// raw-device metadata regions ([D13]). A sparse overlay, never a flat
 	// buffer: the data area alone is hundreds of MiB.
 	blocks map[string][]fakeSegment
+	// pageCache is the kernel's page cache of a device, by path, as a test
+	// leaves it when the device under the path changes while a side holds
+	// it open: a buffered read (readBlock) of a path that has one answers
+	// from it, a direct read (readBlockDirect) from blocks, and a write goes
+	// to both, as a buffered write lands in the cache. None by default.
+	pageCache map[string][]fakeSegment
 
 	// device-mapper
 	dms map[string]*fakeDm
@@ -210,8 +216,9 @@ type fakeNode struct {
 	// context.DeadlineExceeded (a sysfs read the soft timeout cut off).
 	// Neither may ever read as "absent": agent.readAttrStrict, which the
 	// nvme host walk reads through, tests for fs.ErrNotExist and nothing
-	// else. ReadBlock goes through the same hooks, matched on its recorded
-	// line (`readblock <dev> off=<o> len=<n>`), so a test can cut off the
+	// else. ReadBlock and ReadBlockDirect go through the same hooks, matched
+	// on their recorded lines (`readblock <dev> off=<o> len=<n>`,
+	// `readblockdirect <dev> off=<o> len=<n>`), so a test can cut off the
 	// 4 KiB header read and leave the volume-table slots readable.
 	failRead       map[string]bool
 	failReadAlways map[string]bool
@@ -353,6 +360,7 @@ func newFakeNode() *fakeNode {
 		partOf:        make(map[string]string),
 		nextMinor:     1,
 		blocks:        make(map[string][]fakeSegment),
+		pageCache:     make(map[string][]fakeSegment),
 		dms:           make(map[string]*fakeDm),
 		releasedOnto:  make(map[string][]string),
 		dirs:          map[string]bool{common.DefaultLocalStorPrefix: true},
@@ -1060,8 +1068,12 @@ func (f *fakeNode) readBlock(
 		return nil, fmt.Errorf("short read: %s off=%d len=%d size=%d",
 			path, offset, length, size)
 	}
+	segs := f.blocks[path]
+	if cached, ok := f.pageCache[path]; ok {
+		segs = cached
+	}
 	out := make([]byte, length)
-	for _, seg := range f.blocks[path] {
+	for _, seg := range segs {
 		lo := max64(seg.off, offset)
 		hi := min64(seg.off+uint64(len(seg.data)), offset+length)
 		if lo >= hi {
@@ -1142,6 +1154,11 @@ func (f *fakeNode) writeBlock(
 	f.blocks[path] = append(f.blocks[path], fakeSegment{
 		off: offset, data: append([]byte(nil), data...),
 	})
+	if cached, ok := f.pageCache[path]; ok {
+		f.pageCache[path] = append(cached, fakeSegment{
+			off: offset, data: append([]byte(nil), data...),
+		})
+	}
 	return nil
 }
 

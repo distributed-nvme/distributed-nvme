@@ -74,7 +74,7 @@ func TestAReadRebuildsASideAfterAReboot(t *testing.T) {
 	syncupBoth(t, srv, 1, testSide)
 	stopTestServer(t, srv)
 	node.rebootKernel()
-	header := fmt.Sprintf("readblock %s off=%d len=%d",
+	header := fmt.Sprintf("readblockdirect %s off=%d len=%d",
 		testDisk, common.DnHeaderOffset, common.DnHeaderSize)
 	setHook(node, node.killReadAlways, header)
 	srv = startTestServer(t, node)

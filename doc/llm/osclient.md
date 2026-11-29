@@ -463,11 +463,12 @@ the method set is exactly the following, each taking the caller's ctx:
 
 ### ReadBlock / WriteBlock
 
-The raw-device metadata path of `architecture.md`, [D13]: the dn agent reads
-and writes its own on-disk format (header block, A/B volume-table slots,
-dm-clone metadata slots) directly on the `--disk` device through these two
-methods, all but its check round's read of the header, which goes through
-ReadBlockDirect (`dnagent.md` DN18).
+The raw-device metadata path of `architecture.md`, [D13]: the dn agent
+writes its own on-disk format (header block, A/B volume-table slots,
+dm-clone metadata slots) directly on the `--disk` device through
+`WriteBlock`, and reads it through ReadBlockDirect (`dnagent.md` DN18).
+`ReadBlock` has no caller in the agents; it stays a method of the
+interface.
 
 * Each checks the ctx error after acquiring the semaphore, exactly like the
   file methods.
@@ -487,15 +488,15 @@ ReadBlockDirect (`dnagent.md` DN18).
   past the end extends it, as pwrite does. The body is the package-level
   helper `WriteBlockAt`; `WriteBlock` adds only the semaphore slot and the
   `os write block` record.
-* **Buffered IO, never O_DIRECT.** Durability comes from the sync. The
-  regions the DN agent reads back this way — the header block and the two
-  volume-table slots — are never part of any dm table, so no dm path can
-  write bytes underneath a cached read. The clone-metadata area *is* mapped,
-  by each migration's wrapper dm-linear, but the agent only ever **writes**
-  there (the zeroing of a freshly allocated slot), only before that slot's
-  wrapper exists, and always followed by the sync — so the bytes reach the
-  device before anything can map them, and no read of that area is ever
-  served from the page cache.
+* **Buffered IO, never O_DIRECT.** Durability comes from the sync. The DN
+  agent writes its header block, its two volume-table slots and the
+  zeroing of a freshly allocated clone-metadata slot this way, and reads
+  none of them back through `ReadBlock`: it reads the header and the slots
+  with ReadBlockDirect (`dnagent.md` DN18), as the page cache a side device
+  keeps alive can hold another disk's blocks once the device under the path
+  changes, and it never reads the clone-metadata area. The sync puts each
+  write on the device before such a read, and before anything maps a
+  clone-metadata slot.
 * **Never shell out to dd for this.** The lab VMs ship a uutils dd whose
   direct-IO flags silently misbehave — false failures and dropped writes
   (`dnagent_integtest.md`, Assumptions and preflight checks).
@@ -513,9 +514,10 @@ cache. The md replay reads its legs' superblock areas the same way, and
 reads back past the page cache the block it wrote through its array
 (`dnagent.md` CM5). The CSI node plugin reads a volume's start the same way
 before it formats it (`csi.md` CSI17), so the bytes it judges are the
-device's own now, never a page the cache kept. The dn agent's check round
-reads its disk's header the same way (`dnagent.md` DN18), as a side device
-keeps the disk's page cache alive while it holds the disk open.
+device's own now, never a page the cache kept. The dn agent reads its
+disk's header and volume table the same way, in its check round and in a
+load of the table (`dnagent.md` DN18), as a side device keeps the disk's
+page cache alive while it holds the disk open.
 
 * It takes one semaphore slot, checks the ctx error after acquiring it,
   and runs the body of the probe's helper `ReadBlockDirectAt`: the
@@ -528,7 +530,8 @@ keeps the disk's page cache alive while it holds the disk open.
   array over them, or the dn agent's own disk; but a disk node that stalls
   while the leg's path stays live holds the superblock read without limit,
   and with it the slot, and so does a dn agent's disk that stops answering
-  its check round's header read (`dnagent.md` DN18); the
+  its check round's header read or a load of its table (`dnagent.md`
+  DN18); the
   leg probe, whose IO waits by design, never uses it (Exported raw helpers
   and the probe-IO carve-out). The node plugin's read of a volume's start
   waits the same way when every path of the volume goes between blkid and
@@ -752,7 +755,8 @@ sanctioned direct-syscall path in dnv:
   wrappers. These two helpers are the
   only block-IO syscalls any package outside `common` may call; every other
   caller — the dn `diskmeta.go` header/volume-table path above all — keeps
-  using the `OsClient` methods of "ReadBlock / WriteBlock".
+  using the `OsClient` methods: `WriteBlock` of "ReadBlock / WriteBlock",
+  and ReadBlockDirect.
 * *Records.* Because the helpers log nothing, the prober emits its own two
   records, `probe write block` and `probe read block direct` (Logging). They
   are deliberately **not** "os …" messages.
