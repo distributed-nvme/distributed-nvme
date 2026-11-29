@@ -103,7 +103,8 @@ func (s *DnAgentServer) Reconcile(ctx context.Context) error {
 	// could not be read. Out of memory, each such side answers its Check
 	// rounds with UnknownObject, so the worker keeps re-sending its
 	// SyncupSide, which DN8 admits once the re-sent SyncupDn has put its
-	// pointer back.
+	// pointer back, and only at the revision of its skipped file or above
+	// (sideFloor).
 	unreadParent := func(clusterId, dnId uint64) bool {
 		return unreadDn && s.getDn(dnKey(clusterId, dnId)) == nil
 	}
@@ -125,6 +126,12 @@ func (s *DnAgentServer) Reconcile(ctx context.Context) error {
 				slog.String("path", path),
 				slog.Uint64("cluster_id", req.GetClusterId()),
 				slog.Uint64("dn_id", req.GetDnId()))
+			// The side's revision stays as its floor (DN8): out of memory,
+			// the side would otherwise take a SyncupSide of any revision,
+			// an older one of the pool's old owner among them.
+			s.setSideFloor(sideKey(req.GetClusterId(), req.GetDnId(),
+				req.GetSidePointer().GetSpId(),
+				req.GetSidePointer().GetSideId()), req.GetRevision())
 			continue
 		}
 		key := sideKey(req.GetClusterId(), req.GetDnId(),

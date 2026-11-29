@@ -26,11 +26,16 @@ func (s *DnAgentServer) syncupSide(
 	req *pb.SyncupSideRequest,
 ) *pb.SyncupSideReply {
 	st := s.getSide(key)
+	// held is the request the process holds, nil for a side it does not
+	// hold. Such a side is gated against its floor, the revision of its side
+	// file the startup pass skipped with its DN, if any (DN2, DN8).
 	var held *pb.SyncupSideRequest
+	stored := s.sideFloor(key)
 	if st != nil {
 		held = st.req.Load()
+		stored = held.GetRevision()
 	}
-	reply, extentSize := s.gateSide(ctx, req, held.GetRevision())
+	reply, extentSize := s.gateSide(ctx, req, stored)
 	if reply != nil {
 		return reply
 	}
@@ -78,6 +83,7 @@ func (s *DnAgentServer) syncupSide(
 	st.req.Store(req)
 	st.synced.Store(true)
 	s.putSide(key, st)
+	s.dropSideFloor(key)
 
 	info, sweep := s.convergeSide(ctx, st, extentSize, connectBudget)
 	converged := sweep.Reply()
@@ -114,8 +120,9 @@ func bringsCutover(held, req *pb.SyncupSideRequest) bool {
 }
 
 // gateSide is DN8's gating of a SyncupSide against stored, the revision of
-// the request this process holds for the side, zero for a side it does not
-// hold: the pointer, then the revision, then the side conf (sideGates). It
+// the request this process holds for the side, or for a side it does not
+// hold the side's floor, zero when it has none (sideFloor): the pointer,
+// then the revision, then the side conf (sideGates). It
 // returns the refusal, or nil and the extent size of the DN the side is
 // sized by. It writes nothing but the side conf gate's Error record, so
 // SyncupSide can run it under the node read lock before it takes the object

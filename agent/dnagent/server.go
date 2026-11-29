@@ -107,6 +107,11 @@ type DnAgentServer struct {
 	mu    sync.Mutex
 	dns   map[string]*dnState
 	sides map[string]*sideState
+	// sideFloors are, by side key, the revisions of the side files the
+	// startup pass decoded and skipped with their DN (DN2): a SyncupSide of
+	// such a side must reach its floor while the agent holds no request of
+	// it, and the first one accepted ends the floor (DN8). Guarded by mu.
+	sideFloors map[string]uint64
 
 	// marks records the converges in flight, keyed by the DN and side keys,
 	// and the SyncupDn calls in flight that carry a request newer than the
@@ -338,9 +343,10 @@ func NewDnAgentServer(
 			TrSvcId: trConf.GetTrSvcId(),
 			QidMax:  qidMax,
 		},
-		dns:     make(map[string]*dnState),
-		sides:   make(map[string]*sideState),
-		rootCtx: context.Background(),
+		dns:        make(map[string]*dnState),
+		sides:      make(map[string]*sideState),
+		sideFloors: make(map[string]uint64),
+		rootCtx:    context.Background(),
 	}
 }
 
@@ -380,6 +386,33 @@ func (s *DnAgentServer) putSide(key string, st *sideState) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sides[key] = st
+}
+
+// sideFloor is the revision a SyncupSide for the side key must reach while
+// the process does not hold the side: the revision of its side file that the
+// startup pass decoded and skipped with its DN (sideFloors; DN2, DN8), zero
+// for any other.
+func (s *DnAgentServer) sideFloor(key string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sideFloors[key]
+}
+
+// setSideFloor raises the floor of the side key to revision (DN2).
+func (s *DnAgentServer) setSideFloor(key string, revision uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if revision > s.sideFloors[key] {
+		s.sideFloors[key] = revision
+	}
+}
+
+// dropSideFloor ends the floor of the side key once a request of it is
+// accepted, which the held request's revision gates from then on (DN8).
+func (s *DnAgentServer) dropSideFloor(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sideFloors, key)
 }
 
 // dropSide forgets a side's state, the one place a state leaves the maps. It
@@ -552,7 +585,7 @@ func (s *DnAgentServer) SyncupSide(
 	s.locks.Node().RLock()
 	defer s.locks.Node().RUnlock()
 	if s.getSide(key) == nil {
-		if reply, _ := s.gateSide(ctx, req, 0); reply != nil {
+		if reply, _ := s.gateSide(ctx, req, s.sideFloor(key)); reply != nil {
 			return reply, nil
 		}
 	}

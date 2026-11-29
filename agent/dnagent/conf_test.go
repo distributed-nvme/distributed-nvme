@@ -1039,6 +1039,88 @@ func TestReconcileKeepsTheSidesOfAnUnreadableDnFile(t *testing.T) {
 	}
 }
 
+// TestASideSkippedWithItsDnKeepsItsRevision: the start keeps the revision of
+// each side file it skips with its dn file that did not load, and a
+// SyncupSide of that side must reach it while the agent holds no request of
+// the side (DN2, DN8), as a cn agent does for a cntlr file it skips with its
+// cn file (cnagent.md CN2, CN8). After the re-sent SyncupDn, an older
+// SyncupSide of the side, which a pool's old owner can still send, is
+// refused as stale and names the file's revision; one at the file's
+// revision is accepted, and the floor ends with it.
+func TestASideSkippedWithItsDnKeepsItsRevision(t *testing.T) {
+	ctx := context.Background()
+	node := newDiskNode()
+	first := startTestServer(t, node)
+	if _, err := first.SyncupDn(ctx, dnReq(1)); err != nil {
+		t.Fatalf("formatting SyncupDn: %v", err)
+	}
+	stopTestServer(t, first)
+	node.mu.Lock()
+	for path := range node.protos {
+		delete(node.protos, path)
+	}
+	node.mu.Unlock()
+
+	nf := common.NewNameFmt(common.DefaultLocalStorPrefix)
+	dnPath := nf.LocalDnPath(testCluster, testDn)
+	sidePath := nf.LocalSidePath(testCluster, testDn, testSp, testSide)
+	side := func(revision uint64) *pb.SyncupSideRequest {
+		return unprovisionedSideReq(revision, testSide, testCn0,
+			[]uint64{testCn1}, pb.SpLevel_SP_LEVEL_READWRITE)
+	}
+	if err := node.writeProto(ctx, sidePath, side(7)); err != nil {
+		t.Fatalf("seeding the side state file: %v", err)
+	}
+	// The dn state file does not decode: a varint cut off after one byte.
+	node.protos[dnPath] = []byte{0xff}
+	node.Reset()
+
+	srv := startTestServer(t, node)
+	reply, err := srv.SyncupDn(ctx, dnReq(1, testSide))
+	if err != nil {
+		t.Fatalf("SyncupDn: %v", err)
+	}
+	if reply.GetAgentReply().GetCode() != 0 {
+		t.Fatalf("SyncupDn rejected: %v", reply.GetAgentReply())
+	}
+
+	older, err := srv.SyncupSide(ctx, side(6))
+	if err != nil {
+		t.Fatalf("SyncupSide at revision 6: %v", err)
+	}
+	if got := older.GetAgentReply().GetCode(); got != common.ReplyCodeStaleRevision {
+		t.Fatalf("a SyncupSide at revision 6 under a skipped side file at "+
+			"revision 7 answered code %d (%v), want the stale revision %d",
+			got, older.GetAgentReply(), common.ReplyCodeStaleRevision)
+	}
+	if got := older.GetRevision(); got != 7 {
+		t.Errorf("the refusal names revision %d, want the file's 7", got)
+	}
+	if raw, ok := node.protos[sidePath]; !ok {
+		t.Fatalf("the refused SyncupSide removed the side file")
+	} else {
+		kept := &pb.SyncupSideRequest{}
+		if err := proto.Unmarshal(raw, kept); err != nil ||
+			kept.GetRevision() != 7 {
+			t.Fatalf("the refused SyncupSide rewrote the side file: "+
+				"revision %d, %v", kept.GetRevision(), err)
+		}
+	}
+
+	current, err := srv.SyncupSide(ctx, side(7))
+	if err != nil {
+		t.Fatalf("SyncupSide at revision 7: %v", err)
+	}
+	if got := current.GetAgentReply().GetCode(); got != 0 {
+		t.Fatalf("a SyncupSide at the file's revision 7 answered %v, want "+
+			"it accepted", current.GetAgentReply())
+	}
+	if got := srv.sideFloor(sideKey(testCluster, testDn, testSp, testSide)); got != 0 {
+		t.Errorf("the side's floor is %d after an accepted SyncupSide, "+
+			"want none", got)
+	}
+}
+
 // TestReconcileSkipsOnlyTheSidesOfAnUnloadedDn bounds the skip above from
 // both sides. A dn-* file that does not load keeps out only the sides whose DN
 // is not loaded. The `.tmp-*` file an atomic replace leaves behind when the

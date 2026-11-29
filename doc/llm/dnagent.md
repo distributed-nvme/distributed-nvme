@@ -618,8 +618,9 @@ absent and deletes it.
 SH8. Per `architecture.md`, Common agent rules, with `stored` = revision of
 the last accepted request for the object, as this process holds it (zero
 when it holds none, as for an object whose file the startup reload did not
-load), except, on a cn, for a cntlr whose file the reload decoded and skipped
-with its CN, whose revision is the cntlr's floor while the process holds
+load), except for a side whose file the reload decoded and skipped with its
+DN (DN2), and on a cn for a cntlr whose file the reload decoded and skipped
+with its CN, whose revision is the object's floor while the process holds
 no request of it (`cnagent.md` CN8): `GateRevision` returns nil when that
 rule lets the request be applied, and a `ReplyCodeStaleRevision` rejection
 whose `details` name the incoming and the stored revision for a stale one.
@@ -2170,7 +2171,14 @@ would delete its request and its chunks for want of a list that could not
 be read. Nor is anything hidden: with none of it in memory, once the agent
 has started, the DN and each of those sides answer their Check rounds
 `ReplyCodeUnknownObject` (SH25), and the worker re-sends each `Syncup*`
-(`dnv-worker.md` RW4). The `SyncupDn` rewrites the file, and from there
+(`dnv-worker.md` RW4). A skipped `side-*` file that decodes keeps its
+revision as the side's floor: until the agent accepts a request of the
+side, a `SyncupSide` of it must reach that revision (SH8), as a cn does for
+a cntlr file it skips with its CN (`cnagent.md` CN2). Reason: out of
+memory the side would take a request of any revision, and at a change of
+a pool's owner the old owner can still send an older one, which can name
+an older primary and open the side to it again. The `SyncupDn` rewrites
+the file, and from there
 each skipped side the list still names is where a lost `--local-store`
 leaves one — known by its pointer alone (DN6) — until its `SyncupSide`,
 which DN8 admits only after that `SyncupDn`, converges from the request it
@@ -3067,8 +3075,13 @@ DN8. **Gating.** The pointer MUST be present in the `side_pointer_list`
 of the `SyncupDnRequest` this process holds for the DN (SH8) — else
 `ReplyCodeUnknownObject` (`SyncupDn` introduces pointers first,
 `architecture.md`, `service DiskNodeAgent`). Then the SH8 revision gate against the `SyncupSideRequest`
-this process holds — zero while it holds none, as for a side whose file
-DN2's reload did not load, whatever revision that file carries.
+this process holds — while it holds none, the side's floor: the revision of
+its side file that DN2's reload decoded and skipped with its DN, the
+highest when several files name the side, and zero for a side with no
+floor, as for one whose own file did not load. A refusal by that gate
+carries the floor as its revision. The floor ends at the first request of
+the side the agent accepts, and refuses nothing that a start which loaded
+the file would take; a request whose save fails keeps it.
 
 Then, last and still with **zero** side effects, the **side conf gate**:
 `side_conf.zero_bytes`, the length to zero that DN9 records when it
