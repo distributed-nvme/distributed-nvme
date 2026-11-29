@@ -8962,6 +8962,67 @@ make a filesystem volume ready, over a mount that stands, mounts nothing
 again. The CSI tutorial, which the tutorial suite runs, deletes a pod and
 waits until the node shows no path of the volume, the reading of step 4.
 
+## A Kubernetes volume held on a node
+
+Words: a **mount namespace** is a set of mounts of its own that a process
+can have, as every container has; a copy of the node's mounts taken into
+one keeps them there after the node unmounts them. A device **built
+over** a volume is one the node's own tools made of it, such as an LVM
+volume or an md array.
+
+Symptom: a pod that uses a claim does not start on another node, and
+`kubectl describe pod <pod>` shows that the volume is still attached
+elsewhere. On the node it was on, the node plugin refuses each request of
+the kubelet to let go of it, and `kubectl -n dnv-csi logs <node plugin
+pod> -c dnv-csi` shows: "volume <id>: its device <device> is still held,
+by a mount in some mount namespace, an unmount that still writes, or a
+device built over it, so its paths stay". The node plugin keeps the
+volume's paths until nothing holds its device, and it can end neither of
+the two holders below.
+
+Confirm, as root on that node: the device is
+`/dev/disk/by-id/nvme-uuid.<uuid>`, with the uuid of `kubectl get pv <persistent
+volume> -o jsonpath='{.spec.csi.volumeAttributes.uuid}'`. Its kernel
+numbers are `lsblk -dno MAJ:MIN /dev/disk/by-id/nvme-uuid.<uuid>`, as
+`259:3`. When no cntlr of the volume serves, the holder is the unmount
+that still writes, which ends once a cntlr serves again ([A Kubernetes
+mount that lost its last path](#a-kubernetes-mount-that-lost-its-last-path)):
+check first that the volume's pool serves, with `dnvctl sp get`.
+
+Safe steps, as root on that node:
+
+1. A device built over the volume: `lsblk /dev/disk/by-id/nvme-uuid.<uuid>`
+   shows it under the device, and `ls /sys/class/block/<nvme device
+   name>/holders/` names it, as `dm-0`, whose `dm/name` file gives its
+   name. Find who uses it before you end it: a mounted LVM volume or an
+   md array in use belongs to someone. Once nothing uses it, end it with
+   the tool that built it: `vgchange -an <volume group>` for LVM,
+   `mdadm --stop /dev/<md device>` for md, `dmsetup remove <name>` for a
+   device of device mapper made by hand.
+2. A copy of the mount in another mount namespace: `grep -l ' <MAJ:MIN> '
+   /proc/[0-9]*/mountinfo` lists the processes whose mount namespace holds
+   a mount of the device; `ps -o pid,comm -p <pid>` names each, and
+   `nsenter -t <pid> -m findmnt -rno TARGET -S <MAJ:MIN>` shows where it
+   is mounted there. A container's process belongs to a pod or a service:
+   stop that pod or service, or, once you know that nothing in it uses the
+   volume, unmount it there: `nsenter -t <pid> -m umount <target>`.
+3. The kubelet asks again by itself; once nothing holds the device, the
+   node plugin lets go of the volume, and the pod starts on its new node.
+
+When to stop: a holder you cannot tell the owner of, or one that still
+writes to the volume. Ask for help; do not end a device or a mount that
+another program still uses.
+
+Tested: each command of the steps was run on a lab guest against a holder
+of its kind over a loop device in place of the volume's device: a copy
+of a mount in a mount namespace of its own, which `grep` found and
+`nsenter ... umount` ended, and a device of device mapper built over it,
+which `lsblk` and the `holders` folder named and `dmsetup remove` ended;
+an exclusive open of the device read it busy before each end and free
+after. The Kubernetes suite's unstage case makes the first kind under the
+node plugin itself and sees its refusal and its end; a device built over
+a raw block volume under Kubernetes is not seen in the lab.
+
 ## A fault only a host sees
 
 Words: a **path** is as in [Restart nvme-stas](#restart-nvme-stas), the
