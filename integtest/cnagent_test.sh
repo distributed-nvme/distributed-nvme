@@ -3943,6 +3943,20 @@ cn_log_since() {
 	tail -n "+$(($1 + 1))" "$CN_LOG"
 }
 
+# JQ_PROBE_RM defines probe_rm for the log readers below (cn_cmds_since,
+# mutations): an "os command" record that is the store test's removal of
+# its own probe file, an `rm` whose every absolute argument is a local
+# store file named probe-cn- (cnagent.md CN28). It runs
+# every DnStoreTestInterval under a trace id of the agent's own and touches
+# local state, not the node's, so it is the suite's own exception, as the
+# dn suite's mutation reader leaves out the dn agent's (dnagent_test.sh,
+# mutations): a stage that reads what the agent ran by itself, or what it
+# mutated, would otherwise fail whenever a test's tick falls in its window.
+JQ_PROBE_RM='def probe_rm: .cmd == "rm" and
+	    ((.args // []) | map(select(startswith("/")))
+	      | length > 0 and all(test("/probe-cn-")));
+	'
+
 # cn_cmds_since <mark> <prefix> — the os command records after line <mark>,
 # and the in-process discards rendered as events renders them, whose
 # "cmd args…" starts with <prefix> (empty: every one), each printed as
@@ -3950,11 +3964,12 @@ cn_log_since() {
 cn_cmds_since() {
 	local recs
 	recs=$(cn_log_since "$1") || return 1
-	printf '%s\n' "$recs" | jq -rnR --arg p "$2" '
+	printf '%s\n' "$recs" | jq -rnR --arg p "$2" "$JQ_PROBE_RM"'
 	    inputs | fromjson? // empty | objects
 	    | .trace_id as $t
 	    | if .msg == "os command" then
-	        .cmd + " " + ((.args // []) | join(" "))
+	        select(probe_rm | not)
+	        | .cmd + " " + ((.args // []) | join(" "))
 	      elif .msg == "os discard ranges" then
 	        .path as $d | (.done // 0) as $n | (.ranges // []) as $r
 	        | ($r[:$n][] | "discard --offset \(.[0]) --length \(.[1]) " + $d),
@@ -4017,7 +4032,7 @@ mutations() {
 	# "discard --offset <o> --length <l> <dev>" line per range listed as done
 	# and one "discard-failed …" line per range past the done count, so a
 	# stage can order them against the commands around them.
-	jq -rnR --arg t "$trace" '
+	jq -rnR --arg t "$trace" "$JQ_PROBE_RM"'
 	    inputs | fromjson? // empty | objects
 	    | select($t == "" or .trace_id == $t)
 	    | if .msg == "os discard ranges" then
@@ -4025,7 +4040,8 @@ mutations() {
 	        | ($r[:$n][] | "discard --offset \(.[0]) --length \(.[1]) " + $p),
 	          ($r[$n:][] | "discard-failed --offset \(.[0]) --length \(.[1]) " + $p)
 	      elif .msg == "os command" then
-	        (.args // []) as $a
+	        select(probe_rm | not)
+	        | (.args // []) as $a
 	        | select(
 	            (.cmd == "dmsetup" and ($a[0] | IN("create","reload","remove",
 	                  "suspend","resume","message")))

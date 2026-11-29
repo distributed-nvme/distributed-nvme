@@ -550,7 +550,13 @@ that asks for the counters, which reads them at the call as
   carve-out). Records no stage RPC caused carry trace ids of their own
   (`cnagent.md` CN2), so clone_xfer's restart and rebuild checks and the
   restart case's checks read a fresh log, and clone_xfer's check of the
-  source's return reads the log after a mark.
+  source's return reads the log after a mark. The store test's removal of
+  its own probe file (`cnagent.md` CN28), an `rm` of local
+  store files named `probe-cn-` alone, is the suite's own exception: it
+  runs every `DnStoreTestInterval` under a trace id of the agent's own and
+  touches local state, not the node's, so neither the mutation reader nor
+  the reader of the commands since a mark lists it, as the dn suite's
+  mutation reader leaves out the dn agent's (`dnagent_integtest.md`).
 * **A crash fails the case.** As each case ends, the suite reads every log
   under the work directory of both VMs, and a line that starts as Go's report
   of a crash starts, `panic: ` or `fatal error: `, fails the case with the VM,
