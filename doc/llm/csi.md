@@ -192,7 +192,9 @@ subsystem NQN, the namespace uuid as the record holds it, and the cdc addresses
 of the controller plugin's configuration joined by commas, which the node
 plugin does not read (CSI15); the key stays, so that every publish context
 Kubernetes holds keeps one form. The volume context of a create carries the NQN
-and the uuid as well. Detach takes the node out of the list, which empties it,
+and the uuid as well, and, for a volume asked for as a filesystem by every
+capability of the create, the driver's mark that it may format the volume
+(`ctxMayFormat`, CSI17). Detach takes the node out of the list, which empties it,
 or empties it outright when no node is named; a subsystem or a pool that is
 gone, an id of another form and a node id that is no host NQN, which no attach
 put on a list, are done at once. Each of the two reads the pool's revision,
@@ -641,8 +643,18 @@ filesystem is mounted as it is, and a device that carries another, or a
 partition table and no filesystem, is FAILED_PRECONDITION, since formatting
 it would destroy data. A device in which blkid finds nothing and reports no
 error is formatted with the capability's filesystem, ext4 when none is
-named, only once it is proven blank: its start, the first MiB or the whole
-of a smaller device, read past the page cache, is all zero. A read that
+named, only when the volume's context carries the driver's mark
+(`ctxMayFormat`), and only once it is proven blank: its start,
+the first MiB or the whole of a smaller device, read past the page cache,
+is all zero. A device blkid finds nothing on, of a volume with no mark, is
+FAILED_PRECONDITION, read for nothing, the refusal naming the format by
+hand and the mark. Reason for the mark: Kubernetes fixes a volume's kind,
+raw or filesystem, when its record is made, and the driver makes no volume
+from a snapshot or from another volume, so a volume the driver made for a
+filesystem is new; a device used raw before, by a host or a pod, and given
+to Kubernetes as a filesystem volume by a record written by hand, can
+hold data past its start in a form blkid does not know, and its record
+has no mark unless the operator gives it one on purpose. A read that
 fails is UNAVAILABLE, so the kubelet stages the volume again and the
 follower keeps its paths (CSI16), and a byte that is not zero is
 FAILED_PRECONDITION. The reason: blkid gives the same silent answer when a
@@ -651,7 +663,11 @@ would format over data; a thin device reads zeros where nobody wrote, so a
 new volume passes; and the start holds the signatures of ext4 and xfs, the
 two filesystems the driver makes, and of almost every other format. What
 it leaves: a device whose data lies only past its first MiB, in a form
-blkid does not know, is formatted; and a first format cut off part way, by
+blkid does not know, under a record that carries the mark, is formatted:
+a record written by hand with the mark, or a volume the driver made for a
+filesystem whose device was written raw before its first stage, through
+a second raw block record over the same handle or a host given its
+subsystem by hand; and a first format cut off part way, by
 the end of the stage's time or a restart of the plugin, can leave bytes at
 the start that blkid does not take for a filesystem, so every later stage
 of that volume is refused until an operator zeroes its start
@@ -1127,6 +1143,11 @@ slice and two cntlrs; a pod on host0 writes a pattern and its digest; the
 same claim under a pod on host1 checks the digest, while every path host1
 holds to it shows a controller-loss timeout of "off" (CSI14); a raw block
 claim is written and read back through the device by a pod on host0; a
+raw block claim written past its first MiB alone is kept by its reclaim
+policy `Retain`, its record deleted and written again by hand as a
+filesystem volume with no `may-format` mark, under a new claim, and the
+node plugin refuses its stage, named in the pod's events, the pod never
+running, and the claim's delete takes the volume with it (CSI17); a
 claim of a second class that names xfs is formatted with the profile of the
 6.1 series (CSI17), which the filesystem's own report shows, read in
 host0's node plugin container at the target of a pod that holds the claim,

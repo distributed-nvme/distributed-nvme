@@ -7322,6 +7322,15 @@ For an upgrade from 0.1, also:
   with native NVMe multipath on and the module nvme-fabrics loaded, which
   nvme-tcp loads, and one that does not start unmounts nothing ([A
   Kubernetes node plugin that does not start](#a-kubernetes-node-plugin-that-does-not-start)).
+- The Kubernetes volumes 0.1 made: the node plugin of a later release
+  formats only a volume whose record carries `may-format: "true"`, which
+  0.1 never wrote, and Kubernetes lets no one add it to a record that
+  exists. A filesystem volume a pod used is formatted already and mounts
+  as before. One that no pod has used yet holds nothing: stop the
+  workload that uses its claim, delete the claim and make it again, and
+  its new record carries the attribute ([A
+  Kubernetes volume the node plugin will not
+  format](#a-kubernetes-volume-the-node-plugin-will-not-format)).
 - A cn agent that finds, when it starts, that the kernel cannot end a
   host's connection to the controller node, or that cannot read whether it
   can, starts only with `--ignore-host-disconnection`: a `FAIL` on the node
@@ -7899,23 +7908,31 @@ does to the volume under it: `Retain` keeps the volume. Before a pod can
 use a volume, the kubelet, the Kubernetes program on each node, asks the
 node plugin to make the volume ready there: the plugin connects the node to
 the volume and, for a filesystem volume, formats it when it is new and
-mounts it. The plugin formats a volume only when blkid finds nothing on it
-and its first MiB, read straight from the device, is all zeros. A new
-volume reads as zeros, since a thin device reads zeros where nothing was
-written.
+mounts it. The plugin formats a volume only when dnv's driver made it for
+a filesystem, which the persistent volume's record says with the attribute
+`may-format: "true"` under `spec.csi.volumeAttributes`, and then only when
+blkid finds nothing on it and its first MiB, read straight from the
+device, is all zeros. A new volume reads as zeros, since a thin device
+reads zeros where nothing was written.
 
 Symptom: a pod that uses a filesystem volume stays in `ContainerCreating`.
 `kubectl -n <Kubernetes namespace> describe pod <pod>` shows events with
-the plugin's refusal. This section covers the two refusals of the check
-that the volume is blank:
+the plugin's refusal. This section covers the three refusals of the check
+that the volume may be formatted:
 
 1. **The read failed**: "reading the start of the device <device> ... the
    driver formats only a device whose start it has read".
 2. **Data at the start**: "the device <device> of the volume holds data at
    byte N of its first M bytes and no filesystem or partition table blkid
-   knows; the driver never formats over it".
+   knows; the driver never formats over it", for a volume whose record
+   carries the attribute.
+3. **Not made by the driver**: "the device <device> of the volume carries
+   no filesystem, and the volume's context has no may-format=true, which
+   the driver writes only into a volume it made for a filesystem, so it
+   does not format it". The persistent volume's record was written by hand,
+   or dnv 0.1 made the volume.
 
-The text tells the two apart. `<device>` is
+The text tells the three apart. `<device>` is
 `/dev/disk/by-id/nvme-uuid.<uuid>` on the node that runs the pod. A
 refusal that names a partition table ("carries a ... partition table and
 no filesystem"), or a filesystem other than the one the claim asks for
@@ -7928,10 +7945,11 @@ steps 1 to 6, and ask for help.
 What dnv does alone: the kubelet asks again and again, waiting longer each
 time, up to about two minutes between tries. After a failed read the node
 keeps its paths to the volume, and each try reads again, so the volume is
-formatted and mounted once a read works. After data at the start the
-plugin disconnects the node from the volume, since Kubernetes never asks it
-to undo a refused try, and every try connects, reads, refuses and
-disconnects again: nothing changes by itself.
+formatted and mounted once a read works. After data at the start, and
+after a volume not made by the driver, the plugin disconnects the node
+from the volume, since Kubernetes never asks it to undo a refused try, and
+every try connects, refuses and disconnects again: nothing changes by
+itself.
 
 ### The read failed
 
@@ -8077,6 +8095,46 @@ a Kubernetes volume or puts data at the start of one, and the steps of
 "Data at the start", the second persistent volume over the same handle
 above all, have not been run. The Kubernetes suite's volume case shows that
 a new volume is still formatted and that a raw block volume reaches its pod.
+
+### Not made by the driver
+
+Confirm: `kubectl get pv <persistent volume> -o
+jsonpath='{.spec.csi.volumeAttributes}'` shows no `may-format`. The
+plugin formatted nothing and read no more of the device than blkid's
+probe.
+
+Safe steps:
+
+1. Find out what the volume held. A volume used before as a raw block
+   device, by a host or a pod, can hold data that blkid does not know,
+   past its first MiB. If it may, do not format it: reach it and keep a
+   copy as under "Data at the start", and ask for help.
+2. A volume that holds nothing and whose record you wrote by hand:
+   Kubernetes lets no one change the attributes of a record that exists,
+   so write it again. Stop the workload that uses the claim, or delete
+   its pod, and set the record's reclaim policy to `Retain`, which keeps
+   the volume: `kubectl patch pv <persistent volume> -p
+   '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'`. Delete the
+   claim, then the record. Write the record again with `may-format:
+   "true"` under `spec.csi.volumeAttributes`, beside the `nqn` and the
+   `uuid` it held, and with a `claimRef` that names the claim, and write
+   the claim again with `volumeName` set to the record's name, so it binds
+   to it. Start the workload again: its next try proves the volume blank
+   and formats it.
+3. A volume that dnv 0.1 made and that no pod has used yet holds
+   nothing: stop the workload that uses its claim, delete the claim and
+   make it again, as the upgrade from 0.1 says ([Upgrade
+   dnv](#upgrade-dnv)).
+
+When to stop: the volume held data, or you cannot tell. Ask for help.
+
+Tested: unit tests of the node plugin check that a volume with no mark is
+refused before any read past blkid's probe and that one with the mark and
+a blank device is formatted, and one of the controller plugin that a
+create marks only a volume asked for as a filesystem; the csi suite's
+stage "a volume record written by hand is not formatted" writes a record
+with no mark over a volume with data past its first MiB and sees the
+refusal.
 
 ## Change the cdc addresses of the Kubernetes driver
 

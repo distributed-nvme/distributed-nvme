@@ -53,7 +53,7 @@ func TestV010VolumeIdsAndContexts(t *testing.T) {
 		}
 		want := map[string]string{ctxNqn: subsystemNqnOf(v.name), ctxUuid: namespaceUuidOf(v.name)}
 		if !maps.Equal(want, v.volumeContext) {
-			t.Errorf("volume %s: today's volume context %v, v0.1.0's %v", v.name, want, v.volumeContext)
+			t.Errorf("volume %s: the nqn and uuid of the volume context %v, v0.1.0's %v", v.name, want, v.volumeContext)
 		}
 		pc, err := readPublishContext(v.publishContext)
 		if err != nil {

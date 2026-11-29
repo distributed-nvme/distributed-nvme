@@ -8462,7 +8462,7 @@ names of Naming and the keys of etcd data model, which it keeps for those
 kinds; it reads every message the older build stored, in etcd or in a local
 store, and every volume id and context an older build's plugins handed
 Kubernetes; and neither its conf gates nor its readers refuse a value the
-older build stored (Common validation), with two exceptions: a `Clone` with
+older build stored (Common validation), with three exceptions: a `Clone` with
 no `meta_grp`, which no released build writes, is refused by the worker's
 writes of its legs' and sides' health epochs and skipped by its passes,
 while the clone drain's batches and its final transaction take it all the
@@ -8470,7 +8470,12 @@ same (`dnv-worker.md` MD6); and a clone whose `src_nqn` lies in the dnv
 namespace and decodes as no transfer NQN, which an older gateway took, is
 refused by the cn agent's cntlr gate (`cnagent.md` CN8), so every cntlr of
 that pool refuses its requests until `DeleteClone` takes the clone out of
-them (`dnv-worker.md` CLD5). It changes a message of the schema only by
+them (`dnv-worker.md` CLD5); and a volume context an older build's
+controller plugin handed Kubernetes carries no mark that the driver may
+format the volume, so the node plugin refuses to format a blank
+filesystem volume of such a context (`csi.md` CSI17), one no pod has used
+yet, while one a pod used is formatted already and mounts as it is. It
+changes a message of the schema only by
 adding fields, enum values and messages and by removing them, never by
 renumbering a field or an enum value, giving a new one the number of a
 removed one, or changing a field's name, type, cardinality, presence or

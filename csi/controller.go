@@ -26,6 +26,11 @@ const (
 	ctxCdc  = "cdc"
 	// cdcSep joins the cdc addresses into the one value a context carries.
 	cdcSep = ","
+	// ctxMayFormat, set to ctxMayFormatYes, is the volume context's mark that
+	// the driver made the volume for a filesystem, so the node plugin may
+	// format it once it proves it blank (csi.md CSI17).
+	ctxMayFormat    = "may-format"
+	ctxMayFormatYes = "true"
 )
 
 // defaultVolumeSize is the size of a volume whose create names no capacity
@@ -289,11 +294,30 @@ func (c *controller) CreateVolume(
 		return nil, err
 	}
 
+	volCtx := map[string]string{ctxNqn: nqn, ctxUuid: uuid}
+	if forFilesystem(req.GetVolumeCapabilities()) {
+		volCtx[ctxMayFormat] = ctxMayFormatYes
+	}
 	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
 		VolumeId:      volumeIdOf(p.cluster, name),
 		CapacityBytes: int64(size),
-		VolumeContext: map[string]string{ctxNqn: nqn, ctxUuid: uuid},
+		VolumeContext: volCtx,
 	}}, nil
+}
+
+// forFilesystem reports whether every capability a create asks for is a
+// filesystem's: the volume is then made for a filesystem, and its context
+// carries the mark the node plugin formats by (CSI17). Kubernetes fixes a
+// volume's kind when its record is made, and the driver makes no volume
+// from a snapshot or another volume, so such a volume is new; one asked for
+// as a raw block device, by any of its capabilities, never carries it.
+func forFilesystem(caps []*csi.VolumeCapability) bool {
+	for _, cap := range caps {
+		if cap.GetMount() == nil {
+			return false
+		}
+	}
+	return len(caps) > 0
 }
 
 // clusterConf reads the cluster a class names; a cluster that does not

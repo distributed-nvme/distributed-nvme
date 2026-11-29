@@ -3339,6 +3339,59 @@ exec sleep 1000000
 EOF
 }
 
+# write_past_start_script writes a raw block claim past its first MiB alone,
+# at MiB 2 to 6, so its first MiB stays zero, as a new thin device's is.
+write_past_start_script() {
+	cat <<'EOF'
+set -e
+dd if=/dev/urandom of=/dev/dnv bs=1M seek=2 count=4 conv=fsync status=none
+echo done > /tmp/marker
+exec sleep 1000000
+EOF
+}
+
+# pod_event_has answers whether an event of a pod holds a text: the
+# kubelet's report of a node plugin's refusal, which leaves the pod in
+# ContainerCreating.
+pod_event_has() { # <pod> <text>
+	kc get events -n "$TEST_NS" --field-selector "involvedObject.name=$1" \
+		-o 'jsonpath={range .items[*]}{.message}{"\n"}{end}' 2>/dev/null |
+		grep -qF "$2"
+}
+
+# hand_pv applies a persistent volume record written by hand over an
+# existing dnv volume: a filesystem volume with no may-format mark in its
+# attributes, as an operator might write over a volume used raw before
+# (csi.md CSI17), bound ahead to a claim, and deleted with its volume when
+# the claim goes, as the provisioner deletes a record it holds as its own.
+hand_pv() { # <record name> <claim> <volume handle> <nqn> <uuid> <size>
+	kc_apply <<EOF || die "applying the volume record $1 failed"
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: $1
+  annotations:
+    pv.kubernetes.io/provisioned-by: $DRIVER_NAME
+spec:
+  capacity:
+    storage: $6
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Delete
+  storageClassName: $SC_NAME
+  volumeMode: Filesystem
+  claimRef:
+    namespace: $TEST_NS
+    name: $2
+  csi:
+    driver: $DRIVER_NAME
+    volumeHandle: $3
+    fsType: ext4
+    volumeAttributes:
+      nqn: $4
+      uuid: $5
+EOF
+}
+
 # hold_script holds the claim and writes nothing.
 hold_script() {
 	cat <<'EOF'
@@ -3648,6 +3701,59 @@ case_volume() {
 	run_pod wb b0 0 Block "$(write_block_script 16)" /tmp/marker
 	delete_pod wb
 
+	# A raw block volume written past its first MiB alone, kept by its
+	# reclaim policy Retain, and given to Kubernetes again as a filesystem
+	# volume by a record written by hand with no may-format mark: the node
+	# plugin refuses its stage, before any read or format, naming the mark
+	# (csi.md CSI17), and the pod stays waiting.
+	stage 04 "a volume record written by hand is not formatted"
+	claim h0 512Mi Block
+	wait_until "$WAIT_PVC" "claim h0 Bound" pvc_bound h0
+	run_pod wh h0 0 Block "$(write_past_start_script)" /tmp/marker
+	delete_pod wh
+	local hpv handle hnqn huuid
+	hpv=$(pvc_volume h0)
+	handle=$(kc get pv "$hpv" -o 'jsonpath={.spec.csi.volumeHandle}') ||
+		die "reading the handle of $hpv failed"
+	hnqn=$(kc get pv "$hpv" -o 'jsonpath={.spec.csi.volumeAttributes.nqn}') ||
+		die "reading the nqn of $hpv failed"
+	huuid=$(kc get pv "$hpv" -o 'jsonpath={.spec.csi.volumeAttributes.uuid}') ||
+		die "reading the uuid of $hpv failed"
+	[ -n "$handle" ] && [ -n "$hnqn" ] && [ -n "$huuid" ] ||
+		die "the record $hpv lacks its handle ($handle), nqn ($hnqn) or uuid ($huuid)"
+	kc patch pv "$hpv" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' >/dev/null ||
+		die "keeping the volume of $hpv failed"
+	kc delete pvc -n "$TEST_NS" h0 --wait=false >/dev/null || die "deleting claim h0 failed"
+	wait_until "$WAIT_PVC" "claim h0 gone" pvc_gone h0
+	kc delete pv "$hpv" --wait=false >/dev/null || die "deleting the record $hpv failed"
+	wait_until "$WAIT_PVC" "the record $hpv gone" pv_gone "$hpv"
+	hand_pv h1-by-hand h1 "$handle" "$hnqn" "$huuid" 512Mi
+	# The claim names the record, so it binds to it and never to a new
+	# volume the provisioner would make, which would carry the mark.
+	kc_apply <<EOF || die "applying the claim h1 failed"
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: h1
+  namespace: $TEST_NS
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: $SC_NAME
+  volumeMode: Filesystem
+  volumeName: h1-by-hand
+  resources:
+    requests:
+      storage: 512Mi
+EOF
+	wait_until "$WAIT_PVC" "claim h1 Bound" pvc_bound h1
+	assert_eq "$(pvc_volume h1)" h1-by-hand "the record claim h1 binds to"
+	io_pod rh h1 0 Filesystem "$(hold_script)"
+	wait_until "$WAIT_POD" "the node plugin to refuse the stage of h1" \
+		pod_event_has rh "has no may-format=true"
+	pod_running rh && die "pod rh runs over a volume the driver did not make for a filesystem"
+	delete_pod rh
+	delete_claim h1
+
 	# The node plugin formats xfs with the maker's profile of kernel 6.1
 	# (csi.md CSI17), which turns off two features the image's maker turns
 	# on by default: both off shows the profile was used. xfs_info needs the
@@ -3655,7 +3761,7 @@ case_volume() {
 	# host0's node plugin container: privileged, with the host's /dev and
 	# the kubelet's pods directory, in whose mount table the plugin's bind
 	# at the pod's target stands, and with the image's xfsprogs.
-	stage 04 "an xfs claim, formatted with the profile of kernel 6.1"
+	stage 05 "an xfs claim, formatted with the profile of kernel 6.1"
 	claim x0 1Gi Filesystem "$SC_XFS"
 	wait_until "$WAIT_PVC" "claim x0 Bound" pvc_bound x0
 	run_pod wx x0 0 Filesystem "$(hold_script)"
@@ -3676,7 +3782,7 @@ case_volume() {
 		die "the xfs volume x0 has rmapbt on: it was not formatted with the 6.1 profile"
 	delete_pod wx
 
-	stage 05 "every delete, and nothing left"
+	stage 06 "every delete, and nothing left"
 	delete_claim v0
 	delete_claim b0
 	delete_claim x0

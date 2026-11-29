@@ -591,11 +591,18 @@ func mustEndpoint(s string) endpoint {
 	return ep
 }
 
+// stageReq is the stage of the test volume, made by the driver: its
+// context carries the mark CreateVolume writes for a filesystem volume.
 func stageReq(cap *csi.VolumeCapability) *csi.NodeStageVolumeRequest {
 	return &csi.NodeStageVolumeRequest{
 		VolumeId:          fakeClusterOne + "/" + testVolume,
 		StagingTargetPath: "/var/lib/kubelet/plugins/kubernetes.io/csi/staging/" + testVolume,
 		VolumeCapability:  cap,
+		VolumeContext: map[string]string{
+			ctxNqn:       subsystemNqnOf(testVolume),
+			ctxUuid:      namespaceUuidOf(testVolume),
+			ctxMayFormat: ctxMayFormatYes,
+		},
 		PublishContext: map[string]string{
 			ctxNqn:  subsystemNqnOf(testVolume),
 			ctxUuid: namespaceUuidOf(testVolume),
@@ -741,6 +748,43 @@ func TestNodeStageRefuses(t *testing.T) {
 	n.deviceWait = time.Second
 	_, err = n.NodeStageVolume(ctx, other)
 	wantCode(t, err, codes.Unavailable, "a volume no cdc lists")
+}
+
+// TestNodeStageFormatsOnlyAVolumeTheDriverMade pins csi.md CSI17's mark: a
+// blank device of a volume whose context lacks the driver's may-format mark,
+// as a volume record written by hand, is refused FAILED_PRECONDITION with
+// the way to format it by hand, and nothing is read or formatted; one whose
+// device carries the volume's filesystem already mounts without the mark.
+func TestNodeStageFormatsOnlyAVolumeTheDriverMade(t *testing.T) {
+	n, f := newTestNode(t)
+	req := stageReq(mountCap(fsExt4, rwo))
+	delete(req.VolumeContext, ctxMayFormat)
+	_, err := n.NodeStageVolume(t.Context(), req)
+	wantCode(t, err, codes.FailedPrecondition, "stage of an unmarked volume")
+	for _, want := range []string{ctxMayFormat, "volumeAttributes",
+		"will not format"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal %q does not name %q", err, want)
+		}
+	}
+	if f.count("mkfs.ext4") != 0 || len(f.reads) != 0 {
+		t.Errorf("an unmarked volume was read or formatted: %v, %v", f.calls,
+			f.reads)
+	}
+	// A final code: the stage is forgotten, its paths with it (CSI16).
+	if got := f.paths(subsystemNqnOf(testVolume)); len(got) != 0 {
+		t.Errorf("paths %v after the refusal, want none", got)
+	}
+
+	n, f = newTestNode(t)
+	f.fsOf[devicePath(namespaceUuidOf(testVolume))] = fsExt4
+	_, err = n.NodeStageVolume(t.Context(), req)
+	wantCode(t, err, codes.OK, "stage of an unmarked volume with a filesystem")
+	if f.count("mkfs.ext4") != 0 ||
+		f.mounted(req.GetStagingTargetPath()) == nil {
+		t.Errorf("the volume with a filesystem was formatted or not mounted: "+
+			"%v", f.calls)
+	}
 }
 
 // TestNodeStageFormatsADeviceWhoseStartIsZero pins csi.md CSI17's proof of

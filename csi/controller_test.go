@@ -81,6 +81,35 @@ func wantCode(t *testing.T, err error, want codes.Code, label string) {
 	}
 }
 
+// TestCreateVolumeMarksOnlyAFilesystemVolume pins csi.md CSI17's mark: a
+// volume asked for as a filesystem alone carries may-format in its context,
+// and one any of whose capabilities is a raw block device does not.
+func TestCreateVolumeMarksOnlyAFilesystemVolume(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		caps []*csi.VolumeCapability
+		want bool
+	}{
+		{"a filesystem", []*csi.VolumeCapability{mountCap(fsExt4, rwo)}, true},
+		{"a raw block device", []*csi.VolumeCapability{blockCap(rwo)}, false},
+		{"both", []*csi.VolumeCapability{mountCap(fsExt4, rwo),
+			blockCap(rwo)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newTestController(t)
+			req := createReq(testVolume, 10*gib)
+			req.VolumeCapabilities = tc.caps
+			reply, err := c.CreateVolume(t.Context(), req)
+			wantCode(t, err, codes.OK, "CreateVolume")
+			_, got := reply.GetVolume().GetVolumeContext()[ctxMayFormat]
+			if got != tc.want {
+				t.Fatalf("may-format in the context: %v, want %v (%v)", got,
+					tc.want, reply.GetVolume().GetVolumeContext())
+			}
+		})
+	}
+}
+
 // TestCreateVolumeMakesTheFourObjects pins csi.md, The volume model: the
 // pool named as the volume with one slice, the class's shape and a first
 // data group of one eighth of the volume; the thin device named as the
@@ -101,7 +130,8 @@ func TestCreateVolumeMakesTheFourObjects(t *testing.T) {
 	nqn := subsystemNqnOf(testVolume)
 	uuid := namespaceUuidOf(testVolume)
 	if vol.GetVolumeContext()[ctxNqn] != nqn ||
-		vol.GetVolumeContext()[ctxUuid] != uuid {
+		vol.GetVolumeContext()[ctxUuid] != uuid ||
+		vol.GetVolumeContext()[ctxMayFormat] != ctxMayFormatYes {
 		t.Errorf("volume context %v", vol.GetVolumeContext())
 	}
 	p := g.pool(fakeClusterOne, testVolume)

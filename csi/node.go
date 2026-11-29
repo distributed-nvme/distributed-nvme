@@ -194,7 +194,8 @@ func (n *node) NodeStageVolume(
 		return nil, err
 	}
 	n.follow.trigger()
-	if err := n.stageDevice(ctx, staging, cap, dev); err != nil {
+	mayFormat := req.GetVolumeContext()[ctxMayFormat] == ctxMayFormatYes
+	if err := n.stageDevice(ctx, staging, cap, dev, mayFormat); err != nil {
 		n.forgetFailedStage(ctx, staging, pc.nqn, dev, err)
 		return nil, err
 	}
@@ -203,12 +204,18 @@ func (n *node) NodeStageVolume(
 
 // stageDevice formats a blank device of a filesystem volume and mounts it
 // at the staging path; a block volume is published straight from the
-// device.
+// device. It formats only a volume whose context carries the driver's mark
+// (mayFormat, ctxMayFormat), which CreateVolume writes into a volume it
+// made for a filesystem, and only once proveBlank holds: a volume record
+// written by hand over a device used raw before has no mark, and its
+// device, which may hold data blkid does not know past its first MiB, is
+// refused (CSI17).
 func (n *node) stageDevice(
 	ctx context.Context,
 	staging string,
 	cap *csi.VolumeCapability,
 	dev string,
+	mayFormat bool,
 ) error {
 	mnt, ok := cap.GetAccessType().(*csi.VolumeCapability_Mount)
 	if !ok {
@@ -238,6 +245,16 @@ func (n *node) stageDevice(
 		return status.Errorf(codes.FailedPrecondition,
 			"the device of the volume carries a %s partition table and no "+
 				"filesystem; the driver never formats over it", ptType)
+	case existing == "" && !mayFormat:
+		return status.Errorf(codes.FailedPrecondition,
+			"the device %s of the volume carries no filesystem, and the "+
+				"volume's context has no %s=%s, which the driver writes only "+
+				"into a volume it made for a filesystem, so it does not "+
+				"format it; if the volume holds nothing, write its persistent "+
+				"volume record again with %s: %q under volumeAttributes "+
+				"(dnv's operations doc, A Kubernetes volume the node plugin "+
+				"will not format)", dev, ctxMayFormat, ctxMayFormatYes,
+			ctxMayFormat, ctxMayFormatYes)
 	case existing == "":
 		if err := n.proveBlank(ctx, dev); err != nil {
 			return err

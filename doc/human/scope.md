@@ -835,16 +835,6 @@ The entries:
   moved away ([the operations
   doc](operations.md#a-kubernetes-node-plugin-that-does-not-start)). Read
   from dnv's code; not seen in the lab.
-- **The Kubernetes driver can format a volume that holds data past its
-  first MiB.** Silent. The node plugin formats a file system volume that
-  it takes for blank, and its proof is blkid's answer and the volume's
-  first MiB. A volume used before as a raw block device can have zeros in
-  its first MiB and data further in, in a form blkid does not know. Given
-  later to a pod as a file system volume, it is formatted and its data is
-  gone. A form that blkid knows makes the plugin refuse instead. State: fix
-  later: a wider proof, for example from the volume's count of written
-  blocks, which the primary knows. Read from dnv's code; not seen in the
-  lab.
 
 ### 5.5 Records and tools
 
@@ -2126,7 +2116,7 @@ known today" below says what three of the longer procedures rest on.
 | Keep a Kubernetes cluster's pods off dnv | the example network policy, [`deploy/networkpolicy.yaml`](../../deploy/networkpolicy.yaml) | [the CSI tutorial](tutorial_csi.md#keep-other-pods-off-dnv) | procedure written; the Kubernetes suite's policy case tries the ports of the gateway, the cdc and two agents, not the NVMe/TCP ports, which listen only once a pool uses them |
 | Handle the loss of a Kubernetes machine | the controller plugin's second copy; the out-of-service mark of Kubernetes, which an operator puts on a machine that is gone so that Kubernetes moves its volumes | the operations doc, A Kubernetes machine is lost | procedure written; the Kubernetes suite checks the controller plugin's part, and its detach case the move of a pod's volume after the out-of-service mark, of a machine cut off from Kubernetes but not from the controller nodes, on controller nodes that end its connections; both passed in the lab on 2026-11-20 |
 | Recover a one-cntlr Kubernetes volume after a cntlr replacement | `nvme disconnect -d` of the old path, then, for a filesystem volume, its pods stopped until the node holds nothing of the volume and started again, or, for a raw block volume, a delete of the pod | the operations doc, [A one-cntlr Kubernetes volume after a cntlr replacement](operations.md#a-one-cntlr-kubernetes-volume-after-a-cntlr-replacement) | procedure written; not tested |
-| Recover a Kubernetes volume the node plugin will not format | none; the plugin formats only a volume whose first MiB reads as zeros; for data at the start, an operator reaches the volume through a pod that gets it as a raw block device, and zeroes the start by hand for a volume that never held data | the operations doc, A Kubernetes volume the node plugin will not format | procedure written; its steps for data at the start are not tested |
+| Recover a Kubernetes volume the node plugin will not format | none; the plugin formats only a volume that the driver made for a filesystem, which its record's attributes say, and whose first MiB reads as zeros; for a record with no such attribute, an operator writes the record again with it once sure the volume holds nothing; for data at the start, an operator reaches the volume through a pod that gets it as a raw block device, and zeroes the start by hand for a volume that never held data | the operations doc, A Kubernetes volume the node plugin will not format | procedure written; its steps for data at the start are not tested |
 | Recover from a fault only a host sees | disable each enabled standby with no health epoch that the hosts cannot reach, then the primary, but the primary only while an enabled standby with no health epoch that the hosts reach is left; if none is left, enable again each standby you disabled and repair the network; if no other cntlr takes the role within a few check rounds, enable the primary again at once; if another cntlr takes the role but a minute later has still not reported its devices built, as `settling` true in `dnvctl sp get` shows, keep the old primary disabled while the hosts cannot reach it, disable the new primary only while another enabled standby with no health epoch that the hosts reach is left, and otherwise repair the network first, then enable the old primary and, once it shows no health epoch and the hosts show its path live, disable the new primary; after a failover, enable each disabled cntlr again once the hosts reach it | [the operations doc](operations.md#a-fault-only-a-host-sees) | procedure written; the worker suite's reaction case runs the disable on fake agents, and the e2e suite's copy case the disable and the enable on the lab's agents; a failover past a disabled standby runs in a unit test of the worker alone, and the fault itself is not tested. Fix later. |
 
 ### Steps known today
