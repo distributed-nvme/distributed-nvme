@@ -18149,7 +18149,11 @@ copy_member_wait() { # <dm name> <what>
 # seed's prefix and a dash (dnv-worker.md, RW10) and the case's own is
 # $TRACE (grpc.md, T4); the gateway mints a bare one too, but only for a
 # request that arrives without an id, and every dnvctl call of this suite
-# carries $TRACE. The agent's leg health probes run no command. The guest
+# carries $TRACE. The agent's leg health probes run no command, and the
+# store test's removal of its own probe file (cnagent.md CN28), an `rm` of
+# local store files named probe-cn- alone that runs under such an id every
+# DnStoreTestInterval, is left out: it touches local state, not the node's,
+# and is no converge. The guest
 # filters its log by the record's message and the driver parses what is
 # left; `fromjson?` drops a line torn by a write still in progress. A log it
 # cannot read is a false answer, which the caller's wait_until asks again:
@@ -18174,6 +18178,9 @@ copy_drop_quiet() {
 		[split("\n")[] | fromjson? // empty
 		 | select(.msg == "os command"
 		     and ((.trace_id // "") | test("^[0-9a-f]+$")))
+		 | select((.cmd == "rm"
+		     and ((.args // []) | map(select(startswith("/")))
+		       | length > 0 and all(test("/probe-cn-")))) | not)
 		 | .trace_id + " " + .cmd] | unique') || return 1
 	[ "$cmds" = "[]" ] && return 0
 	if [ "$cmds" != "$COPY_QUIET_LAST" ]; then
