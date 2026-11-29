@@ -452,7 +452,8 @@ files of a CN that did not load — neither loaded nor deleted — until that
 cntlr's `SyncupCntlr` rewrites its file and the worker pushes the chunk
 again (CN20). A chunk whose loaded CN no longer names its cntlr is an
 orphan whatever cntlr file failed to decode. A CN file that does
-not load — its read fails or it does not decode — is skipped, and while
+not load — its reads fail (`dnagent.md` SH6) or it does not decode — is
+skipped, and while
 one is unread, so is every cntlr file and chunk file whose CN
 is not loaded: a file that did not load names no CN (`dnagent.md` SH6), so any of
 those cntlrs may be one its list still names, and a list that could not

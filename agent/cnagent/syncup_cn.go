@@ -69,7 +69,7 @@ func (s *CnAgentServer) Reconcile(ctx context.Context) error {
 	unreadCn := false
 	for _, path := range files[agent.StoreKindCn] {
 		req := &pb.SyncupCnRequest{}
-		if err := s.store.Load(ctx, path, req); err != nil {
+		if err := s.store.LoadAtStart(ctx, path, req, s.sleep); err != nil {
 			slog.ErrorContext(ctx, "skipping unreadable cn state file",
 				slog.String("path", path),
 				slog.String("error", err.Error()))
@@ -98,7 +98,7 @@ func (s *CnAgentServer) Reconcile(ctx context.Context) error {
 	unreadCntlr := false
 	for _, path := range files[agent.StoreKindCntlr] {
 		req := &pb.SyncupCntlrRequest{}
-		if err := s.store.Load(ctx, path, req); err != nil {
+		if err := s.store.LoadAtStart(ctx, path, req, s.sleep); err != nil {
 			slog.ErrorContext(ctx, "skipping unreadable cntlr state file",
 				slog.String("path", path),
 				slog.String("error", err.Error()))
@@ -135,7 +135,7 @@ func (s *CnAgentServer) Reconcile(ctx context.Context) error {
 	var orphans []string
 	for _, path := range files[agent.StoreKindCloneBm] {
 		chunk := &pb.PushCloneBitmapRequest{}
-		if err := s.store.Load(ctx, path, chunk); err != nil {
+		if err := s.store.LoadAtStart(ctx, path, chunk, s.sleep); err != nil {
 			slog.ErrorContext(ctx, "skipping unreadable bitmap chunk file",
 				slog.String("path", path),
 				slog.String("error", err.Error()))
@@ -259,7 +259,7 @@ func (s *CnAgentServer) loadTornMarks(
 	var orphans []string
 	for _, path := range paths {
 		marks := &pb.TornMarks{}
-		if err := s.store.Load(ctx, path, marks); err != nil {
+		if err := s.store.LoadAtStart(ctx, path, marks, s.sleep); err != nil {
 			slog.ErrorContext(ctx, "skipping unreadable torn marks file",
 				slog.String("path", path),
 				slog.String("error", err.Error()))

@@ -273,7 +273,7 @@ func (s *CnAgentServer) loadStackTerms(
 	var orphans []string
 	for _, path := range paths {
 		term := &pb.StackTerm{}
-		if err := s.store.Load(ctx, path, term); err != nil {
+		if err := s.store.LoadAtStart(ctx, path, term, s.sleep); err != nil {
 			slog.ErrorContext(ctx, "skipping an unreadable stack term file",
 				slog.String("path", path),
 				slog.String("error", err.Error()))

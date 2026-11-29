@@ -1121,6 +1121,66 @@ func TestASideSkippedWithItsDnKeepsItsRevision(t *testing.T) {
 	}
 }
 
+// TestAStartReadsASideFileAgainAfterAFailedRead pins DN2's reads: at a
+// restart whose first read of a side file fails and whose second answers,
+// the start loads the file instead of skipping it (agent.Store.LoadAtStart),
+// so the agent holds the side's revision and refuses an older SyncupSide of
+// it, which a pool's old owner can still send, naming an older primary.
+// Skipped, the side had no revision, and the older request passed.
+func TestAStartReadsASideFileAgainAfterAFailedRead(t *testing.T) {
+	ctx := context.Background()
+	node := newDiskNode()
+	first := startTestServer(t, node)
+	if _, err := first.SyncupDn(ctx, dnReq(1, testSide)); err != nil {
+		t.Fatalf("SyncupDn: %v", err)
+	}
+	stopTestServer(t, first)
+
+	nf := common.NewNameFmt(common.DefaultLocalStorPrefix)
+	sidePath := nf.LocalSidePath(testCluster, testDn, testSp, testSide)
+	side := func(revision uint64) *pb.SyncupSideRequest {
+		return unprovisionedSideReq(revision, testSide, testCn0,
+			[]uint64{testCn1}, pb.SpLevel_SP_LEVEL_READWRITE)
+	}
+	if err := node.writeProto(ctx, sidePath, side(7)); err != nil {
+		t.Fatalf("seeding the side state file: %v", err)
+	}
+	node.mu.Lock()
+	node.failProtoRead[sidePath] = 1
+	node.mu.Unlock()
+	node.Reset()
+
+	// The wait between the two reads is recorded, not slept.
+	var waits []time.Duration
+	srv := startTestServerWith(t, node, common.NvmetPortId,
+		func(srv *DnAgentServer) {
+			srv.sleep = func(ctx context.Context, d time.Duration) error {
+				waits = append(waits, d)
+				return ctx.Err()
+			}
+		})
+	if len(waits) != 1 || waits[0] != agent.StartReadWait {
+		t.Errorf("the start waited %v between its reads, want one wait of "+
+			"%v", waits, agent.StartReadWait)
+	}
+	older, err := srv.SyncupSide(ctx, side(6))
+	if err != nil {
+		t.Fatalf("SyncupSide at revision 6: %v", err)
+	}
+	if got := older.GetAgentReply().GetCode(); got != common.ReplyCodeStaleRevision {
+		t.Fatalf("a SyncupSide at revision 6 after a restart whose first "+
+			"read of the side file at revision 7 failed answered code %d "+
+			"(%v), want the stale revision %d", got, older.GetAgentReply(),
+			common.ReplyCodeStaleRevision)
+	}
+	if srv.getSide(sideKey(testCluster, testDn, testSp, testSide)) == nil {
+		t.Errorf("the side was not loaded")
+	}
+	if reads := len(node.callsMatching("readproto " + sidePath)); reads != 2 {
+		t.Errorf("the start read the side file %d times, want 2", reads)
+	}
+}
+
 // TestReconcileSkipsOnlyTheSidesOfAnUnloadedDn bounds the skip above from
 // both sides. A dn-* file that does not load keeps out only the sides whose DN
 // is not loaded. The `.tmp-*` file an atomic replace leaves behind when the

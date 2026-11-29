@@ -76,7 +76,7 @@ func (s *DnAgentServer) Reconcile(ctx context.Context) error {
 	unreadDn := false
 	for _, path := range files[agent.StoreKindDn] {
 		req := &pb.SyncupDnRequest{}
-		if err := s.store.Load(ctx, path, req); err != nil {
+		if err := s.store.LoadAtStart(ctx, path, req, s.sleep); err != nil {
 			slog.ErrorContext(ctx, "skipping unreadable dn state file",
 				slog.String("path", path),
 				slog.String("error", err.Error()))
@@ -113,7 +113,7 @@ func (s *DnAgentServer) Reconcile(ctx context.Context) error {
 	unreadSide := false
 	for _, path := range files[agent.StoreKindSide] {
 		req := &pb.SyncupSideRequest{}
-		if err := s.store.Load(ctx, path, req); err != nil {
+		if err := s.store.LoadAtStart(ctx, path, req, s.sleep); err != nil {
 			slog.ErrorContext(ctx, "skipping unreadable side state file",
 				slog.String("path", path),
 				slog.String("error", err.Error()))
@@ -158,7 +158,7 @@ func (s *DnAgentServer) Reconcile(ctx context.Context) error {
 	orphans := make(map[string]struct{})
 	for _, path := range files[agent.StoreKindMigrBm] {
 		chunk := &pb.PushMigrBitmapRequest{}
-		if err := s.store.Load(ctx, path, chunk); err != nil {
+		if err := s.store.LoadAtStart(ctx, path, chunk, s.sleep); err != nil {
 			slog.ErrorContext(ctx, "skipping unreadable bitmap chunk file",
 				slog.String("path", path),
 				slog.String("error", err.Error()))

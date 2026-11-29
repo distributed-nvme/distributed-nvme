@@ -589,6 +589,27 @@ agent saves anything, and two agents of one role must not share a prefix
 the side files alone (`Store.Paths`), returns no temp file and deletes
 nothing, so it is safe beside any save.
 
+Each file the startup pass loads (DN2, `cnagent.md` CN2) is loaded
+through `Store.LoadAtStart`: a read that fails is made again,
+`StartReadTries` reads in all, `StartReadWait` apart, before the file
+counts as one that does not load. A read whose next would answer the same
+is not made again: bytes that were read and do not decode (`ReadProto`'s
+`ErrProtoDecode`, `osclient.md`, ReadProto / WriteProto), a file that is
+gone or a folder under a store file's name, and a read the agent's end cut
+off. Once one file of the start has used all its reads, every later file
+of that start is read once. Reason: a file that does not load leaves its
+object with no revision to gate a request by (SH8), so an older request of
+it, which a pool's old owner can still send, would pass, and one failed
+read of the store disk should not cost that; but a store disk that fails a
+file's every read fails the others too, and a start that waited on each
+of them could outlast the worker's start hold (`dnv-worker.md` HL8). The
+boot file, which the enumeration lists too, is SH33's and is read once,
+before the agent listens: a read that fails reports no reboot, which
+costs a failover held as for a restart, not data, while more reads would
+delay every first start, whose boot file is absent. The format gate's
+read of the side files (DN5) is made once as well: a read that fails only
+refuses the format, and the next converge reads again.
+
 SH7. When an object's pointer leaves its parent's list, its state is dropped
 **at that moment** and nothing of it is removed from the node yet: its
 request file and its bitmap-chunk files (on a cn, its torn marks file and its term
@@ -2159,8 +2180,8 @@ this one stopped before asking (the probe above hands `DiskMeta` no
 identity). There is no compatibility path: a cluster whose stored conf
 carries zeros is refused loudly everywhere and has to be recreated.
 
-A `dn-*` file that does not load — its read fails or it does not decode —
-is skipped, and while one is unread, so is every `side-*` file and
+A `dn-*` file that does not load — its reads fail (SH6) or it does not
+decode — is skipped, and while one is unread, so is every `side-*` file and
 `migr-bm-*` chunk whose DN is not loaded: a file that did not load names no
 DN (SH6), so any of those sides may be one its list still names, and a list
 that could not be read proves nothing about which sides left it. Skipped is

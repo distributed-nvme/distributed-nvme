@@ -106,6 +106,11 @@ type fakeNode struct {
 
 	// local store (WriteProto/ReadProto)
 	protos map[string][]byte
+	// failProtoRead holds, by local store path, how many of its next
+	// readProto calls fail with an I/O error, the file left as it is: a read
+	// of the store disk that failed, not a file that does not decode (exact
+	// path match).
+	failProtoRead map[string]int
 
 	// nvme host connections, keyed by subsystem nqn
 	conns map[string]*fakeConn
@@ -356,6 +361,7 @@ func newFakeNode() *fakeNode {
 		mtimes:        make(map[string]int64),
 		clock:         time.Now,
 		protos:        make(map[string][]byte),
+		failProtoRead: make(map[string]int),
 		conns:         make(map[string]*fakeConn),
 		nsMisses:      make(map[string]int),
 		pendingNs:     make(map[string]*pendingNs),
@@ -995,11 +1001,19 @@ func (f *fakeNode) readProto(
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("readproto %s", path)
+	if n := f.failProtoRead[path]; n > 0 {
+		if n == 1 {
+			delete(f.failProtoRead, path)
+		} else {
+			f.failProtoRead[path] = n - 1
+		}
+		return fmt.Errorf("read %s: input/output error", path)
+	}
 	raw, ok := f.protos[path]
 	if !ok {
 		return fmt.Errorf("no such file: %s", path)
 	}
-	return proto.Unmarshal(raw, target)
+	return common.UnmarshalProto(raw, target)
 }
 
 // writeProto refuses a cancelled ctx before it writes or records anything,

@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -277,5 +279,159 @@ func TestStoreTestRecordsARefusal(t *testing.T) {
 	_ = s.Test(ctx, path, 4096)
 	if writes != before {
 		t.Errorf("the test wrote while a refusal held")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The start's reads (LoadAtStart; dnagent.md SH6)
+// ---------------------------------------------------------------------------
+
+// startReads is a store whose reads answer the errors of next in turn, then
+// decode raw, and whose sleep records each wait. One store serves every load
+// of a test, as one serves a whole start.
+type startReads struct {
+	next   []error
+	raw    []byte
+	reads  int
+	sleeps []time.Duration
+	st     *Store
+}
+
+func (r *startReads) load(ctx context.Context) error {
+	if r.st == nil {
+		r.st = NewStore(&common.FakeOsClient{
+			ReadProtoFn: func(
+				ctx context.Context, path string, msg proto.Message,
+			) error {
+				r.reads++
+				if len(r.next) > 0 {
+					err := r.next[0]
+					r.next = r.next[1:]
+					return err
+				}
+				return common.UnmarshalProto(r.raw, msg)
+			},
+		}, "/store")
+	}
+	sleep := func(ctx context.Context, d time.Duration) error {
+		r.sleeps = append(r.sleeps, d)
+		return ctx.Err()
+	}
+	return r.st.LoadAtStart(ctx, "/store/side-x",
+		&wrapperspb.StringValue{}, sleep)
+}
+
+func TestLoadAtStartReadsAgainAfterAFailedRead(t *testing.T) {
+	good, err := proto.Marshal(&wrapperspb.StringValue{Value: "kept"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eio := errors.New("read /store/side-x: input/output error")
+	cases := []struct {
+		name    string
+		next    []error
+		raw     []byte
+		reads   int
+		fails   bool
+		decodes bool
+	}{
+		{name: "the second read answers", next: []error{eio}, raw: good,
+			reads: 2},
+		{name: "the third read answers", next: []error{eio, eio}, raw: good,
+			reads: 3},
+		{name: "three failed reads give up",
+			next: []error{eio, eio, eio, eio}, raw: good,
+			reads: StartReadTries, fails: true},
+		{name: "a file that does not decode is not read again",
+			raw: []byte{0xff}, reads: 1, fails: true, decodes: true},
+		{name: "a decode failure after a failed read ends the reads",
+			next: []error{eio}, raw: []byte{0xff}, reads: 2, fails: true,
+			decodes: true},
+		{name: "a file that is gone is not read again",
+			next: []error{&fs.PathError{Op: "open", Path: "/store/side-x",
+				Err: fs.ErrNotExist}}, raw: good, reads: 1, fails: true},
+		{name: "a folder under a store file's name is not read again",
+			next: []error{&fs.PathError{Op: "read", Path: "/store/side-x",
+				Err: syscall.EISDIR}}, raw: good, reads: 1, fails: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &startReads{next: tc.next, raw: tc.raw}
+			err := r.load(context.Background())
+			if (err != nil) != tc.fails {
+				t.Fatalf("LoadAtStart = %v, want failure %v", err, tc.fails)
+			}
+			if r.reads != tc.reads {
+				t.Errorf("%d reads, want %d", r.reads, tc.reads)
+			}
+			if want := tc.reads - 1; len(r.sleeps) != want {
+				t.Errorf("%d waits, want %d", len(r.sleeps), want)
+			}
+			for _, d := range r.sleeps {
+				if d != StartReadWait {
+					t.Errorf("a wait of %v, want %v", d, StartReadWait)
+				}
+			}
+			if tc.fails && errors.Is(err, common.ErrProtoDecode) !=
+				tc.decodes {
+				t.Errorf("LoadAtStart = %v, want a decode failure %v",
+					err, tc.decodes)
+			}
+		})
+	}
+}
+
+// TestLoadAtStartReadsOnceAfterAFileUsedAllItsReads: once one file of the
+// start has used all its reads, a later one is read once, so a store disk
+// that fails every read costs the start the waits of one file alone.
+func TestLoadAtStartReadsOnceAfterAFileUsedAllItsReads(t *testing.T) {
+	good, err := proto.Marshal(&wrapperspb.StringValue{Value: "kept"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eio := errors.New("read /store/side-x: input/output error")
+	r := &startReads{next: []error{eio, eio, eio, eio}, raw: good}
+	if err := r.load(context.Background()); err == nil {
+		t.Fatal("the first file loaded after three failed reads")
+	}
+	if r.reads != StartReadTries || len(r.sleeps) != StartReadTries-1 {
+		t.Fatalf("the first file: %d reads and %d waits, want %d and %d",
+			r.reads, len(r.sleeps), StartReadTries, StartReadTries-1)
+	}
+	r.reads, r.sleeps = 0, nil
+	if err := r.load(context.Background()); err == nil {
+		t.Fatal("the second file loaded though its one read failed")
+	}
+	if r.reads != 1 || len(r.sleeps) != 0 {
+		t.Errorf("the second file: %d reads and %d waits, want 1 and 0",
+			r.reads, len(r.sleeps))
+	}
+	r.reads = 0
+	if err := r.load(context.Background()); err != nil {
+		t.Errorf("the third file, whose read answers: %v", err)
+	}
+}
+
+// TestLoadAtStartStopsAtTheAgentsEnd: a read cut off by the end of the
+// agent, a cancelled context, is not read again.
+func TestLoadAtStartStopsAtTheAgentsEnd(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := &startReads{next: []error{context.Canceled}}
+	if err := r.load(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("LoadAtStart = %v, want the cancel", err)
+	}
+	if r.reads != 1 || len(r.sleeps) != 0 {
+		t.Errorf("%d reads and %d waits, want 1 and 0", r.reads,
+			len(r.sleeps))
+	}
+}
+
+// TestStartReadValues pins the start's reads: three, one second apart
+// (dnagent.md SH6).
+func TestStartReadValues(t *testing.T) {
+	if StartReadTries != 3 || StartReadWait != time.Second {
+		t.Errorf("StartReadTries %d, StartReadWait %v, want 3 and 1s",
+			StartReadTries, StartReadWait)
 	}
 }

@@ -96,6 +96,18 @@ func startTestServerOnPort(
 	portId int,
 ) *DnAgentServer {
 	t.Helper()
+	return startTestServerWith(t, node, portId, nil)
+}
+
+// startTestServerWith is startTestServerOnPort with a hook that sets the
+// server up further before its startup pass, nil for none.
+func startTestServerWith(
+	t *testing.T,
+	node *fakeNode,
+	portId int,
+	setup func(*DnAgentServer),
+) *DnAgentServer {
+	t.Helper()
 	nf := common.NewNameFmt(common.DefaultLocalStorPrefix)
 	srv := NewDnAgentServer(node.osClient(), nf,
 		common.DefaultLocalStorPrefix, testDisk, testTrConf(), portId, 0)
@@ -119,6 +131,9 @@ func startTestServerOnPort(
 	// what the node holds now runs the read itself (refreshDn, refreshSide),
 	// and the tests of the read turn them on.
 	srv.roundReads = false
+	if setup != nil {
+		setup(srv)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
 		cancel()

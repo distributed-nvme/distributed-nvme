@@ -5,10 +5,13 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -55,6 +58,10 @@ type Store struct {
 	// refused, so that a Probe that began before one never clears it.
 	refused  *storeRefusal
 	refusals uint64
+	// startGaveUp is set once a file of the start used all its reads
+	// (LoadAtStart): the store disk then fails reads, and every later file
+	// of the start is read once, so the waits of a start stay bounded.
+	startGaveUp bool
 }
 
 // storeRefusal is a Save the disk refused: its error's text, and the size of
@@ -234,6 +241,60 @@ func (s *Store) Load(
 	cctx, cancel := cmdCtx(ctx)
 	defer cancel()
 	return s.oc.ReadProto(cctx, path, msg)
+}
+
+// The start's reads of a store file (LoadAtStart; dnagent.md SH6): at most
+// StartReadTries reads, StartReadWait apart.
+const (
+	StartReadTries = 3
+	StartReadWait  = time.Second
+)
+
+// LoadAtStart is Load for the startup pass of either agent (SH6): a read
+// that fails is made again, up to StartReadTries reads in all, after a wait
+// of StartReadWait through sleep, the server's sleep seam. A file the start
+// skips leaves its object with no revision to gate a request by, so any
+// request of it would pass (SH8), and one failed read of the store disk
+// should not cost that. It returns the last read's error.
+//
+// A read is not made again when the next would answer the same: bytes that
+// were read and do not decode (common.ErrProtoDecode), a file that is gone
+// or a folder under a store file's name, and a read the end of the agent cut
+// off (a cancelled ctx). And once one file of the start has used all its
+// reads, every later one is read once (startGaveUp): a store disk that fails
+// a file's every read fails the others too, and a start that waited on each
+// of them could outlast the worker's start hold (dnv-worker.md HL8).
+func (s *Store) LoadAtStart(
+	ctx context.Context,
+	path string,
+	msg proto.Message,
+	sleep func(context.Context, time.Duration) error,
+) error {
+	tries := StartReadTries
+	s.mu.Lock()
+	if s.startGaveUp {
+		tries = 1
+	}
+	s.mu.Unlock()
+	var err error
+	for try := 1; ; try++ {
+		err = s.Load(ctx, path, msg)
+		if err == nil || errors.Is(err, common.ErrProtoDecode) ||
+			errors.Is(err, fs.ErrNotExist) ||
+			errors.Is(err, syscall.EISDIR) ||
+			errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			return err
+		}
+		if try >= tries {
+			s.mu.Lock()
+			s.startGaveUp = true
+			s.mu.Unlock()
+			return err
+		}
+		if sleep(ctx, StartReadWait) != nil {
+			return err
+		}
+	}
 }
 
 // Save persists one store file. When to save is the caller's decision, but a

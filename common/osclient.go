@@ -193,7 +193,8 @@ type OsClient interface {
 
 	// ReadProto loads a raw Protobuf binary file from disk and deserializes
 	// it into a target message struct (target must be a non-nil pointer,
-	// e.g. &pb.SyncupDnRequest{}).
+	// e.g. &pb.SyncupDnRequest{}). An error of the decode wraps
+	// ErrProtoDecode (UnmarshalProto); any other is the read's.
 	ReadProto(ctx context.Context, path string, target proto.Message) (err error)
 
 	// WriteProto serializes a Protobuf message into wire binary format and
@@ -205,6 +206,22 @@ type OsClient interface {
 // name was found by PATH (osclient.md, RunCommand): a tool that is not
 // installed, told apart without reading the error's text.
 var ErrCommandNotFound = exec.ErrNotFound
+
+// ErrProtoDecode is what a ReadProto error wraps when the file's bytes were
+// read and do not decode (osclient.md, ReadProto / WriteProto): a damaged
+// file, which a second read would read the same, told apart from a read
+// that failed.
+var ErrProtoDecode = errors.New("does not decode")
+
+// UnmarshalProto decodes raw into target as ReadProto does, an error of the
+// decode wrapping ErrProtoDecode. Every ReadProto decodes through it, the
+// test fakes' too.
+func UnmarshalProto(raw []byte, target proto.Message) error {
+	if err := proto.Unmarshal(raw, target); err != nil {
+		return fmt.Errorf("%w: %w", ErrProtoDecode, err)
+	}
+	return nil
+}
 
 // commandLocale is the locale setting RunCommand adds to every command's
 // environment (osclient.md, RunCommand).
@@ -1326,7 +1343,7 @@ func (c *LimitedOsClient) ReadProto(
 
 	rawData, err := os.ReadFile(path)
 	if err == nil {
-		err = proto.Unmarshal(rawData, target)
+		err = UnmarshalProto(rawData, target)
 	}
 
 	if level := pathReadLevel(err); LogEnabled(ctx, level) {

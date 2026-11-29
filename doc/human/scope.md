@@ -935,30 +935,32 @@ The entries:
   instead, as [the operations doc](operations.md#prepare-a-node) says.
   Read from dnv's code; not seen in the lab.
 - **An older request can pass a node's revision check when the agent's
-  file of that object cannot be read.** Silent. An agent refuses a request
-  whose revision is lower than the one it holds. At its start it loads its
-  local files. When a cntlr's own file on a controller node, or a side's
-  own file on a disk node, cannot be read once, or does not decode, the
-  agent holds no revision for that object, and any request of it passes.
-  On a disk node, such a request can name an older primary, and the side
-  then serves that controller node again until the newer request comes
-  back, so the old primary's late writes can land over the newer one's
-  data. Two workers can drive one pool for
-  a short time at a change of its owner, so an old owner can still send an
-  older request. On a primary the converge of that request removes what
-  the request does not name: a volume made since is removed with its thin
-  id, and its data is gone. The same holds for the node's own file: a
-  request for the node older than that file passes, and when its list of
-  cntlrs lacks a pool made since, the agent removes that pool's devices on
-  the node. The pool then stops on that node until the newer request comes
-  back and the pool is built again, and a host may have to connect again;
-  no data is lost by it. A cntlr file, or a side file, that can be read
-  while the node's own file cannot keeps its revision, and an older request
-  of that object is refused. Each case needs an agent restart, one failed read and an older
-  request at once. State: fix later; a file that does not decode gives no
-  revision to check against, and for a file whose read failed once the cure
-  is a second read, which is not built. Read from dnv's code; not seen in
-  the lab.
+  file of that object does not decode.** Silent. An agent refuses a
+  request whose revision is lower than the one it holds. At its start it
+  loads its local files, and reads a file up to three times, one second
+  apart, while its read fails. When the bytes of a cntlr's own file on a
+  controller node, or of a side's own file on a disk node, were read and
+  do not decode, or every read of the file fails, the agent holds no
+  revision for that object, and any request of it passes. Two workers can drive one pool for a short time at
+  a change of its owner, so an old owner can still send an older request.
+  On a primary the converge of that request removes what the request does
+  not name: a volume made since is removed with its thin id, and its data
+  is gone. On a disk node, such a request can name an older primary, and
+  the side then serves that controller node again until the newer request
+  comes back, so the old primary's late writes can land over the newer
+  one's data. The same holds for the node's own file: a request for the
+  node older than that file passes, and when its list of cntlrs lacks a
+  pool made since, the agent removes that pool's devices on the node. The
+  pool then stops on that node until the newer request comes back and the
+  pool is built again, and a host may have to connect again; no data is
+  lost by it. A cntlr file, or a side file, that loads while the node's
+  own file does not keeps its revision, and an older request of that
+  object is refused. State: accepted. Each case needs a damaged file or a
+  store disk that fails its reads, an agent restart and a change of the
+  pool's owner at once. An agent writes a file through a temporary file, a
+  sync and a rename, so a damaged file means a fault of the store disk. A full fix would keep the revisions a
+  second time in a file of their own, which adds a second save to every
+  syncup. Read from dnv's code; not seen in the lab.
 - **Making the old primary the primary again right after a failed fence
   lands its held writes late.** A fence that suspends the old primary's
   path and then fails to load the error target leaves that path suspended

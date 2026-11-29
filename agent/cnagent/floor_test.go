@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/distributed-nvme/distributed-nvme/agent"
 	"github.com/distributed-nvme/distributed-nvme/common"
 	"github.com/distributed-nvme/distributed-nvme/pb"
 )
@@ -32,7 +33,8 @@ func TestASkippedCntlrFileKeepsItsRevisionAsTheGate(t *testing.T) {
 			t.Fatalf("cntlr file revision %d, want %d", got, fileRev)
 		}
 		node.mu.Lock()
-		node.failProtoRead[srv.nf.LocalCnPath(testCluster, testCn)] = true
+		node.failProtoRead[srv.nf.LocalCnPath(testCluster, testCn)] =
+			agent.StartReadTries
 		node.mu.Unlock()
 		node.Reset()
 
@@ -186,5 +188,47 @@ func TestACntlrFloorOnlyRises(t *testing.T) {
 	srv.setCntlrFloor(key, 9)
 	if got := srv.cntlrFloor(key); got != 9 {
 		t.Errorf("floor %d, want 9", got)
+	}
+}
+
+// TestAStartReadsACntlrFileAgainAfterAFailedRead pins CN2's reads: at a
+// restart whose first read of a cntlr file fails and whose second answers,
+// the start loads the file instead of skipping it (agent.Store.LoadAtStart),
+// so the agent holds the cntlr's revision and refuses an older SyncupCntlr
+// of it, which a pool's old owner can still send. Skipped, the cntlr had no
+// revision, and the older request passed.
+func TestAStartReadsACntlrFileAgainAfterAFailedRead(t *testing.T) {
+	const fileRev = 5
+	key := cntlrKey(testCluster, testCn, testSp, testCntlr)
+	srv, node := newTestServer(t)
+	syncupBoth(t, srv, reqOpts{revision: fileRev})
+	cntlrPath := srv.nf.LocalCntlrPath(testCluster, testCn, testSp, testCntlr)
+	node.mu.Lock()
+	node.failProtoRead[cntlrPath] = 1
+	node.mu.Unlock()
+	node.Reset()
+
+	restarted := newCnServer(node)
+	restarted.probeInterval = time.Hour
+	reconcileForTest(t, restarted)
+
+	reply, err := restarted.SyncupCntlr(context.Background(),
+		cntlrReq(reqOpts{revision: fileRev - 1, primary: true}))
+	if err != nil {
+		t.Fatalf("SyncupCntlr: %v", err)
+	}
+	if got := reply.GetAgentReply().GetCode(); got !=
+		common.ReplyCodeStaleRevision {
+		t.Fatalf("a SyncupCntlr at revision %d after a restart whose first "+
+			"read of the cntlr file at revision %d failed answered code %d "+
+			"(%v), want the stale revision %d", fileRev-1, fileRev, got,
+			reply.GetAgentReply(), common.ReplyCodeStaleRevision)
+	}
+	if restarted.getCntlr(key) == nil {
+		t.Errorf("the cntlr was not loaded")
+	}
+	if reads := len(node.callsMatching("readproto " + cntlrPath)); reads !=
+		2 {
+		t.Errorf("the start read the cntlr file %d times, want 2", reads)
 	}
 }
