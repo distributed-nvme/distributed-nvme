@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -5416,6 +5417,85 @@ func TestForcedCancelWaitsForTheOldSide(t *testing.T) {
 					reply.GetCopyAgain(), reply.GetLoss(), tc.want)
 			}
 		})
+	}
+}
+
+// TestForcedCancelEndsItsWaitWhenTheMarkGoes pins the forced cancel's wait
+// on the recopy (architecture.md, Migrations, The forced cancel): the
+// primary names the recopy it began only while the leg carries the mark,
+// and the sp worker clears the mark once the copy is done (dnv-worker.md
+// AR13), so a small leg copied between two tries is never named. Here the
+// mark is cleared right after the cancel's write, as the worker would, and
+// the report never names the recopy: each try also reads the leg in etcd,
+// finds the mark gone, and the cancel answers success, as it does when a
+// newer write replaces the mark, rather than run to its bound.
+func TestForcedCancelEndsItsWaitWhenTheMarkGoes(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replaced=%v", replace), func(t *testing.T) {
+			forcedCancelMarkGoes(t, replace)
+		})
+	}
+}
+
+// forcedCancelMarkGoes is TestForcedCancelEndsItsWaitWhenTheMarkGoes' case:
+// the cancel's mark cleared, as the sp worker clears it, or replaced by a
+// newer revision, as a later write puts it.
+func forcedCancelMarkGoes(t *testing.T, replace bool) {
+	env := newVolEnv(t)
+	env.srv.migrCancelWait = 3 * time.Second
+	agent := fsPrimary(env)
+	agent.setInfo(nil, nil, nil, cancelReport(
+		[]uint64{volDataLegA, volDataLegB}, volDataSideA))
+	volCreateMigration(env, "migr-a")
+	volCutover(env, "migr-a")
+	revision := env.spRev() + 1
+	cleared := make(chan error, 1)
+	go func() {
+		key := model.SliceKey(env.cid, volSpId, volSliceId)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			slice := &pb.Slice{}
+			if _, err := env.cli.Get(env.ctx, key, slice); err != nil {
+				cleared <- err
+				return
+			}
+			for _, grp := range slice.GetDataGrpList() {
+				for _, leg := range grp.GetLegList() {
+					if leg.GetLegId() != volDataLegA ||
+						leg.GetRecopyRevision() != revision {
+						continue
+					}
+					if replace {
+						leg.RecopyRevision = revision + 100
+						cleared <- env.cli.Put(env.ctx, key, slice)
+						return
+					}
+					_, _, err := model.ClearRecopy(env.ctx, env.cli,
+						env.cid, volShard, volSpId, volSpName,
+						model.RecopyRef{
+							Parent:   model.GrpParent{SliceId: volSliceId},
+							GrpId:    grp.GetGrpId(),
+							LegId:    volDataLegA,
+							Revision: revision,
+						})
+					cleared <- err
+					return
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cleared <- errors.New("the cancel's mark never came")
+	}()
+	reply, err := env.srv.CancelMigration(env.ctx, cancelForced(env))
+	if err != nil {
+		t.Fatalf("the forced cancel answered %v, want success once the "+
+			"mark is gone", err)
+	}
+	if err := <-cleared; err != nil {
+		t.Fatalf("clearing the mark: %v", err)
+	}
+	if !reply.GetCopyAgain() {
+		t.Errorf("the forced cancel did not mark the leg")
 	}
 }
 

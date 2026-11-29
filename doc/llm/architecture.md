@@ -4662,17 +4662,23 @@ leg again beside another leg in sync, names the cancel's revision as the
 recopy it began (`GrpInfo.leg_id_to_recopy_revision`), trying again each
 second, for at most `MigrCancelWaitSeconds`, so a host write after the
 answer lands on the source and a read after it no longer meets the leg's
-old bytes. Before that, the primary can still write the leg to the
-destination, which the cancel throws away. At the bound it answers
+old bytes. Before the answer, the primary can still write the leg to the
+destination, which the cancel throws away. Where the leg is copied again,
+the wait also ends, with no report read, once the leg in etcd no longer
+carries the cancel's mark: the sp worker cleared it, which it does only
+once a report at or past the mark's revision shows the copy done with the
+leg in sync (`dnv-worker.md` AR13); a later write replaced it, a repair's
+move to ABORTED, which marks only a bad leg md does not hold, or a second
+forced cancel, whose own wait follows its own copy; or the leg left the
+pool's groups. Reason: the primary names the recopy only while the mark
+stands, so a small leg copied between two tries would leave no report
+that names it, and the wait would run to its bound though the copy is
+done. At the bound it answers
 `DEADLINE_EXCEEDED`, the cancel committed, naming the cancel's revision
 and carrying the `loss`, and the operator checks with `dnvctl cntlr
 inspect`, before any write, that `applied_revision` reaches that revision
 and the leg row reads OK with no reason, as a report from before the
-cancel, when the leg had two sides, reads that too. A recopy that ends,
-and whose mark the sp worker clears (`dnv-worker.md` AR13), between two
-of the wait's tries leaves no report that names it, so the wait runs to
-its bound and answers `DEADLINE_EXCEEDED` though the cancel and the copy
-are done; the same check then shows it. A forced cancel thus
+cancel, when the leg had two sides, reads that too. A forced cancel thus
 loses nothing a host was told was done in an md-raid1 group with another
 leg in sync, when no host writes until its answer; in a pool that keeps one
 leg per group the writes since the cutover are lost, which the reply's

@@ -1042,7 +1042,10 @@ type oldSideWait struct {
 // the leg again beside another leg in sync, until the group's reading names
 // the cancel's revision as the recopy the primary began
 // (leg_id_to_recopy_revision, cnagent.md CN12), as md reads no more of the
-// leg's old bytes from then on. Each try resolves the primary again, as a
+// leg's old bytes from then on. Where the leg is copied again, a try that
+// finds the leg in etcd no longer carrying the cancel's mark ends the wait
+// with no report read (oldSideServes). Each try resolves the primary
+// again, as a
 // failover may move it, and reads its latest report; a pool with no primary,
 // a report that does not answer and one that does not show it yet try again
 // a second later, for at most Server.migrCancelWait. At the bound, or when
@@ -1079,25 +1082,52 @@ func (s *Server) waitOldSideServes(
 }
 
 // oldSideServes is one try of waitOldSideServes: the pool's primary, read
-// in a snapshot, and its latest report.
+// in a snapshot, and its latest report. With a recopy, the snapshot also
+// reads the leg: once it no longer carries this cancel's mark the try holds,
+// with no report read. The sp worker clears the mark only once a report at
+// or past its revision shows the copy done with the leg in sync
+// (dnv-worker.md AR13); a later write that replaced it, a repair's move to
+// ABORTED (which marks a bad leg md does not hold) or a second forced
+// cancel (whose own wait follows its own copy), and a leg the pool no longer
+// holds, leave nothing for this wait to wait on either. Reason: the primary
+// names the recopy it began only while the mark stands, so a small leg
+// copied between two tries would leave every later try short of it until
+// the bound.
 func (s *Server) oldSideServes(
 	ctx context.Context,
 	req *pb.CancelMigrationRequest,
 	w oldSideWait,
 ) bool {
 	var (
-		tgt grpReportTarget
-		ok  bool
+		tgt      grpReportTarget
+		ok       bool
+		markGone bool
 	)
 	err := s.cli.Snapshot(ctx, func(stm etcdutil.STM) error {
 		sc, err := openSpRead(stm, req.GetClusterName(), req.GetSpName())
 		if err != nil {
 			return err
 		}
+		if w.recopy {
+			slices, err := loadSlices(stm, sc.Cid, sc.Conf)
+			if err != nil {
+				return err
+			}
+			// A leg the pool no longer holds is written by no primary.
+			loc, found := findLeg(sc.Conf, slices, w.legId)
+			markGone = !found ||
+				loc.Leg.GetRecopyRevision() != w.revision
+		}
 		tgt, ok, err = primaryTarget(stm, sc)
 		return err
 	})
-	if err != nil || !ok {
+	if err != nil {
+		return false
+	}
+	if markGone {
+		return true
+	}
+	if !ok {
 		return false
 	}
 	serves := false

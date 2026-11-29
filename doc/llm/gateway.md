@@ -1719,7 +1719,10 @@ rather than a candidate problem.
   leg's row `RES_STATUS_OK` with no reason and, where the primary is to
   copy the leg again beside another leg in sync, to name that revision as
   the recopy it began (`waitOldSideServes`), trying again each second for
-  at most `MigrCancelWaitSeconds`, and answers `DEADLINE_EXCEEDED` at the
+  at most `MigrCancelWaitSeconds`; where the leg is copied again, a try
+  that finds the leg in etcd no longer carrying the cancel's mark, or no
+  longer in the pool's groups, ends the wait with no report read
+  (`oldSideServes`; `architecture.md`, Migrations, The forced cancel), and answers `DEADLINE_EXCEEDED` at the
   bound, the cancel committed, its message naming the revision and
   carrying the loss (`architecture.md`, Migrations, The forced cancel).
 * **GetMigration** — one STM read; the record as stored, `cutover_pending`
@@ -2043,7 +2046,7 @@ The complete call matrix:
 | `FinishMigration` with `force` false | `GetSideInfo` | between the STMs |
 | `ForceStartGroup` without `cancel` | `GetCntlrInfo` | between the STMs |
 | `CreateRepair`, when the pool has a primary | `GetCntlrInfo` | between the snapshot and the op, every round |
-| `CancelMigration` with `force`, after the cutover | `GetCntlrInfo` | between the snapshot and the STM when the pool has a primary, then after the STM once a second until the primary's report shows the old side alone and, for a leg copied again, names the recopy, up to the wait's bound |
+| `CancelMigration` with `force`, after the cutover | `GetCntlrInfo` | between the snapshot and the STM when the pool has a primary, then after the STM once a second until the primary's report shows the old side alone and, for a leg copied again, names the recopy, or a try finds the leg's mark gone and calls none, up to the wait's bound |
 | `InspectGroup` | `GetCntlrInfo`, then `InspectGrp` | after the snapshot |
 | `GetThinDeviceBitmap` | `GetCntlrInfo`, when a namespace exports the td, then `GetThinDeviceBm` | after the STM |
 | `GetClusterStatus` | `GetCntlrInfo` of each pool's primary and of each enabled standby with no health epoch, and `GetSideInfo` of each migration's destination past its cutover | after each pool's snapshot |
