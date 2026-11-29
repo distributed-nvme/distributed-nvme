@@ -6709,9 +6709,9 @@ What dnv does alone:
 - Nothing restores etcd by itself. While etcd is down the data plane goes
   on: each node keeps what it built, hosts keep their IO, and the workers
   change nothing. Every cdc stays stopped from step 1 to step 7: on a host
-  that uses nvme-stas, an outage of every cdc kept the host's paths for
-  900 seconds in the lab, and a longer one is not tested ([While the
-  control plane is down](#while-the-control-plane-is-down)).
+  that uses nvme-stas, an outage of every cdc kept the host's paths, and
+  its writes went on, through two hours in the lab, and a longer one is not
+  tested ([While the control plane is down](#while-the-control-plane-is-down)).
 - A restore brings the desired state back to the backup's time. What was made
   after the backup is lost: disk nodes free the sides the restored state does
   not name, data included, and primaries delete the volumes it does not name,
@@ -6980,8 +6980,9 @@ does by itself once the cdc lists the subsystem to it, and what writes on it
 then writes beside the host that uses the volume now. Step 6 before step 3, or
 a worker started before step 3, can give a new object the remains of one made
 after the backup, data included. Step 1 keeps every cdc stopped until
-step 7. A stop of more than 900 seconds is not tested. In one so long, a
-host that uses nvme-stas might drop its paths (What dnv does alone): their
+step 7. In the lab a host that uses nvme-stas kept its paths, and wrote
+with no failed write, through a stop of two hours; a longer stop is not
+tested. In one so long, such a host might drop its paths (What dnv does alone): their
 IO would fail, and writes not yet flushed would be lost. Step 8
 deletes again the volumes and the pools that came back, with any data they
 hold: a volume that came back working
@@ -7369,9 +7370,9 @@ Steps that can lose data:
   is lost.
 - A host still connected but off a subsystem's list, when the new cn agent
   ends its connection: its writes fail.
-- Every cdc stopped from step 3 to step 9 for more than 900 seconds, on
+- Every cdc stopped from step 3 to step 9 for more than two hours, on
   a host that uses nvme-stas: that is not tested. The lab showed
-  nvme-stas keeping the host's paths through 900 seconds. Should it drop
+  nvme-stas keeping the host's paths through two hours. Should it drop
   them after longer, the volumes' IO fails and writes not yet flushed are
   lost.
 - A node whose agents start before the new udev rules are on it: the
@@ -7456,7 +7457,7 @@ and how long the workers wait, by what is down, at the shipped settings:
 - Every cdc down: hosts keep their paths but learn of no change: a new
   host finds no path, and after a failover a host stays on the path that
   the failover withdrew. On a host that uses nvme-stas, the lab showed
-  the host keep its paths, and its writes go on, through 900 seconds with
+  the host keep its paths, and its writes go on, through two hours with
   every cdc down. The kernel gave up the host's connections to the cdcs
   after about 620 seconds, their `ctrl_loss_tmo` of 600 seconds at the
   kernel's default and a reconnect delay, and nvme-stas kept the paths it
@@ -7483,7 +7484,7 @@ holds. Send no write through `dnvctl` until the state reads again, and
 read the state of each call that failed before you send it again.
 
 Steps that can lose data: no run has shown a loss from the outage itself,
-an outage of every cdc for 900 seconds included. While no worker
+an outage of every cdc for two hours included. While no worker
 drives, a primary that dies is not failed over, so its volumes have no IO
 until a worker drives again, and a thin pool that fills gets no auto-grow,
 so a write that needs a new block waits and then fails.
@@ -7513,7 +7514,9 @@ The cdc suite, `integtest/cdc_test.sh`, kills every cdc for a few seconds
 under hosts that keep their connections, and starts them again; its
 outage case kills every cdc for 900 seconds under a host's writes, past
 the kernel's 600 seconds, and the host kept its path with no failed write
-(2026-11-25); a longer outage is not tested. The worker suite's three-member mode stops one etcd
+(2026-11-25); a run of it with every cdc down for 7200 seconds, two hours,
+showed the same, 7136 writes and none failed (2026-11-29); a longer outage
+is not tested. The worker suite's three-member mode stops one etcd
 server at a time. The times at the shipped settings are read from the code,
 not measured. No suite runs the CSI driver while etcd or the gateways are
 down: that the node plugin still mounts an attached volume then is read
@@ -7544,7 +7547,7 @@ range's pools. When every cdc of a range is stopped, hosts keep their
 paths to its pools but learn of no change to them, as [While the control
 plane is down](#while-the-control-plane-is-down) says of every cdc down.
 On a host that uses nvme-stas, an outage of every cdc kept the paths
-through 900 seconds in the lab; a longer one, and an outage of one range's
+through two hours in the lab; a longer one, and an outage of one range's
 cdcs alone, are not tested.
 The gateways keep no state: any one of them answers any call.
 
@@ -7639,7 +7642,8 @@ Tested: the cdc suite, `integtest/cdc_test.sh`, runs four cdcs, two twins
 of each half of the ranges, with hosts that list several cdcs through
 nvme-stas: one cdc killed, its twin serving alone, its restart, every
 cdc killed for a few seconds under hosts that keep their connections, and
-every cdc killed for 900 seconds under a host's writes. The
+every cdc killed for 900 seconds under a host's writes, and in one run
+for two hours. The
 gateway suite, `integtest/gateway_test.sh`, runs three gateways on one etcd
 and sends calls to each in turn. The move, the removal or the narrower
 range of a cdc of step 5, with its change of each host's list, a longer
@@ -8747,9 +8751,10 @@ Safe steps, as root on the host:
    `cdc waiting for first scan` once a minute. Do not stop the stale cdc to
    be rid of its records. In the cdc suite's ha and outage cases, hosts
    that run nvme-stas keep the device of every subsystem they use while
-   every cdc is down, for a few seconds and for 900 seconds, so a stop
-   does not make nvme-stas drop a path at once; how long it keeps the
-   records of a cdc it cannot reach past 900 seconds is not known. And a node of dnv's Kubernetes driver drops
+   every cdc is down, for a few seconds, for 900 seconds and, in one run,
+   for two hours, so a stop does not make nvme-stas drop a path at once;
+   how long it keeps the records of a cdc it cannot reach past two hours
+   is not known. And a node of dnv's Kubernetes driver drops
    no path at all while a cdc of its list cannot be reached.
 5. For a stopped stacd: finish [Restart nvme-stas](#restart-nvme-stas).
 6. On a node of dnv's Kubernetes driver, drop no path by hand that a cdc
