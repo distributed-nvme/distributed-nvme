@@ -490,12 +490,13 @@ host on the old primary's path reading zeros where it wrote (section 8).
   reset read back. The suite logs the writes whose fsync was in flight and
   does not fail on them. Five more runs at one slice, with no slowing,
   lost no such write, because in none of them did the reset land in an
-  fsync: it came in each job's write, which the host sent again to the
-  new primary, and every write read back. So these five runs neither show
-  the loss nor rule it out. A write sent with direct IO and O_DSYNC was
-  not lost in three runs with the slowing: such a write carries its data,
-  so the host sends it again on the new path, and dm-thin completes it
-  only after the pool's commit.
+  fsync: it met each job in a write or between two writes, and every
+  write read back. So these five runs neither show the loss nor rule it
+  out. A write sent with direct IO and O_DSYNC was not lost in three runs
+  with the slowing: such a write carries its data, so the host sends it
+  again on the new path, and dm-thin completes it only after the pool's
+  commit, on a path that reads a write cache (read from the kernel's
+  code; the next entry is the path that reads none).
 - **A flush is not sent through a path read on an older kernel or before
   an upgrade.** Silent. A host reads whether a volume has a volatile write
   cache when it connects, when its connection comes back after a loss or a

@@ -10162,14 +10162,11 @@ document and only pointed to here.
   disk with one (the next entry). Read in the kernel's
   dm-thin, nvmet, block and NVMe host sources. The end-to-end suite resets
   the primary's machine under writes to new blocks, each followed by an
-  fsync (`e2e_integtest.md`, The cases, react). In its four runs at one
-  slice on the lab every write whose fsync completed before the reset, any
-  write in flight then and every write after read back, and no write or
-  fsync failed. Two of the runs slowed the pool's commits: in the first the
-  reset met every job in a write, and in the second every job in its fsync,
-  and there the loss is seen: each of the four fsyncs returned success some
-  four seconds after it was sent, before the failover to the standby, and
-  none of the four writes read back from the new primary
+  fsync (`e2e_integtest.md`, The cases, react). Every write whose fsync
+  completed before the reset reads back; where the reset meets a job in
+  its fsync, which the stage makes likely by slowing the pool's commits,
+  the loss is seen: an fsync returns success before the failover to the
+  standby, and its write does not read back from the new primary
   (`e2e_integtest.md`, Known limits, The flush stage's lost fsync is logged,
   not asserted).
 * **A flush through a path read on an older kernel or before an upgrade is

@@ -7189,8 +7189,8 @@ What dnv does alone: nothing during the upgrade. A stopped node plugin, and
 a stopped agent, leave the devices, the connections and the mounts of their
 node in place, so the hosts' IO goes on while every program is stopped,
 with no failover and no repair. No run stops every program while a host
-uses nvme-stas: the cdc suite stops only every cdc, for up to 900
-seconds, and the host kept its paths ([While the control plane is
+uses nvme-stas: the cdc suite stops only every cdc, for up to two
+hours, and the host kept its paths ([While the control plane is
 down](#while-the-control-plane-is-down)). Once the workers start, each
 drives nothing for its join grace, the worker's `--vote-grace-time`, 60
 seconds at the default. After an upgrade from 0.1, the new worker marks

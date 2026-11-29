@@ -2183,22 +2183,23 @@ the connect attempted.
   an fsync only while one is in flight, so the stage delays the primary's
   writes to the meta groups' legs, which lengthens each pool commit and each
   fsync with it. Its jobs keep one schedule, so the reset meets them all at
-  the same point of it. Of 17 runs with the delay, 13 at one slice and 4 at
-  the react case's slice cap, one met every job in a write and none in an
-  fsync, and each of the other 16 met at least three jobs in their fsync. In
+  the same point of it. Of 17 runs with the delay and the fsync writer, 13
+  at one slice and 4 at the react case's slice cap, one met every job in a
+  write and none in an fsync, and each of the other 16 met at least three
+  jobs in their fsync. In
   14 of the 17 at least one write whose fsync was in flight did not read
   back from the new primary while its fsync returned success, 3.4 to 9.6
   seconds after it was sent, and in 11 none of the four did, held 0 of 4:
   the loss of `scope.md`'s entry "A host's fsync completes after the primary
   died with its writes". In every run every write whose fsync completed
   before the reset read back. Of five runs at one slice with no delay, none
-  met a job in its fsync, each job in its write, and every write read
-  back, so they show the loss neither way; three runs with the delay and
-  the writer that sends each write with direct IO and O_DSYNC read back
-  every write, the one each job had in flight at the reset among them.
-  The stage counts the
-  fsyncs in flight, held or lost, logs each lost one with its times and the
-  longest write or fsync of any job, and asserts nothing of them; the loss is
+  met a job in its fsync, each job being in a write or between two, and
+  every write read back, so they show the loss neither way; three runs
+  with the delay and the writer that sends each write with direct IO and
+  O_DSYNC read back every write, the one each job had in flight at the
+  reset among them. The stage counts the fsyncs in flight, held or lost,
+  logs each lost one with its times and the longest write or fsync of any
+  job, and asserts nothing of them; the loss is
   a known limit, to be fixed later. A commit slowed this way is not the lab's
   own speed. The host's path to the new primary sends flushes
 (`architecture.md`, The write cache a path reads), so the fsyncs of the
