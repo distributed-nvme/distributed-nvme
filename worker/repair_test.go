@@ -326,9 +326,9 @@ func TestRepairStageMovedFromTheVerdict(t *testing.T) {
 // back by a whole copy (MD6's SetRepairStage). A bad leg md holds in sync
 // never left the array and is not marked; an abort the primary confirmed
 // with no running array, no group reading, marks none; and so does one
-// whose new leg still provisions. A taken-back leg is marked with or without
-// its partial mark: md may have held it between two reads, which leaves no
-// mark.
+// whose new leg still provisions. After a taken-back leg the bad leg is
+// marked with or without the take-back's partial mark: md may have held the
+// take-back between two reads, which leaves no partial mark.
 func TestAnAbortMarksTheBadLegsMdDoesNotHold(t *testing.T) {
 	others := func(h *reactHarness) []uint64 {
 		var out []uint64
@@ -365,7 +365,7 @@ func TestAnAbortMarksTheBadLegsMdDoesNotHold(t *testing.T) {
 			}},
 		// md may have held it between two reads, which leaves no partial
 		// mark, and the worker cannot tell that from a refused take-back.
-		{name: "a taken-back leg with no partial mark is marked too",
+		{name: "a bad leg is marked after a take-back with no partial mark",
 			reading: notInSync, newLeg: func(rep *pb.Repair) {
 				rep.NewLegIdToRetiredEpoch = map[uint64]uint64{
 					reactNewLeg: 1}

@@ -8926,8 +8926,9 @@ units assume:
   background tasks that run children, a fence timer's callback aside
   (`dnagent.md` SH27). The cn's unit kills nothing else: the cn's stop
   waits for two of its background tasks that run children, its checks of
-  thin-pool metadata and its store test loop, and its background reads and
-  its sweep's background `nvme disconnect` may outlive it (`dnagent.md` SH27, `cnagent.md` CN10,
+  thin-pool metadata and its store test loop, and its background reads,
+  its path watchers' cuts and its sweep's background `nvme disconnect` may
+  outlive it (`dnagent.md` SH27, `cnagent.md` CN10,
   CN13, CN28). Reason: that disconnect can
   wait out the kernel's admin timeout inside a controller's delete, which
   no signal ends, and a unit that killed the rest of itself would count its

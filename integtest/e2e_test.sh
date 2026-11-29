@@ -28442,6 +28442,17 @@ react_fs_restore() {
 		"the group names no repair after the cancel"
 	assert_field "$SP_JSON" "$COPY_GRP0.leg_list[$bpos].leg_id" "$bad" \
 		"the bad leg $bad still holds its place"
+	# The abort marks the bad leg for a whole copy where the primary's
+	# confirming report does not hold it in sync, as after the early fail:
+	# the take-back's new leg is provisioned, and the worker cannot tell a
+	# refused take-back from one md held between two of its reads
+	# (dnv-worker.md AR11). Either way is right here; the record says which.
+	rcr=$(sp_field "[$COPY_GRP0.leg_list[] | select(.leg_id == \"$bad\")][0].recopy_revision // \"0\"")
+	case "$rcr" in
+	0) log "  the abort left leg $bad unmarked: md held it in sync" ;;
+	*) log "  the abort marked leg $bad for a whole copy (recopy_revision" \
+		"$rcr): md did not hold it in sync" ;;
+	esac
 	assert_field "$SP_JSON" \
 		"[$COPY_GRP0.retired_leg_id_list[] | select(. == \"$newer\")] | length" \
 		1 "leg $newer is one of the group's retired legs again"
@@ -28450,9 +28461,11 @@ react_fs_restore() {
 		"$newep" "leg $newer is retired again with the time it kept"
 
 	# The bad leg's disk node comes back, and the group must read whole at
-	# the cancel's revision, in sync on both legs, as md saw no IO to that
-	# leg while it was away. Then READWRITE, host0's reads, still the
-	# restored copy, and the dead data leg's disk node, for the drain.
+	# the cancel's revision, in sync on both legs: by md's bitmap re-add
+	# where the abort left the bad leg unmarked, or by a whole copy onto it,
+	# its superblock zeroed, where the abort marked it. Then READWRITE,
+	# host0's reads, still the restored copy, and the dead data leg's disk
+	# node, for the drain.
 	react_return_dn "$bvm" "$binst"
 	COPY_REP_LAST=""
 	wait_until "$WAIT_PROVISION" \

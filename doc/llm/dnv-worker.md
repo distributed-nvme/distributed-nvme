@@ -4363,11 +4363,11 @@ reports in a row at its plan's revision reading their rows
 count), the smallest `cntlr_id` deciding only between equals; each that
 reads more is passed over and logged `standby reads more legs in error`
 at Warn when that set changes, and `no standby passed over for legs in
-error` at Info when it empties, whatever emptied it: a promotion, a
-health epoch or a disable of the candidate can empty it too, where no
-other candidate is left to compare, and the standbys it named may still
-read their legs in error; where others are left, the set changes and is
-logged at Warn again. Reason: a standby cut off from a disk node
+error` at Info when it empties, whatever emptied it: after a promotion,
+a health epoch or a disable of the candidate the pass compares the
+candidates left again, so the set changes, logged at Warn, or empties,
+where one is left or those left read equal counts, and the standbys it
+named may still read their legs in error. Reason: a standby cut off from a disk node
 another standby reaches reaches one leg fewer of a RAID1 group, and mdadm
 does not start the array from one leg whose superblock still counts the
 other in sync, so the pool would serve nothing until the role moved again
@@ -5330,11 +5330,11 @@ primary add it fresh, and md copies it whole (`cnagent.md` CN12, The
 recopy). A bad leg md holds in sync never left the array, the abort with
 no array is confirmed only once md holds nothing on the new legs, and md
 never held a new leg that still provisions, so md copied nothing; a whole
-copy would leave the group on one copy for as long as it ran. A take-back
-with no partial mark is marked all the same: md may have held it only
-between two of the worker's reads, which leaves no mark, and the worker
-cannot tell that from a take-back the primary refused, which then costs a
-whole copy for nothing. AR13 clears the mark as it clears a forced cancel's. A verdict under another `rep_id` — one of
+copy would leave the group on one copy for as long as it ran. After a
+take-back with no partial mark the bad leg is marked all the same: md may
+have held the take-back only between two of the worker's reads, which
+leaves no partial mark, and the worker cannot tell that from a take-back
+the primary refused, which then costs a whole copy for nothing. AR13 clears the mark as it clears a forced cancel's. A verdict under another `rep_id` — one of
 a repair finished or cancelled and created again under its name — matches
 no repair and moves nothing, and neither does a verdict that says neither,
 a repair past CREATED, or a primary that has reported none. A verdict on

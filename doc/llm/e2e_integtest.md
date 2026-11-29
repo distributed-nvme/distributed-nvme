@@ -1264,7 +1264,10 @@ command on the bad leg's member, at most, the early fail of a dead leg's
 member it keeps in the array (`cnagent.md` CN12, The early fail) — and its
 abort and cancel give the leg back as a retired leg with its kept time
 (`architecture.md`, Repairs, CancelRepair), host0 still reading the
-restored copy. Each forced start is judged by the agent's record of the
+restored copy; when the bad leg's disk node comes back the group must read
+whole, in sync on both legs, whether the abort left the bad leg unmarked
+or, where the early fail had taken it out of sync, marked it for a whole
+copy (`dnv-worker.md` AR11). Each forced start is judged by the agent's record of the
 start and by the zeroed leg in sync, never by an exit status, as a command
 killed at the agent's soft timeout can still have taken effect
 (`dnagent.md` SH15), and neither member of the started array may hold an md

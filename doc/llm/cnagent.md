@@ -263,8 +263,9 @@ is no whole number is refused (`capacityFromViper`, `dnagent.md` CM3). And
 (`WaitBackground`): the cn joins its store test loop and its checks of a
 thin pool's metadata (CN13, CN28); its CN11 probers, its CN10 path
 watchers, its sweep's background `nvme disconnect` (CN10) and its
-background reads, those last two running children too, are cancelled at
-`rootCtx` and never joined, for the reasons `dnagent.md` SH27 gives.
+background reads, the last three running children too (a path watcher's
+cut runs `nvme disconnect`), are cancelled at `rootCtx` and never joined,
+for the reasons `dnagent.md` SH27 gives.
 
 ## The cn role — package `cnagent`
 
