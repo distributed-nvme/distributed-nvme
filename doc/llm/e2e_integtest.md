@@ -950,8 +950,16 @@ every member: the stamp is durable on every leg, the destination's
 dm-clone, whose flush commits its metadata, included, and a re-add of the
 member copies nothing onto it. The copy must then still be short of whole,
 which rests on the bucket's rate against the lab's time from the cutover to
-that check; the step logs that time, from when it saw the cutover start,
-the regions left and whether the pieces' apply is logged. Then
+that check. So once the primary's path to the destination reads optimized,
+the destination's cutover pass done, the step lowers the bucket's rate in
+place, with its fair queue and its filters kept, so that the regions left
+last minutes against that time, and puts the rate back just before the
+reset: the pass itself, and everything after the reset, run under the
+bucket's own rate, as a lower rate there would hold a read of the pass
+behind a region in flight longer than the dn agent's command timeout (Known
+limits). The step logs the time from when it saw the cutover start, the
+time of each part of its work up to the check, the regions left and whether
+the pieces' apply is logged. Then
 the destination's guest is reset through the kernel's sysrq trigger, which
 takes every agent of the guest, its loop devices, its dm devices and its
 nvmet ports, and any other side of the pool it carries.

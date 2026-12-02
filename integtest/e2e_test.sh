@@ -4619,7 +4619,9 @@ nft_bin() {
 # connection, about a second at this suite's rate; a command that waits for
 # enough of those outlasts the dn agent's command timeout and stops the
 # cutover's pass, and in step 4 copy_check_gap then fails the case
-# (e2e_integtest.md, Known limits).
+# (e2e_integtest.md, Known limits). throttle_rate changes the bucket's rate
+# in place; step 4b lowers it only once the destination's cutover pass is
+# done, for that reason, and puts it back before its reset.
 #
 # The qdisc carries a handle of its own, so unthrottle takes only this
 # suite's, and every cleanup takes it first (cn_cleanup_phase1,
@@ -4737,6 +4739,49 @@ throttle_to() {
 		unthrottle >/dev/null
 		echo "failed: ${err//$nl/; }"
 	fi
+	return 0
+}
+
+# throttle_rate <rate> sets the rate of throttle_to's bucket to <rate>, a tc
+# rate such as 1000kbit, in place: `tc qdisc change` keeps the bucket's
+# handle, the fair queue under it and the filters, where taking the bucket off
+# and putting a new one on would leave the port with no cap for a moment. It
+# then reads the bucket back and prints "rate <the bucket's rate in kbit>",
+# such as "rate 1000kbit" (tc shows it as 1Mbit). When a step fails it prints
+# "failed:" and that step's words, and leaves the qdisc as it stands.
+throttle_rate() {
+	local tc nic out err rate nl=$'\n'
+	tc=$(tc_bin)
+	nic=$(throttle_rules | awk '$1 == "qdisc" {print $5; exit}')
+	if [ -z "$tc" ] || [ -z "$nic" ] || [ -z "${1:-}" ]; then
+		echo "failed: tc '$tc', the interface of the throttle '$nic', the rate '${1:-}'"
+		return 0
+	fi
+	if ! err=$("$tc" qdisc change dev "$nic" parent "$THROTTLE_HANDLE":4 \
+		handle "$THROTTLE_BUCKET": tbf rate "$1" burst 64kb latency 1s 2>&1); then
+		echo "failed: ${err//$nl/; }"
+		return 0
+	fi
+	if ! out=$("$tc" qdisc show dev "$nic" 2>&1); then
+		echo "failed: ${out//$nl/; }"
+		return 0
+	fi
+	rate=$(printf '%s\n' "$out" | awk -v h="$THROTTLE_BUCKET:" '
+		$1 == "qdisc" && $2 == "tbf" && $3 == h {
+			for (i = 4; i < NF; i++) {
+				if ($i != "rate") continue
+				r = $(i + 1); n = r; u = r
+				sub(/[A-Za-z]+$/, "", n); sub(/^[0-9.]+/, "", u)
+				m = (u == "Gbit") ? 1000000 : (u == "Mbit") ? 1000 : (u == "Kbit") ? 1 : 0
+				if (n != "" && m > 0) printf "%dkbit\n", n * m
+				else print "unread:" r
+				exit
+			}
+		}')
+	case "$rate" in
+	*[0-9]kbit) echo "rate $rate" ;;
+	*) echo "failed: the bucket $THROTTLE_BUCKET: on $nic reads '${rate:-no rate}': ${out//$nl/; }" ;;
+	esac
 	return 0
 }
 
@@ -17229,7 +17274,9 @@ UUID3=2b6f0cc9-04d2-4f1a-9c3e-1d0a5e7b8c03
 # the first migration's create until the worker's pieces have landed, and
 # in step 4b from before its create until md holds every group whole again
 # after the reset of its destination's guest and its writes to the member
-# are checked (copy_migr_crash); in tc's kbit, a suite choice: about a
+# are checked (copy_migr_crash), save the stretch from the primary's path to
+# the destination reading optimized to the reset, where the step lowers it
+# to COPY_CRASH_RATE_KBIT (copy_migr_rate); in tc's kbit, a suite choice: about a
 # second for one region of a DATA_BLOCK_SIZE block, so the leg's copy takes
 # about a minute and the worker's bitmap pieces, read a few check rounds
 # after the cutover, reach the destination while it copies.
@@ -19845,7 +19892,8 @@ copy_mstamp_check() { # <leg id>
 # waits until md holds it flushed (copy_md_flushed, below), so that md has
 # no write of its own to send the moved leg until the stamp after the
 # cutover. Once the destination serves through its dm-clone and the
-# primary's path to it reads optimized, host0 writes a fio stamp over the
+# primary's path to it reads optimized, the cap's rate is lowered to
+# COPY_CRASH_RATE_KBIT (copy_migr_rate), host0 writes a fio stamp over the
 # volume's first COPY_DSTAMP_CUT_UNITS TD_UNIT and reads it back, and the
 # step waits until md holds that stamp flushed too (copy_md_flushed): md
 # reads the group's array clean on the primary and then md's bitmap on the
@@ -19855,7 +19903,8 @@ copy_mstamp_check() { # <leg id>
 # clears a chunk's bit only with a flush to every member first, so the stamp
 # is durable on every leg then, the destination's dm-clone included (a flush
 # commits its metadata), and a re-add of the member after the reset copies
-# nothing onto it. With the copy not yet whole, the destination's whole
+# nothing onto it. With the copy not yet whole, the cap's rate put back to
+# COPY_MIGR_RATE_KBIT, the destination's whole
 # guest is reset (power_reset): every agent of the guest, its loop devices,
 # its dm devices and its nvmet ports go, and with them any other side of the
 # pool the guest carries. host0 does no IO from there until the leg serves
@@ -19904,13 +19953,18 @@ copy_mstamp_check() { # <leg id>
 # above one slice, as there the time from the cutover to the check comes
 # near the copy of the 13 regions a second half of 16 TD_UNIT gives; at one
 # slice the step keeps that volume, whose copy there lasts far longer than
-# the time to the check. The volume holds no more of slice 0's pool than
+# the time to the check. The time from the cutover to the check was 5 to 9 s
+# in most lab runs and 40 s in one, with no fault of a program, so from the
+# primary's path to the destination reading optimized to the reset the step
+# lowers the cap to COPY_CRASH_RATE_KBIT, under which the regions left last
+# minutes. The volume holds no more of slice 0's pool than
 # step 4's stamp, whose room under the grow mark copy_mstamp_create asserts,
 # and the run cap takes it on every leg; what the moved leg's old side keeps
 # of the stamp before the create, a MiB a TD_UNIT past the first
 # COPY_DSTAMP_CUT_UNITS, falls within the room the cap gives the copy. The
 # check logs the time from when the step saw the cutover start to it, the
-# regions left and the pieces' apply, so that every run shows its margin.
+# time of each part of the step's work in between, the regions left and the
+# pieces' apply, so that every run shows its margin and where its time went.
 TD_DSTAMP=s4
 DSTAMP_IDX=8
 UUID_DSTAMP=2b6f0cc9-04d2-4f1a-9c3e-1d0a5e7b8c0a
@@ -19919,6 +19973,17 @@ MIGR2_ID=""
 COPY_DSTAMP_UNITS=16
 COPY_DSTAMP_WIDE_UNITS=24
 COPY_DSTAMP_CUT_UNITS=8
+# COPY_CRASH_RATE_KBIT is the cap's rate, in tc's kbit, while step 4b does
+# its own work between the primary's path to the destination reading
+# optimized and the reset (copy_migr_rate): about 8.8 s for one region with
+# the packets' headers, so the 23 regions left at 4 slices last about 200 s
+# and the 12 at one slice about 105 s, against 40 s, the longest time seen on
+# the lab from the cutover to the check. A suite choice. Only that stretch
+# runs under it: a read of the destination's cutover pass, such as udev's of
+# its new devices, that waits behind a region in flight on its connection
+# waits that region's time, and at this rate one region outlasts the dn
+# agent's command timeout (e2e_integtest.md, Known limits).
+COPY_CRASH_RATE_KBIT=1000
 COPY_DCRASH_BOOT_WAIT=180
 # How long md may take to clear the stamp's bit and write the bitmap, a few
 # of its daemon passes, which the step shortens to COPY_BITMAP_TIME seconds
@@ -20048,7 +20113,7 @@ copy_migr_crash() {
 	local gid legid sideid saddr srcv srck srctraddr srctrsvcid dstside dstaddr
 	local v k legnqn dsttraddr dsttrsvcid units bytes cut pre tdid nsid out boot
 	local t0 secs det frac member grps before_vms dstvm straddr strsvcid wbefore
-	local wrote tcut tserve tchk left applied margin
+	local wrote tcut tserve tchk left applied margin tpath twrote tread tflush
 
 	sp_refresh
 	sp_read_roles
@@ -20160,6 +20225,11 @@ copy_migr_crash() {
 	tserve=$(copy_fo_now_ms)
 	cn_wait_ana "$PRIMARY_CN" "$legnqn" "$dsttraddr" "$dsttrsvcid" optimized \
 		"$WAIT_PROVISION"
+	# The destination's cutover pass is done: the step's own work up to the
+	# reset runs under the lower rate (COPY_CRASH_RATE_KBIT), and the reset
+	# and all after it under the cap's own again.
+	copy_migr_rate "$srcv" "$COPY_CRASH_RATE_KBIT"
+	tpath=$(copy_fo_now_ms)
 
 	# The stamp, through the leg's new side, then md clean: the flush. md's
 	# shortened passes let the throttled copy still be short of whole at the
@@ -20169,9 +20239,12 @@ copy_migr_crash() {
 	# md's copy of the other leg.
 	host_stamp write 0 "$UUID_DSTAMP" "$cut" \
 		"the crash stamp over the first $((cut >> 20)) MiB of $TD_DSTAMP, after the cutover"
+	twrote=$(copy_fo_now_ms)
 	host_stamp verify 0 "$UUID_DSTAMP" "$cut" \
 		"the crash stamp read back before the crash"
+	tread=$(copy_fo_now_ms)
 	copy_md_flushed "$gid" "$legid" "$member"
+	tflush=$(copy_fo_now_ms)
 	wbefore=$(copy_member_writes "$member") ||
 		die "cn$PRIMARY_CN: leg $legid's member $member's write count did not read"
 	# The pieces' apply, read ahead of the copied count so that the reset
@@ -20201,14 +20274,21 @@ copy_migr_crash() {
 	esac
 	margin="$(copy_fo_secs "$tcut" "$tchk")s after the step saw its cutover"
 	margin="$margin start and $(copy_fo_secs "$tserve" "$tchk")s after it read"
-	margin="$margin the destination serving; $applied"
+	margin="$margin the destination serving (the path to read optimized and"
+	margin="$margin the lower rate $(copy_fo_secs "$tserve" "$tpath")s, the"
+	margin="$margin stamp's write $(copy_fo_secs "$tpath" "$twrote")s, its read"
+	margin="$margin back $(copy_fo_secs "$twrote" "$tread")s, md's flush"
+	margin="$margin $(copy_fo_secs "$tread" "$tflush")s, the reads before the"
+	margin="$margin check $(copy_fo_secs "$tflush" "$tchk")s); $applied"
 	if hyd_complete "$frac"; then
 		die "migration $MIGR2's dm-clone reads $frac regions copied before the" \
-			"crash, $margin: the cap of ${COPY_MIGR_RATE_KBIT}kbit on dn$srcv" \
+			"crash, $margin: the cap of ${COPY_MIGR_RATE_KBIT}kbit, then" \
+			"${COPY_CRASH_RATE_KBIT}kbit from the path's read, on dn$srcv" \
 			"did not hold the copy back long enough"
 	fi
 	log "  migration $MIGR2's dm-clone reads $frac regions copied, $left left," \
 		"$margin; dn$v is reset now"
+	copy_migr_rate "$srcv" "$COPY_MIGR_RATE_KBIT"
 
 	# The crash.
 	out=$(helper_dn "$v" power_reset) || die "dn$v: the power_reset verb failed: $out"
@@ -20626,6 +20706,19 @@ copy_migr_throttle() { # <v> <addr> <port>
 	COPY_MIGR_CAPPED=$tos
 	log "  dn$1 sends from the source side's port $2:$3 to $tos at" \
 		"${COPY_MIGR_RATE_KBIT}kbit until the step takes the cap off"
+}
+
+# copy_migr_rate sets the rate of the cap copy_migr_throttle put on dn<v> to
+# <kbit> in place (throttle_rate) and dies unless the bucket then reads that
+# rate. Step 4b alone calls it, around its own work before the reset
+# (COPY_CRASH_RATE_KBIT).
+copy_migr_rate() { # <v> <kbit>
+	local out
+	out=$(helper_dn "$1" throttle_rate "${2}kbit") ||
+		die "dn$1: the throttle_rate verb could not be run"
+	[ "$out" = "rate ${2}kbit" ] ||
+		die "dn$1: setting the migration's cap to ${2}kbit: $out"
+	log "  dn$1's cap on the migration source's port now reads ${2}kbit"
 }
 
 # copy_migr_unthrottle takes the cap off dn<v> and reads that it is gone.
