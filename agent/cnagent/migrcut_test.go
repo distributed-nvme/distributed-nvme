@@ -328,3 +328,110 @@ func TestThePathWatchersFollowThePlan(t *testing.T) {
 		t.Fatalf("the drop left %d watchers", n)
 	}
 }
+
+// TestTheCutOfOnePathIsMadeOnce pins CN10's one cutter at a time: the path
+// watcher's cut of the live inaccessible path is parked in its `nvme
+// disconnect`, and a converge meets the same path to cut. The cut must be
+// made once: the converge issues no second disconnect of the device and
+// does not wait for the watcher's.
+func TestTheCutOfOnePathIsMadeOnce(t *testing.T) {
+	srv, node := newTestServer(t)
+	srv.probeInterval = 10 * time.Millisecond
+	opts := reqOpts{revision: 2, primary: true, extraSide: true, raid1: true,
+		twoLegs: true}
+	syncupBoth(t, srv, opts)
+	nqn := legNqn(srv, testDataLeg)
+	dev := ctrlNameOf(node, nqn, testIp2, testSvcId2)
+	if dev == "" {
+		t.Fatalf("no controller of the leg at the second side's address")
+	}
+	disconnect := "cmd nvme disconnect --device " + dev
+	node.blockCmd(disconnect)
+	t.Cleanup(func() { node.releaseCmd(disconnect) })
+	node.setAnaState(nqn, testIp2, testSvcId2, "inaccessible")
+	node.setCtrlState(nqn, testIp, testSvcId, "connecting")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) &&
+		len(node.callsMatching(disconnect)) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if n := len(node.callsMatching(disconnect)); n != 1 {
+		t.Fatalf("%d disconnects of %s once the watcher cut, want 1", n, dev)
+	}
+	done := make(chan error, 1)
+	opts.revision = 3
+	go func() {
+		_, err := srv.SyncupCntlr(context.Background(), cntlrReq(opts))
+		done <- err
+	}()
+	returned := false
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("SyncupCntlr: %v", err)
+		}
+		returned = true
+	case <-time.After(2 * time.Second):
+	}
+	if n := len(node.callsMatching(disconnect)); n != 1 {
+		t.Fatalf("%d disconnects of %s with the watcher's cut in flight "+
+			"and a converge beside it, want 1 (the converge returned: %v)",
+			n, dev, returned)
+	}
+	if !returned {
+		t.Fatalf("the converge waited for the watcher's cut")
+	}
+	node.releaseCmd(disconnect)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) &&
+		ctrlNameOf(node, nqn, testIp2, testSvcId2) != "" {
+		time.Sleep(time.Millisecond)
+	}
+	if ctrlNameOf(node, nqn, testIp2, testSvcId2) != "" {
+		t.Fatalf("the path was not cut")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(node.callsMatching(disconnect)); n != 1 {
+		t.Fatalf("%d disconnects of %s in all, want 1", n, dev)
+	}
+}
+
+// TestAFailedCutLeavesThePathToTheNextCutter pins that the cut registry
+// holds a path only while its cut runs: the watcher's disconnect fails, the
+// registry lets the path go, and the next watcher tick cuts it.
+func TestAFailedCutLeavesThePathToTheNextCutter(t *testing.T) {
+	srv, node := newTestServer(t)
+	srv.probeInterval = 10 * time.Millisecond
+	syncupBoth(t, srv, reqOpts{revision: 2, primary: true, extraSide: true,
+		raid1: true, twoLegs: true})
+	nqn := legNqn(srv, testDataLeg)
+	dev := ctrlNameOf(node, nqn, testIp2, testSvcId2)
+	if dev == "" {
+		t.Fatalf("no controller of the leg at the second side's address")
+	}
+	disconnect := "cmd nvme disconnect --device " + dev
+	node.mu.Lock()
+	node.failCmd[disconnect] = "the disconnect failed"
+	node.mu.Unlock()
+	node.setAnaState(nqn, testIp2, testSvcId2, "inaccessible")
+	node.setCtrlState(nqn, testIp, testSvcId, "connecting")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) &&
+		ctrlNameOf(node, nqn, testIp2, testSvcId2) != "" {
+		time.Sleep(time.Millisecond)
+	}
+	if ctrlNameOf(node, nqn, testIp2, testSvcId2) != "" {
+		t.Fatalf("the path was not cut after its first cut failed")
+	}
+	if n := len(node.callsMatching(disconnect)); n < 2 {
+		t.Errorf("%d disconnects of %s, want the failed one and the cut", n,
+			dev)
+	}
+	srv.mu.Lock()
+	left := len(srv.cutting)
+	srv.mu.Unlock()
+	if left != 0 {
+		t.Errorf("the cut registry holds %d paths after the cut, want none",
+			left)
+	}
+}

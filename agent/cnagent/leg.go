@@ -1125,7 +1125,8 @@ func (s *CnAgentServer) otherMemberInSync(
 }
 
 // cutPaths disconnects each controller of cut, by its device, and logs it;
-// a disconnect that fails is logged, and the next converge tries again.
+// a disconnect that fails is logged, and the next converge or watcher tick
+// tries again. A path another cutter has in hand is passed over (cutPath).
 // Each device is looked up once more, in a fresh walk, just before its
 // disconnect, and disconnected only while it is still a path of the leg at
 // the same address: the path watcher and a converge can both cut, and the
@@ -1136,34 +1137,60 @@ func (s *CnAgentServer) cutPaths(
 	cut []ctrlView,
 ) {
 	for _, ctrl := range cut {
-		view, err := s.lookupSubsys(ctx, s.newPassWalk(ctx), lp.nqn,
-			sideNsid)
-		if err != nil {
-			continue
+		s.cutPath(ctx, lp, ctrl)
+	}
+}
+
+// cutPath is cutPaths for one controller. It takes the path in the cut
+// registry first, keyed by the leg's NQN, the path's address and the
+// controller's device, and passes over a path another cutter has in hand,
+// so the lookup below runs after any earlier cut of the path has ended, and
+// one cut is made and logged once. A new controller at the same address is
+// another key, so a cut in hand of the old one does not hold it back.
+func (s *CnAgentServer) cutPath(
+	ctx context.Context,
+	lp *legPlan,
+	ctrl ctrlView,
+) {
+	key := lp.nqn + "|" + ctrl.trAddr + ":" + ctrl.trSvcId + "|" + ctrl.name
+	s.mu.Lock()
+	if _, inHand := s.cutting[key]; inHand {
+		s.mu.Unlock()
+		return
+	}
+	s.cutting[key] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.cutting, key)
+		s.mu.Unlock()
+	}()
+	view, err := s.lookupSubsys(ctx, s.newPassWalk(ctx), lp.nqn, sideNsid)
+	if err != nil {
+		return
+	}
+	still := false
+	for _, cur := range view.ctrls {
+		if cur.name == ctrl.name && cur.trAddr == ctrl.trAddr &&
+			cur.trSvcId == ctrl.trSvcId && !cur.gone {
+			still = true
 		}
-		still := false
-		for _, cur := range view.ctrls {
-			if cur.name == ctrl.name && cur.trAddr == ctrl.trAddr &&
-				cur.trSvcId == ctrl.trSvcId && !cur.gone {
-				still = true
-			}
-		}
-		if !still {
-			continue
-		}
-		err = s.host.DisconnectDevice(ctx, ctrl.name)
-		if err != nil {
-			slog.ErrorContext(ctx, "cutting a leg path failed",
-				slog.String("nqn", lp.nqn),
-				slog.String("device", ctrl.name),
-				slog.String("error", err.Error()))
-			continue
-		}
-		slog.InfoContext(ctx, "leg path cut",
+	}
+	if !still {
+		return
+	}
+	err = s.host.DisconnectDevice(ctx, ctrl.name)
+	if err != nil {
+		slog.ErrorContext(ctx, "cutting a leg path failed",
 			slog.String("nqn", lp.nqn),
 			slog.String("device", ctrl.name),
-			slog.String("addr", ctrl.trAddr+":"+ctrl.trSvcId))
+			slog.String("error", err.Error()))
+		return
 	}
+	slog.InfoContext(ctx, "leg path cut",
+		slog.String("nqn", lp.nqn),
+		slog.String("device", ctrl.name),
+		slog.String("addr", ctrl.trAddr+":"+ctrl.trSvcId))
 }
 
 // connectWithin is the CN10 connect of one side of a leg, and the CN18

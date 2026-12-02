@@ -29989,7 +29989,7 @@ react_migr_cut() {
 	host_kmsg_clean 0 "$tag" "across the silence of migration $REACT_MC_MIGR's destination"
 	cnt=$(react_mc_cut_cnt "$cnmark" "$legnqn" "$srctraddr:$srctrsvcid")
 	assert_eq "$cnt" 1 \
-		"cn$PRIMARY_CN's cuts of its path to the source since the silence: one, as the converge connects no side of a leg whose serving path is down (cnagent.md CN10)"
+		"cn$PRIMARY_CN's cuts of its path to the source since the silence: one, as the converge connects no side of a leg whose serving path is down and one cutter at a time cuts a path (cnagent.md CN10)"
 	cmds=$(react_fs_cmds_on "$cnmark" "$legid")
 	log "  cn$PRIMARY_CN's mdadm commands on leg $legid's member since the" \
 		"silence: $cmds"

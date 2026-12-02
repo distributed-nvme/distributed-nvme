@@ -328,7 +328,7 @@ mirrors nothing: in each cntlr's state the prober and path-watcher
 registries; in each CN's and each cntlr's state its observation slot, which
 holds its latest observation and its running background read (`dnagent.md`
 SH28, SH29); the converge marks (`dnagent.md` SH30); and the CN10
-disconnect registry, all in memory only, never persisted. Eight more fields
+disconnect and cut registries, all in memory only, never persisted. Eight more fields
 of a cntlr's state sit outside that mutex, touched only under the cntlr's
 object lock or the node write lock: the marks of CN14's activation sweep
 (`pendingSweep`), CN14's torn marks (`tornTds`), CN35's kept term
@@ -386,7 +386,9 @@ disconnect takes no lock either: the sweep issues it through the CN10
 disconnect registry, and under its locks the pass only probes the connection.
 The CN10 path watchers take no lock either (CN10, The cut of a migrating
 leg's path); their lookups, md reads and disconnects take `OsClient`
-slots. CN34's fence watch reads with no lock, and takes the node read lock
+slots, and the cut registry, like the disconnect registry, is a map the
+agent's own mutex guards around the map alone, never across an OS
+call. CN34's fence watch reads with no lock, and takes the node read lock
 and then the cntlr's object lock only to move a fenced primary's
 namespaces, each with a try that skips the tick when the lock is held, and
 only for a cntlr the agent still holds, so it never waits behind a
@@ -1483,7 +1485,15 @@ since a converge can wait for the cntlr's object lock (CN1) behind a read
 whose status read of the leg's own pool waits behind a commit that waits
 on the leg (CN28, The reading; `dnagent.md` SH17); the converge
 makes the same cut on its pass, and a cntlr's read names each path it
-would cut (CN30). Each cut is logged (`leg path cut`, or `cutting a leg
+would cut (CN30). A path is cut by one cutter at a time: a cut registry
+holds the path, by the leg's NQN, the path's address and the controller's
+device, while its lookup and its disconnect run (`cutPath`), and a second
+cutter that meets the path in it passes over it and does not wait, so each
+cut is made and logged once, and a cutter that comes after finds the
+controller gone in its own lookup. A converge that passed over reports the
+path as its own lookup then reads it, which can still read live until the
+kernel's delete; a cut in hand that fails leaves the path to the next
+converge or watcher tick. Each cut is logged (`leg path cut`, or `cutting a leg
 path failed`, which the next tick or converge tries again). The converge
 connects no side of such a leg while its serving path is down — a down
 path whose last ANA state, which a down controller keeps, read anything

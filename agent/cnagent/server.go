@@ -62,7 +62,8 @@ type CnAgentServer struct {
 	// maps — and what mirrors nothing: in each cntlr's state the prober and
 	// path-watcher (cutters) registries, in each
 	// CN's and each cntlr's state its observation slot (obs), the converge
-	// marks (marks) and the CN10 disconnect registry. It does not guard the
+	// marks (marks), the CN10 disconnect registry and the CN10 cut registry.
+	// It does not guard the
 	// request each state holds, which is an atomic pointer (cnState.req,
 	// cntlrState.req). It is a leaf lock: never held across an OS call.
 	mu     sync.Mutex
@@ -96,6 +97,12 @@ type CnAgentServer struct {
 	// queued for one of disconnectSlots (startDisconnect). An entry lives
 	// exactly as long as its goroutine; it is never persisted.
 	disconnecting map[string]struct{}
+	// cutting is the CN10 cut registry: the leg paths, keyed by the leg's
+	// NQN, the path's address and the controller's device, whose cut is in
+	// hand right now (cutPath).
+	// An entry lives exactly as long as its lookup and disconnect; it is
+	// never persisted. Guarded by mu.
+	cutting map[string]struct{}
 	// disconnectSlots caps the registry's disconnects that run at once at
 	// disconnectConcurrency: a goroutine holds one of its buffer slots for
 	// the whole `nvme disconnect`. It is a field so a test can shrink it.
@@ -404,6 +411,7 @@ func NewCnAgentServer(
 		marks:           agent.NewConvergeMarks(),
 		roundReads:      true,
 		disconnecting:   make(map[string]struct{}),
+		cutting:         make(map[string]struct{}),
 		disconnectSlots: make(chan struct{}, disconnectConcurrency),
 		connectSlots:    make(chan struct{}, connectConcurrency),
 		thinSlots: make(chan struct{},

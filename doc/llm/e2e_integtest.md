@@ -1369,8 +1369,9 @@ controller's error recovery ends it, and md fails the member on that write
 with no cut (seen in the lab on the 7.0 kernel), so only a write sent once
 the path is down meets the wait the cut ends. The primary must cut its live
 path to the source, which its cn agent logs once and only once, since the
-converge connects no side of a leg whose serving path is down (`cnagent.md`
-CN10), while the standby keeps its own; md on the primary must fail the
+converge connects no side of a leg whose serving path is down and one
+cutter at a time cuts a path (`cnagent.md` CN10), while the standby keeps
+its own; md on the primary must fail the
 leg's member; and the loop must go on finishing writes, none of them
 failing. The worker must then finish the migration, the destination's
 latest report showing its copy whole — one record of that finish, naming
