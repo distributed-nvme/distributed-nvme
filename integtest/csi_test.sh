@@ -210,6 +210,13 @@ WAIT_FAILOVER=180
 # primary has moved: the cdc's change notice starts the node plugin's pass
 # at once (csi.md CSI15).
 WAIT_PATH_DROP=60
+# How long a host may take to hold a path to every cntlr of a new volume
+# once its pod runs: a pod runs on one cntlr's path alone, and a cntlr
+# that refused the stage's connect, as a standby that had not built the
+# subsystem yet, is connected by a later pass of the node plugin's
+# follower, whose retry timer doubles from a second up to its period of
+# 30 s (csi.md CSI14, CSI15).
+WAIT_PATHS_UP=60
 # How long a node plugin that comes back after a failover it missed may take
 # to drop the old primary's path: its first pass runs at its start, and its
 # timer, which would otherwise find the change, is 30 s away (csi.md CSI15).
@@ -4541,6 +4548,23 @@ paths_gone() { # <h>
 	[ -z "$out" ]
 }
 
+# every_path_up answers whether a host's paths of the driver's volumes are
+# those to every cntlr of one pool and no other. The unstage case reads a
+# host's paths twice and compares the reads, so its first read waits for
+# this: a path that comes up between the two reads would read as a change.
+every_path_up() { # <h> <pool>
+	local addr v want="" got
+	ctl_try sp get --sp "$2" || return 1
+	for addr in $(jq_of "$CTL_OUT" '.cntlr_list[].addr_port'); do
+		v=$(cn_index_of "$addr") || return 1
+		want="$want${CN_IP[$v]}"$'\n'
+	done
+	[ -n "$want" ] || return 1
+	want=$(printf '%s' "$want" | sort)
+	got=$(QUIET=1 helper_host "$1" ctrl_addrs "$NQN_CSI:" | sort) || return 1
+	[ "$got" = "$want" ]
+}
+
 # case_unstage: the node plugin lets go of a volume, dropping its paths,
 # only once nothing holds its device, and one try at a time (csi.md CSI16).
 # First, a pod on host0 writes 16 MiB over its file while host0 is cut off
@@ -4563,6 +4587,9 @@ case_unstage() {
 	wait_until "$WAIT_PVC" "claim u0 Bound" pvc_bound u0
 	pv=$(pvc_volume u0)
 	run_pod wu u0 0 Filesystem "$(unstage_writer_script)" /tmp/marker
+	t0=$SECONDS
+	wait_until "$WAIT_PATHS_UP" "host0 to hold a path to every cntlr of $pv" every_path_up 0 "$pv"
+	log "  host0 held a path to every cntlr of $pv $((SECONDS - t0)) s after its pod ran"
 	before=$(QUIET=1 helper_host 0 ctrl_addrs "$NQN_CSI:" | sort) ||
 		die "host0: reading its paths failed"
 	[ -n "$before" ] || die "host0 holds no path of $pv"
@@ -4624,6 +4651,9 @@ case_unstage() {
 	wait_until "$WAIT_PVC" "claim u1 Bound" pvc_bound u1
 	pv1=$(pvc_volume u1)
 	run_pod wh u1 0 Filesystem "$(hold_script)"
+	t0=$SECONDS
+	wait_until "$WAIT_PATHS_UP" "host0 to hold a path to every cntlr of $pv1" every_path_up 0 "$pv1"
+	log "  host0 held a path to every cntlr of $pv1 $((SECONDS - t0)) s after its pod ran"
 	before=$(QUIET=1 helper_host 0 ctrl_addrs "$NQN_CSI:" | sort) ||
 		die "host0: reading its paths failed"
 	[ -n "$before" ] || die "host0 holds no path of $pv1"
