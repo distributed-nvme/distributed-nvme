@@ -111,7 +111,7 @@ type DnAgentServer struct {
 	// startup pass decoded and skipped with their DN (DN2): a SyncupSide of
 	// such a side must reach its floor while the agent holds no request of
 	// it, and the first one accepted ends the floor (DN8). Guarded by mu.
-	sideFloors map[string]uint64
+	sideFloors map[string]sideFloorOf
 
 	// marks records the converges in flight, keyed by the DN and side keys,
 	// and the SyncupDn calls in flight that carry a request newer than the
@@ -345,7 +345,7 @@ func NewDnAgentServer(
 		},
 		dns:        make(map[string]*dnState),
 		sides:      make(map[string]*sideState),
-		sideFloors: make(map[string]uint64),
+		sideFloors: make(map[string]sideFloorOf),
 		rootCtx:    context.Background(),
 	}
 }
@@ -395,15 +395,27 @@ func (s *DnAgentServer) putSide(key string, st *sideState) {
 func (s *DnAgentServer) sideFloor(key string) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.sideFloors[key]
+	return s.sideFloors[key].revision
 }
 
-// setSideFloor raises the floor of the side key to revision (DN2).
-func (s *DnAgentServer) setSideFloor(key string, revision uint64) {
+// sideFloorOf is one side's floor: the side's ids, as knownSides keys a
+// side, and the revision of its skipped side file.
+type sideFloorOf struct {
+	spId     uint64
+	sideId   uint64
+	revision uint64
+}
+
+// setSideFloor raises the floor of the side key, the side sideId of sp spId,
+// to revision (DN2).
+func (s *DnAgentServer) setSideFloor(
+	key string, spId uint64, sideId uint64, revision uint64,
+) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if revision > s.sideFloors[key] {
-		s.sideFloors[key] = revision
+	if cur, ok := s.sideFloors[key]; !ok || revision > cur.revision {
+		s.sideFloors[key] = sideFloorOf{spId: spId, sideId: sideId,
+			revision: revision}
 	}
 }
 

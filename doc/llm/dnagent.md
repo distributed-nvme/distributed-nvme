@@ -2221,17 +2221,22 @@ side, a `SyncupSide` of it must reach that revision (SH8), as a cn does for
 a cntlr file it skips with its CN (`cnagent.md` CN2). Reason: out of
 memory the side would take a request of any revision, and at a change of
 a pool's owner the old owner can still send an older one, which can name
-an older primary and open the side to it again. The `SyncupDn` rewrites
-the file, and from there
-each skipped side the list still names is where a lost `--local-store`
+an older primary and open the side to it again. Such a side also counts
+as a side the node may still host (`knownSides`, DN6), so a `SyncupDn`
+whose list lacks it, as an older one of the pool's old owner, removes and
+frees nothing of it while it holds the floor: the disk node itself holds
+no floor, and an older list would otherwise take a side made since. The
+`SyncupDn` rewrites the file, and from there each skipped side the list
+still names is where a lost `--local-store`
 leaves one — known by its pointer alone (DN6) — until its `SyncupSide`,
 which DN8 admits only after that `SyncupDn`, converges from the request it
 carries and rewrites its file; that reply's `bm_info` acknowledges no
 chunk, so the worker pushes each chunk of the migration again
 (`dnv-worker.md` BM2; DN15). A skipped side the re-sent list no longer
-names is in no list and not loaded, so that DN's node-level sweep removes
-its resources by name (DN6); its files wait for a later restart, whose pass
-finds its pointer absent and drops them (SH7).
+names is in no list and not loaded, yet it holds its floor, so nothing of
+it is removed or freed until a later start, whose pass finds its pointer
+absent and drops its files (SH7) and whose node-level sweep then names its
+resources, which the next `SyncupDn` removes (DN6; Known limits).
 
 The order over the rest of the store is: the orphan `migr-bm-*` chunks are
 **deleted** as the store is loaded, before any DN converges — a chunk not
@@ -2590,9 +2595,10 @@ where it runs P0 and otherwise names what it would remove, removing no
 device and freeing no record (DN2, The start removes nothing). Its
 wanted set is empty for every side that is not in any authoritative list: a
 `DnErrorName`/`DnLinearName`/`DnSideName` device whose `(sp_id, side_id)`
-appears in no synced DN's `side_pointer_list` **and** in no side whose
+appears in no synced DN's `side_pointer_list`, in no side whose
 stored request this process holds (a side whose file DN2's reload did not
-load is on disk but held by none until its `SyncupSide`) goes — save a
+load is on disk but held by none until its `SyncupSide`) **and** in no
+side that holds a revision floor (DN2, DN8) goes — save a
 `DnSideName` device while the sweep cannot settle every export of its sp and
 no side of the sp anchors it (An sp waits for its exports, below) — together
 with the migration objects no held side claims (once every side of their sp
@@ -3029,9 +3035,10 @@ lists prove its owner is gone. Both halves are load-bearing, and the second
 one is where "provably" has to be taken literally, because the volume table
 — not the local store — is authoritative for extent placement ([D13]). A
 `SideRecord` is an orphan only when its `(sp_id, side_id)` appears in no
-synced DN's `side_pointer_list` and in no side whose stored request this
+synced DN's `side_pointer_list`, in no side whose stored request this
 process holds (a side whose file DN2's reload did not load is held by none
-until its `SyncupSide`). Missing local state is *not* proof: a node that
+until its `SyncupSide`) and in no side that holds a revision floor (DN2).
+Missing local state is *not* proof: a node that
 lost `--local-store` but kept its disk still has every side in its DN's
 pointer list, and freeing those extents makes the next `SyncupSide` either
 re-allocate them and zero live data away (`provisioned` false) or, at
@@ -4821,6 +4828,23 @@ else reported through `agent_reply` is still a protocol-level refusal.
 
 ## Known limits
 
+* A side that holds a revision floor (DN2) counts as one the node may
+  still host, and as one whose request the agent does not hold. So one
+  that the pool deleted while its disk node's file could not be read keeps
+  its devices, its exports and its record, named by no round, until the
+  agent's next start: its extents stay in use on the disk while the
+  control plane counts them free, so a side placed on the node can fail
+  for want of room, and the node's record counts compare differ, which
+  refuses a node delete without force. Its pool on the node is not fully
+  known meanwhile (`spFullyKnown`), so a migration object or a
+  clone-metadata record of that pool that no held side claims, one a live
+  side's finished migration leaves included, is neither removed nor named
+  either. A restart of the agent ends it: by then the newer `SyncupDn` has
+  written the disk node's file again, the start finds the side's pointer
+  gone and drops its files (SH7), and the next `SyncupDn`'s sweep removes
+  and frees what is left (DN6). A side whose own file does not load either
+  holds no floor, so an older `SyncupDn` of the pool's old owner whose
+  list lacks it can still free it, with its leg.
 * A migration destination's source connection names no wait of its own
   while a side of its pool is not synced (DN2, `migrHeldBack`): it is held
   back with the pool's migration objects, and its unclaimed wrapper beside

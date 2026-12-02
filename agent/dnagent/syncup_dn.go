@@ -131,7 +131,9 @@ func (s *DnAgentServer) Reconcile(ctx context.Context) error {
 			// an older one of the pool's old owner among them.
 			s.setSideFloor(sideKey(req.GetClusterId(), req.GetDnId(),
 				req.GetSidePointer().GetSpId(),
-				req.GetSidePointer().GetSideId()), req.GetRevision())
+				req.GetSidePointer().GetSideId()),
+				req.GetSidePointer().GetSpId(),
+				req.GetSidePointer().GetSideId(), req.GetRevision())
 			continue
 		}
 		key := sideKey(req.GetClusterId(), req.GetDnId(),
@@ -533,12 +535,15 @@ func (s *DnAgentServer) stopZeroingOf(
 }
 
 // knownSides returns every side this node may still host: the union of every
-// synced DN's authoritative side_pointer_list and every side with local
-// state. haveState is the subset whose SyncupSideRequest the agent actually
-// holds from a SyncupSide of this process (sideState.synced): a side loaded
-// from its file may hold a request older than the node, whose claims prove
-// nothing (DN2), so it counts as known by its pointer alone. ok is false
-// when no DN has been synced or reloaded at all.
+// synced DN's authoritative side_pointer_list, every side with local state,
+// and every side that holds a revision floor, whose own file decoded at the
+// start while its disk node's did not (DN2), so a DN list older than that
+// file frees nothing of it. haveState is the subset whose SyncupSideRequest
+// the agent actually holds from a SyncupSide of this process
+// (sideState.synced): a side loaded from its file may hold a request older
+// than the node, whose claims prove nothing (DN2), so it counts as known by
+// its pointer alone, and a side that holds a floor is in no request at all.
+// ok is false when no DN has been synced or reloaded at all.
 func (s *DnAgentServer) knownSides() (
 	map[[2]uint64]struct{}, map[[2]uint64]struct{}, bool,
 ) {
@@ -561,6 +566,9 @@ func (s *DnAgentServer) knownSides() (
 		if st.synced.Load() {
 			haveState[key] = struct{}{}
 		}
+	}
+	for _, floor := range s.sideFloors {
+		known[[2]uint64{floor.spId, floor.sideId}] = struct{}{}
 	}
 	return known, haveState, true
 }

@@ -968,13 +968,23 @@ The entries:
   the side then serves that controller node again until the newer request
   comes back, so the old primary's late writes can land over the newer
   one's data. The same holds for the node's own file: a request for the
-  node older than that file passes, and when its list of cntlrs lacks a
-  pool made since, the agent removes that pool's devices on the node. The
-  pool then stops on that node until the newer request comes back and the
-  pool is built again, and a host may have to connect again; no data is
-  lost by it. A cntlr file, or a side file, that loads while the node's
-  own file does not keeps its revision, and an older request of that
-  object is refused. State: accepted. Each case needs a damaged file or a
+  node older than that file passes. On a controller node, when its list
+  of cntlrs lacks a pool made since, the agent removes that pool's devices
+  on the node. The pool then stops on that node until the newer request
+  comes back and the pool is built again, and a host may have to connect
+  again; no data is lost by it. On a disk node, such a request frees no
+  side whose own file loaded: that side keeps its revision, counts as one
+  the node still holds, and an older request of it is refused. The cost:
+  such a side that the pool deleted meanwhile keeps its space and its
+  devices on the node until its agent restarts, named by nothing; while
+  it does, a new side placed on the node can fail for want of room, a
+  delete of the node without force is refused, and what a finished
+  migration of another side of that pool leaves on the node stays too.
+  Restart the agent to end it. A side whose own file does not load
+  either can still be freed by it, with its leg, and in a group of one
+  leg its data with it. A cntlr file that
+  loads while the node's own file does not keeps its revision, and an
+  older request of that cntlr is refused. State: accepted. Each case needs a damaged file or a
   store disk that fails its reads, an agent restart and a change of the
   pool's owner at once. An agent writes a file through a temporary file, a
   sync and a rename, so a damaged file means a fault of the store disk. A full fix would keep the revisions a

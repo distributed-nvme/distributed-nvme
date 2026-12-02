@@ -1684,7 +1684,8 @@ func (s *DnAgentServer) sweepDn(
 	}
 
 	// knownSides is the authoritative proof: the union of every synced DN's
-	// side_pointer_list and every side this agent holds state for. It is the
+	// side_pointer_list, every side this agent holds state for and every
+	// side that holds a revision floor (DN2). It is the
 	// same set sweepOrphanRecords frees against, so the device sweep and the
 	// record sweep can never disagree about which sides may still be hosted
 	// here. With no DN synced at all nothing is authoritative and nothing is
@@ -1949,7 +1950,8 @@ func (s *DnAgentServer) sweepDn(
 	}
 	// The side records this chain can free are exactly the ones `known`
 	// already proved orphaned: the chain holds a d4 only when its (sp, side)
-	// is absent from every authoritative list and from every local state.
+	// is absent from every authoritative list, from every local state and
+	// from every revision floor.
 	// The identity check is the same one sweepOrphanRecords makes — an
 	// unformatted, unreadable or foreign disk holds no table this node may
 	// write.

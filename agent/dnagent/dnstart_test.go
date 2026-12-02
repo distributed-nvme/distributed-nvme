@@ -468,3 +468,191 @@ func TestAStartRetiresASuspendedLinearTheSideFileDropped(t *testing.T) {
 		t.Fatalf("the startup pass left %s suspended or off its dm-error", lin)
 	}
 }
+
+// TestAnOlderSyncupDnFreesNoSideThatHoldsAFloor: the dn file does not
+// decode, the agent restarts, and an older SyncupDn, whose list lacks a side
+// made since, arrives before the newer one. The side's file decoded, so the
+// side holds a revision floor: the older request must remove nothing and
+// free neither its device nor its record, and the side must serve again once
+// the newer requests come.
+func TestAnOlderSyncupDnFreesNoSideThatHoldsAFloor(t *testing.T) {
+	srv, node := newTestServer(t)
+	w := newFakeWorker(t, srv)
+	nf := common.NewNameFmt(common.DefaultLocalStorPrefix)
+	if reply := w.syncupDn(legDnReq(2, testSide, testSide2)); reply.
+		GetAgentReply().GetCode() != 0 {
+		t.Fatalf("SyncupDn: %v", reply.GetAgentReply())
+	}
+	for _, sideId := range []uint64{testSide, testSide2} {
+		w.provision(srv, legSideReq(1, sideId))
+	}
+	w.roundAll("built", 2, 1, testSide, testSide2)
+	newer := nf.DnSideName(testCluster, testDn, testSp, testSide2)
+
+	node.mu.Lock()
+	node.protos[nf.LocalDnPath(testCluster, testDn)] = []byte{0xff}
+	node.mu.Unlock()
+	srv, w, _ = restartAgent(t, w, srv, node, true)
+
+	node.Reset()
+	reply := w.syncupDn(legDnReq(1, testSide))
+	if code := reply.GetAgentReply().GetCode(); code != 0 {
+		t.Fatalf("the older SyncupDn: code %d %q", code,
+			reply.GetAgentReply().GetDetails())
+	}
+	if calls := removalCalls(node); len(calls) != 0 {
+		t.Fatalf("the older SyncupDn removed: %v", calls)
+	}
+	_, ok, err := srv.meta.LookupSide(context.Background(), testSp, testSide2)
+	if err != nil || !ok {
+		t.Fatalf("the older SyncupDn freed the newer side's record "+
+			"(found %v, err %v)", ok, err)
+	}
+	if !dmPresent(node, newer) {
+		t.Fatalf("the older SyncupDn removed the newer side's device")
+	}
+
+	if reply = w.syncupDn(legDnReq(2, testSide, testSide2)); reply.
+		GetAgentReply().GetCode() != 0 {
+		t.Fatalf("the newer SyncupDn: %v", reply.GetAgentReply())
+	}
+	side := w.syncupSide(legSideReq(1, testSide2))
+	if st := side.GetSideInfo().GetSideDevInfo().GetStatus(); st !=
+		pb.ResStatus_RES_STATUS_OK {
+		t.Fatalf("the newer side's device row reads %v %q after its "+
+			"SyncupSide", st, side.GetSideInfo().GetSideDevInfo().GetDetails())
+	}
+}
+
+// corruptDnFile makes the disk node's own file undecodable, as a damaged
+// store does, so the next start skips it with every side file of the node.
+func corruptDnFile(node *fakeNode) {
+	nf := common.NewNameFmt(common.DefaultLocalStorPrefix)
+	node.mu.Lock()
+	node.protos[nf.LocalDnPath(testCluster, testDn)] = []byte{0xff}
+	node.mu.Unlock()
+}
+
+// TestAnOlderSyncupDnAfterARebootFreesNoRecordThatHoldsAFloor: as
+// TestAnOlderSyncupDnFreesNoSideThatHoldsAFloor, after a reboot, so that no
+// side device stands: only the record sweep's count of the floor keeps the
+// newer side's record (DN6), which the side then builds from.
+func TestAnOlderSyncupDnAfterARebootFreesNoRecordThatHoldsAFloor(
+	t *testing.T,
+) {
+	srv, node := newTestServer(t)
+	w := newFakeWorker(t, srv)
+	ctx := context.Background()
+	if reply := w.syncupDn(legDnReq(2, testSide, testSide2)); reply.
+		GetAgentReply().GetCode() != 0 {
+		t.Fatalf("SyncupDn: %v", reply.GetAgentReply())
+	}
+	for _, sideId := range []uint64{testSide, testSide2} {
+		w.provision(srv, legSideReq(1, sideId))
+	}
+	w.roundAll("built", 2, 1, testSide, testSide2)
+	rec, _, _ := srv.meta.LookupSide(ctx, testSp, testSide2)
+	corruptDnFile(node)
+	w.close()
+	stopTestServer(t, srv)
+	node.rebootKernel()
+	node.Reset()
+	srv = startTestServer(t, node)
+	w = newFakeWorker(t, srv)
+
+	if reply := w.syncupDn(legDnReq(1, testSide)); reply.GetAgentReply().
+		GetCode() != 0 {
+		t.Fatalf("the older SyncupDn: %v", reply.GetAgentReply())
+	}
+	again, ok, err := srv.meta.LookupSide(ctx, testSp, testSide2)
+	if err != nil || !ok {
+		t.Fatalf("the older SyncupDn freed the newer side's record after "+
+			"a reboot (found %v, err %v)", ok, err)
+	}
+	if len(again.GetRunList()) != len(rec.GetRunList()) {
+		t.Fatalf("the newer side's record changed: %v, was %v", again, rec)
+	}
+	if reply := w.syncupDn(legDnReq(2, testSide, testSide2)); reply.
+		GetAgentReply().GetCode() != 0 {
+		t.Fatalf("the newer SyncupDn: %v", reply.GetAgentReply())
+	}
+	side := w.syncupSide(legSideReq(1, testSide2))
+	if st := side.GetSideInfo().GetSideDevInfo().GetStatus(); st !=
+		pb.ResStatus_RES_STATUS_OK {
+		t.Fatalf("the newer side's device row reads %v %q after its "+
+			"SyncupSide", st, side.GetSideInfo().GetSideDevInfo().GetDetails())
+	}
+}
+
+// TestAnOlderSyncupDnKeepsTheMigrationOfASideThatHoldsAFloor: the side that
+// holds the floor is a migration destination in flight. The older SyncupDn
+// must remove none of its migration and free neither its clone-metadata
+// record nor its side record: the side counts as known, not as one whose
+// request the agent holds, so its pool's migration objects wait for its
+// SyncupSide (spFullyKnown), which claims the same record again (DN2, DN6).
+func TestAnOlderSyncupDnKeepsTheMigrationOfASideThatHoldsAFloor(
+	t *testing.T,
+) {
+	srv, node := newTestServer(t)
+	ctx := context.Background()
+	nf := common.NewNameFmt(common.DefaultLocalStorPrefix)
+	if _, err := srv.SyncupDn(ctx, dnReq(2, testSide)); err != nil {
+		t.Fatalf("SyncupDn: %v", err)
+	}
+	provisionSide(t, srv, 1, testSide)
+	if reply, err := srv.SyncupSide(ctx, migrDstReq(2,
+		pb.SpLevel_SP_LEVEL_READWRITE)); err != nil ||
+		reply.GetAgentReply().GetCode() != 0 {
+		t.Fatalf("the destination's SyncupSide: %v, %v",
+			reply.GetAgentReply(), err)
+	}
+	cloneName := nf.DnMigrFinalName(testCluster, testDn, testSp, testMigrId)
+	metaName := nf.DnMigrMetaDmName(testCluster, testDn, testSp, testMigrId)
+	srcConn := nf.MigrSrcNqn(testCluster, testSrcDn, testSp, testMigrId)
+	rec, held, _ := srv.meta.LookupCloneMeta(ctx, testSp, testMigrId)
+	if !held || !dmPresent(node, cloneName) || !dmPresent(node, metaName) {
+		t.Fatal("fixture is wrong: no destination stack")
+	}
+	corruptDnFile(node)
+	stopTestServer(t, srv)
+	node.Reset()
+	srv = startTestServer(t, node)
+	if floor := srv.sideFloor(sideKey(testCluster, testDn, testSp,
+		testSide)); floor != 2 {
+		t.Fatalf("fixture is wrong: the side's floor is %d, want 2", floor)
+	}
+
+	node.Reset()
+	if _, err := srv.SyncupDn(ctx, dnReq(1)); err != nil {
+		t.Fatalf("the older SyncupDn: %v", err)
+	}
+	if calls := removalCalls(node); len(calls) != 0 {
+		t.Fatalf("the older SyncupDn removed: %v", calls)
+	}
+	if !dmPresent(node, cloneName) || !dmPresent(node, metaName) ||
+		!connPresent(node, srcConn) {
+		t.Fatal("the older SyncupDn tore down the side's migration")
+	}
+	if again, ok, _ := srv.meta.LookupCloneMeta(ctx, testSp,
+		testMigrId); !ok || again.GetUnitStart() != rec.GetUnitStart() {
+		t.Fatal("the older SyncupDn freed the clone-metadata record")
+	}
+	if _, ok, _ := srv.meta.LookupSide(ctx, testSp, testSide); !ok {
+		t.Fatal("the older SyncupDn freed the side's record")
+	}
+
+	if reply, err := srv.SyncupDn(ctx, dnReq(2, testSide)); err != nil ||
+		reply.GetAgentReply().GetCode() != 0 {
+		t.Fatalf("the newer SyncupDn: %v, %v", reply.GetAgentReply(), err)
+	}
+	if reply, err := srv.SyncupSide(ctx, migrDstReq(2,
+		pb.SpLevel_SP_LEVEL_READWRITE)); err != nil ||
+		reply.GetAgentReply().GetCode() != 0 {
+		t.Fatalf("the destination's SyncupSide after: %v, %v",
+			reply.GetAgentReply(), err)
+	}
+	if again, ok, _ := srv.meta.LookupCloneMeta(ctx, testSp,
+		testMigrId); !ok || again.GetUnitStart() != rec.GetUnitStart() {
+		t.Fatal("the destination's syncup took a fresh clone-metadata run")
+	}
+}
