@@ -1323,13 +1323,14 @@ GW17. **A snapshot inherits its size.** `CreateThinDevice` accepts a `size`
 of zero exactly when `ori_name` is set, and the snapshot then takes its
 origin's size; a fresh device asking for a zero `size` is
 `INVALID_ARGUMENT` before any read. A `size` the request names must also
-be larger than `common.TdSizeFloor`, two `common.DmErrorWcSectors` blocks,
-judged inside the transaction after the multiple test (`INVALID_ARGUMENT`),
-so a request that also fails a read before the size rules gets that read's
-code, and the pool's spent thin ids, judged after them, do not: a device that
-small cannot have the two-target table of a device that fails every IO
-and reports a write cache, so a host would read its path without a write
-cache while it serves no data (`cnagent.md` CN15). A snapshot that takes
+be larger than `common.TdSizeFloor`, two `common.DmErrorWcSectors` blocks:
+a device that small cannot have the two-target table of a device that
+fails every IO and reports a write cache, so a host would read its path
+without a write cache while it serves no data (`cnagent.md` CN15). The
+floor is judged inside the transaction after the multiple test
+(`INVALID_ARGUMENT`), so a request that also fails a read before the size
+rules gets that read's code, and one whose pool has spent its thin ids,
+judged after the size rules, gets the floor's. A snapshot that takes
 such a size from its origin is not refused, so one an older build made
 can still be snapshotted.
 

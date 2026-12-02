@@ -2804,11 +2804,10 @@ agent is down or restarting, while the node's kernel still serves the old
 primary, a migration source in the first phase of its cutover window,
 whose rows read `OK` while its dm-linears are only suspended and which the
 worker counts as fenced, as it reads no row's text, a member md brings
-into sync in a
-lower slot after the group's fence reading, and a group whose fence no
-round orders — its fan-out runs none, or the coordinator has no fence
-reading of the group, from a report or its record — leave the loss open
-(Known limits).
+into sync in a lower slot after the group's fence reading, and a group
+whose fence no round orders — its fan-out runs none, or the coordinator
+has no fence reading of the group, from a report or its record — leave the
+loss open (Known limits).
 
 RW15. **Side request.** A `SyncupSideRequest` carrying `cluster_id`,
 `dn_id`, the `side_pointer` (sp id, leg id, side id), `revision` (the
@@ -8018,10 +8017,11 @@ caught.
   deletes it inside the demotion hold and the pool's owner changes before
   the hold ends (below); a replaced primary is
   fenced at the end of that wait, save after a replacement an older build
-  committed, or one whose new primary a failover demotes inside its
-  demotion hold, when the owner changes before that hold ends (below). Hosts that follow the discovery log have dropped the path
-  of one that cannot be reached by the end of the whole wait (RW22), a
-  stale discovery view aside (`architecture.md`, Known limits); one whose
+  committed, or one whose new primary a failover demotes inside its demotion
+  hold, when the owner changes before that hold ends (below). Hosts that
+  follow the discovery log have dropped the path of one that cannot be
+  reached by the end of the whole wait (RW22), a stale discovery view aside
+  (`architecture.md`, Known limits); one whose
   agent applies its demotion late — a converge that waits for the cntlr's
   locks behind a slow earlier one (`cnagent.md` CN1) — answers host IO on
   its still-optimized path with errors from the fence until it has applied
@@ -8063,16 +8063,17 @@ caught.
   reports and converges, not
   their fence steps: a side reports with the accepted reply at the end of
   its converge (RW14), and its fence is one step inside that converge
-  (`dnagent.md` DN10). A side that does not show its fence within the
-  bound, and a migration source in the first phase of its cutover window,
-  whose rows read `OK` while its dm-linears are only suspended, can be
-  fenced after the fence-last leg. A side whose DN9 gate closed again
-  under `provisioned` true reads `PROVISIONING`, so the round waits for it
-  to the bound, as for any side that does not show its fence; a side the
-  request does not call provisioned has never exported, as the flag only
-  turns true (`dnagent.md` DN9). A write is lost when that
-  side's fence falls after the write's copy landed on the side and before
-  md's record of the fence-last leg's failure reaches it, since the start
+  (`dnagent.md` DN10). A side that does not show its fence within the bound,
+  and a migration source in the first phase of its cutover window, whose
+  rows read `OK` while its dm-linears are only suspended, can be fenced
+  after the fence-last leg. A side whose DN9 gate closes again under
+  `provisioned` true reads its per-CN rows `PROVISIONING`, so the round
+  waits for it to the bound, as for any side that does not show its fence; a
+  side the request does not call provisioned has never exported, as the flag
+  only turns true (`dnagent.md` DN9). A write is lost when the fence of a
+  side fenced after the fence-last leg falls after the write's copy landed
+  on the side and before md's record of the fence-last leg's failure reaches
+  it, since the start
   then copies the fence-last leg, which missed the write. That window
   opens when the fence-last leg's fence begins to hold IO and lasts about
   as long as that fence holds it: its reload, or until a later converge

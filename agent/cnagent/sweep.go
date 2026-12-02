@@ -1614,9 +1614,10 @@ func (s *CnAgentServer) reportDms(res *agent.SweepResult, groups ...[]string) {
 // discarded nor removed, and its id stays: the layer names it as a leftover
 // (CN8, CN14). A start on a local file older than the node lacks the
 // volumes made since, and deleting them there would lose their data: the
-// worker's request would build each again over the deleted id, a new empty
-// id where it lists the volume uncreated, with no report, and a row that
-// reads the id lost where it lists it created. The
+// worker's request would build each again over the deleted id, a new id
+// where it lists the volume uncreated (empty, or a new snapshot of the
+// origin), with no report, and a row that reads the id lost where it lists
+// it created. The
 // leftover brings the worker's request; one that lists the volume builds on
 // it, and one that does not deletes the id then. st is nil only in the
 // node-level chain, whose wanted set holds no pool, so nothing is deleted

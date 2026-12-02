@@ -3746,8 +3746,9 @@ and L7 names the volume as a leftover, so the round's verdict brings the
 worker's request, which builds on the kept volume where it lists the td and
 deletes the id where it does not. Reason: a local file older than the node
 lacks every td made since, and the worker's newer request would build each
-such td again over the deleted id: a new, empty id where it lists the td
-uncreated, with no report, and a row that reads the id lost
+such td again over the deleted id: a new id where it lists the td
+uncreated, empty for a plain td and a new snapshot of the origin for a
+snapshot, with no report, and a row that reads the id lost
 (`RES_REASON_THIN_ID_LOST`) where it lists the td created; so a delete at
 the start would lose that data.
 

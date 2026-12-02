@@ -277,9 +277,11 @@ status and the reason of the row it shows follow where it has them:
   `standby` line also names an enabled standby with no health epoch whose
   latest report reads more legs in error than another candidate's, with
   both counts: a failover passes over it too, by the legs two of its
-  reports in a row read so, unless the candidate that reads fewer stands
-  on a controller node with a health epoch, which a `health` line names;
-  the failover then takes the standby this line names. Look at its paths
+  reports in a row read so, unless every candidate that reads fewer
+  stands on a controller node with a health epoch, which a `health` line
+  names, and this standby's node has none: the failover first passes over
+  standbys on such nodes, so it can then take the standby this line
+  names. Look at its paths
   the same way.
 - `worker`: no worker of a role (dn, cn or sp) has its record in etcd,
   the record a running worker writes again every few seconds; or one
@@ -7315,16 +7317,18 @@ Safe steps, in this order, the order the e2e suite's upgrade case ran
    reach a migration's new side during its copy, which only the new
    build's rule for the pool ends. Read each clone
    with `dnvctl clone get --name <clone>`: one whose `src_ns_idx` is 0 or
-   4294967295 was stored by an older build, which read 0 as any namespace
-   of the source, so its copy may hold another namespace's data, and
-   4294967295 as a namespace no source has, so it waited for ever. The new build builds no such
-   clone once its primary moves, its node restarts or the pool's level
-   takes clones down, and its volume then serves nothing. Before the
-   upgrade, let its copy end and check the data, or end the move as
-   [Move a volume to another pool](#move-a-volume-to-another-pool), Steps
-   that can lose data, says, and make it again with `--src-idx`. A clone
-   left so shows a line of kind clone in the status read after the
-   upgrade, which step 12 then expects.
+   4294967295 was stored by an older build. That build read 0 as any
+   namespace of the source, so the copy of a clone with 0 may hold another
+   namespace's data; the new build builds no such clone once its primary
+   moves, its node restarts or the pool's level takes clones down, and its
+   volume then serves nothing. Before the upgrade, let its copy end and
+   check the data, or end the move as [Move a volume to another
+   pool](#move-a-volume-to-another-pool), Steps that can lose data, says,
+   and make it again with `--src-idx`. The older build read 4294967295 as
+   a namespace no source has, so such a clone never copied and its volume
+   serves nothing under either build: end the move and make it again the
+   same way. A clone left so shows a line of kind clone in the status
+   read after the upgrade, which step 12 then expects.
 2. Stop every worker first: `systemctl stop dnv-worker.service` on each
    control-plane machine. It returns once the worker has ended. Check with
    `systemctl is-active dnv-worker.service` that none still runs.
@@ -7391,8 +7395,8 @@ Safe steps, in this order, the order the e2e suite's upgrade case ran
     --name <cluster>`, every page of it, shows for each cluster no line
     that step 1 did not show, and after an upgrade from 0.1 no line at
     all, save the line of a clone whose `src_ns_idx` is 0 or 4294967295
-    that step 1 names, and the worker's log holds no `reaction applied` record. Take a
-    new backup.
+    that step 1 names, and the worker's log holds no `reaction applied`
+    record. Take a new backup.
 
 For an upgrade from 0.1, also:
 

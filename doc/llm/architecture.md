@@ -6582,8 +6582,9 @@ round's order is part of the write safety ([D16]):
   revision and the deleted primary's id into the new primary's record
   (`Cntlr.replaced_revision`, `Cntlr.replaced_cntlr_id`), so a worker that
   takes the pool over, or restarts, during the failover or the replacement
-  runs the same hold, and the hold's end, or the end of the fence round
-  that follows it, clears the mark. The worker
+  runs the same hold, save after a failover inside a replacement's hold,
+  which clears the replacement's mark (Known limits), and the hold's end,
+  or the end of the fence round that follows it, clears the mark. The worker
   judges no reachability: a reachable old primary
   that applies its demotion within the bound is ANA inaccessible before any
   side fences it, and the bound lets the hosts of an unreachable one drop
@@ -6616,9 +6617,9 @@ the old CN's teardown usually comes before the sides fence it
 primary's record with its revision and the deleted primary's id, so a
 worker that takes the pool over, or restarts, before that hold ends runs
 it too, unless a failover inside the hold has demoted that new primary,
-which clears the mark (Known limits). A replacement of a standby holds nothing more than
-the sides-first hold, unless it comes during a demotion hold, which holds
-it like any other fan-out.
+which clears the mark (Known limits). A replacement of a standby holds
+nothing more than the sides-first hold, unless it comes during a demotion
+hold, which holds it like any other fan-out.
 
 Bitmap chunks travel over the dedicated `PushCloneBitmap` and
 `PushMigrBitmap` calls instead of the `Syncup*` requests (Bitmap push
@@ -7021,9 +7022,9 @@ demotion hold. A primary that a cntlr replacement deleted is in the same
 place, with no demotion to apply, when its CN's teardown outlasts the
 demotion hold, or when the pool's coordinator changes before that hold
 ends after a replacement an older build committed or one whose new primary
-a failover demotes inside that hold (Known limits). The md arrays of such an old primary fail once the sides
-have fenced its legs ([D16], whose write-safety, and its gap, the
-paragraph above explains), and the errors nvmet returns on the
+a failover demotes inside that hold (Known limits). The md arrays of such an
+old primary fail once the sides have fenced its legs ([D16], whose
+write-safety, and its gap, the paragraph above explains), and the errors nvmet returns on the
 still-optimized path are target-internal (DNR), not path errors — host
 multipath does **not** retry them on the new primary's path, so
 applications can see IO errors until the old primary applies its
