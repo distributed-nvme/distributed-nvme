@@ -472,7 +472,7 @@ The vocabulary of dnv in alphabetical order, one entry per term, with synonyms s
 
 **persistent volume claim, claim** — A Kubernetes user's request for a volume of a storage class, which the controller plugin turns into a storage pool of its own (see `csi.md`, The volume model). Not the claim rule.
 
-**placement bound** — The e2e suite's default count of dn agents per disk-node guest: the least count per guest that rules out, by counting, a pick starving for disk nodes in distinct locations, sized by the ops case (see `e2e_integtest.md` E2E3).
+**placement bound** — The least count of dn agents per disk-node guest that rules out, by counting, a pick starving for disk nodes in distinct locations, sized by the ops case: the e2e suite's default count, which a run that holds the react case raises to react's own count where that is larger (see `e2e_integtest.md` E2E3).
 
 **planning snapshot** — A read-only etcd snapshot (`Snapshot`) an RPC plans from before its deciding STM: `DeleteThinDevice` walks its thin devices in one, and `GrowSlice` and the repair calls whose deciding STM is a `model` operation read the cluster conf in theirs rather than in their deciding STM, `CreateRepair` in a fresh one each round of its candidate unit (see `architecture.md`, STM discipline; `gateway.md` GW5).
 

@@ -286,8 +286,9 @@ each host connects as itself, under a host NQN distinct from the other's.
 
 **Parameters.** The slice count, by default the ceiling; the redundancy,
 md-raid1 or none, which sets the legs per group; the dn agents per disk-node
-guest, by default the placement bound, or the count of their own that the
-many-pools case and the long run take (E2E3); one case to run alone, a
+guest, by default the placement bound, raised to react's own count in a run
+that holds the react case, or the count of their own that the many-pools
+case and the long run take (E2E3); one case to run alone, a
 default case or an opt-in one (The cases); the many-pools case's pool count
 and the long run's length, which each case alone takes; the delay and the
 writer of the react case's flush stage, which that case alone takes; a
@@ -322,11 +323,19 @@ the create and its own two grows, whose scans hand each guest one of its
 emptiest disk nodes first and so take side-less nodes first (`architecture.md`,
 Finding DN candidates), ops needs a side-less disk node on as many guests as a
 group has legs, and guaranteeing that guarantees the create. The guarantee is
-sufficient, not necessary: below the bound the proof is lost, not the run. Its
+sufficient, not necessary: below the bound the proof is lost, not the run. A
+run that holds the react case is sized by react's migration step too, as that
+step needs an enabled side-less disk node on a guest outside its group's
+(E2E4). At that step, with no repair or migration open, the disk nodes that
+hold a side of react's pool are at most its groups' legs and the most retired
+legs of each group and of one grown group, as a retired leg keeps its side,
+and at least the group's own legs of them are on the group's own guests. The
+other guests are all full only if they hold the rest, so a count per guest
+above the rest over the number of those guests rules that out, and such a
+run takes the larger of that count and the placement bound. The bound's
 headroom also keeps the allocator's second tier out of reach wherever there are
 more disk-node guests than legs per group, which a run with the copy case
-needs, save where react's steer leaves no enabled side-less disk node on a
-guest outside the group's (E2E4), and as one more guest does not always lower
+needs, and as one more guest does not always lower
 the bound, a value above the per-kernel cap dies naming what the shape
 needs (E2E3).
 
@@ -402,8 +411,10 @@ the backup and the restore are the operator's acts that case tests
 (`architecture.md`, etcd backup and restore), not a write the suite makes in
 place of `dnvctl`.
 
-E2E3. **The dn agents per disk-node guest default to the placement bound.**
-An override below it is a warning naming the demand it risks, never an
+E2E3. **The dn agents per disk-node guest default to the placement bound**,
+in a run that holds the react case the larger of it and react's migration
+step's own count (Topology and parameters, The placement bound). An override
+below that default is a warning naming the demand it risks, never an
 error; a value above the per-kernel cap is a die: an operator's value is
 told to come under the cap or go, as no guest count makes it fit, and the
 die names the guest count the shape needs when the shape's own bound is
@@ -1475,12 +1486,11 @@ node (Per-operation allocation, GrowSlice), or the fresh leg of a leg repair
 the worker makes while the pool builds, which the case allows and which
 keeps out only its group's disk nodes and, at the first tier, its group's
 guests (Per-operation allocation, CreateRepair). Such a guest is one the
-create left with as many of the pool's legs as it has disk nodes: at the
-placement bound's disk nodes per guest (E2E3), the create can leave one on
-four disk-node guests, as the lab has, in a run of three or four slices, on
-none of three guests or fewer, and on five or more at other slice counts
-too; or one it left one short, whose last disk node with no side such a
-repair took before the grow drew it. The rest is measured, not
+create left with as many of the pool's legs as it has disk nodes, or one it
+left one short, whose last disk node with no side such a repair took before
+the grow drew it. The create puts one side of a group on a guest, so at the
+dn agents per guest a run with the react case takes by default (E2E3) it
+leaves no guest so near full; a lower count given to the run can. The rest is measured, not
 asserted (`architecture.md`, Known limits, A group that loses every leg at
 once under IO is broken by md). Each cut's blocks are read once the writer has
 ended and the primary reads the groups whole or the pool needs_check, through
@@ -2237,7 +2247,8 @@ stage logs the median of those fsyncs.
   timers; the meta group (a cut whose data legs share a disk node with one
   of its legs is not made, which a grow, or a repair the worker makes while
   the pool builds, can meet on a guest whose every disk node holds a side,
-  as on the lab's four disk-node guests in a run of three or four slices), a
+  as with fewer dn agents per guest than a run with the react case takes by
+  default (E2E3)), a
   group of
   one leg and a cut of the standby are
   not exercised, and the stage cuts no more once a cut has left the pool

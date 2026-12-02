@@ -1627,7 +1627,10 @@ parameters:
                       default shape on 4 DN VMs and 3 at --slice-cnt 1. It
                       covers the create AND the two grows of ops step 2,
                       whose step 8 then needs legs side-less DNs on legs
-                      different VMs. Below the bound is allowed and warns.
+                      different VMs. A run that holds the react case takes
+                      the larger of it and react step 10's own count, 6 at
+                      --slice-cnt 1 and 18 at 4 on 4 DN VMs. Below the
+                      default is allowed and warns.
                       --only many defaults to what its pools' sides need,
                       never below the bound (4 at --pool-cnt 64 on 4 DN
                       VMs), and --only soak to the larger of the bound
@@ -1999,15 +2002,46 @@ parse_args() {
 	derive_params
 }
 
+# react_dns_per_vm <dn guests> prints the dn agents per disk-node guest that
+# react step 10 needs on that many guests, or 0 in a run that does not hold
+# the react case, without redundancy, or on no more guests than a group has
+# legs. Step 10 needs an enabled disk node with no side on a guest that none
+# of the group's legs uses (react_steer, react_migr_cut). The group's live
+# legs sit on LEGS guests, one disk node each, so of all disk nodes that hold
+# a side at least LEGS are on the group's own guests, and the other
+# <guests> - LEGS guests are all full only if they hold (<guests> - LEGS) x N
+# occupied disk nodes. At step 10 at most occ = (LEGS + MAX_RETIRED_LEG_PER_GRP)
+# x (REACT_GRP_CNT + 1) disk nodes hold a side of react's pool: the legs and
+# the most retired legs of each of its groups and of one grown group, as each
+# retired leg keeps its side. So N > (occ - LEGS) / (<guests> - LEGS) is
+# enough. The step's first steer comes once no repair and no migration of the
+# pool is open (react_migr_cut), so no new leg or second side counts then.
+# The one grown group is step 2's; a grow the build makes by itself is a
+# second, whose LEGS sides the count's room covers, as it gives every group
+# the most retired legs where only the group the case repairs holds any. It
+# reads REACT_GRP_CNT, which derive_params sets first.
+react_dns_per_vm() { # <dn guests>
+	local v=$1 occ
+	if { [ -n "$ONLY" ] && [ "$ONLY" != react ]; } || [ "$REDUND" != raid1 ] ||
+		[ "$v" -le "$LEGS" ]; then
+		echo 0
+		return 0
+	fi
+	occ=$(((LEGS + MAX_RETIRED_LEG_PER_GRP) * (REACT_GRP_CNT + 1)))
+	echo $(((occ - LEGS) / (v - LEGS) + 1))
+}
+
 # derive_params computes every number the rest of the suite uses from the
 # parsed parameters. It is called at the end of parse_args, before anything
 # touches a guest.
 derive_params() {
 	# Two groups per slice — one meta, one data — for every slice, from
 	# planSpGroups (gateway/storagepool.go), and LEGS sides per group. The
-	# placement bound below reads it, so it is set first; its react twin is
-	# REACT_GRP_CNT, at the end.
+	# placement bound below reads it, and react's twin REACT_GRP_CNT, at
+	# react's own slice count, so both are set first.
 	GRP_CNT=$((2 * SLICE_CNT))
+	REACT_SLICE_CNT=$((SLICE_CNT < REACT_SLICE_CAP ? SLICE_CNT : REACT_SLICE_CAP))
+	REACT_GRP_CNT=$((2 * REACT_SLICE_CNT))
 
 	# The create's data groups as model.GroupBlocks lays out INIT_EXT_CNT x
 	# EXTENT_SIZE at DATA_BLOCK_SIZE (architecture.md, Group on-leg layout:
@@ -2108,11 +2142,9 @@ derive_params() {
 	# Steps 5 to 8 steer so that a later step can kill that leg's DN alone;
 	# step 9 so that every DN the fresh leg can land on carries no side, and
 	# its reject rule lists them all and refuses no connect to a live side.
-	# Step 10 steers its migration's destination the same way, so that the
-	# silence of that DN takes down the one leg, and dies when the steer
-	# leaves none on a VM outside the group's; and then its repair's fresh
-	# leg, so that step 14's cut of slice 0's data legs misses the meta
-	# groups' legs, and dies when the steer leaves none at all.
+	# Step 10's repair's fresh leg is steered so too, so that step 14's cut
+	# of slice 0's data legs misses the meta groups' legs, and the step dies
+	# when the steer leaves none at all.
 	# Copy step 6 does too:
 	# it needs step 5's fresh new leg on a DN that carries no other side, so
 	# that killing that DN takes down the new leg alone. The bound does not
@@ -2131,16 +2163,27 @@ derive_params() {
 	# before that DN's, and the step checks it itself. So none of them enters
 	# the count above, and each states and checks its own precondition. They
 	# are not INDEPENDENT of the bound either: the headroom it leaves keeps
-	# E2E4's tier-2 relaxation out of reach — on more DN VMs than LEGS, save
-	# where react_steer leaves no enabled disk node on a VM outside the
-	# group's — and makes a side-less DN outside the group likely, which is
-	# why a sub-bound value warns about them too.
+	# E2E4's tier-2 relaxation out of reach on more DN VMs than LEGS and makes
+	# a side-less DN outside the group likely, which is why a sub-bound value
+	# warns about them too.
+	#
+	# WHAT THE BOUND TAKES FROM REACT. React step 10 steers its migration's
+	# destination onto an enabled side-less DN on a VM that none of the
+	# group's legs uses, so that the silence of that DN takes down the one
+	# leg, and dies when the steer leaves none there. A run that holds the
+	# react case takes the larger of the count above and react's own
+	# (react_dns_per_vm), which makes such a DN certain.
 	local divisor=$((DN_VM_CNT - LEGS + 1))
 	local cap=$LEGS
 	[ "$divisor" -ge "$LEGS" ] || cap=$divisor
 	DNS_PER_VM_BOUND=$((cap * (GRP_CNT + 2) / divisor + 1))
+	# The placement bound alone, kept for the warning below: DNS_PER_VM_BOUND
+	# may take react's count in its place.
+	local ops_bound=$DNS_PER_VM_BOUND react_bound
+	react_bound=$(react_dns_per_vm "$DN_VM_CNT")
+	[ "$react_bound" -le "$DNS_PER_VM_BOUND" ] || DNS_PER_VM_BOUND=$react_bound
 	# (a)'s own least N, kept only for the warning below: an override between
-	# this and DNS_PER_VM_BOUND builds the sp fine and dies in ops step 8.
+	# this and the placement bound builds the sp fine and dies in ops step 8.
 	local create_bound=$((cap * (GRP_CNT - 1) / divisor + 1))
 
 	if [ -n "$DNS_PER_VM_OPT" ]; then
@@ -2163,8 +2206,21 @@ derive_params() {
 			# put both sides of one leg on one kernel, where
 			# SideToCnNqn (common/name_fmt.go) — which carries no dn_id —
 			# collides between the two agents.
+			if [ "$DNS_PER_VM" -ge "$ops_bound" ]; then
+				# Below react's count alone: only react step 10's demand is
+				# at risk.
+				log "WARNING: --dns-per-vm $DNS_PER_VM is below react step 10's" \
+					"count $DNS_PER_VM_BOUND for $DN_VM_CNT DN VMs,"
+				log "         $SLICE_CNT slices and $REDUND, though at or above" \
+					"the placement bound $ops_bound. Step 10 needs"
+				log "         an enabled side-less disk node on a VM outside its" \
+					"group's for its migration's"
+				log "         destination, and DIES without one."
+			fi
+		fi
+		if [ "$DNS_PER_VM" -lt "$ops_bound" ]; then
 			log "WARNING: --dns-per-vm $DNS_PER_VM is below the placement" \
-				"bound $DNS_PER_VM_BOUND for $DN_VM_CNT DN VMs,"
+				"bound $ops_bound for $DN_VM_CNT DN VMs,"
 			log "         $SLICE_CNT slices and $REDUND. The ops case's step" \
 				"8 needs $LEGS side-less disk nodes on"
 			log "         $LEGS different VMs after its two grows, and it" \
@@ -2247,13 +2303,16 @@ derive_params() {
 	# the guest count only when the shape's own bound is above the cap too;
 	# a bound within the cap needs no guest the run lacks (E2E3).
 	if [ "$DNS_PER_VM" -gt "$MAX_DNS_PER_VM" ]; then
-		local v d c want=0 guests=""
+		local v d c b r want=0 guests=""
 		if [ "$DNS_PER_VM_BOUND" -gt "$MAX_DNS_PER_VM" ]; then
 			for ((v = DN_VM_CNT + 1; v <= DN_VM_CNT + MAX_DNS_PER_VM; v++)); do
 				d=$((v - LEGS + 1))
 				c=$LEGS
 				[ "$d" -ge "$LEGS" ] || c=$d
-				if [ $((c * (GRP_CNT + 2) / d + 1)) -le "$MAX_DNS_PER_VM" ]; then
+				b=$((c * (GRP_CNT + 2) / d + 1))
+				r=$(react_dns_per_vm "$v")
+				[ "$r" -le "$b" ] || b=$r
+				if [ "$b" -le "$MAX_DNS_PER_VM" ]; then
 					want=$v
 					break
 				fi
@@ -2390,14 +2449,12 @@ derive_params() {
 	# SP_ZERO_BYTES, RUN_CAP_BYTES and TD_UNIT (the many-pools and soak
 	# cases' RUN_CAP_BYTES from MANY_RUN_CAP_BYTES and SOAK_RUN_CAP_BYTES).
 	# React's four numbers repeat the run's formulas above at its own
-	# slice count.
+	# slice count; its slice and group counts are set at the top.
 	RUN_SLICE_CNT=$SLICE_CNT
 	RUN_GRP_CNT=$GRP_CNT
 	RUN_SP_ZERO_BYTES=$SP_ZERO_BYTES
 	RUN_SHAPE_CAP_BYTES=$RUN_CAP_BYTES
 	RUN_TD_UNIT=$TD_UNIT
-	REACT_SLICE_CNT=$((SLICE_CNT < REACT_SLICE_CAP ? SLICE_CNT : REACT_SLICE_CAP))
-	REACT_GRP_CNT=$((2 * REACT_SLICE_CNT))
 	REACT_SP_ZERO_BYTES=$((LEGS * REACT_SLICE_CNT * (EXTENT_SIZE + DATA_ZERO_BYTES)))
 	REACT_RUN_CAP_BYTES=$((REACT_SP_ZERO_BYTES + DN_TOTAL * DN_PAT_BYTES + RUN_SLACK_BYTES))
 	REACT_TD_UNIT=$((REACT_SLICE_CNT * TD_SLICE_BYTES))
@@ -30243,10 +30300,11 @@ react_fsync_kmsg() { # <tag>
 # out no disk node (GrowSlice), or a build-time leg repair's fresh leg
 # (react_snapshot, CreateRepair), drew a guest every disk node of which held
 # a side: one the create left with as many of the pool's legs as it has disk
-# nodes, as it can on four disk-node guests in a run of three or four slices
-# at the placement bound's disk nodes per guest (E2E3, derive_params), or one
-# it left one short, whose last disk node with no side such a repair took
-# before the grow drew it. A run without redundancy, whose groups have one
+# nodes, or one it left one short, whose last disk node with no side such a
+# repair took before the grow drew it. At the dn agents per guest a run with
+# the react case takes by default (E2E3, derive_params) the create, which puts
+# one side of a group on a guest, leaves no guest so near full, so that takes
+# a lower --dns-per-vm. A run without redundancy, whose groups have one
 # leg, skips the step.
 REACT_GCUT_SECS="3 8 20 60"
 REACT_GCUT_CN=-1
