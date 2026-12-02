@@ -1920,7 +1920,8 @@ func FailoverPassingOver(
 }
 
 // ClearCntlrDemotion clears the demoted_revision of cntlr cntlrId once the
-// sp worker's demotion hold for it has ended (dnv-worker.md RW22): only
+// sp worker's demotion hold for it, or the fence round after that hold, has
+// ended (dnv-worker.md RW22, RW24): only
 // while the record still carries revision, so that a later failover's value
 // is never lost. It bumps no revision: no agent reads the field, which the
 // cntlr's request leaves out. It reports whether it wrote; a cntlr that is

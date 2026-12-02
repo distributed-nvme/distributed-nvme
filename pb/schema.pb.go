@@ -5024,7 +5024,8 @@ type Cntlr struct {
 	// none is pending: the sp worker runs its demotion hold from it even
 	// when no child of its handed this cntlr its primary plan, as after a
 	// restart or a handoff (dnv-worker.md RW22), and clears it, in a write
-	// that bumps no revision, once that hold ends. A failover that makes
+	// that bumps no revision, once that hold ends, or once the fence round
+	// that follows it ends (dnv-worker.md RW24). A failover that makes
 	// the cntlr the primary again clears it too. The worker's alone: the
 	// cntlr's request leaves it out. Appended, never renumbered.
 	DemotedRevision uint64 `protobuf:"varint,8,opt,name=demoted_revision,json=demotedRevision,proto3" json:"demoted_revision,omitempty"`

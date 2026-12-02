@@ -369,8 +369,9 @@ always means the SP's `DmPoolConf.data_block_size`.
 * **demoted_revision** — `Cntlr.demoted_revision`: the revision of the
   failover that made the cntlr a standby, written by that failover's
   transaction and cleared by the sp worker, in a write that bumps no
-  revision, once its demotion hold for the cntlr ends (`dnv-worker.md`
-  RW22), or by a failover that makes the cntlr the primary again. The
+  revision, once its demotion hold for the cntlr ends, or, where a fence
+  round follows the hold, once that round ends (`dnv-worker.md` RW22,
+  RW24), or by a failover that makes the cntlr the primary again. The
   worker's alone: the cntlr's request leaves it out.
 * **primary_revision** — `Cntlr.primary_revision`: the revision of the
   failover that made the cntlr the primary, its **term**, written by that
@@ -6559,8 +6560,9 @@ round's order is part of the write safety ([D16]):
   `DemotionHoldTimeout` at most (`dnv-worker.md` RW22).
   The failover's transaction writes its revision into the old primary's
   record (`Cntlr.demoted_revision`), so a worker that takes the pool over,
-  or restarts, during the failover runs the same hold, and the hold's end
-  clears it. The worker judges no reachability: a reachable old primary
+  or restarts, during the failover runs the same hold, and the hold's end,
+  or the end of the fence round that follows it, clears it. The worker
+  judges no reachability: a reachable old primary
   that applies its demotion within the bound is ANA inaccessible before any
   side fences it, and the bound lets the hosts of an unreachable one drop
   the path the failover withdrew (Failover, [D16]).

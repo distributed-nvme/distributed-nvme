@@ -178,7 +178,7 @@ scheduled, one that lacks `done_epoch` as a group with no check ended so,
 and one that lacks `bound_epoch` as a group whose last request did not end
 at the bound (AR16). Nothing else in the
 schema is this document's; in particular `Cntlr.demoted_revision`, which
-RW22's demotion hold reads and clears, is `architecture.md`'s
+RW22's demotion hold reads and RW22 and RW24 clear, is `architecture.md`'s
 (Terminology and object model), and `Migration` carries no other field of this
 document's, because no reaction starts a migration (Automatic reactions),
 and leg repair's end of one (AR8) reads its `cutover_pending` and deletes
@@ -2563,7 +2563,9 @@ AR5's triggers; the fan-out's plan makes it a standby and its record names
 a demotion (`demoted_revision`, which `model.Failover` writes in the
 failover's own transaction, MD6) that its child has not reported applied,
 or that no child of the coordinator's could report, unless the demotion
-hold already waits for it at that revision or a newer one; and the cntlr's
+hold already waits for it at that revision or a newer one, or holds its
+record at that revision or a newer one in the marks a fence round keeps and
+a hold that ends a round takes over (below); and the cntlr's
 running child was last handed a primary plan and the `SpConf` no longer
 lists it, in an SP that is not being drained, as after a cntlr replacement
 of the primary (AR7), which deleted it. A primary the conf still lists but
@@ -2634,10 +2636,17 @@ handoff — as when the failover's owner lost the shard before its demotion
 hold ended, or when the other owner of an overlap (VW7) decided the
 failover before this one's first hold started its cntlr children. The
 failover's transaction writes it, so every coordinator
-from then on finds it; the demoted cntlr is handed its standby plan at once,
-a new child started for it, and the hold waits for that child's report as
-for any other. The demotion hold's end clears `demoted_revision` on each
-demoted cntlr whose record named it (`model.ClearCntlrDemotion`), only while
+from then on finds it, one that starts during the fence round that follows
+the hold (RW24) among them; the demoted cntlr is handed its standby plan at
+once, a new child started for it, and the hold waits for that child's report
+as for any other, and the coordinator then runs its own fence round from
+the group's stored fence-last leg. The demotion hold's end clears
+`demoted_revision` on each demoted cntlr whose record named it, where no
+fence round follows the hold, and the fence round's end clears it where one
+does (`model.ClearCntlrDemotion`), so the record names the demotion until
+the sides are fenced in order; a fan-out during the round takes a record's
+demotion that the round still holds for no new demotion. The clear runs only
+while
 the record still carries the revision the hold read, in a write that bumps
 no revision, since no agent reads the field: the cntlr's request leaves it
 out (RW16), so the clear changes no request. A clear that fails is logged
@@ -2724,9 +2733,11 @@ fence-last legs' held plans, hands its other sides at once and keeps the
 round's deadline; one of a newer revision takes the sides the round waits
 for afresh from its own load, as RW14's barrier does, and the fence-last
 and in-sync legs stay those the round began with. A demotion found during
-the round ends it and begins a demotion hold, whose end runs a new round;
-a round so ended logs nothing, and every other end of a round logs `sp
-fence round ended` (Log records). Reason: a write in flight through an
+the round ends it and begins a demotion hold, which takes over the
+records the round held and whose end runs a new round; a round so ended
+logs nothing, and every other end of a round logs `sp fence round ended`
+(Log records) and clears the `demoted_revision` of each demoted cntlr whose
+record the round held (RW22). Reason: a write in flight through an
 old primary that still serves fails on every leg the round fences and
 lands on the fence-last leg, so every write md acknowledged is on that
 leg. md's record of the failed legs then reaches the fence-last leg
@@ -6342,8 +6353,9 @@ within the wait — always for an old primary on a dead CN, or one cut off
 from the worker — and at a replacement of the primary fanned out by a
 coordinator with a running child of the deleted cntlr, which then reports
 nothing (RW22); `sp demotion clear failed` a clear of a
-demoted cntlr's `demoted_revision` at the end of that hold that failed,
-with its error (RW22); `sp fence round ended` the end of RW24's fence
+demoted cntlr's `demoted_revision` at the end of that hold, or of the
+fence round after it, that failed, with its error (RW22); `sp fence round
+ended` the end of RW24's fence
 round by its reports or its bound, one record per such end, with the count
 of the fence-last legs' sides handed, the count of the round's sides it
 waited for that had not reported, zero when the reports ended it, the

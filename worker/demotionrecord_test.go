@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/distributed-nvme/distributed-nvme/common"
 	"github.com/distributed-nvme/distributed-nvme/model"
 	"github.com/distributed-nvme/distributed-nvme/pb"
 )
@@ -522,4 +523,218 @@ func TestANewerDemotionRearmsTheHold(t *testing.T) {
 		{spCntlrPrimary, bump}}) {
 		t.Fatalf("clears %+v, want the newer demotion's at %d", got, bump)
 	}
+}
+
+// TestTheDemotionRecordOutlivesTheFenceRound: a failover whose old primary
+// reports its demotion at once, with leg D's side holding its syncup, so the
+// fence round runs. The old primary's record must keep its demotion while the
+// round runs, and lose it once the round has ended (RW22, RW24).
+func TestTheDemotionRecordOutlivesTheFenceRound(t *testing.T) {
+	const bump = testSpRev + 1
+	h := newFenceHarness(t, spCnA, heldD(bump), nil)
+	rev := h.ops.commitFailover(spCntlrPrimary, spCntlrStandby)
+	if rev != bump {
+		t.Fatalf("the failover wrote revision %d, want %d", rev, bump)
+	}
+	h.w.update(desiredState{revision: rev, handle: testSpName})
+	h.awaitRoundSides(rev)
+	h.settleNoLast(rev, "before leg D's side reported the fence")
+	if got := h.ops.clearCalls(); len(got) != 0 {
+		t.Fatalf("the record's demotion was cleared during the fence "+
+			"round: %+v", got)
+	}
+	h.release(spSideD, rev)
+	h.awaitLast(rev)
+	waitFor(t, "the record's demotion cleared once the round ended",
+		func() bool {
+			return slices.Equal(h.ops.clearCalls(), []demotionClear{
+				{spCntlrPrimary, rev}})
+		})
+}
+
+// TestAFanOutInTheFenceRoundRunsNoSecondDemotionHold: the old primary never
+// answers its demotion, so the demotion hold ends by its timer and the
+// record's demotion stays unreported; a bump during the fence round, whose
+// load still reads the record's demotion, must run no second demotion hold:
+// the fence-last sides go as soon as leg D's side reports.
+func TestAFanOutInTheFenceRoundRunsNoSecondDemotionHold(t *testing.T) {
+	const bump = testSpRev + 1
+	h := newFenceHarness(t, spCnA, heldD(bump), nil)
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	stub := h.cntlrs[spCnA]
+	stub.mu.Lock()
+	stub.syncupReply = func(req *pb.SyncupCntlrRequest) *pb.SyncupCntlrReply {
+		if req.GetRevision() > testSpRev {
+			<-gate
+		}
+		return &pb.SyncupCntlrReply{Revision: req.GetRevision()}
+	}
+	stub.mu.Unlock()
+	rev := h.ops.commitFailover(spCntlrPrimary, spCntlrStandby)
+	h.w.update(desiredState{revision: rev, handle: testSpName})
+	waitFor(t, "the old primary sent its demotion", func() bool {
+		for _, req := range h.cntlrs[spCnA].syncups() {
+			if req.GetRevision() == rev && !req.GetCntlr().GetPrimary() {
+				return true
+			}
+		}
+		return false
+	})
+	h.clk.advance(h.deps.tmo.demotionHold)
+	h.awaitRoundSides(rev)
+	if n := len(h.logs.withMsg(msgSpDemotionUnsynced)); n != 1 {
+		t.Fatalf("%d %q records after the hold's timer, want 1", n,
+			msgSpDemotionUnsynced)
+	}
+	loads := h.ops.loadCnt()
+	next := h.ops.commitBump()
+	h.w.update(desiredState{revision: next, handle: testSpName})
+	waitFor(t, "the bump's fan-out", func() bool {
+		return h.ops.loadCnt() > loads
+	})
+	time.Sleep(100 * time.Millisecond)
+	h.release(spSideD, rev)
+	h.release(spSideD, next)
+	h.awaitLast(next)
+	if n := len(h.logs.withMsg(msgSpDemotionUnsynced)); n != 1 {
+		t.Fatalf("%d %q records, want the failover's one: the bump ran "+
+			"a second demotion hold", n, msgSpDemotionUnsynced)
+	}
+	waitFor(t, "the record's demotion cleared once", func() bool {
+		return slices.Equal(h.ops.clearCalls(), []demotionClear{
+			{spCntlrPrimary, rev}})
+	})
+}
+
+// TestACoordinatorStartedDuringTheFenceRoundOrdersTheSides: a second
+// coordinator starts, as after a handoff or in an overlap, while the first
+// one's fence round runs with leg D's side holding its syncup. It finds the
+// old primary's record, which the round keeps, runs its own hold and round
+// from the group's stored fence-last leg, and sends the fence-last sides the
+// failover only once leg D's side has reported it (RW22, RW24).
+func TestACoordinatorStartedDuringTheFenceRoundOrdersTheSides(t *testing.T) {
+	const bump = testSpRev + 1
+	h := newFenceHarness(t, spCnA, heldD(bump), nil)
+	rev := h.ops.commitFailover(spCntlrPrimary, spCntlrStandby)
+	h.w.update(desiredState{revision: rev, handle: testSpName})
+	h.awaitRoundSides(rev)
+	h.settleNoLast(rev, "in the first coordinator's round")
+	loads := h.ops.loadCnt()
+	w2 := startSpWorker(revWorkerParams{
+		deps:    h.deps,
+		role:    common.WorkerRoleSp,
+		shard:   testShard,
+		cid:     testCid,
+		id:      testSpId,
+		seed:    seedOf(4),
+		desired: desiredState{revision: rev, handle: testSpName},
+	}, h.ops)
+	t.Cleanup(w2.stop)
+	t.Cleanup(h.releaseAll)
+	waitFor(t, "the second coordinator's load", func() bool {
+		return h.ops.loadCnt() > loads
+	})
+	h.settleNoLast(rev, "after the second coordinator started")
+	h.release(spSideD, rev)
+	h.awaitLast(rev)
+}
+
+// TestACoordinatorThatStartsOnTheRecordFencesTheStoredLegLast: a coordinator
+// that starts on a failed-over pool whose old primary's record names the
+// failover and whose group stores its fence-last leg runs the demotion hold
+// and then its fence round from that leg: the fence-last sides wait for leg
+// D's side, and the record is cleared once, at the round's end.
+func TestACoordinatorThatStartsOnTheRecordFencesTheStoredLegLast(t *testing.T) {
+	h := newSpHarness(t)
+	h.addFixtureAgents()
+	state := failoverFixture(testSpRev)
+	state.Cntlrs[spCntlrPrimary].DemotedRevision = testSpRev
+	state.Slices[spSliceA].DataGrpList[0].FenceLastLegId = spLegMigr
+	h.ops.setState(state)
+	var mu sync.Mutex
+	seq := int64(0)
+	first := map[uint64]int64{}
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	for _, stub := range h.sides {
+		stub.syncupReply = func(req *pb.SyncupSideRequest) *pb.SyncupSideReply {
+			id := req.GetSidePointer().GetSideId()
+			mu.Lock()
+			seq++
+			if _, ok := first[id]; !ok {
+				first[id] = seq
+			}
+			mu.Unlock()
+			if id == spSideD {
+				<-gate
+			}
+			return &pb.SyncupSideReply{Revision: req.GetRevision()}
+		}
+	}
+	w := h.start()
+	t.Cleanup(release)
+	h.reactWith(w, &fakeReactionOps{})
+	sent := func(id uint64) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		_, ok := first[id]
+		return ok
+	}
+	waitFor(t, "the round's sides", func() bool {
+		return sent(spSideMeta) && sent(spSideB) && sent(spSideD)
+	})
+	time.Sleep(300 * time.Millisecond)
+	if sent(spSideSrc) || sent(spSideDst) {
+		t.Fatalf("a fence-last side was sent before leg D's side reported")
+	}
+	if got := h.ops.clearCalls(); len(got) != 0 {
+		t.Fatalf("the record was cleared during the round: %v", got)
+	}
+	release()
+	waitFor(t, "the fence-last sides", func() bool {
+		return sent(spSideSrc) && sent(spSideDst)
+	})
+	waitFor(t, "the record cleared once", func() bool {
+		return len(h.ops.clearCalls()) == 1
+	})
+	if n := len(h.logs.withMsg(msgSpFenceRoundEnded)); n != 1 {
+		t.Fatalf("%d %q records, want 1", n, msgSpFenceRoundEnded)
+	}
+}
+
+// TestADemotionDuringTheFenceRoundTakesItsRecordsOver: a second failover,
+// back to the first primary, demotes the new primary while the first
+// failover's fence round runs. The demotion hold that ends the round takes
+// the round's record over, so once the holds and rounds have ended both old
+// primaries' records are cleared, each at its own failover's revision.
+func TestADemotionDuringTheFenceRoundTakesItsRecordsOver(t *testing.T) {
+	const bump = testSpRev + 1
+	h := newFenceHarness(t, spCnA, heldD(bump), nil)
+	t.Cleanup(h.releaseAll)
+	rev := h.ops.commitFailover(spCntlrPrimary, spCntlrStandby)
+	h.w.update(desiredState{revision: rev, handle: testSpName})
+	h.awaitRoundSides(rev)
+	h.settleNoLast(rev, "in the first failover's round")
+	rev2 := h.ops.commitFailover(spCntlrStandby, spCntlrPrimary)
+	h.w.update(desiredState{revision: rev2, handle: testSpName})
+	waitFor(t, "the second demotion sent", func() bool {
+		for _, stub := range h.cntlrs {
+			for _, req := range stub.syncups() {
+				if req.GetRevision() == rev2 &&
+					!req.GetCntlr().GetPrimary() {
+					return true
+				}
+			}
+		}
+		return false
+	})
+	h.clk.advance(h.deps.tmo.demotionHold)
+	h.releaseAll()
+	waitFor(t, "both records cleared", func() bool {
+		got := h.ops.clearCalls()
+		return slices.Contains(got, demotionClear{spCntlrPrimary, rev}) &&
+			slices.Contains(got, demotionClear{spCntlrStandby, rev2})
+	})
 }

@@ -562,7 +562,9 @@ host on the old primary's path reading zeros where it wrote (section 8).
   new primary starts from it. The worker learns which leg md copies from
   in the primary's reports, and keeps it in the group's record too, so a
   worker that restarts or takes the pool over knows the leg from its first
-  failover. The loss stays possible in these cases. A disk node so loaded
+  failover, also during that wait, as the old primary's record names the
+  failover until the wait ends. The loss stays possible in these cases. A
+  disk node so loaded
   that it misses its check rounds while it still serves the old primary,
   or one that does not report its fence within the five intervals: on the
   lab VMs at 32 slices, where 45 disk nodes share each VM that runs disk

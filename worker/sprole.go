@@ -2374,7 +2374,11 @@ type cntlrHold struct {
 	// of its demotion; nil when that hold is over, or never began.
 	demoted map[uint64]uint64
 	// marks maps each demoted cntlr whose record names a demotion
-	// (demoted_revision) to that revision, which the hold's end clears.
+	// (demoted_revision) to that revision: the hold's end clears them when no
+	// fence round follows, else the round keeps them and its end clears them
+	// (endFence), and a hold that ends a round takes them over; demotions
+	// takes no record a mark holds at that revision or a newer one for a new
+	// demotion.
 	marks map[uint64]uint64
 	// sides are the side plans RW22's demotion hold keeps back.
 	sides map[sideKey]*sidePlan
@@ -2447,7 +2451,9 @@ func (w *spWorker) demoting() bool {
 // record names a demotion (demoted_revision) that its child has not reported
 // applied, or that has no child — as after a restart or a handoff during a
 // failover — unless the demotion hold already waits for it at that
-// revision or a newer one; and a cntlr whose child was last handed a
+// revision or a newer one, or the hold's marks, which a fence round keeps
+// and a hold that ends a round takes over, hold it so; and a cntlr whose
+// child was last handed a
 // primary plan and that the SpConf no longer lists, in an SP that is not
 // being drained: one a replacement of the primary deleted. A primary the
 // conf still lists but the plan leaves idle (RW14), and one a drain
@@ -2460,10 +2466,12 @@ func (w *spWorker) demotions(plan *spPlan) map[uint64]uint64 {
 		}
 		child, ok := w.cntlrs[cntlrId]
 		heldAt, held := w.held.demotedOf()[cntlrId]
+		markAt, marked := w.held.marksOf()[cntlrId]
 		switch {
 		case ok && child.plan.primary:
 		case next.demotedRev != 0 && (!ok || child.synced < next.demotedRev) &&
-			!(held && heldAt >= next.demotedRev):
+			!(held && heldAt >= next.demotedRev) &&
+			!(marked && markAt >= next.demotedRev):
 		default:
 			continue
 		}
@@ -2486,6 +2494,15 @@ func (h *cntlrHold) demotedOf() map[uint64]uint64 {
 		return nil
 	}
 	return h.demoted
+}
+
+// marksOf is the hold's marks, the record demotions whose hold or fence
+// round this coordinator runs, nil for no hold.
+func (h *cntlrHold) marksOf() map[uint64]uint64 {
+	if h == nil {
+		return nil
+	}
+	return h.marks
 }
 
 // holdDemotion is RW22's demotion hold: every cntlr the fan-out demotes is
@@ -2511,10 +2528,14 @@ func (h *cntlrHold) demotedOf() map[uint64]uint64 {
 // barrier begins again when the demotion hold ends.
 func (w *spWorker) holdDemotion(plan *spPlan, fresh map[uint64]uint64) {
 	if !w.demoting() {
+		// A demotion found during RW24's fence round takes over the marks
+		// the round held: this hold's end clears them, or its round's.
+		var marks map[uint64]uint64
 		if w.held != nil {
 			w.held.timer.stop()
+			marks = w.held.marks
 		}
-		w.held = &cntlrHold{demoted: make(map[uint64]uint64)}
+		w.held = &cntlrHold{demoted: make(map[uint64]uint64), marks: marks}
 	}
 	held := w.held
 	if len(fresh) > 0 || held.timer == nil {
@@ -2615,14 +2636,18 @@ func (w *spWorker) endDemotion(ctx context.Context, expired bool) {
 	held.timer.stop()
 	held.timer = w.deps.clk.newTimer(w.tickPeriod())
 	sides := held.sides
-	marks := held.marks
 	held.demoted = nil
-	held.marks = nil
 	held.sides = nil
-	if !w.startFence(sides) {
-		held.awaited = awaitedSides(sides)
-		w.handSides(sides)
+	if w.startFence(sides) {
+		// RW24: the round keeps the marks, and its end clears the records
+		// (endFence), so a coordinator that starts during the round still
+		// finds the demotion and orders the sides.
+		return
 	}
+	marks := held.marks
+	held.marks = nil
+	held.awaited = awaitedSides(sides)
+	w.handSides(sides)
 	w.clearDemotions(ctx, marks)
 }
 
@@ -2773,8 +2798,9 @@ func (w *spWorker) fenceUnanswered() int {
 // endFence ends RW24's fence round, by the reports or by its bound: the
 // fence-last legs' sides are handed the fan-out, and RW14's sides-first
 // barrier begins over every side of the round's newest fan-out, with its own
-// bound of one cntlr_interval from now. The record gives the round's wait and
-// the count of sides it waited for that had not reported.
+// bound of one cntlr_interval from now, and the records of the demotions the
+// round held are cleared (clearDemotions). The record gives the round's wait
+// and the count of sides it waited for that had not reported.
 func (w *spWorker) endFence(ctx context.Context) {
 	held := w.held
 	slog.InfoContext(ctx, msgSpFenceRoundEnded,
@@ -2788,19 +2814,23 @@ func (w *spWorker) endFence(ctx context.Context) {
 	)
 	last := held.lastPlans
 	sides := held.fenceSides
+	marks := held.marks
 	held.lastPlans = nil
 	held.lastLegs = nil
 	held.inSyncLegs = nil
 	held.fenceAwaited = nil
 	held.fenceSides = nil
+	held.marks = nil
 	held.timer.stop()
 	held.timer = w.deps.clk.newTimer(w.tickPeriod())
 	held.awaited = awaitedSides(sides)
 	w.handSides(last)
+	w.clearDemotions(ctx, marks)
 }
 
 // clearDemotions clears the demoted_revision of each cntlr whose record
-// named the demotion the hold has just ended (RW22), in ascending cntlr id,
+// named the demotion whose hold, or the fence round after it, has just ended
+// (RW22, RW24), in ascending cntlr id,
 // each only while its record still carries the revision the hold read, in a
 // write that bumps nothing. A clear that fails is logged; the record keeps
 // the revision, and a later fan-out that finds no report of the cntlr at it
