@@ -77,12 +77,13 @@ func groupOverridesOf() ([]pb.ForcedStartOverride, error) {
 
 // groupOverrideHelp is the help of --override on both leaves.
 const groupOverrideHelp = "comma list of the forced-start refusals to " +
-	"pass, override_list: older-leg, a member the start overwrites holds " +
-	"a higher md change count of the same array, so newer data, which is " +
-	"lost; bad-blocks, the named leg carries a bad-block list, which the " +
-	"start drops, so md serves the listed regions as written; partial, the " +
-	"named leg is a taken-back leg md once wrote onto. A start passes only " +
-	"the kinds named"
+	"pass, override_list: older-leg, a member the start overwrites, or the " +
+	"open repair's bad leg, which it leaves out of the array, holds a " +
+	"higher md change count of the same array, so newer data, which is " +
+	"lost or left out; bad-blocks, the named leg carries a bad-block list, " +
+	"which the start drops, so md serves the listed regions as written; " +
+	"partial, the named leg is a taken-back leg md once wrote onto. A " +
+	"start passes only the kinds named"
 
 // registerGroup adds the `group` noun to the root. The two writes carry an
 // `sp_rev` token when --rev is given (CT3); the inspect, a read, carries
@@ -156,7 +157,8 @@ func groupInspectCmd() *cobra.Command {
 // that repair is created or started, as the gateway's refusal says. --cancel withdraws the group's mark instead of
 // writing one. --override names the refusals the start passes, each by its
 // word (groupOverrideWords): older-leg, a named leg whose md change count is
-// below that of a full member of the same array the start would zero;
+// below that of a full member of the same array the start would zero, or of
+// the open repair's bad leg, which the start leaves out of the array;
 // bad-blocks, a named leg that carries a bad-block list, which the start
 // drops (cnagent.md CN12); partial, a taken-back leg that carries the
 // partial mark (architecture.md, Retired legs). A start passes a refusal

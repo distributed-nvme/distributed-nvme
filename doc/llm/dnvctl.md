@@ -850,7 +850,8 @@ by `--leg`. With `--cancel` it withdraws the group's mark instead and names
 no leg. `--override` names the refusals the start passes, a comma list of
 words each sent as its kind in `override_list`, in the order typed:
 `older-leg`, so that the start goes on from a named leg whose change count
-is below that of a full member of the same array, which it overwrites;
+is below that of a full member of the same array, which it overwrites, or
+of the open repair's bad leg, which it leaves out of the array;
 `bad-blocks`, from a named leg that carries a bad-block list, which it
 drops (`architecture.md`, Repair, Forced start); and `partial`, so that
 the mark may name a taken-back leg that carries the partial mark

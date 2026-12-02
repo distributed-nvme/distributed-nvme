@@ -31,8 +31,9 @@ type ForcedStartOverride int32
 const (
 	// Names no refusal.
 	ForcedStartOverride_FORCED_START_OVERRIDE_NONE ForcedStartOverride = 0
-	// A full member of the named leg's identity that the start would zero
-	// holds a higher md change count, so newer data.
+	// A full member of the named leg's identity that the start would zero,
+	// or the open repair's bad leg, which it leaves out of the array, holds
+	// a higher md change count, so newer data.
 	ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG ForcedStartOverride = 1
 	// The named leg carries a bad-block list, which the start drops.
 	ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS ForcedStartOverride = 2
@@ -15113,8 +15114,9 @@ type ForceStartGroupRequest struct {
 	// client's force, which passed every refusal,
 	// decodes as unknown and passes none.
 	// The kinds of refusal the start passes, each named once, none NONE:
-	// OLDER_LEG, a full member the start would zero that holds a higher md
-	// change count of the named leg's identity; BAD_BLOCKS, a bad-block list
+	// OLDER_LEG, a full member the start would zero, or the open repair's
+	// bad leg, that holds a higher md change count of the named leg's
+	// identity; BAD_BLOCKS, a bad-block list
 	// on the named leg, which the start drops; PARTIAL, a named taken-back
 	// leg that carries the partial mark. Empty with cancel. Appended, never
 	// renumbered.

@@ -2610,7 +2610,10 @@ dm-clone (CN18).
   3. Every other member the forced start keeps, the open repair's bad leg
      excepted, is available this pass and its superblock read answers, each
      read before step 4 zeroes any; otherwise the row names the first that is
-     not, and the pass ends for the group with nothing zeroed. Each of them
+     not, and the pass ends for the group with nothing zeroed. The bad leg is
+     read too when it is available, and compared as below when its read
+     answers; it is never waited for and never zeroed. Each of them, the bad
+     leg among them,
      that is a full member of the named leg's identity with a higher change
      count is a refusal an override passes, of the kind `OLDER_LEG`
      (`olderNamedLeg`), which names that member and both counts; the checks go
@@ -2633,11 +2636,15 @@ dm-clone (CN18).
      the mark does not pass, the row with their kinds at its head, before the
      operator chooses; and an override given for one kind passes no other, so
      passing a bad-block list never also passes a member with newer data. The
-     bad leg is excepted, neither read nor zeroed, because the repair replaces
+     bad leg is neither waited for nor zeroed, because the repair replaces
      it: the finish retires it with its data kept, and the move to ABORTED
      ends the open repair with the leg still in `leg_list` as it is, where the
      identity check of the member reconciliation refuses its add (Member
-     reconciliation, above).
+     reconciliation, above). It is compared all the same, as it can hold
+     newer data than the named leg, which a start from the named leg would
+     leave out of the array with no word; a started repair's bad leg left the
+     array before md copied onto the new leg, so its count is lower and it
+     brings no refusal.
      Reason for the count: within one identity md raises the count on
      every change of the array, so such a member holds newer data than the
      named leg, which the zero and the copy from the named leg would lose,
@@ -2777,7 +2784,9 @@ dm-clone (CN18).
   named leg or a member the start would zero is not available, a kept new
   leg still provisioning among them, whose sides' provisioned flip raises
   the pool's revision (`dnv-worker.md` RW18); the open repair's bad leg,
-  which step 3 neither reads nor zeroes, is not tested; and a name brings a
+  which step 3 never waits for and never zeroes, is compared only when it
+  serves and its read answers, and its refusal as older than the named leg
+  lasts too; and a name brings a
   converge that acts when it too reads the array not running (step 1),
   short of a stop refused by a process that holds the array open, which no
   holders listing shows (Known limits). Reason for the stop's name: step
@@ -7288,7 +7297,8 @@ that is no full member, carries a bad-block list under a mark that does not
 pass it, or is older than a member the start would zero under a mark that
 does not pass that — nor while the named leg or a member the start would
 zero is not available, a kept new leg still provisioning among them (the
-open repair's bad leg is not tested: CN12 step 3); a process that holds the
+open repair's bad leg is not waited for, and is compared only when it
+serves: CN12 step 3); a process that holds the
 array open shows in no holders listing, and a stop it refuses is in Known
 limits. Reason: as for the absent array, and a read cannot act on a mark,
 while a group whose array does not run changes no desired state. Reason for

@@ -9406,7 +9406,9 @@ repair_forced_start() {
 	# Y comes back: DN1's next converge of its side puts its own table back.
 	# The mark names Y now. The forced start reads it, zeroes Z, which the
 	# group keeps as the STARTED repair's new leg (leg 2, the bad leg, is
-	# left alone), and starts the array from Y alone under a new identity,
+	# read and compared but never zeroed: its change count is below Y's, as
+	# its add failed before Z's copy raised Y's count), and starts the array
+	# from Y alone under a new identity,
 	# then the repair's add adds the blank Z, which md copies whole
 	# (cnagent.md CN12).
 	dn_side 1 "$sp" "$yleg" "$yside" 2 "$RAID1_DGRP_ZERO_BYTES" \
@@ -9571,7 +9573,9 @@ repair_forced_start() {
 	# then refuses it unless the mark passes bad-blocks and zeroes nothing,
 	# and the mark goes again passing it (cnagent.md CN12), the choice read
 	# at run time. Z, the other leg, is of another identity, so no older-leg
-	# refusal arises.
+	# refusal arises; nor from Y, the repair's bad leg, which the start
+	# compares while it serves: it holds newer data, but under the earlier
+	# forced start's identity, not O's.
 	if refused_for_list "$out"; then
 		log "  O carries a bad-block list: the start refused, then passed"
 		seq=$(helper 2 "cn_events $TRACE")

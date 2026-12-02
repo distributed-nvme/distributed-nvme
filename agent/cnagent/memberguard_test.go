@@ -909,3 +909,100 @@ func TestRepairOfALegOfAnotherIdentityAddsTheNewLeg(t *testing.T) {
 		t.Fatalf("the bad leg's identity is %q, want it left as it was", got)
 	}
 }
+
+// TestForcedStartRefusesANamedLegOlderThanTheRepairsBadLeg pins CN12's
+// older-leg refusal for the open repair's bad leg: a bad leg that serves, a
+// full member of the named leg's identity with a higher change count, holds
+// newer data than the named leg, so with no override the row reads the
+// refusal, nothing is zeroed or assembled, a read names no forced start and
+// the dry run lists the refusal; with the override older-leg the start runs
+// and the bad leg, which the forced start never zeroes, keeps its superblock.
+func TestForcedStartRefusesANamedLegOlderThanTheRepairsBadLeg(t *testing.T) {
+	setup := func(t *testing.T) *repFix {
+		t.Helper()
+		f := downFix(t, repairReq(3, pb.RepStage_REP_STAGE_CREATED, false,
+			repOpts{standby: true}))
+		f.node.setSuperblock(f.leg2, fakeSuperblock{events: 10})
+		f.node.setSuperblock(f.leg1, fakeSuperblock{events: 50})
+		return f
+	}
+	t.Run("refused", func(t *testing.T) {
+		f := setup(t)
+		f.node.forgetTraces()
+		info := f.syncup(t, withMark(
+			repairReq(4, pb.RepStage_REP_STAGE_CREATED, false), testDataLeg2))
+		assertErrorDetails(t, info.GetGrpIdToMdRaid()[testDataGrp],
+			"forced start refused (older-leg): leg 0x7, the repair's bad "+
+				"leg, is a full member with md change count 50, above the 10 "+
+				"of named leg 0x17, so its data is newer", "grp data")
+		assertNoCall(t, f.node, "--zero-superblock")
+		assertNoCall(t, f.node, "cmd mdadm --assemble "+f.mdDev)
+		f.assertForcedStartUnnamed(t, 4, "the named leg older than the bad leg")
+		f.node.Reset()
+		dry := f.inspect(t, testDataLeg2).GetDryRun()
+		if !strings.Contains(dry.GetRefusal(), "the repair's bad leg") {
+			t.Errorf("the dry run refuses %q, want the bad leg named",
+				dry.GetRefusal())
+		}
+		listed := false
+		for _, r := range dry.GetRefusalList() {
+			if r.GetOverride() ==
+				pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG &&
+				strings.Contains(r.GetText(), "the repair's bad leg") {
+				listed = true
+			}
+		}
+		if !listed {
+			t.Errorf("the dry run's list %v names no older-leg refusal of "+
+				"the bad leg", dry.GetRefusalList())
+		}
+		assertNoCall(t, f.node, "cmd mdadm --zero-superblock")
+	})
+	t.Run("overridden", func(t *testing.T) {
+		f := setup(t)
+		info := f.syncup(t, withOverrides(
+			repairReq(4, pb.RepStage_REP_STAGE_CREATED, false), testDataLeg2,
+			pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG))
+		assertOrder(t, f.node, f.forced(f.leg2, mdUpdateUuid))
+		assertNoCall(t, f.node, zeroOf(f.leg1))
+		if !f.node.hasSuperblock(f.leg1) {
+			t.Fatalf("the repair's bad leg lost its superblock")
+		}
+		assertOk(t, info.GetGrpIdToMdRaid()[testDataGrp], "grp data")
+	})
+}
+
+// TestForcedStartDoesNotWaitForTheRepairsBadLeg pins that the forced start
+// does not wait for the open repair's bad leg: one that does not serve is
+// neither waited for nor read, and one whose read does not answer is not
+// compared and ends no check, where any other member's would. The repair
+// replaces the bad leg, so the start from the other leg runs and zeroes
+// nothing of it.
+func TestForcedStartDoesNotWaitForTheRepairsBadLeg(t *testing.T) {
+	t.Run("dead", func(t *testing.T) {
+		f := downFix(t, repairReq(3, pb.RepStage_REP_STAGE_CREATED, false,
+			repOpts{standby: true}))
+		f.node.setSuperblock(f.leg2, fakeSuperblock{events: 10})
+		f.badLegDead()
+		info := f.syncup(t, withMark(
+			repairReq(4, pb.RepStage_REP_STAGE_CREATED, false), testDataLeg2))
+		assertOrder(t, f.node, f.forced(f.leg2, mdUpdateUuid))
+		assertNoCall(t, f.node, examineOf(f.leg1))
+		assertNoCall(t, f.node, zeroOf(f.leg1))
+		assertOk(t, info.GetGrpIdToMdRaid()[testDataGrp], "grp data")
+	})
+	t.Run("its read does not answer", func(t *testing.T) {
+		f := downFix(t, repairReq(3, pb.RepStage_REP_STAGE_CREATED, false,
+			repOpts{standby: true}))
+		f.node.setSuperblock(f.leg2, fakeSuperblock{events: 10})
+		f.node.setSuperblock(f.leg1, fakeSuperblock{events: 50})
+		f.node.mu.Lock()
+		f.node.killCmdAlways[examineOf(f.leg1)] = true
+		f.node.mu.Unlock()
+		info := f.syncup(t, withMark(
+			repairReq(4, pb.RepStage_REP_STAGE_CREATED, false), testDataLeg2))
+		assertOrder(t, f.node, f.forced(f.leg2, mdUpdateUuid))
+		assertNoCall(t, f.node, zeroOf(f.leg1))
+		assertOk(t, info.GetGrpIdToMdRaid()[testDataGrp], "grp data")
+	})
+}

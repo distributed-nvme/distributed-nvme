@@ -5513,8 +5513,9 @@ forgot, since the primary keeps the acted mark in memory alone — stays
 until the operator withdraws it or the array's next stop
 (`architecture.md`, Known limits): while it stands leg repair holds the
 group (AR8), and at the array's next stop the primary acts on it,
-refusing a named leg older than a member it would zero unless the mark
-passes `OLDER_LEG` (`cnagent.md` CN12), after which the clear above
+refusing a named leg older than a member it would zero, or than the open
+repair's bad leg while it serves, unless the mark passes `OLDER_LEG`
+(`cnagent.md` CN12), after which the clear above
 applies. Reason for any leg: after the
 start the named leg can die while the array runs on another member md
 holds in sync on a leg that serves, which needs no forced start. Reason

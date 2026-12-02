@@ -382,9 +382,10 @@ everything the wiped legs hold that the named leg does not hold.
   same identity.
 - An **override** of a mark lets the start go on past one kind of
   refusal. There are three kinds, each named by a word: `older-leg`, a
-  full member of the named leg's identity that the start wipes has a
-  higher change count than the named leg (a leg of another identity, a
-  half-copied leg or a leg with no superblock is never compared);
+  full member of the named leg's identity that the start wipes, or the open
+  repair's bad leg, which the start leaves out of the array, has a higher
+  change count than the named leg (a leg of another identity, a half-copied
+  leg or a leg with no superblock is never compared);
   `bad-blocks`, the named leg carries a bad-block list, which the start
   drops; and `partial`, a repair took the named leg back after md wrote
   onto it. A start passes a refusal only when the mark names its word, so
@@ -425,7 +426,9 @@ after md wrote onto it (`FORCED_START_OVERRIDE_PARTIAL`, the word
 `partial`), a bad-block list on the named leg
 (`FORCED_START_OVERRIDE_BAD_BLOCKS`, `bad-blocks`), and each full member
 of the named leg's identity that it wipes whose change count is above the
-named leg's (`FORCED_START_OVERRIDE_OLDER_LEG`, `older-leg`). It compares
+named leg's (`FORCED_START_OVERRIDE_OLDER_LEG`, `older-leg`), the open
+repair's bad leg among them while it serves, which the start neither wipes
+nor puts in the array. It compares
 no other leg: a leg of another identity (rule 5), a half-copied leg and a
 leg with no superblock are never listed, whatever they hold. Each entry
 says whether the request passes it (`overridden`). Add `--override` with a
@@ -449,7 +452,8 @@ refusals, and so do its stage `forced` and the end-to-end suite's react
 case when the named leg carries a bad-block list; a start that names one
 override and is refused for another kind is tested only by unit tests:
 those of the cn agent for `older-leg` and `bad-blocks`, and those of the
-gateway for `partial`. The dry run over an array that a device holds open
+gateway for `partial`. A start refused as older than the open repair's bad
+leg is tested only by unit tests of the cn agent. The dry run over an array that a device holds open
 is tested only by a unit test of the cn agent, for a slice's group.
 
 ### Before every forced start
@@ -494,7 +498,11 @@ Choose the leg with these rules:
    leg's disk held before, possibly another pool's bytes. The forced start
    refuses it.
 2. Among full members of one identity, the leg with the highest change
-   count holds the newest data.
+   count holds the newest data. The open repair's bad leg counts too while
+   it serves: a start from another leg leaves it out of the array, so a bad
+   leg that serves with a higher count than the named leg is refused as
+   `older-leg`, and its newer data is reached only by a start from it or by
+   hand. A bad leg that does not serve is not compared.
 3. Two full members of one identity can have the same change count. Then
    one of them may be a copy that md ended by marking it in sync when the
    leg it copied from died. That copy lacks the regions in its bad-block
@@ -588,8 +596,10 @@ Steps that can lose data:
 - A mark naming a leg of another identity wipes the legs of the current
   identity with no refusal: their newer data is lost.
 - `--override older-leg` starts the array from a leg older than a leg it
-  wipes. That leg serves and holds newer data, and you choose to give that
-  data up. Use it only when the newer data is known to be bad.
+  wipes, or than the open repair's bad leg, which it leaves out of the
+  array. That leg serves and holds newer data, and you choose to give that
+  data up: wiped, or kept on the bad leg outside the array. Use it only when
+  the newer data is known to be bad.
 - `--override bad-blocks` drops the named leg's bad-block list. If two legs
   have the same change count and you name the wrong one, hosts read the
   regions md never copied as whatever that leg's disk held, with no error.
@@ -614,7 +624,9 @@ tell which one md copied from.
 Tested: the cn agent suite, repair case, stages `refuse` (a half-copied
 leg refused, nothing wiped), `forced` (a start from the leg that kept the
 data), `older` and `olderstart` (an older leg refused, then started
-passing `older-leg`), and `badblocks` and `badstart` (the named leg's
+passing `older-leg`; a start refused as older than the open repair's bad
+leg is tested only by unit tests), and `badblocks` and `badstart` (the
+named leg's
 bad-block list refused with no override, nothing wiped, the dry run
 listing it alone, then dropped passing `bad-blocks`). The end-to-end
 suite, `integtest/e2e_test.sh`, react case: its first forced start, whose
@@ -705,7 +717,10 @@ Safe steps:
    blocks on it before a repair replaced it. `--override bad-blocks` drops
    the list, and md then serves those regions from what the leg holds
    there. Add `--override bad-blocks` to the dry run and to the mark only
-   if you accept that; otherwise stop.
+   if you accept that; otherwise stop. If the repair's bad leg serves and
+   is newer than the taken-back leg, the dry run lists it as `older-leg`:
+   the start would leave its newer data out of the array, so stop and read
+   "Which leg to choose".
 6. Once the array runs and `dnvctl repair get --name <name>` shows the
    repair started, finish it: `dnvctl repair finish --name <name>`. The
    new leg then takes the bad leg's place in the list.

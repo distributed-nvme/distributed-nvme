@@ -109,14 +109,18 @@ func TestComposedTextsFitTheCapUncut(t *testing.T) {
 	texts := map[string]string{
 		"an older named leg": olderNamedLeg(named,
 			&mdSuperblock{Uuid: uuidA, Events: math.MaxUint64 - 1}, other,
-			&mdSuperblock{Uuid: uuidA, Events: math.MaxUint64}),
+			&mdSuperblock{Uuid: uuidA, Events: math.MaxUint64}, false),
+		"a named leg older than the repair's bad leg": olderNamedLeg(named,
+			&mdSuperblock{Uuid: uuidA, Events: math.MaxUint64 - 1}, other,
+			&mdSuperblock{Uuid: uuidA, Events: math.MaxUint64}, true),
 		"a named leg with a bad-block list": badBlocksRefusal(named,
 			&mdSuperblock{Uuid: uuidA, BadBlocks: math.MaxInt}),
 	}
 	for _, kind := range []string{"an older named leg",
+		"a named leg older than the repair's bad leg",
 		"a named leg with a bad-block list"} {
 		override := pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG
-		if kind != "an older named leg" {
+		if kind == "a named leg with a bad-block list" {
 			override = pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS
 		}
 		texts["the start refused for "+kind] = (&forcedStartRefused{

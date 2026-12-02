@@ -982,7 +982,9 @@ it carries one, meet the refusal with no override and then pass
 bad-blocks: the first in the dry run, which lists that list alone, before
 its mark passes it; the second in a converge, which zeroes nothing, before
 the same mark goes again passing it. The other leg of each is half-copied
-or of another identity, so no older-leg refusal arises. Then the
+or of another identity, so no older-leg refusal arises; the open repair's
+bad leg, which the start compares too while it serves, brings none either,
+as its change count is the lower one or its identity another. Then the
 re-assembly, the way the forced-start guide gives an operator: both legs'
 exports to the primary error every IO, and a host write to a region it
 wrote before fails, which leaves the data group's array broken under the

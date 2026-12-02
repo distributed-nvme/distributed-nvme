@@ -5061,7 +5061,8 @@ so it takes every level and a pool with no primary: a mark that stands acts
 once the level is lowered, so it must be possible to withdraw it where it
 cannot be written. No confirm flag guards the call: its name, and its help in
 `dnvctl`, say what it destroys, as for the delete calls; `OLDER_LEG` lets
-the start go on over a member that holds newer data of the same array,
+the start go on over a member that holds newer data of the same array, or
+past the open repair's bad leg that does,
 `BAD_BLOCKS` over a named leg's bad-block list, which the start drops
 (Repair, Forced start), and `PARTIAL` lets the mark name a taken-back leg
 that carries the partial mark (Retired legs), each only when named.
@@ -7623,8 +7624,8 @@ While the mark stands and
 no array of the group runs, the primary starts the array from the named leg
 alone: it stops a group array that does not run, reads the md superblock of
 the named leg and of every other member the forced start keeps, the open
-repair's bad leg excepted, zeroes the superblock of each of those others
-and reads it back, assembles the array from the named leg with mdadm's run
+repair's bad leg only when it serves, zeroes the superblock of each of
+those others but the bad leg and reads it back, assembles the array from the named leg with mdadm's run
 and force flags, giving it a new identity, and its member reconciliation
 then adds the zeroed members as fresh members, which md copies whole. When
 the named leg carries a bad-block list, or mdadm wrote the new identity but
@@ -7634,12 +7635,13 @@ array never starts under its old identity, and serves no IO errors over
 regions the leg holds unless the stop between the two runs fails
 (`cnagent.md`, Known limits). A named leg that is not available, whose read does
 not answer or that is not a full member of the old array, or another
-member that is not available or whose read does not answer, is the
-group's error for the pass, before anything is zeroed, and ends its
-checks. Two refusals do not end them: a named leg that carries a
+member that is not available or whose read does not answer, the open
+repair's bad leg excepted, is the group's error for the pass, before
+anything is zeroed, and ends its checks. Two refusals do not end them: a named leg that carries a
 bad-block list, which the start drops, and each other member that is a
 full member of the named leg's identity with a higher change count, which
-holds newer data. The checks go on past each, and once every other check
+holds newer data, the open repair's bad leg among them while it serves,
+which the start never zeroes and leaves out of the array. The checks go on past each, and once every other check
 holds, those the mark does not pass are the group's error, before
 anything is zeroed: the row names their kinds first and then each, as far
 as the row text cap allows, and the agent's record of the refused start
@@ -10547,8 +10549,9 @@ document and only pointed to here.
   which a read's name of the forced start brings (`cnagent.md` CN12,
   CN30), starting the array
   from the named leg, which may be stale by then, unless a member the start
-  would zero is a full member of the named leg's identity with a higher
-  change count, which refuses the start unless the mark passes `OLDER_LEG`
+  would zero, or the open repair's bad leg while it serves, is a full member
+  of the named leg's identity with a higher change count, which refuses the
+  start unless the mark passes `OLDER_LEG`
   (Repairs, `ForceStartGroup`; Repair, Forced start). A failover or a cntlr
   replacement (`dnv-worker.md` AR5, AR7) while such a mark stands hands it
   to a new primary whose node holds no array of the group, which acts on it

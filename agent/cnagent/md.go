@@ -2527,12 +2527,13 @@ func (e *forcedStartRefused) Error() string {
 // superblock read (ReadMember) answers and shows a full member, one md held
 // in a place with no copy position (mdSuperblock.notFullMember); every other
 // member the forced start keeps but the open repair's bad leg is available
-// and its read answers, each read before any is zeroed. The first of these
-// that does not hold is its error, the group's, and ends the checks. On the
-// way it meets the refusals an override passes and goes on past each: a
+// and its read answers, each read before any is zeroed; the bad leg is read
+// when it is available, and compared when its read answers. The first of
+// these that does not hold is its error, the group's, and ends the checks. On
+// the way it meets the refusals an override passes and goes on past each: a
 // named leg that carries a bad-block list (badBlocksRefusal), and each other
-// member that is a full member of the named leg's identity with a higher
-// change count (olderNamedLeg). refusals are every such refusal met before
+// member, the bad leg among them, that is a full member of the named leg's
+// identity with a higher change count (olderNamedLeg). refusals are every such refusal met before
 // the checks ended, passed or not, in that order; when every check held and
 // the mark does not pass one of them (forcedStartPasses), the error is
 // forcedStartRefused, naming those. The real start (forceStartGroup) and
@@ -2576,20 +2577,33 @@ func (s *CnAgentServer) planForcedStart(
 	}
 	fp := &forcedStartPlan{named: named, sb: sb, blank: map[uint64]bool{}}
 	for _, lp := range kept {
-		if lp == named || gp.isBadLeg(lp.legId) {
+		if lp == named {
 			continue
 		}
+		// The open repair's bad leg is compared when it serves and its read
+		// answers, as it can hold newer data than the named leg; it is never
+		// waited for and never zeroed, as the repair replaces it.
+		bad := gp.isBadLeg(lp.legId)
 		if !available[lp.legId] {
+			if bad {
+				continue
+			}
 			return nil, refusals, errForcedStartWaits(lp)
 		}
 		other := s.md.ReadMember(ctx, lp.path)
 		if other.Err != nil {
+			if bad {
+				continue
+			}
 			return nil, refusals, fmt.Errorf(
 				"forced start: member leg %#x: %w", lp.legId, other.Err)
 		}
-		if text := olderNamedLeg(named, sb, lp, other.Sb); text != "" {
+		if text := olderNamedLeg(named, sb, lp, other.Sb, bad); text != "" {
 			refusals = append(refusals, forcedStartRefusal{
 				pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG, text})
+		}
+		if bad {
+			continue
 		}
 		fp.zero = append(fp.zero, lp)
 		if other.Sb == nil {
@@ -2705,22 +2719,31 @@ func badBlocksRefusal(named *legPlan, namedSb *mdSuperblock) string {
 }
 
 // olderNamedLeg is CN12's refusal of a named leg older than a member the
-// forced start would zero, "" when none holds: the other member is a full
-// member of the named leg's identity with a higher change count. Within one
-// identity md raises the count on every change of the array, so such a
-// member holds newer data than the named leg, which the zero and the copy
-// from the named leg would lose; across identities the counts mean nothing,
-// and a member that is not full (a half-copied one, a spare) holds no whole
-// copy, so neither is compared.
+// forced start would zero, or than the open repair's bad leg (bad), "" when
+// none holds: the other member is a full member of the named leg's identity
+// with a higher change count. Within one identity md raises the count on
+// every change of the array, so such a member holds newer data than the
+// named leg, which the zero and the copy from the named leg would lose, and
+// which the start leaves out of the array on the bad leg, which it never
+// zeroes; across identities the counts mean nothing, and a member that is
+// not full (a half-copied one, a spare) holds no whole copy, so neither is
+// compared.
 func olderNamedLeg(
 	named *legPlan,
 	namedSb *mdSuperblock,
 	other *legPlan,
 	otherSb *mdSuperblock,
+	bad bool,
 ) string {
 	if otherSb == nil || otherSb.notFullMember() != "" ||
 		otherSb.Uuid != namedSb.Uuid || otherSb.Events <= namedSb.Events {
 		return ""
+	}
+	if bad {
+		return fmt.Sprintf("leg %#x, the repair's bad leg, is a full member "+
+			"with md change count %d, above the %d of named leg %#x, so its "+
+			"data is newer", other.legId, otherSb.Events, namedSb.Events,
+			named.legId)
 	}
 	return fmt.Sprintf("leg %#x is a full member with md change count %d, "+
 		"above the %d of named leg %#x, so its newer data would be copied "+
