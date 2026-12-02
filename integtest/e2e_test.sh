@@ -14910,7 +14910,8 @@ status_array_fault() {
 # saved space, report and more row; the pool row reader must fail a missing,
 # an unknown and an unallowed row; and the array filter must name a degraded,
 # a copying, a broken and a not whole array and pass a clean one. A filter
-# that stopped matching would otherwise pass every case.
+# that stopped matching would otherwise pass every case. It ends with the
+# react case's own samples (react_gcut_samples).
 STATUS_SAMPLE_NEEDS_CHECK='{"cluster_name":"e2e","row_list":[{"sp_name":"sp0","kind":"STATUS_KIND_ROW","object":"slice 3 thin pool","status":"RES_STATUS_ERROR","reason":"RES_REASON_POOL_NEEDS_CHECK","text":"0 thin-pool 1 16/2048 64/4096 - ro needs_check discard_passdown queue_if_no_space - 1024","slice_id":"3"},{"sp_name":"sp0","kind":"STATUS_KIND_GROUP","object":"group 9 (slice 3)","reason":"RES_REASON_NONE","text":"the operator is in charge of its repair: the worker repairs no leg of it","slice_id":"3","grp_id":"9"}],"sp_cnt":1}'
 # The other saved rows: one of each kind the filter fails whatever it
 # names, each of which must come out a fault.
@@ -14959,10 +14960,74 @@ status_check_samples() {
 		die "the status check's array filter passes a broken array"
 	[ -z "$(status_array_fault RES_STATUS_OK 'clean' true)" ] ||
 		die "the status check's array filter fails a clean array"
+	react_gcut_samples
 	log "  status check: its filters name the saved needs_check sample, a" \
 		"space, a report and a more row, a missing, an unknown and an" \
 		"unallowed pool row, and a degraded, a copying, a broken and a not" \
-		"whole array, and pass a clean one"
+		"whole array, and pass a clean one; the react case's reading of a" \
+		"cut and its freshness count answer their samples"
+}
+
+# react_gcut_samples proves the react case's reading of a cut
+# (react_gcut_reading) and its freshness count (obs_fresh) on saved samples,
+# the lab's reading that took a cut as back with a group write-pending among
+# them: a reading that stopped telling these apart would let a cut through
+# before md and the pool hold its writes, or never let one through.
+GCUT_SAMPLE_POOL_OK='RES_STATUS_OK RES_REASON_NONE [0 thin-pool 1 16/2048 64/4096 - rw discard_passdown queue_if_no_space - 1024]'
+GCUT_SAMPLE_POOL_NC='RES_STATUS_ERROR RES_REASON_POOL_NEEDS_CHECK [0 thin-pool 1 16/2048 64/4096 - ro needs_check discard_passdown queue_if_no_space - 1024]'
+react_gcut_samples() {
+	local got t
+	got=$(react_gcut_reading "$GCUT_SAMPLE_POOL_OK" yes \
+		RES_STATUS_OK write-pending RES_STATUS_OK clean)
+	[ "$got" = wait ] ||
+		die "the react case's reading of a cut takes a fresh reading with a group write-pending as '$got', not wait"
+	got=$(react_gcut_reading "$GCUT_SAMPLE_POOL_OK" no \
+		RES_STATUS_OK clean RES_STATUS_OK clean)
+	[ "$got" = wait ] ||
+		die "the react case's reading of a cut takes a clean reading made before the writer's end as '$got', not wait"
+	got=$(react_gcut_reading "$GCUT_SAMPLE_POOL_OK" yes \
+		RES_STATUS_OK clean RES_STATUS_OK clean)
+	[ "$got" = back ] ||
+		die "the react case's reading of a cut takes a clean fresh reading as '$got', not back"
+	for t in yes no; do
+		got=$(react_gcut_reading "$GCUT_SAMPLE_POOL_NC" "$t" \
+			RES_STATUS_OK 'active, degraded' RES_STATUS_OK write-pending)
+		[ "$got" = needs_check ] ||
+			die "the react case's reading of a cut takes a needs_check pool (fresh: $t) as '$got', not needs_check"
+	done
+	got=$(react_gcut_reading "$GCUT_SAMPLE_POOL_OK" yes \
+		RES_STATUS_OK 'active, degraded' RES_STATUS_OK clean)
+	[ "$got" = wait ] ||
+		die "the react case's reading of a cut takes a degraded group as '$got', not wait"
+	obs_fresh_reset SAMPLE
+	! obs_fresh SAMPLE 7 "" ||
+		die "the freshness count takes a reply with no observation time as fresh"
+	! obs_fresh SAMPLE 7 2026-01-01T00:00:01Z ||
+		die "the freshness count takes the first observation time as fresh"
+	! obs_fresh SAMPLE 7 2026-01-01T00:00:01Z ||
+		die "the freshness count takes the first observation time, shown again, as fresh"
+	! obs_fresh SAMPLE 7 2026-01-01T00:00:02Z ||
+		die "the freshness count takes the second distinct observation time as fresh"
+	! obs_fresh SAMPLE 7 2026-01-01T00:00:02Z ||
+		die "the freshness count takes the second distinct observation time, shown again, as fresh"
+	obs_fresh SAMPLE 7 2026-01-01T00:00:03Z ||
+		die "the freshness count does not take the third distinct observation time as fresh"
+	obs_fresh SAMPLE 7 2026-01-01T00:00:04Z ||
+		die "the freshness count does not take the fourth distinct observation time as fresh"
+	! obs_fresh SAMPLE 8 2026-01-01T00:00:05Z ||
+		die "the freshness count takes the first observation time of another cntlr as fresh"
+	# A null time, then two times: were the null counted as the first time,
+	# the second time below would be the third distinct one, and fresh.
+	obs_fresh_reset SAMPLE
+	! obs_fresh SAMPLE 9 null ||
+		die "the freshness count takes a reply with a null observation time as fresh"
+	! obs_fresh SAMPLE 9 2026-01-01T00:00:06Z ||
+		die "the freshness count takes the first observation time after a null one as fresh"
+	! obs_fresh SAMPLE 9 2026-01-01T00:00:07Z ||
+		die "the freshness count counts a null observation time as a time"
+	! obs_fresh SAMPLE "" 2026-01-01T00:00:08Z ||
+		die "the freshness count takes a reply with no cntlr id as fresh"
+	obs_fresh_reset SAMPLE
 }
 
 # STATUS_MD_LAST is the last md reading status_md_idle logged.
@@ -30147,8 +30212,9 @@ react_fsync_kmsg() { # <tag>
 # its rule dropped, what host0 saw (its longest write, the writer's error,
 # its blocks read back), what md and the pool read while the cut stands,
 # the worker's failovers and leg repairs since the cut, and the time until
-# the writer is done and md holds the groups whole on the primary again, or
-# the pool reads needs_check (react_gcut_back), and after that how long the
+# the writer is done and md holds the groups whole on the primary again, in a
+# reading made after the writer's end with no array write-pending, or the
+# pool reads needs_check (react_gcut_back), and after that how long the
 # groups took to be whole (react_gcut_way_back).
 # Every data group of the slice is cut, as a new block may be mapped in any
 # of them, and a commit flushes them all. The step asserts only what a rule
@@ -30199,14 +30265,98 @@ GCUT_POOL=""
 # moment, which a failover in the cut can have moved.
 GCUT_WAY_POOL=""
 
-# react_gcut_back is true once host0's writer has ended and the primary
-# reports every cut group's array OK, not degraded and with no sync
-# running, or its slice's pool needs_check, which only a load of the pool
-# after its metadata check brings back, as a failover's or a level step's.
-# The
-# reading is logged as it changes, and its pool line kept in GCUT_POOL.
+# obs_fresh <key> <cntlr id> <obs time> is true once a reply's observation
+# is certain to have been read after the first call for that cntlr since
+# obs_fresh_reset <key>: the third distinct observation time it is shown. The
+# first is the observation the cntlr held at that call, read before it; the
+# second ended after it but may have begun before; the third began after the
+# second ended, as a cntlr's reads and converges run one at a time and its
+# observation times only increase (dnagent.md SH11, SH28, SH29). A reply with
+# no observation time, or with no cntlr id, is never fresh and leaves the
+# count as it is, and another cntlr starts the count again. Each caller keeps
+# a count of its own under its <key>, in the globals OBS_FRESH_CNTLR_<key>,
+# OBS_FRESH_FIRST_<key> and OBS_FRESH_NEXT_<key>.
+obs_fresh() { # <key> <cntlr id> <obs time>
+	local c="OBS_FRESH_CNTLR_$1" f="OBS_FRESH_FIRST_$1" n="OBS_FRESH_NEXT_$1"
+	[ -n "$2" ] || return 1
+	case "$3" in
+	'' | null) return 1 ;;
+	esac
+	if [ "$2" != "${!c:-}" ]; then
+		printf -v "$c" '%s' "$2"
+		printf -v "$f" '%s' "$3"
+		printf -v "$n" '%s' ""
+		return 1
+	fi
+	[ "$3" != "${!f:-}" ] || return 1
+	if [ -z "${!n:-}" ]; then
+		printf -v "$n" '%s' "$3"
+		return 1
+	fi
+	[ "$3" != "${!n}" ]
+}
+
+# obs_fresh_reset <key> starts <key>'s count of obs_fresh again: the next
+# call is its first.
+obs_fresh_reset() { # <key>
+	printf -v "OBS_FRESH_CNTLR_$1" '%s' ""
+	printf -v "OBS_FRESH_FIRST_$1" '%s' ""
+	printf -v "OBS_FRESH_NEXT_$1" '%s' ""
+}
+
+# react_gcut_reading <pool line> <fresh yes|no> [<status> <details>]... prints
+# what one reading of the primary says of a cut: "needs_check" for a pool
+# that reads needs_check, in any reading; "back" for a reading made after the
+# writer ended (fresh) whose groups all read clean (status_array_fault, the
+# whole flag taken as true) and none write-pending, as md then still holds a
+# write back until its superblocks are written; "wait" otherwise.
+react_gcut_reading() {
+	local pool=$1 fresh=$2 st det
+	shift 2
+	case "$pool" in
+	*needs_check*)
+		echo needs_check
+		return 0
+		;;
+	esac
+	if [ "$fresh" != yes ]; then
+		echo wait
+		return 0
+	fi
+	while [ $# -ge 2 ]; do
+		st=$1 det=$2
+		shift 2
+		if [ -n "$(status_array_fault "$st" "$det" true)" ]; then
+			echo wait
+			return 0
+		fi
+		case "${det%%,*}" in
+		write-pending)
+			echo wait
+			return 0
+			;;
+		esac
+	done
+	echo back
+}
+
+# react_gcut_back is true once host0's writer has ended and then either a
+# reading of the primary made after the writer's end (obs_fresh, key GCUT,
+# fed with the reply's observation time) reports every cut group's array OK,
+# not degraded, with no sync running and none write-pending, or any reading
+# taken after the writer's end, fresh or not, reports its slice's pool
+# needs_check, which only a load of the pool after its metadata check brings
+# back, as a failover's or a level step's; react_gcut_reading decides from
+# the reading. `cntlr inspect` answers from the agent's latest
+# observation and reads nothing at the call (cnagent.md CN23), so a reading
+# can be older than the writer's end; and md holds a write of an array that
+# reads write-pending back until its superblocks are written, while the
+# pool's commit can still fail. The reading is logged as it changes, and its
+# pool line kept in GCUT_POOL. The count starts at the first reading after
+# the writer's end, as the function reads nothing while the writer runs.
 react_gcut_back() { # <slice id> <grp ids…>
-	local slice=$1 out g st det pool sig
+	local slice=$1 out g st det pool sig obs fresh=no
+	local -a rows=()
 	shift
 	out=$(helper_host 0 fsync_progress 2>/dev/null) || return 1
 	case "$out" in
@@ -30215,25 +30365,28 @@ react_gcut_back() { # <slice id> <grp ids…>
 	sp_refresh
 	sp_read_roles
 	ctl_try cntlr inspect --id "$PRIMARY_CNTLR_ID" || return 1
+	obs=$(jq_of "$CTL_OUT" '.obs_stamp.obs_time // ""')
+	if obs_fresh GCUT "$PRIMARY_CNTLR_ID" "$obs"; then
+		fresh=yes
+	fi
 	pool=$(jq_of "$CTL_OUT" ".cntlr_info.slice_id_to_dm_pool[\"$slice\"] |
 		\"\(.status) \(.reason) [\(.details)]\"")
 	GCUT_POOL=$pool
-	sig="primary cntlr $PRIMARY_CNTLR_ID: pool $pool"
-	local clean=1
+	sig="primary cntlr $PRIMARY_CNTLR_ID (known read after the writer's end: $fresh): pool $pool"
 	for g in "$@"; do
 		st=$(jq_of "$CTL_OUT" ".cntlr_info.grp_id_to_md_raid[\"$g\"].status // \"absent\"")
 		det=$(jq_of "$CTL_OUT" ".cntlr_info.grp_id_to_md_raid[\"$g\"].details // \"\"")
 		sig="$sig; group $g $st [$det]"
-		[ -z "$(status_array_fault "$st" "$det" true)" ] || clean=0
+		rows+=("$st" "$det")
 	done
 	if [ "$sig" != "$GCUT_LAST" ]; then
 		GCUT_LAST=$sig
 		log "  $sig"
 	fi
-	case "$pool" in
-	*needs_check*) return 0 ;;
+	case "$(react_gcut_reading "$pool" "$fresh" "${rows[@]}")" in
+	needs_check | back) return 0 ;;
 	esac
-	[ "$clean" = 1 ]
+	return 1
 }
 
 # react_gcut_groups_clean is true once the primary, read afresh, reports every
@@ -30431,6 +30584,7 @@ react_group_cut() {
 			"$drop_out packet(s) going out and $drop_in coming in"
 		REACT_GCUT_LENS="$REACT_GCUT_LENS ${c}s:${len}s"
 		GCUT_LAST=""
+		obs_fresh_reset GCUT
 		wait_until "$REACT_GCUT_BACK_WAIT" \
 			"host0's writer to end and the primary to hold slice 0's data groups whole again after cut $((i + 1))" \
 			react_gcut_back "$slice" "${grps[@]}"

@@ -1453,7 +1453,11 @@ rule dropped, what host0 saw (its longest write, its writer's error, its
 blocks read back), the watch's readings, the worker's failovers and leg
 repairs since the cut, and the time until the writer is done and the
 primary holds the groups whole again or reads the pool needs_check, and,
-after a needs_check cut, the time until the groups are whole again. A cut of
+after a needs_check cut, the time until the groups are whole again. The
+groups count as whole only in a reading of the primary's agent made after
+the writer's end, as `cntlr inspect` answers from the agent's latest
+observation (`cnagent.md` CN23), and with no array write-pending, as md then
+still holds a write back until its superblocks are written. A cut of
 3 seconds, shorter than the
 leg connections' keep-alive, must make no failed write and no failover, and
 every write must read back, at every slice count; and, as the cut's own
