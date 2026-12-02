@@ -3824,7 +3824,12 @@ or, when that fan-out also demoted the applying cntlr (or suppressed its
 pool) so that CN14's pool-presence gate skipped the message, by the CN14
 **activation sweep** at the next re-creation of the pool device
 (`cnagent.md` CN14) — so a later bad row is a health event (`err_epoch`),
-not evidence the id is gone. A delete message that fails is followed in
+not evidence the id is gone. The delete message, and the discard before
+it, run only under a request that counts as delivered (`cnagent.md` CN8,
+CN14): the startup reconcile from a local file keeps each thin volume its
+request does not list whose pool it still wants, with its id, until the
+worker's request decides. A
+delete message that fails is followed in
 the same pass, under a request that counts as delivered (`cnagent.md`
 CN8), by a sweep of that pool's ids, and an id that sweep does not reach
 waits for the next sweep of that pool's ids that gets through

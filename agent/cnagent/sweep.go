@@ -1113,10 +1113,13 @@ func (s *CnAgentServer) runChain(
 			report: func() { s.reportDms(res, chain.raid0s, chain.tdErrors) },
 		},
 		{ // L7 — thin volumes, each discarded first where its id is
-			// deleted, and the pool-side `delete` of their ids.
+			// deleted, and the pool-side `delete` of their ids; the discard
+			// and the delete, and the removal of a volume whose id they
+			// would delete, wait for a request that counts as delivered
+			// (removeThins).
 			run: func() bool {
 				return s.removeThins(
-					ctx, plan, chain, actual, wanted, res, &out)
+					ctx, st, plan, chain, actual, wanted, res, &out)
 			},
 			report: func() { s.reportDms(res, chain.thins) },
 		},
@@ -1604,8 +1607,21 @@ func (s *CnAgentServer) reportDms(res *agent.SweepResult, groups ...[]string) {
 // whole sp leaving — is deactivated, and its blocks are the data the next
 // primary attaches. The discard is best effort, and nothing that becomes of
 // it stops the removal or the delete.
+//
+// Under a request that does not count as delivered (cntlrState.reqFromRpc
+// false: the startup reconcile's, or a held request whose newer successor's
+// save failed), a volume whose id the layer would delete is neither
+// discarded nor removed, and its id stays: the layer names it as a leftover
+// (CN8, CN14). A start on a local file older than the node lacks the
+// volumes made since, and deleting them there would lose their data with
+// no report, as the worker's request would make each id anew and empty. The
+// leftover brings the worker's request; one that lists the volume builds on
+// it, and one that does not deletes the id then. st is nil only in the
+// node-level chain, whose wanted set holds no pool, so nothing is deleted
+// there anyway.
 func (s *CnAgentServer) removeThins(
 	ctx context.Context,
+	st *cntlrState,
 	plan *cntlrPlan,
 	chain *cnChain,
 	actual *cnActual,
@@ -1619,6 +1635,16 @@ func (s *CnAgentServer) removeThins(
 		id := s.thinIdentity(ctx, name, actual)
 		_, poolWanted := wanted.dms[id.pool]
 		deletes := id.pool != "" && id.devId != "" && poolWanted
+		if deletes && (st == nil || !st.reqFromRpc) {
+			// Under a request that does not count as delivered, as the
+			// startup's on a local file older than the node, the volume and
+			// its id stay and are named (CN8, CN14): the worker's request
+			// then builds on them, or deletes the id if it no longer lists
+			// the volume.
+			res.Add(agent.LeftoverKindDm, name)
+			left = true
+			continue
+		}
 		if deletes {
 			s.discardThin(ctx, discard, name, id)
 		}

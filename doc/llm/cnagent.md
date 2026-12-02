@@ -523,7 +523,10 @@ its devices still live, and nothing ever enumerates them again
 cntlr never comes back, an etcd restore aside (`architecture.md`, etcd
 backup and restore). Every other cntlr request: re-run the `SyncupCntlr`
 converge from the stored request, which acts on no forced-start mark it
-carries until the request the agent holds counts as delivered (CN8, CN12) —
+carries until the request the agent holds counts as delivered (CN8, CN12),
+and deletes no thin id and discards no thin volume, keeping each volume the
+request does not list whose pool it still wants and naming it as a leftover
+(CN14, CN21) —
 and which, per CN18, finishes by its steps 4 and 5 a clone whose dm-clone is
 up with hydration off, as an agent killed between steps 3 and 5 leaves it,
 and creates the dm-clone again over its clone meta group's metadata where it
@@ -762,7 +765,8 @@ The request the agent holds for a cntlr **counts as delivered**
 (`reqFromRpc`) while a `SyncupCntlr` of this process stored it, its save
 having held, and no `SyncupCntlr` newer than it has been refused for a
 failed save since. Only from such a request does a converge act on a
-forced-start mark (CN12) or run CN14's thin-id sweeps. The request the
+forced-start mark (CN12), run CN14's thin-id sweeps, or discard a thin
+volume and delete its thin id (CN14, CN21 L7). The request the
 startup reconcile loaded (CN2) never counts, and a refused request never
 makes it count. A request refused for a failed save at a revision above
 the held one makes the held request count no more, until a `SyncupCntlr`
@@ -3723,7 +3727,15 @@ A td leaving `td_list` is deleted by the sweep (CN21), which is where its
 layer order already puts the pieces: its namespaces, ns-devs, raid0 and
 dm-error go first because they reference it (L1, L2, L6), then the thin
 volume devices (L7), each discarded first (below), then the delete message
-of its `dev_id` per slice pool.
+of its `dev_id` per slice pool. The discard and the delete run only under a
+request that counts as delivered (CN8): under any other, the startup
+reconcile's from a local file among them, the thin volume and its id stay,
+and L7 names the volume as a leftover, so the round's verdict brings the
+worker's request, which builds on the kept volume where it lists the td and
+deletes the id where it does not. Reason: a local file older than the node
+lacks every td made since, and the worker's newer request would make each
+such id anew and empty, so a delete at the start would lose that data with
+no report.
 
 Both halves of that message are read from the volume's own live table — the
 thin target's pool device and its `dev_id` — right before the volume's
@@ -3768,8 +3780,7 @@ whose table names a device the pass's listing does not resolve keeps its
 id in every pool swept, and one whose table cannot be read while it is
 still there stops every such sweep of the pass. A sweep that gets through
 also ends a pending activation sweep of its slice. Nothing of the failure
-is remembered: a sweep that fails too, or a failed delete in a pass whose
-request does not count as delivered, leaves the id to the next sweep of
+is remembered: a sweep that fails too leaves the id to the next sweep of
 that pool's ids that gets through — the one after a later failed delete
 in that pool, or an activation sweep — and no pass aims at it. Reason: only
 a sweep of a pool's ids finds an id that has no dm device, so without the
@@ -5668,8 +5679,11 @@ L6. per-td raid0s and dm-errors.
 L7. each thin volume removed and then, only if its pool is one the
 desired state still wants, the pool-side delete of its id under CN14's
 rule, the volume discarded before its removal under that same condition,
-best effort and within CN14's bounds; a delete that fails has that pool's ids swept later in the same
-pass when the pass's request counts as delivered (CN8, CN14).
+best effort and within CN14's bounds; a delete that fails has that pool's
+ids swept later in the same pass (CN14). Where the pool is wanted and the
+pass's request does not count as delivered (CN8), the volume is neither
+discarded nor removed and its id stays, the volume named as a leftover
+(CN14).
 
 L8. thin pools, then the concats under them. An arming of CN14's
 activation sweep ends with its pool's life, but the layer drops its

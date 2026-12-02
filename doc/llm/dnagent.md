@@ -507,7 +507,9 @@ exist. An object's converge can run a migration's cutover or finish (DN12,
 DN13), a failover's primary flip (DN10) or a thin volume's creation
 (`cnagent.md` CN14), and the reconcile would undo it. With the new request
 on disk first, a crash mid-converge is nothing worse than a startup
-reconcile that completes the pass. Per-resource `RES_STATUS_ERROR`
+reconcile that completes the pass, save a cn agent's removal of a thin
+volume whose id the pass deletes, which waits for the worker's request
+(`cnagent.md` CN14). Per-resource `RES_STATUS_ERROR`
 outcomes do not block persistence — the errors travel in the `*Info`, the
 worker's health loop reads them, and the worker re-sends a request at the
 same revision only on a reply's code, which the verdicts set for what a

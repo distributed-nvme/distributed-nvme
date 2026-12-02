@@ -304,8 +304,8 @@ type cntlrState struct {
 	// carry a mark the refused request clears or withdraws, so a converge
 	// acts on a mark only while this is set, and a read names a mark while
 	// it is not (CN12; dropForcedStartMarks, storedMarks). CN14's thin id
-	// sweeps, which delete ids absent from td_list, run only while it is
-	// set as well. The cntlr's reads read it too, each under this cntlr's
+	// sweeps, which delete ids absent from td_list, and L7's discard and
+	// delete of a thin id (removeThins) run only while it is set as well. The cntlr's reads read it too, each under this cntlr's
 	// object lock, which orders it after the write as well.
 	reqFromRpc bool
 

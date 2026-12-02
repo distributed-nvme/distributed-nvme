@@ -511,13 +511,15 @@ func failedDeleteFixture(
 // td leaves td_list; L7 removes its thin volume and the delete message of its
 // id fails. No later pass lists that volume again, so the same pass sweeps
 // the pool's ids — under a request that counts as delivered only, as the
-// activation sweep — and deletes the id there. It never deletes an id a thin
+// activation sweep — and deletes the id there. A startup reconcile, whose
+// request does not count as delivered, deletes no id at all (L7 keeps the
+// volume), and the first delivered pass sends the delete and sweeps once it
+// fails. It never deletes an id a thin
 // volume the pass still lists maps, and such a volume keeps its id in its own
 // pool's sweep only, when two pools are swept in one pass too. A pool sweeps once in
 // the pass however many of its deletes failed, and once the read of the
 // listed volumes' ids has failed no pool is dumped any more. It remembers
-// nothing: a startup reconcile's failed delete is not swept, by it or by the
-// next pass, and a pass with no failed delete sweeps nothing. A sweep that
+// nothing: a pass with no failed delete sweeps nothing. A sweep that
 // gets through ends a pending activation sweep of its slice.
 func TestAFailedThinDeleteSweepsThePool(t *testing.T) {
 	failDelete := func(node *fakeNode, devId uint32) {
@@ -854,23 +856,36 @@ func TestAFailedThinDeleteSweepsThePool(t *testing.T) {
 		failDelete(node, sweepLiveDevId2)
 		fresh := newCnServer(node)
 		reconcileForTest(t, fresh)
-		if n := callCnt(node, deleteMsg(pool, sweepLiveDevId2)); n != 1 {
-			t.Fatalf("%d deletes in the reconcile, want L7's one", n)
+		// The reconcile's request does not count as delivered, so L7 keeps
+		// the volume and its id (CN8, CN14): no delete, no sweep.
+		if n := callCnt(node, deleteMsg(pool, sweepLiveDevId2)); n != 0 {
+			t.Fatalf("%d deletes in the reconcile, want none", n)
 		}
 		if n := callCnt(node, "cmd thin_dump"); n != 0 {
 			t.Errorf("the reconcile ran %d thin_dump calls, want none", n)
 		}
+		if !node.thinPools[pool][sweepLiveDevId2] {
+			t.Fatalf("the reconcile took the id out of the pool metadata")
+		}
+		node.mu.Lock()
+		_, kept := node.dms[thinName(srv, testSnapTd)]
+		node.mu.Unlock()
+		if !kept {
+			t.Fatalf("the reconcile removed the volume of the id it kept")
+		}
 
-		// The first RPC pass has no failed delete of its own: the volume is
-		// gone, so nothing sends the delete again.
+		// The first RPC pass counts as delivered: L7 sends the delete,
+		// which the fixture fails, and that pass sweeps the pool once.
 		node.Reset()
 		syncupCntlrAt(t, fresh, reqOpts{revision: 3, primary: true,
 			tds: keep})
-		if n := callCnt(node, "cmd thin_dump"); n != 0 {
-			t.Errorf("the next pass ran %d thin_dump calls, want none", n)
+		if n := callCnt(node, deleteMsg(pool, sweepLiveDevId2)); n != 2 {
+			t.Errorf("the first delivered pass sent %d deletes, want L7's "+
+				"and its sweep's", n)
 		}
-		if !node.thinPools[pool][sweepLiveDevId2] {
-			t.Errorf("the id left the pool metadata without a sweep")
+		if n := callCnt(node, "cmd thin_dump"); n != 1 {
+			t.Errorf("the first delivered pass ran %d thin_dump calls, "+
+				"want its one sweep", n)
 		}
 	})
 }

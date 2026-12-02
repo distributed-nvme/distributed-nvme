@@ -49,7 +49,8 @@ func (s *CnAgentServer) syncupCntlr(
 	// converge would skip a save placed after it, and the next Reconcile
 	// would converge the request before this one — whose td_list lacks a
 	// thin volume this pass may have created, and whose sweep would then
-	// delete that volume's thin id. A request whose save fails is refused at
+	// take that volume's upper devices down until the worker's re-send,
+	// though not its thin id (removeThins). A request whose save fails is refused at
 	// the revision the agent holds, zero for a cntlr it does not hold, its
 	// floor kept (CN8), for the same reason: it does not become the desired state, a cntlr the
 	// agent does not hold stays unknown, and no converge runs, so the cntlr
@@ -82,8 +83,9 @@ func (s *CnAgentServer) syncupCntlr(
 		// through or its stop (forcedStartNamed), and report none acted on
 		// (actedMark): the name brings the worker's re-send of the refused
 		// request, and only a SyncupCntlr whose save holds brings a converge
-		// that acts on a mark. CN14's thin id sweeps, behind the same gate,
-		// do not run from the held request either. A refused request at the
+		// that acts on a mark. CN14's thin id sweeps and L7's discard and
+		// delete of a thin id, behind the same gate, do not run from the
+		// held request either. A refused request at the
 		// held revision leaves reqFromRpc as it is: the clear and the
 		// withdrawal of a mark each raise SpRev, so a request at the held
 		// revision clears no mark the held request carries. A cntlr the
@@ -110,8 +112,9 @@ func (s *CnAgentServer) syncupCntlr(
 	// GateRevision makes it the newest desired state this cntlr has ever
 	// accepted, and it counts as delivered (CN8) until a newer request is
 	// refused for a failed save (above): a converge acts on its
-	// forced-start marks (CN12), and CN14's thin id sweeps, behind the same
-	// gate, may run from it. Only this cntlr's converges and reads read
+	// forced-start marks (CN12), and CN14's thin id sweeps and L7's
+	// discard and delete of a thin id (removeThins), behind the same gate,
+	// may run from it. Only this cntlr's converges and reads read
 	// reqFromRpc, each under the object lock held here or the node write
 	// lock.
 	st.reqFromRpc = true

@@ -51,7 +51,10 @@ import (
 //
 // The next agent's startup pass converges every held object again (CN2), so
 // the worker has to send something again only for a cut before the save and
-// for a disconnect a sweep sets going (crashResendExpected); a cut that
+// for a disconnect a sweep sets going (crashResendExpected), and for the
+// removal of a thin volume whose id the pass deletes, which waits for a
+// delivered request (removeThins), though no shape of the walk deletes a
+// td; a cut that
 // needs it anywhere else fails, for the worker's re-send would hide a
 // startup pass that left its work undone.
 //

@@ -927,8 +927,13 @@ The entries:
   for the worker's requests, which come at its first round, as the files'
   revisions differ from the ones it wants. But an older file of a side
   makes the agent build that side as the file has it until then, for
-  example with the controller nodes of its time. Local files that are
-  missing are safe: the worker then sends every object again. State:
+  example with the controller nodes of its time. A controller node's agent
+  that starts on older files deletes no volume's data and discards
+  nothing: a volume the files do not name keeps its place in its thin
+  pool, but its namespace and the devices over it are taken down, so hosts
+  lose its paths until the worker's first round builds them again. Local
+  files that are missing are safe: the worker then sends every object
+  again. State:
   accepted: a start that changed no device an older file would change
   would touch every step of the side's build, and the window ends at the
   worker's first round, though that round waits while the control plane

@@ -2053,7 +2053,9 @@ Safe steps, as root on the machine:
     agent, as a file of its own. Never put an agent's local files back from
     an older copy, as from a backup or a snapshot of the system disk: a disk
     node's agent that starts on older files removes nothing, but it builds
-    each side as the older file has it until the worker's first round
+    each side as the older file has it until the worker's first round, and a
+    controller node's agent keeps the data of every volume the older files
+    do not name but takes down its paths until then
     ([the scope page](scope.md#55-records-and-tools)). Delete them instead;
     the worker then sends the agent its desired state again.
 11. Run the node check with each agent's settings ([Check a node before it
@@ -6961,7 +6963,9 @@ Safe steps:
    start it again. The copy is the last record of what the node was told
    before the restore. Never put the copy back, nor local files from any
    other older copy: a disk node's agent that starts on older files builds
-   each side as the older file has it until the worker's first round ([the
+   each side as the older file has it until the worker's first round, and a
+   controller node's agent takes down the paths of each volume the older
+   files do not name until then, though it keeps the volume's data ([the
    scope page](scope.md#55-records-and-tools)).
 7. First set each subsystem's list to exactly the hosts that use it now.
    `dnvctl ss list` shows each list. On each host, `nvme list-subsys` shows
