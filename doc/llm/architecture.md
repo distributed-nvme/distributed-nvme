@@ -6615,7 +6615,8 @@ the old CN's teardown usually comes before the sides fence it
 (`dnv-worker.md` RW22). The replacement's transaction marks the new
 primary's record with its revision and the deleted primary's id, so a
 worker that takes the pool over, or restarts, before that hold ends runs
-it too. A replacement of a standby holds nothing more than
+it too, unless a failover inside the hold has demoted that new primary,
+which clears the mark (Known limits). A replacement of a standby holds nothing more than
 the sides-first hold, unless it comes during a demotion hold, which holds
 it like any other fan-out.
 
@@ -7019,7 +7020,8 @@ instance keeps stale, or a demotion its agent cannot apply within the
 demotion hold. A primary that a cntlr replacement deleted is in the same
 place, with no demotion to apply, when its CN's teardown outlasts the
 demotion hold, or when the pool's coordinator changes before that hold
-ends after a replacement an older build committed (Known limits). The md arrays of such an old primary fail once the sides
+ends after a replacement an older build committed or one whose new primary
+a failover demotes inside that hold (Known limits). The md arrays of such an old primary fail once the sides
 have fenced its legs ([D16], whose write-safety, and its gap, the
 paragraph above explains), and the errors nvmet returns on the
 still-optimized path are target-internal (DNR), not path errors — host
@@ -10311,11 +10313,9 @@ document and only pointed to here.
   bound of `FenceRoundIntervals` `cntlr_interval`s, one whose latest check
   round got no answer, as on a disk node whose agent is down or
   restarting, while its kernel target still serves the old primary, which
-  the round does not wait for, a migration source in the first phase
+  the round does not wait for, and a migration source in the first phase
   of its cutover window, whose rows read OK while its dm-linears are only
-  suspended, and a side the request does not call provisioned, which the
-  round counts with none of its rows read though a closed gate removes no
-  stack the side already exports (`dnagent.md` DN9). And it stays open
+  suspended. And it stays open
   where the fence reading is older than md: a member md brings into sync
   in a lower slot after the primary's last report that reads the group,
   by a put-back or a repair's new leg, is fenced in the round, or not
@@ -11010,7 +11010,8 @@ document and only pointed to here.
   so that its CN, which learns of the replacement from its own node's
   syncup, usually tears its stack down first. A teardown slower than that
   bound, or a coordinator that changes before the hold ends after a
-  replacement an older build committed (below), lets
+  replacement an older build committed or one whose new primary a failover
+  demotes inside that hold (below), lets
   the sides drop its exports first, and until that teardown it answers IO
   errors on its still-optimized path to every host still on it. The case
   needs a pool with no failover candidate — the sole-primary replacement

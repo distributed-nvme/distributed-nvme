@@ -3745,9 +3745,11 @@ reconcile's from a local file among them, the thin volume and its id stay,
 and L7 names the volume as a leftover, so the round's verdict brings the
 worker's request, which builds on the kept volume where it lists the td and
 deletes the id where it does not. Reason: a local file older than the node
-lacks every td made since, and the worker's newer request would make each
-such id anew and empty, so a delete at the start would lose that data with
-no report.
+lacks every td made since, and the worker's newer request would build each
+such td again over the deleted id: a new, empty id where it lists the td
+uncreated, with no report, and a row that reads the id lost
+(`RES_REASON_THIN_ID_LOST`) where it lists the td created; so a delete at
+the start would lose that data.
 
 Both halves of that message are read from the volume's own live table — the
 thin target's pool device and its `dev_id` — right before the volume's
@@ -4753,8 +4755,10 @@ A clone whose stored `src_ns_idx` names no one namespace, zero or
 `NvmeNsidAll`, which an older gateway took, passes no step: the converge
 and the read read nothing of its source and connect nothing, the target row
 reads `RES_STATUS_MISSING` with `RES_REASON_SOURCE_FAULT` and details that
-name the number and say the clone is not built, and the
-dm-clone row reads the source not ready (`cloneSource.badNsIdx`). Reason:
+name the number and say the clone is not built, and the dm-clone row,
+while no dm-clone is there, reads the source not ready
+(`cloneSource.badNsIdx`); a dm-clone that an older build's primary built
+over it reads its own status (below). Reason:
 the source's lookup reads zero as any namespace (`nsidIs`), so a build
 would copy whichever namespace the source lists first, and no namespace
 has the broadcast number; the row, not the cntlr gate, carries it, as a

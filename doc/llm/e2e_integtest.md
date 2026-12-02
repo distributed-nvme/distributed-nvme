@@ -2261,8 +2261,9 @@ stage logs the median of those fsyncs.
   of its legs is not made, which a grow, or a repair the worker makes while
   the pool builds, can meet on a guest whose every disk node holds a side,
   as with dn agents per guest fewer than two above the react pool's group
-  count, which the default of a run with the react case (E2E3) gives only
-  on four or five disk-node guests), a
+  count, which the default of a run with the react case (E2E3) never gives
+  on five disk-node guests or fewer, and can give on more at a low slice
+  count), a
   group of
   one leg and a cut of the standby are
   not exercised, and the stage cuts no more once a cut has left the pool

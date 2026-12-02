@@ -2440,9 +2440,11 @@ legs until its agent has applied its demotion (`architecture.md`, Failover, and
 does not apply its demotion, or a deleted primary whose controller node
 does not tear its stack down, within RW22's wait; for a primary a
 replacement an older build committed deletes when a coordinator that has
-just started fans the replacement out; and for a failed-over primary that
-a replacement deletes inside the demotion hold when the pool's owner
-changes before that hold ends (Known limits).
+just started fans the replacement out; for a primary a replacement deletes
+when a failover demotes the replacement's new primary inside its demotion
+hold and the pool's owner changes before that hold ends; and for a
+failed-over primary that a replacement deletes inside the demotion hold
+when the pool's owner changes before that hold ends (Known limits).
 Hosts that follow the discovery log have dropped the path of one that
 cannot be reached by the end of the whole wait (RW22; `architecture.md`,
 Known limits). The wait is the demotion hold's own cost: a failover whose
@@ -2801,9 +2803,8 @@ Such a side, a side whose disk node misses its check rounds, or whose
 agent is down or restarting, while the node's kernel still serves the old
 primary, a migration source in the first phase of its cutover window,
 whose rows read `OK` while its dm-linears are only suspended and which the
-worker counts as fenced, as it reads no row's text, an unprovisioned side
-whose gate closed again over a side that already exports, which counts at
-once, a member md brings into sync in a
+worker counts as fenced, as it reads no row's text, a member md brings
+into sync in a
 lower slot after the group's fence reading, and a group whose fence no
 round orders — its fan-out runs none, or the coordinator has no fence
 reading of the group, from a report or its record — leave the loss open
@@ -8017,7 +8018,8 @@ caught.
   deletes it inside the demotion hold and the pool's owner changes before
   the hold ends (below); a replaced primary is
   fenced at the end of that wait, save after a replacement an older build
-  committed (below). Hosts that follow the discovery log have dropped the path
+  committed, or one whose new primary a failover demotes inside its
+  demotion hold, when the owner changes before that hold ends (below). Hosts that follow the discovery log have dropped the path
   of one that cannot be reached by the end of the whole wait (RW22), a
   stale discovery view aside (`architecture.md`, Known limits); one whose
   agent applies its demotion late — a converge that waits for the cntlr's
@@ -8062,11 +8064,13 @@ caught.
   their fence steps: a side reports with the accepted reply at the end of
   its converge (RW14), and its fence is one step inside that converge
   (`dnagent.md` DN10). A side that does not show its fence within the
-  bound, a migration source in the first phase of its cutover window,
-  whose rows read `OK` while its dm-linears are only suspended, and a side
-  the request does not call provisioned, which counts at once with none of
-  its rows read though a closed gate removes no stack the side already
-  exports (`dnagent.md` DN9), can be fenced after the fence-last leg. A write is lost when that
+  bound, and a migration source in the first phase of its cutover window,
+  whose rows read `OK` while its dm-linears are only suspended, can be
+  fenced after the fence-last leg. A side whose DN9 gate closed again
+  under `provisioned` true reads `PROVISIONING`, so the round waits for it
+  to the bound, as for any side that does not show its fence; a side the
+  request does not call provisioned has never exported, as the flag only
+  turns true (`dnagent.md` DN9). A write is lost when that
   side's fence falls after the write's copy landed on the side and before
   md's record of the fence-last leg's failure reaches it, since the start
   then copies the fence-last leg, which missed the write. That window

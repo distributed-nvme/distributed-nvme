@@ -277,7 +277,10 @@ status and the reason of the row it shows follow where it has them:
   `standby` line also names an enabled standby with no health epoch whose
   latest report reads more legs in error than another candidate's, with
   both counts: a failover passes over it too, by the legs two of its
-  reports in a row read so. Look at its paths the same way.
+  reports in a row read so, unless the candidate that reads fewer stands
+  on a controller node with a health epoch, which a `health` line names;
+  the failover then takes the standby this line names. Look at its paths
+  the same way.
 - `worker`: no worker of a role (dn, cn or sp) has its record in etcd,
   the record a running worker writes again every few seconds; or one
   worker has not written its record for twice the default time between
@@ -2360,9 +2363,10 @@ of its legs, and checks that the system made nothing of them on either
 controller node, through a failover. No test checks the lvm2, md and
 mount settings of steps 3, 4 and 6. The e2e, controller node and csi
 suites mask the timers of step 7 on their controller nodes for their runs,
-read the masks back, and unmask them at cleanup; the node check's line for
-step 7 then passes there, and unit tests check its warnings on modelled
-nodes.
+read the masks back with `systemctl is-enabled`, and unmask them at
+cleanup; the e2e and controller node suites run the node check there too,
+which fails only on a `FAIL` line, and unit tests check the line's
+warnings on modelled nodes.
 
 ## Check a node before it joins
 
@@ -7310,9 +7314,10 @@ Safe steps, in this order, the order the e2e suite's upgrade case ran
    that was tested had no migration open, and 0.1 lets a host's discard
    reach a migration's new side during its copy, which only the new
    build's rule for the pool ends. Read each clone
-   with `dnvctl clone get --name <clone>`: one whose `src_ns_idx` is 0 was
-   stored by an older build that read 0 as any namespace of the source, so
-   its copy may hold another namespace's data. The new build builds no such
+   with `dnvctl clone get --name <clone>`: one whose `src_ns_idx` is 0 or
+   4294967295 was stored by an older build, which read 0 as any namespace
+   of the source, so its copy may hold another namespace's data, and
+   4294967295 as a namespace no source has, so it waited for ever. The new build builds no such
    clone once its primary moves, its node restarts or the pool's level
    takes clones down, and its volume then serves nothing. Before the
    upgrade, let its copy end and check the data, or end the move as
@@ -7385,8 +7390,8 @@ Safe steps, in this order, the order the e2e suite's upgrade case ran
 12. Check: once the join grace has passed, `dnvctl cluster get-status
     --name <cluster>`, every page of it, shows for each cluster no line
     that step 1 did not show, and after an upgrade from 0.1 no line at
-    all, save the line of a clone whose `src_ns_idx` is 0 that step 1
-    names, and the worker's log holds no `reaction applied` record. Take a
+    all, save the line of a clone whose `src_ns_idx` is 0 or 4294967295
+    that step 1 names, and the worker's log holds no `reaction applied` record. Take a
     new backup.
 
 For an upgrade from 0.1, also:
