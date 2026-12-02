@@ -10475,14 +10475,23 @@ document and only pointed to here.
   The flag comes from the first report that reads the group's row `OK`
   (`dnv-worker.md` AR15), not from the mark: a group whose array was
   created and broke before any report read it running carries no flag. A
-  create over its zeroed members would still need every leg of its
-  `leg_list` to serve with no superblock (`cnagent.md` CN12), and a forced
-  start keeps the named leg's superblock and the open repair's bad leg's,
-  so no path that reaches such a create is known; the limit is written in
-  case one exists, where hosts would read a mix of the legs' data. A mark
-  that set the flag would close that case, and would keep a group whose array never ran from its first
-  create for good once a mark the primary refused, as one naming a leg
-  with no superblock, had been written on it.
+  create over its zeroed members needs every leg of its `leg_list` to
+  serve with no superblock (`cnagent.md` CN12). A forced start keeps the
+  named leg's superblock and the open repair's bad leg's, but a mark may
+  name a new leg of the open repair, which is no leg of the `leg_list`;
+  where the bad leg itself serves with no superblock, as a start cut
+  short after its zero leaves one, such a start zeroes every other leg of
+  the list, and when it ends after its zero and the new leg stops serving,
+  the mark goes or the agent restarts, the next converge with no mark
+  finds every leg of the list blank and creates over them, and hosts read
+  a mix of the legs' data. A mark that set the flag would close that case,
+  and would keep a group whose array never ran from its first create for
+  good once a mark the primary refused, as one naming a leg with no
+  superblock, had been written on it; for a grown group, every leg of
+  which has a provisioned side, neither auto-grow's withdrawal of a stuck
+  grow (`dnv-worker.md` AR6) nor `WithdrawGrow` takes it back, and the
+  slice's concat, which needs its array, keeps the pool down from its next
+  failover until the pool is deleted.
 * **After a forced start, a leg of the old identity can keep the group down
   at the next assembly.** A forced start from another leg leaves the open
   repair's bad leg with the array's old identity (Repair, Forced start),

@@ -696,11 +696,21 @@ The entries:
   that a group's array has run at the first report that reads the group
   running. An array can be created and break before any report reads
   it. When a forced start on such a group wipes the other legs and stops
-  short, the primary would create a new array over them only if every leg
-  of the group's list served with no md superblock. A forced start keeps
-  the named leg's superblock, so no way to reach this is known. If one
-  exists, hosts read a mix of the legs' data. State: accepted, written as a
-  limit. Not seen in the lab.
+  short, the primary would create a new array over them if every leg of
+  the group's list served with no md superblock. One way there is known:
+  a repair of the group is open, and its bad leg serves with no
+  superblock, as an earlier start cut short after its wipe leaves one; a
+  mark names the repair's new leg, which is not in the group's list, and
+  the start wipes every leg of the list but the bad leg; then the start
+  fails after its wipe, and the new leg stops serving, or the mark is
+  withdrawn, or the agent restarts. The next start with no mark finds
+  every leg of the list blank and creates a new array over them, and
+  hosts read a mix of the legs' data. State: fix later: a mark that also
+  recorded that the group's array has run would close this, but it would
+  keep a group whose array never ran from its first array for good after
+  one wrong mark, and for a group a grow added, which nothing then takes
+  back, that keeps the whole pool down until it is deleted. Not seen in
+  the lab.
 - **A half-copied leg can look whole.** While md copies from the one leg it
   holds in sync and that leg dies, md can end the copy by marking the leg it
   copied onto in sync, with the regions it never copied in that leg's
