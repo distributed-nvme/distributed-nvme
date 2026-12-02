@@ -656,3 +656,162 @@ func TestAnOlderSyncupDnKeepsTheMigrationOfASideThatHoldsAFloor(
 		t.Fatal("the destination's syncup took a fresh clone-metadata run")
 	}
 }
+
+// leftoverConnRound is the round of a side the agent loaded from its file:
+// want says whether it must name its wait (the leftover code), and
+// wantDetails a text its details must carry when it does. It returns the
+// round's details.
+func leftoverConnRound(
+	t *testing.T, srv *DnAgentServer, sideId uint64, revision uint64,
+	want bool, wantDetails string,
+) string {
+	t.Helper()
+	round, _ := checkSideNow(srv, traced("leftover conn"), &pb.CheckSideRequest{
+		ClusterId: testCluster, DnId: testDn, SidePointer: sidePtr(sideId),
+		Revision: revision, ShowInfo: true,
+	}, nil)
+	got := round.GetAgentReply()
+	switch {
+	case want && (got.GetCode() != common.ReplyCodeLeftover ||
+		!strings.Contains(got.GetDetails(), wantDetails)):
+		t.Fatalf("the side's round = %v, want the leftover code naming %q",
+			got, wantDetails)
+	case !want && got.GetCode() != 0:
+		t.Fatalf("the side's round = %v, want it clean", got)
+	}
+	return got.GetDetails()
+}
+
+// TestAStartNamesTheWaitOfALeftoverSourceConnection: a migration
+// destination's finish whose read of its source connection's host NQN
+// fails leaves the connection while it removes the dm-clone and the
+// wrapper and frees the clone-metadata record, and the agent restarts
+// before a later pass. The side, loaded from its file, names its wait
+// (migrHeldBack), so the worker sends its SyncupSide, which disconnects the
+// connection; the next round reads clean (DN2).
+func TestAStartNamesTheWaitOfALeftoverSourceConnection(t *testing.T) {
+	srv, node := newTestServer(t)
+	ctx := context.Background()
+	nf := common.NewNameFmt(common.DefaultLocalStorPrefix)
+	if _, err := srv.SyncupDn(ctx, dnReq(1, testSide)); err != nil {
+		t.Fatalf("SyncupDn: %v", err)
+	}
+	provisionSide(t, srv, 1, testSide)
+	if reply, err := srv.SyncupSide(ctx, migrDstReq(2,
+		pb.SpLevel_SP_LEVEL_READWRITE)); err != nil ||
+		reply.GetAgentReply().GetCode() != 0 {
+		t.Fatalf("the destination's SyncupSide: %v, %v",
+			reply.GetAgentReply(), err)
+	}
+	srcConn := nf.MigrSrcNqn(testCluster, testSrcDn, testSp, testMigrId)
+	cloneName := nf.DnMigrFinalName(testCluster, testDn, testSp, testMigrId)
+	metaName := nf.DnMigrMetaDmName(testCluster, testDn, testSp, testMigrId)
+	if !connPresent(node, srcConn) || !dmPresent(node, cloneName) {
+		t.Fatal("fixture is wrong: no destination stack")
+	}
+
+	// The finish, while the read of the connection's host NQN fails.
+	finished := sideReq(3, testSide, testCn0, []uint64{testCn1},
+		pb.SpLevel_SP_LEVEL_READWRITE)
+	node.mu.Lock()
+	node.failReadAlways["hostnqn"] = true
+	node.mu.Unlock()
+	if _, err := srv.SyncupSide(ctx, finished); err != nil {
+		t.Fatalf("the finish: %v", err)
+	}
+	node.mu.Lock()
+	delete(node.failReadAlways, "hostnqn")
+	node.mu.Unlock()
+	if !connPresent(node, srcConn) {
+		t.Fatal("fixture is wrong: the finish disconnected the source")
+	}
+	if dmPresent(node, cloneName) || dmPresent(node, metaName) {
+		t.Fatal("fixture is wrong: the finish left the dm-clone or the " +
+			"wrapper")
+	}
+	if _, held, _ := srv.meta.LookupCloneMeta(ctx, testSp,
+		testMigrId); held {
+		t.Fatal("fixture is wrong: the finish kept the record")
+	}
+
+	stopTestServer(t, srv)
+	node.Reset()
+	srv = startTestServer(t, node)
+	if calls := removalCalls(node); len(calls) != 0 {
+		t.Fatalf("the startup pass removed: %v", calls)
+	}
+	leftoverConnRound(t, srv, testSide, 3, true,
+		"waits for its first SyncupSide")
+
+	node.Reset()
+	if reply, err := srv.SyncupSide(ctx, finished); err != nil ||
+		reply.GetAgentReply().GetCode() != 0 {
+		t.Fatalf("the SyncupSide after the restart: %v, %v",
+			reply.GetAgentReply(), err)
+	}
+	if connPresent(node, srcConn) {
+		t.Fatalf("%s still connected after the SyncupSide", srcConn)
+	}
+	leftoverConnRound(t, srv, testSide, 3, false, "")
+}
+
+// TestAStartNamesTheWaitOfADroppedDestinationsConnection: the same for a
+// destination the worker dropped: the node's SyncupDn drops the side while
+// the read of its source connection's host NQN fails, and the agent
+// restarts. Another side of the pool on the node, loaded from its file,
+// names the wait, and its SyncupSide disconnects the connection.
+func TestAStartNamesTheWaitOfADroppedDestinationsConnection(t *testing.T) {
+	srv, node := newTestServer(t)
+	ctx := context.Background()
+	nf := common.NewNameFmt(common.DefaultLocalStorPrefix)
+	if _, err := srv.SyncupDn(ctx, dnReq(1, testSide, testSide3)); err != nil {
+		t.Fatalf("SyncupDn: %v", err)
+	}
+	provisionSide(t, srv, 1, testSide)
+	provisionSide(t, srv, 1, testSide3)
+	if reply, err := srv.SyncupSide(ctx, migrDstReq(2,
+		pb.SpLevel_SP_LEVEL_READWRITE)); err != nil ||
+		reply.GetAgentReply().GetCode() != 0 {
+		t.Fatalf("the destination's SyncupSide: %v, %v",
+			reply.GetAgentReply(), err)
+	}
+	srcConn := nf.MigrSrcNqn(testCluster, testSrcDn, testSp, testMigrId)
+	if !connPresent(node, srcConn) {
+		t.Fatal("fixture is wrong: no source connection")
+	}
+
+	node.mu.Lock()
+	node.failReadAlways["hostnqn"] = true
+	node.mu.Unlock()
+	if _, err := srv.SyncupDn(ctx, dnReq(3, testSide3)); err != nil {
+		t.Fatalf("the SyncupDn that drops the destination: %v", err)
+	}
+	node.mu.Lock()
+	delete(node.failReadAlways, "hostnqn")
+	node.mu.Unlock()
+	if !connPresent(node, srcConn) {
+		t.Fatal("fixture is wrong: the drop disconnected the source")
+	}
+
+	stopTestServer(t, srv)
+	node.Reset()
+	srv = startTestServer(t, node)
+	if calls := removalCalls(node); len(calls) != 0 {
+		t.Fatalf("the startup pass removed: %v", calls)
+	}
+	leftoverConnRound(t, srv, testSide3, 1, true,
+		"waits for its first SyncupSide")
+
+	node.Reset()
+	other := sideReq(1, testSide3, testCn0, []uint64{testCn1},
+		pb.SpLevel_SP_LEVEL_READWRITE)
+	if reply, err := srv.SyncupSide(ctx, other); err != nil ||
+		reply.GetAgentReply().GetCode() != 0 {
+		t.Fatalf("the other side's SyncupSide after the restart: %v, %v",
+			reply.GetAgentReply(), err)
+	}
+	if connPresent(node, srcConn) {
+		t.Fatalf("%s still connected after the SyncupSide", srcConn)
+	}
+	leftoverConnRound(t, srv, testSide3, 1, false, "")
+}

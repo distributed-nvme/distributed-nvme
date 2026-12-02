@@ -1133,3 +1133,107 @@ func TestSideScopeJudgesItsOwnLegOnly(t *testing.T) {
 		})
 	}
 }
+
+// TestAnUnsyncedSideJudgesASourceConnectionByItsHostNqn: a side loaded from
+// its file names a migration source connection as its wait only when this
+// agent opened it, as collectSrcConns attributes one, it is of the side's
+// pool and no held side claims it; a host NQN read that does not answer is
+// named (DN2, DN6).
+func TestAnUnsyncedSideJudgesASourceConnectionByItsHostNqn(t *testing.T) {
+	nf := common.NewNameFmt(common.DefaultLocalStorPrefix)
+	stray := nf.MigrSrcNqn(testCluster, testSrcDn, testSp, testMigrId+0x40)
+	for _, tc := range []struct {
+		name     string
+		nqn      string
+		hostNqn  string
+		failRead bool
+		dst      bool
+		want     bool
+		details  string
+		// notDetails is a text the round's details must not carry.
+		notDetails string
+	}{
+		{name: "opened by a sibling agent", nqn: stray,
+			hostNqn: nf.DnHostNqn(testCluster, siblingDn)},
+		{name: "opened by us", nqn: stray,
+			hostNqn: nf.DnHostNqn(testCluster, testDn), want: true,
+			details: "waits for its first SyncupSide"},
+		{name: "opened by us, of another pool",
+			nqn: nf.MigrSrcNqn(testCluster, testSrcDn, testSp+1,
+				testMigrId+0x40),
+			hostNqn: nf.DnHostNqn(testCluster, testDn)},
+		{name: "a cn agent's leg connection of the pool",
+			nqn:     nf.SideToCnNqn(testCluster, testSp, testLeg, testCn0),
+			hostNqn: nf.CnHostNqn(testCluster, testCn0)},
+		{name: "a host NQN read that does not answer", nqn: stray,
+			hostNqn: nf.DnHostNqn(testCluster, testDn), failRead: true,
+			want: true, details: "nvme host nqn of " + stray,
+			notDetails: "waits for its first SyncupSide"},
+		// The two below read no host NQN: a read that does not answer would
+		// be named. Another cluster's connection is passed over by its
+		// cluster id, and a cn agent's leg connection, whose third id here
+		// equals the pool's, by its kind.
+		{name: "another cluster's, its host NQN unread",
+			nqn: nf.MigrSrcNqn(testCluster+1, testSrcDn, testSp,
+				testMigrId+0x40),
+			hostNqn:  nf.DnHostNqn(testCluster+1, testDn),
+			failRead: true},
+		{name: "a cn agent's leg connection, its host NQN unread",
+			nqn:      nf.SideToCnNqn(testCluster, testSp, testSp, testCn0),
+			hostNqn:  nf.CnHostNqn(testCluster, testCn0),
+			failRead: true},
+		{name: "claimed by a held side",
+			nqn:     nf.MigrSrcNqn(testCluster, testSrcDn, testSp, testMigrId),
+			hostNqn: nf.DnHostNqn(testCluster, testDn), dst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, node := newTestServer(t)
+			ctx := context.Background()
+			if _, err := srv.SyncupDn(ctx, dnReq(1, testSide)); err != nil {
+				t.Fatalf("SyncupDn: %v", err)
+			}
+			provisionSide(t, srv, 1, testSide)
+			revision := uint64(1)
+			if tc.dst {
+				revision = 2
+				if reply, err := srv.SyncupSide(ctx, migrDstReq(revision,
+					pb.SpLevel_SP_LEVEL_READWRITE)); err != nil ||
+					reply.GetAgentReply().GetCode() != 0 {
+					t.Fatalf("the destination's SyncupSide: %v, %v",
+						reply.GetAgentReply(), err)
+				}
+			}
+			if !connPresent(node, tc.nqn) {
+				node.mu.Lock()
+				node.nvmeConnect([]string{
+					"--nqn", tc.nqn, "--hostnqn", tc.hostNqn,
+					"--transport", "tcp",
+					"--traddr", "192.168.0.20", "--trsvcid", "4200",
+				})
+				node.mu.Unlock()
+			}
+			if !connPresent(node, tc.nqn) {
+				t.Fatalf("fixture is wrong: %s was never connected", tc.nqn)
+			}
+
+			stopTestServer(t, srv)
+			node.Reset()
+			srv = startTestServer(t, node)
+			if tc.failRead {
+				node.mu.Lock()
+				node.failReadAlways["hostnqn"] = true
+				node.mu.Unlock()
+			}
+			details := leftoverConnRound(t, srv, testSide, revision,
+				tc.want, tc.details)
+			if tc.notDetails != "" &&
+				strings.Contains(details, tc.notDetails) {
+				t.Fatalf("the round's details %q carry %q", details,
+					tc.notDetails)
+			}
+			if calls := removalCalls(node); len(calls) != 0 {
+				t.Fatalf("the round removed: %v", calls)
+			}
+		})
+	}
+}
