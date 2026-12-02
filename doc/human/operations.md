@@ -7425,8 +7425,10 @@ For an upgrade from 0.1, also:
   provisioner, the helper program that asks it for volumes, stops at its
   start.
 - Every Kubernetes node: the node plugin of a later release starts only
-  with native NVMe multipath on and the module nvme-fabrics loaded, which
-  nvme-tcp loads, and one that does not start unmounts nothing ([A
+  with native NVMe multipath on, with the module nvme-fabrics loaded, which
+  nvme-tcp loads, and where the node's connections of dnv volumes carry the
+  host NQN of its identity files; one that does not start unmounts nothing
+  ([A
   Kubernetes node plugin that does not start](#a-kubernetes-node-plugin-that-does-not-start)).
 - The Kubernetes volumes 0.1 made: the node plugin of a later release
   formats only a volume whose record carries `may-format: "true"`, which
@@ -8361,13 +8363,21 @@ plugin's refusal, which names each fact it read wrong and its fix:
    takes the device its mount uses.
 3. "the NVMe over Fabrics device is not there": nvme-fabrics is not loaded.
 4. "... cannot be read: ...": a read of the kernel's facts failed.
+5. "the node holds connections of the driver's volumes made under another
+   host NQN than ...": the identity files were changed on a node that holds
+   dnv volumes, or someone connected a dnv volume by hand under another
+   host NQN. The refusal names the files' host NQN and a few of the
+   connections with the host NQN each was made under. A plugin that started
+   under the new files would hear from the cdcs no path of those volumes and
+   drop all their paths, so it does not start.
 
 The plugin reads the host NQN file first, then the host id file, then the
-kernel's facts, and it stops at the first identity file it finds wrong. So
-a refusal of an identity file names that file alone, and only once both
-files are right does a refusal name every fact of the kernel it read
-wrong. The plugin does not ask for nvme-tcp itself: the kernel loads it at
-the first connect.
+kernel's facts, then the node's connections, and it stops at the first
+identity file it finds wrong. So a refusal of an identity file names that
+file alone, only once both files are right does a refusal name every fact
+of the kernel it read wrong, and it reads the connections only once the
+kernel's facts are right. The plugin does not ask for nvme-tcp itself: the
+kernel loads it at the first connect.
 
 What dnv does alone: nothing; the worker reads no Kubernetes node.
 Kubernetes starts the container again and again, waiting longer each time,
@@ -8399,29 +8409,48 @@ Safe steps:
    that Kubernetes starts it at once rather than after its wait. Its log
    then shows `csi node serving`, or a refusal of another fact, as of the
    host id file once the host NQN file is fixed: go back to step 1 for it.
+3. To give a node that holds dnv volumes a new identity after all: write
+   the old one back as step 1 says, start the plugin, `kubectl drain` the
+   node so that its pods move away, check that `nvme list-subsys` shows no
+   subsystem whose NQN starts with `nqn.2024-01.io.dnv.csi:` on it, then
+   write the new files, delete the plugin's pod, and once its log shows
+   `csi node serving`, `kubectl uncordon` the node.
 
 Before an upgrade from 0.1, whose node plugin started without these checks,
 check every Kubernetes node: `cat /sys/module/nvme_core/parameters/multipath`
-prints `Y`, `/sys/class/misc/nvme-fabrics` exists, and nvme-tcp is named under
-`/etc/modules-load.d`. A node plugin that refuses to start leaves the paths
+prints `Y`, `/sys/class/misc/nvme-fabrics` exists, nvme-tcp is named under
+`/etc/modules-load.d`, and the host NQN of each connection of a dnv volume
+is the one `/etc/nvme/hostnqn` holds: this prints that one line, or
+nothing:
+
+```
+for c in /sys/class/nvme/nvme*; do
+  case $(cat "$c/subsysnqn" 2>/dev/null) in
+  nqn.2024-01.io.dnv.csi:*) cat "$c/hostnqn" ;;
+  esac
+done | sort -u
+``` A node plugin that refuses to start leaves the paths
 and the mounts of its node in place, but it unmounts nothing: a pod on that
 node that stops stays `Terminating`, and a `kubectl drain` of the node, which
 moves its pods to other nodes, waits, until the plugin starts.
 
-Steps that can lose data: new identity files on a node that holds dnv
-volumes. The host NQN is the node's name to dnv: an attach lets that name
-alone into the volume's subsystem, and the node's connections carry it. A
-node plugin that starts under a new host NQN hears from the cdcs no path of
-the volumes attached under the old one, takes that as a detach of each, and
-drops all their paths: their mounts fail, and writes their pods had not
-flushed are lost. Make new identity files only on a node with no NVMe
-connection, after a `kubectl drain` of the node has moved its pods away.
+Steps that can lose data: disconnecting a node's connections by hand under
+running pods so that a plugin under new identity files starts. The host NQN
+is the node's name to dnv: an attach lets that name alone into the volume's
+subsystem, and the node's connections carry it. The node plugin refuses to
+start over connections of its volumes made under another host NQN than its
+files (confirm 5); a disconnect by hand takes those volumes' paths from
+their mounts, which fail, and writes their pods had not flushed are lost.
+Make new identity files only on a node with no NVMe connection of a dnv
+volume, after a `kubectl drain` of the node has moved its pods away (safe
+step 3).
 
 When to stop: the log names none of these facts, the plugin still refuses
 for a fact you fixed, or the node's connections carry more than one host
 NQN. Ask for help.
 
-Tested: unit tests of the node plugin check each refusal, and that the
+Tested: unit tests of the node plugin check each refusal, the refusal of
+connections under another host NQN with nothing dropped, and that the
 plugin starts on a node where nvme-tcp is not loaded. No suite case starts
 the plugin on a node that lacks one of these.
 

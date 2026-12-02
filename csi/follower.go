@@ -2,7 +2,9 @@ package csi
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -108,7 +110,13 @@ func newFollower(host *nvmeHost, period time.Duration, conf []endpoint) *followe
 // connections are those to the configured cdcs, which it knows from the
 // start, so a cdc that cannot be read holds the drops off after a restart
 // as before one. A discovery connection under the node's host NQN to
-// another address is another tool's: it is neither read nor dropped.
+// another address is another tool's: it is neither read nor dropped. A
+// controller of the driver's prefix made under another host NQN than the
+// node's identity files (madeUnderAnother) refuses the start and drops
+// nothing (csi.md CSI13): the cdcs list a subsystem only to the hosts on
+// its list, so a plugin under this identity would hear from them no path
+// of those volumes and drop every path of each. A subsystem is staged by a
+// controller under the node's host NQN or under none.
 func (f *follower) recover(ctx context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -116,12 +124,56 @@ func (f *follower) recover(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var other []string
 	for _, c := range ctrls {
-		if strings.HasPrefix(c.subNqn, nqnPrefix) {
-			f.staged[c.subNqn] = true
+		if !strings.HasPrefix(c.subNqn, nqnPrefix) {
+			continue
 		}
+		if madeUnderAnother(c, f.host.id.hostNqn) {
+			other = append(other, fmt.Sprintf("%s of %s under %s", c.name,
+				c.subNqn, c.hostNqn))
+			continue
+		}
+		// A path under another host NQN that the kernel deletes or has
+		// given up stages nothing: it is not the plugin's to drop.
+		if c.hostNqn != "" && c.hostNqn != f.host.id.hostNqn {
+			continue
+		}
+		f.staged[c.subNqn] = true
+	}
+	if len(other) > 0 {
+		sort.Strings(other)
+		shown, more := other, ""
+		if len(shown) > otherIdentityShown {
+			more = fmt.Sprintf(", and %d more", len(shown)-otherIdentityShown)
+			shown = shown[:otherIdentityShown]
+		}
+		return fmt.Errorf("the node holds connections of the driver's "+
+			"volumes made under another host NQN than %q, the one of the "+
+			"node's identity files: %s%s; a plugin that started under this "+
+			"identity would hear from the cdcs no path of those volumes and "+
+			"drop their paths, so it does not start; %s",
+			f.host.id.hostNqn, strings.Join(shown, ", "), more, identityFix)
 	}
 	return nil
+}
+
+// otherIdentityShown bounds the connections a refusal of recover names.
+const otherIdentityShown = 4
+
+// madeUnderAnother reports whether a controller was made under a host NQN
+// other than the plugin's: one that shows a host NQN, as every controller
+// over a fabric does, which is not the plugin's, and that the kernel still
+// counts as a path (pathMade).
+func madeUnderAnother(c ctrl, hostNqn string) bool {
+	if c.hostNqn == "" || c.hostNqn == hostNqn {
+		return false
+	}
+	switch c.state {
+	case ctrlStateDeleting, ctrlStateDeletingNoIo, ctrlStateDead:
+		return false
+	}
+	return true
 }
 
 // ownsLocked reports whether a controller is one of the follower's

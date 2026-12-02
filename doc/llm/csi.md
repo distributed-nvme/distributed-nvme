@@ -382,9 +382,7 @@ segment.** The plugin reads the node's identity files at start and refuses
 to start when either is missing, empty or not a host NQN, naming the file
 and the fix: on a node whose connections carry an identity, the one they
 carry, which sysfs shows, and on a node with no connection the commands that
-generate the pair, since a plugin under a new host NQN hears from the cdcs no
-path of the volumes attached under the old one and drops their paths as
-after a detach. It then reads the node's kernel as sysfs shows it and
+generate the pair. It then reads the node's kernel as sysfs shows it and
 refuses to start, with one error that names each fact it read wrong and its
 fix, when native NVMe multipath is off or not built, since
 without it the loss of one path takes the device the mount uses, or when the
@@ -394,7 +392,18 @@ It does not read the NVMe/TCP module, which the kernel loads at the first
 connect, as the agents' node check counts it (`dnagent.md` CM5), and it loads
 nothing: from the pod a module the kernel could load cannot be told from one
 it lacks, and a module named at boot is the one fix that holds after a reboot
-(`operations.md`, A Kubernetes node plugin that does not start). Every connect
+(`operations.md`, A Kubernetes node plugin that does not start). Last, it
+reads the node's controllers (CSI15) and refuses to start, dropping nothing,
+when a controller of the driver's NQN prefix that the kernel still counts as a
+path shows a host NQN other than its identity files', naming a few such
+connections with the fix above: a plugin under a new host NQN would hear from
+the cdcs, which list a subsystem only to the hosts on its list, no path of the
+volumes attached under the old one, and drop their paths as after a detach.
+It does not compare the host id. A kept host NQN with a new host id drops
+nothing, as the plugin reads the cdcs through the discovery connections it
+holds under that host NQN and they list its paths; but every new connect of
+the node fails while its old connections hold the old pair, so a path to a
+cntlr a failover adds is never made (`scope.md`, section 5.4). Every connect
 carries both the host NQN and the host id, since the kernel keeps a one-to-one
 map between them.
 The files are the operator's; the plugin never writes them. With its id the
@@ -577,7 +586,10 @@ plugin's discovery connections are those under the node's host NQN to a cdc of
 its configuration, and it uses and drops no other; a connection another tool
 made to the same cdc under the same host NQN cannot be told apart from the
 plugin's. After a restart the plugin reads the staged subsystems back from
-sysfs, those of the driver's NQN prefix, and follows the configured cdcs from
+sysfs, those of the driver's NQN prefix with a controller under its own host
+NQN or under none; a controller under another host NQN that the kernel still
+counts as a path refuses the start (CSI13), and one being deleted or dead
+stages nothing. It follows the configured cdcs from
 the start, so a configured cdc that cannot be read holds the drops off after a
 restart as before one, whichever shard codes each cdc serves. A discovery
 connection under the node's host NQN to an address the configuration does not

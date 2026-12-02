@@ -1173,6 +1173,96 @@ func TestFollowerFollowsTheCdc(t *testing.T) {
 	}
 }
 
+// TestFollowerRefusesConnectionsOfAnotherHostNqn pins csi.md CSI13 and
+// CSI15: a restart over connections of the driver's volumes made under
+// another host NQN than the node's identity files, as after the files were
+// changed on a node that holds volumes, refuses the start and drops
+// nothing, since the cdcs, which list a subsystem only to the hosts on its
+// list, would answer the plugin with no path of those volumes. Any state
+// the kernel still counts as a path refuses; a controller being deleted or
+// dead, one that shows no host NQN, one of a subsystem outside the driver's
+// prefix and one under the plugin's own host NQN refuse nothing, and only
+// the last two kinds stage their subsystem.
+func TestFollowerRefusesConnectionsOfAnotherHostNqn(t *testing.T) {
+	nqn := subsystemNqnOf(testVolume)
+	withState := func(f *fakeNode, name, state string) {
+		c := f.ctrls[name]
+		c.state = state
+		f.ctrls[name] = c
+	}
+	for _, state := range []string{"live", "connecting", "resetting"} {
+		t.Run("refused when "+state, func(t *testing.T) {
+			n, f := newTestNode(t)
+			n.follow = newFollower(n.host, time.Hour,
+				[]endpoint{mustEndpoint(fakeCdcA)})
+			f.mu.Lock()
+			first := f.addCtrlAs(nqn, mustEndpoint(fakeCn0), testNodeB)
+			withState(f, first, state)
+			f.addCtrlAs(nqn, mustEndpoint(fakeCn1), testNodeB)
+			f.mu.Unlock()
+			err := n.follow.recover(t.Context())
+			if err == nil {
+				t.Fatal("recover returned no error over connections of " +
+					"another host NQN")
+			}
+			for _, want := range []string{testNodeA, testNodeB, first, nqn,
+				"/sys/class/nvme/nvme*/hostnqn"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal %q does not name %q", err, want)
+				}
+			}
+			if got := f.paths(nqn); len(got) != 2 {
+				t.Errorf("paths %v after the refusal, want both kept", got)
+			}
+			if got := f.count(nvmeBin); got != 0 {
+				t.Errorf("%d nvme commands ran, want none", got)
+			}
+		})
+	}
+	t.Run("a bounded list", func(t *testing.T) {
+		n, f := newTestNode(t)
+		n.follow = newFollower(n.host, time.Hour,
+			[]endpoint{mustEndpoint(fakeCdcA)})
+		f.mu.Lock()
+		for i := 0; i < otherIdentityShown+2; i++ {
+			f.addCtrlAs(subsystemNqnOf(fmt.Sprintf("vol-%d", i)),
+				mustEndpoint(fakeCn0), testNodeB)
+		}
+		f.mu.Unlock()
+		err := n.follow.recover(t.Context())
+		if err == nil || !strings.Contains(err.Error(), ", and 2 more") {
+			t.Fatalf("recover returned %v, want a refusal naming %d "+
+				"connections and two more", err, otherIdentityShown)
+		}
+	})
+	t.Run("not refused", func(t *testing.T) {
+		n, f := newTestNode(t)
+		n.follow = newFollower(n.host, time.Hour,
+			[]endpoint{mustEndpoint(fakeCdcA)})
+		gone := subsystemNqnOf("gone")
+		unnamed := subsystemNqnOf("unnamed")
+		f.mu.Lock()
+		for _, state := range []string{ctrlStateDeleting,
+			ctrlStateDeletingNoIo, ctrlStateDead} {
+			withState(f, f.addCtrlAs(gone, mustEndpoint(fakeCn0),
+				testNodeB), state)
+		}
+		f.addCtrlAs(unnamed, mustEndpoint(fakeCn0), "")
+		f.addCtrlAs("nqn.2024-01.io.dnv-it:e2e:ss0", mustEndpoint(fakeCn1),
+			testNodeB)
+		f.addCtrl(nqn, mustEndpoint(fakeCn1))
+		f.mu.Unlock()
+		if err := n.follow.recover(t.Context()); err != nil {
+			t.Fatalf("recover: %v", err)
+		}
+		if !n.follow.staged[nqn] || !n.follow.staged[unnamed] ||
+			len(n.follow.staged) != 2 {
+			t.Errorf("staged %v, want the volume's subsystem and the one "+
+				"of no host NQN alone", n.follow.staged)
+		}
+	})
+}
+
 // TestFollowerRecovers pins the restart (csi.md CSI15): the staged
 // subsystems are read back from sysfs, and the follower's discovery
 // connections are those under the node's host NQN to the configured cdcs,

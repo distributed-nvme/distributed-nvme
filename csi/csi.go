@@ -126,8 +126,10 @@ func RunController(ctx context.Context, cfg Config) error {
 
 // RunNode serves the identity service and the node plugin on cfg.Endpoint
 // until ctx ends. It refuses to start without the node's identity files,
-// and on a kernel with native NVMe multipath off or no NVMe over Fabrics
-// device (csi.md CSI13), reads its state back from sysfs, runs the follower
+// on a kernel with native NVMe multipath off or no NVMe over Fabrics
+// device, and over connections of the driver's volumes made under another
+// host NQN than its identity files (csi.md CSI13; follower.recover), reads
+// its state back from sysfs, runs the follower
 // beside the server, and stops both at the end: the follower drops the
 // discovery connections when nothing is staged and leaves every connection
 // in place otherwise.

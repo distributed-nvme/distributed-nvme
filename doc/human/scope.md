@@ -871,18 +871,20 @@ The entries:
   running pod: its IO fails, and the writes it had not flushed are lost.
   State: fix later: no way to fix it is known, since a detach names only
   the volume and the machine. Read from dnv's code; not seen in the lab.
-- **A Kubernetes node plugin that starts under a new host NQN drops the
-  paths of every volume in use.** The host NQN is a Kubernetes machine's
-  name to dnv, and the node plugin is the driver's part on each machine. A
-  node plugin that starts with new identity files, the machine's
-  `/etc/nvme/hostnqn` and `/etc/nvme/hostid`, hears from the cdcs no
-  path of the volumes attached under the old name, takes that as a detach
-  of each, and drops all their paths: their mounts fail, and writes their
-  pods had not flushed are lost. State: procedure written: make new
-  identity files only on a machine with no NVMe connection, after its pods
-  moved away ([the operations
-  doc](operations.md#a-kubernetes-node-plugin-that-does-not-start)). Read
-  from dnv's code; not seen in the lab.
+- **A Kubernetes machine whose host id changes while it keeps its host NQN
+  makes no new path.** The kernel keeps one host id for each host NQN while
+  any connection carries the pair. A node plugin that starts with a new
+  `/etc/nvme/hostid` and the old `/etc/nvme/hostnqn` drops nothing, since
+  it reads the cdcs through the connections it already holds; but each new
+  connection the machine asks for is refused while its old connections hold
+  the old pair. So the path to a cntlr that a failover adds is never made,
+  and once the old primary's path is fenced, the pods' IO fails and the
+  writes they had not flushed are lost; nor can a new volume be attached on
+  that machine. State: fix later: the plugin could refuse to start, as it
+  does under a new host NQN. Write back the host id the connections carry
+  ([the operations
+  doc](operations.md#a-kubernetes-node-plugin-that-does-not-start), step
+  1). Read from dnv's code and the kernel's; not seen in the lab.
 
 ### 5.5 Records and tools
 

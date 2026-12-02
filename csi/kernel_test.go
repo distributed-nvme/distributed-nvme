@@ -88,3 +88,45 @@ func TestRunNodeRefusesAKernelWithoutWhatAConnectNeeds(t *testing.T) {
 		})
 	}
 }
+
+// TestRunNodeRefusesConnectionsOfAnotherHostNqn pins csi.md CSI13: a node
+// plugin over a path of the driver's volume made under another host NQN
+// than its identity files refuses to start, before it serves, and leaves
+// the path.
+func TestRunNodeRefusesConnectionsOfAnotherHostNqn(t *testing.T) {
+	f := newFakeNode()
+	nqn := subsystemNqnOf(testVolume)
+	f.mu.Lock()
+	f.addCtrlAs(nqn, mustEndpoint(fakeCn0), testNodeB)
+	f.mu.Unlock()
+	endpoint := filepath.Join(t.TempDir(), "csi.sock")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunNode(ctx, Config{Endpoint: endpoint, OsClient: f.client(),
+			CdcAddresses: []string{fakeCdcA}})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "another host NQN") {
+				t.Fatalf("RunNode returned %v, want the refusal of another "+
+					"host NQN", err)
+			}
+			if got := f.paths(nqn); len(got) != 1 {
+				t.Errorf("paths %v after the refusal, want the one kept", got)
+			}
+			return
+		default:
+		}
+		if _, err := os.Stat(endpoint); err == nil || time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatal("RunNode served, or neither served nor refused, over a " +
+				"path of another host NQN")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

@@ -70,8 +70,9 @@ type hostIdentity struct {
 // empty is an error naming the file and the fix, since the plugin must not
 // start without the node's identity (csi.md CSI13). The fix it names keeps
 // a node's volumes: write back the identity its connections carry, and
-// generate a new one only on a node that holds none, since a plugin under
-// a new host NQN takes its volumes for detached and drops their paths.
+// generate a new one only on a node that holds none, since a plugin does
+// not start over connections of its volumes made under another host NQN
+// (follower.recover).
 func readIdentity(
 	ctx context.Context,
 	oc common.OsClient,
