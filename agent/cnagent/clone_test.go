@@ -1863,3 +1863,54 @@ func testClonePlan(t *testing.T) *clonePlan {
 	}
 	return cp
 }
+
+// TestACloneStoredWithNoNamespaceNumberIsNotBuilt pins CN18's refusal of a
+// clone whose stored src_ns_idx names no one namespace, 0 or the all-ones
+// broadcast, which an older build could store: the lookup would read 0 as
+// any namespace and copy whichever the source lists first. The primary
+// connects nothing of the source and builds no dm-clone, and both channels
+// read the target row MISSING with RES_REASON_SOURCE_FAULT and a text that
+// names the number, so the row moves no role and the settle reads it as
+// built (dnv-worker.md HL2).
+func TestACloneStoredWithNoNamespaceNumberIsNotBuilt(t *testing.T) {
+	for _, idx := range []uint32{0, common.NvmeNsidAll} {
+		t.Run(fmt.Sprintf("src_ns_idx %#x", idx), func(t *testing.T) {
+			srv, node := newTestServer(t)
+			syncupBoth(t, srv, reqOpts{revision: 2, primary: true})
+			clone := cloneOf()
+			clone.SrcNsIdx = idx
+			node.Reset()
+			reply, err := srv.SyncupCntlr(context.Background(),
+				cntlrReq(reqOpts{revision: 3, primary: true,
+					leftoverOk: true, clones: []*pb.Clone{clone}}))
+			if err != nil {
+				t.Fatalf("SyncupCntlr: %v", err)
+			}
+			assertNoCall(t, node, "cmd dmsetup create "+
+				cloneName(srv, testClone))
+			assertNoCall(t, node, "--nqn "+testSrcNqn)
+			row := reply.GetCntlrInfo().GetCloneIdToTarget()[testClone]
+			if row.GetStatus() != pb.ResStatus_RES_STATUS_MISSING ||
+				row.GetReason() != pb.ResReason_RES_REASON_SOURCE_FAULT ||
+				!strings.Contains(row.GetDetails(),
+					fmt.Sprintf("src_ns_idx %#x names no one namespace", idx)) {
+				t.Fatalf("the converge's target row is %v, want MISSING "+
+					"with the source fault naming src_ns_idx", row)
+			}
+			dm := reply.GetCntlrInfo().GetCloneIdToDmClone()[testClone]
+			if dm.GetStatus() != pb.ResStatus_RES_STATUS_MISSING ||
+				!strings.Contains(dm.GetDetails(), "src_ns_idx") {
+				t.Errorf("the converge's dm-clone row is %v, want MISSING "+
+					"naming src_ns_idx", dm)
+			}
+			probed := checkRound(t, srv, 3)
+			got := probed.GetCloneIdToTarget()[testClone]
+			if got.GetStatus() != row.GetStatus() ||
+				got.GetReason() != row.GetReason() ||
+				got.GetDetails() != row.GetDetails() {
+				t.Errorf("the read's target row is %v, want the "+
+					"converge's %v", got, row)
+			}
+		})
+	}
+}

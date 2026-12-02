@@ -337,10 +337,10 @@ func (s *Server) CreateClone(
 	if err := validateCloneSrcNqn("src_nqn", req.GetSrcNqn()); err != nil {
 		return nil, err
 	}
-	// The primary looks the source namespace up by its NSID, and reads 0 as
-	// any namespace (NvmeHost.nsidIs, agent/nvmehost.go), so a 0 would copy
-	// whichever namespace the source lists first; common.NvmeNsidAll names
-	// none, and the clone would wait for it for ever.
+	// The primary looks the source namespace up by its NSID; 0 and
+	// common.NvmeNsidAll name no one namespace, so the primary builds no
+	// clone stored with either (readCloneSource, agent/cnagent/clone.go),
+	// and the gateway refuses them at the create.
 	if idx := req.GetSrcNsIdx(); idx == 0 || idx == common.NvmeNsidAll {
 		return nil, errInvalid("src_ns_idx %#x names no one namespace of "+
 			"the source: 0 and %#x are reserved by NVMe", idx,

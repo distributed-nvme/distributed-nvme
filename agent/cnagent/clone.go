@@ -124,16 +124,30 @@ type cloneSource struct {
 	// it, nor does a converge whose step 1 connects nothing; each reads a
 	// head still to come with the reason, which CN18 states as a known limit.
 	headPending bool
+	// badNsIdx: the clone's stored src_ns_idx names no one namespace, 0 or
+	// the all-ones broadcast, which a build from before the gateway's
+	// refusal could store; nothing of the source is read or connected
+	// (readCloneSource), so the build's gate stays shut and the target row
+	// names the cause (cloneTargetRow).
+	badNsIdx bool
 }
 
-// readCloneSource reads the source the way ensureCloneSource starts: the CN10
-// disconnect registry first, and the lookup in the pass's walk only when no
-// sweep's disconnect of the source is in flight.
+// readCloneSource reads the source the way ensureCloneSource starts: the
+// stored src_ns_idx first, which ends the read for a number that names no
+// one namespace (badNsIdx); then the CN10 disconnect registry, and the lookup
+// in the pass's walk only when no sweep's disconnect of the source is in
+// flight.
 func (s *CnAgentServer) readCloneSource(
 	ctx context.Context,
 	plan *cntlrPlan,
 	cp *clonePlan,
 ) cloneSource {
+	// The lookup reads 0 as any namespace (nsidIs) and would copy whichever
+	// the source lists first; the broadcast can never be a namespace.
+	if idx := cp.clone.GetSrcNsIdx(); idx == 0 ||
+		idx == common.NvmeNsidAll {
+		return cloneSource{badNsIdx: true}
+	}
 	if s.disconnectInFlight(cp.clone.GetSrcNqn()) {
 		return cloneSource{inFlight: true}
 	}
@@ -174,7 +188,8 @@ func (src cloneSource) headToCome(cp *clonePlan) bool {
 // hold the build).
 func (src cloneSource) reachable(cp *clonePlan) bool {
 	view := src.view
-	if src.inFlight || src.readErr != nil || view == nil || !view.found {
+	if src.badNsIdx || src.inFlight || src.readErr != nil || view == nil ||
+		!view.found {
 		return false
 	}
 	return len(srcToConnect(cp, view)) == 0 || liveAtOne(cp, view)
@@ -245,7 +260,7 @@ func srcToConnect(cp *clonePlan, view *subsysView) []*pb.NvmeTrConf {
 // every second round (dnv-worker.md RW4) for a connect the host refuses.
 func (src cloneSource) toName(cp *clonePlan) []*pb.NvmeTrConf {
 	view := src.view
-	if src.inFlight || src.readErr != nil || view == nil ||
+	if src.badNsIdx || src.inFlight || src.readErr != nil || view == nil ||
 		view.unknownCtrl() != nil {
 		return nil
 	}
@@ -253,10 +268,15 @@ func (src cloneSource) toName(cp *clonePlan) []*pb.NvmeTrConf {
 }
 
 // unready is the text of clone_id_to_dm_clone MISSING beside a source that is
-// not ready: unknown when the lookup did not answer (CN10), since the pass does
-// not know whether the source is connected, and not connected otherwise.
-// cloneDmRow says when the row carries RES_REASON_SOURCE_FAULT with it.
+// not ready: the stored src_ns_idx that names no namespace (badNsIdx), which
+// the target row explains; unknown when the lookup did not answer (CN10),
+// since the pass does not know whether the source is connected; and not
+// connected otherwise. cloneDmRow says when the row carries
+// RES_REASON_SOURCE_FAULT with it.
 func (src cloneSource) unready() string {
+	if src.badNsIdx {
+		return "source src_ns_idx names no one namespace"
+	}
 	if errors.Is(src.readErr, errSubsysUnknown) {
 		return "source unknown: " + src.readErr.Error()
 	}
@@ -299,6 +319,11 @@ func cloneTargetRow(
 	note := strings.Join(notes, "; ")
 	view := src.view
 	switch {
+	case src.badNsIdx:
+		return pb.ResStatus_RES_STATUS_MISSING,
+			fmt.Sprintf("src_ns_idx %#x names no one namespace of %s, so "+
+				"the clone is not built", cp.clone.GetSrcNsIdx(), nqn),
+			pb.ResReason_RES_REASON_SOURCE_FAULT
 	case src.inFlight:
 		return pb.ResStatus_RES_STATUS_ERROR, detailsDisconnectInFlight(nqn),
 			pb.ResReason_RES_REASON_NONE
@@ -830,13 +855,13 @@ func (s *CnAgentServer) ensureCloneSource(
 	nqn := cp.clone.GetSrcNqn()
 	nsIdx := cp.clone.GetSrcNsIdx()
 	src := s.readCloneSource(ctx, plan, cp)
-	if src.inFlight || src.readErr != nil {
+	if src.badNsIdx || src.inFlight || src.readErr != nil {
 		return "", src, nil, false
 	}
 	if !src.view.found {
 		plan.walk.stale = true
 		src = s.readCloneSource(ctx, plan, cp)
-		if src.inFlight || src.readErr != nil {
+		if src.badNsIdx || src.inFlight || src.readErr != nil {
 			return "", src, nil, false
 		}
 	}

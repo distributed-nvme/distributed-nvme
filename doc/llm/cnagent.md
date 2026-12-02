@@ -4733,7 +4733,22 @@ a field and no row, so it moves no health epoch), by which the worker
 passes over it in a failover's election (`dnv-worker.md` AR5).
 
 CN18. Clones (`clone.go`; primary only; `architecture.md`, Clones;
-`sp_level` below `SP_LEVEL_NO_CLONE`). Per `clone_list` entry, in order:
+`sp_level` below `SP_LEVEL_NO_CLONE`). Per `clone_list` entry, in order.
+A clone whose stored `src_ns_idx` names no one namespace, zero or
+`NvmeNsidAll`, which an older gateway took, passes no step: the converge
+and the read read nothing of its source and connect nothing, the target row
+reads `RES_STATUS_MISSING` with `RES_REASON_SOURCE_FAULT` and details that
+name the number and say the clone is not built, and the
+dm-clone row reads the source not ready (`cloneSource.badNsIdx`). Reason:
+the source's lookup reads zero as any namespace (`nsidIs`), so a build
+would copy whichever namespace the source lists first, and no namespace
+has the broadcast number; the row, not the cntlr gate, carries it, as a
+gate's refusal would stop every cntlr of the pool, and a missing row with
+that reason sets no health epoch. A dm-clone an older build's primary built
+over such a clone is left alone: its pass ends before any step on it, so
+its copy goes on until its primary moves, its node restarts or a level step
+at or above `SP_LEVEL_NO_CLONE` removes it, and it is never resumed or
+given back its hydration.
 
 1. `nvme connect` to `src_nqn` at every entry of `src_tr_conf_list` that
    the source's lookup holds no controller for, in any state
@@ -4986,7 +5001,9 @@ status line. The converge reads
 after its own steps and a read only reads, so for the same state the two report the
 same status, and a row's epoch moves only when the state does:
 
-* `clone_id_to_target`: `RES_STATUS_ERROR` while a sweep's disconnect of
+* `clone_id_to_target`: `RES_STATUS_MISSING` with `RES_REASON_SOURCE_FAULT`
+  for a clone whose stored `src_ns_idx` names no one namespace (above),
+  first; `RES_STATUS_ERROR` while a sweep's disconnect of
   the source is in flight or the walk or the lookup did not answer, both
   on this node's own side, not the source's; `RES_STATUS_MISSING` with no
   subsystem entry, and for a fault of the source, which is an endpoint
@@ -5000,8 +5017,10 @@ same status, and a row's epoch moves only when the state does:
   path states otherwise;
 * `clone_id_to_dm_clone`: `RES_STATUS_ERROR` when the dm-clone's read did
   not answer; `RES_STATUS_MISSING` when the dm-clone is absent, its
-  details saying why — "source not connected", or "source unknown: …"
-  when the walk or the lookup did not answer, while step 1 does not read
+  details saying why — "source not connected", "source src_ns_idx names
+  no one namespace" for a clone stored with such a number (CN18), or
+  "source unknown: …" when the walk or the lookup did not answer, while
+  step 1 does not read
   the source as connected, both with the reason `RES_REASON_SOURCE_FAULT`
   while the clone meta group is ready, save in the state below that a
   connect of the pass leaves, and with none while the group is not, and
@@ -6724,7 +6743,9 @@ The rows, each with its `res_name` and what its probe checks:
   status and its reason are CN18's shared rule's, `OK` with a live
   controller per `src_tr_conf_list` entry and the source namespace there,
   and `RES_STATUS_MISSING` with no subsystem entry or for a fault of the
-  source. While a sweep's disconnect of `src_nqn` is in flight (CN10's
+  source, or, read before any of it, for a stored `src_ns_idx` that names
+  no one namespace, when nothing of the source is read (CN18). While a
+  sweep's disconnect of `src_nqn` is in flight (CN10's
   disconnect registry) it is `RES_STATUS_ERROR` with the converge's own
   details, whatever the walk shows; otherwise a walk or a lookup that did
   not answer (CN10) makes it `RES_STATUS_ERROR` naming the read, never

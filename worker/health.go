@@ -1296,8 +1296,9 @@ func (s *tdStacks) owner(row cntlrRowId) (uint64, bool) {
 // primary showing one stays settling, held to cntlr_unhealthy, until it
 // clears. The cn agent writes MISSING with RES_REASON_SOURCE_FAULT on the
 // clone rows it keeps missing because it does not read the clone's source as
-// ready (CN18 says which): the clone_id_to_target row — no subsystem entry,
-// an endpoint with no live controller, no namespace — and the
+// ready (CN18 says which): the clone_id_to_target row — a stored src_ns_idx
+// that names no one namespace, no subsystem entry, an endpoint with no live
+// controller, no namespace — and the
 // clone_id_to_dm_clone row while no dm-clone is there because this node does
 // not read the source as connected, and then only beside a clone meta group
 // that is ready. Those rows hold nothing however long that lasts: what they

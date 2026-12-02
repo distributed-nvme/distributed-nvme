@@ -4130,9 +4130,8 @@ that is empty, has a member left blank or names a transport dnv does not
 take (Common validation), `src_nqn` is
 invalid or lies in the dnv namespace and is no transfer NQN (Common
 validation), `src_ns_idx` is zero or `NvmeNsidAll`, neither of which names
-one namespace of the source (the primary reads zero as whichever
-namespace the source lists first, and the other names none, so the copy
-would wait for ever), `src_slice_cnt` is outside one to `MaxSliceCntPerSp` (unlike
+one namespace of the source (the primary builds no clone stored with
+either, `cnagent.md` CN18), `src_slice_cnt` is outside one to `MaxSliceCntPerSp` (unlike
 `CreateStoragePool`'s own `slice_cnt`, a
 `src_slice_cnt` of zero is refused, not defaulted — it describes a source
 that already exists), `src_stripe_size` is not a positive multiple of
@@ -8478,7 +8477,7 @@ names of Naming and the keys of etcd data model, which it keeps for those
 kinds; it reads every message the older build stored, in etcd or in a local
 store, and every volume id and context an older build's plugins handed
 Kubernetes; and neither its conf gates nor its readers refuse a value the
-older build stored (Common validation), with three exceptions: a `Clone` with
+older build stored (Common validation), with four exceptions: a `Clone` with
 no `meta_grp`, which no released build writes, is refused by the worker's
 writes of its legs' and sides' health epochs and skipped by its passes,
 while the clone drain's batches and its final transaction take it all the
@@ -8486,7 +8485,11 @@ same (`dnv-worker.md` MD6); and a clone whose `src_nqn` lies in the dnv
 namespace and decodes as no transfer NQN, which an older gateway took, is
 refused by the cn agent's cntlr gate (`cnagent.md` CN8), so every cntlr of
 that pool refuses its requests until `DeleteClone` takes the clone out of
-them (`dnv-worker.md` CLD5); and a volume context an older build's
+them (`dnv-worker.md` CLD5); a clone stored with a `src_ns_idx` of zero or
+`NvmeNsidAll`, which an older gateway took, is not built by the cn agent,
+which reads nothing of its source and reads its target row `MISSING` naming
+the number (`cnagent.md` CN18, CN28), a row and not a gate, so the pool's
+other objects build; and a volume context an older build's
 controller plugin handed Kubernetes carries no mark that the driver may
 format the volume, so the node plugin refuses to format a blank
 filesystem volume of such a context (`csi.md` CSI17), one no pod has used
@@ -9747,10 +9750,11 @@ document and only pointed to here.
   fails every connect until `UpdateCloneTrConf`, which judges the new conf,
   replaces it. A namespace at `NvmeNsidAll` is made by no nvmet, so its
   rows read an error until `DeleteNamespace` removes it. A clone stored
-  with a `src_ns_idx` of zero copies whichever namespace its source lists
-  first, the right one for a transfer's subsystem, which exports one
-  namespace, and one at `NvmeNsidAll` waits for ever; such a clone is
-  deleted and created again (Clones, CreateClone). Read in the code, not
+  with a `src_ns_idx` of zero or `NvmeNsidAll` is built by no cn agent,
+  which names the number in the clone's target row (`cnagent.md` CN18);
+  such a clone is deleted and created again (Clones, CreateClone), and a
+  dm-clone an older build's primary built over it copies on until its
+  primary moves, its node restarts or a level step takes clones down. Read in the code, not
   seen in the lab.
 * **A disk whose best or minimum IO size is over `MaxNvmeTcpCmdBytes` can
   be sent commands its disk node refuses.** A side's dm-linear takes the

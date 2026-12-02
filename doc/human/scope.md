@@ -1002,18 +1002,20 @@ The entries:
   marked leg needs. State:
   accepted: a later build cannot tell such a leg apart. Not seen in the
   lab.
-- **A clone an older build stored with namespace number 0 copies the first
-  namespace of its source.** Silent. A clone names the namespace it copies
-  by the number the source subsystem gives it, and dnvctl sends 0 when the
-  operator leaves the number out. A build from before the gateway refused 0
-  could store such a clone. The primary reads 0 as any namespace, so such a
-  clone copies whichever namespace the source subsystem lists first. A
-  transfer's subsystem holds one namespace, so a clone of a dnv volume
-  copies the right one, but a source with several namespaces can give the
-  volume the data of another namespace. A clone stored with the number
-  0xFFFFFFFF, which names no namespace, waits for ever. No call changes the
-  number: the clone is deleted and made again. State: accepted. Read in the
-  code, not seen in the lab.
+- **A clone an older build stored with namespace number 0 and began to copy
+  copies on after an upgrade.** Silent. A clone names the namespace it copies by
+  the number the source subsystem gives it. A build from before the gateway
+  refused 0 could store such a clone, and that build's primary read 0 as
+  any namespace, so its copy took whichever namespace the source lists
+  first, which on a source with several namespaces can be another's data.
+  This build's primary builds no clone stored with 0 or with 0xFFFFFFFF:
+  it connects nothing of the source, and the clone's rows name the number.
+  But a copy an older build's primary began goes on after the upgrade until
+  that primary moves, its node restarts or the pool's level takes clones
+  down; then the clone is not built again, and its volume serves nothing.
+  No call changes the number: the move is ended and made again, as
+  [Upgrade dnv](operations.md#upgrade-dnv) says. State: accepted. Read in the code,
+  not seen in the lab.
 - **A change without a revision token overwrites another operator's
   change.** A revision token is the revision the caller last read, which
   dnvctl sends with `--rev`; the gateway refuses the change if the
