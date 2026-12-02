@@ -3935,15 +3935,20 @@ helper_node_source() {
 # gone, as a power loss leaves a machine, and the hypervisor starts the guest
 # again. The reset runs a second later in a session of its own, its streams
 # on /dev/null, so this verb and the ssh that ran it end first and nothing of
-# the session waits on it; it prints the boot id the guest had, which a new
-# boot replaces. A write to /proc/sysrq-trigger takes effect for root
-# whatever kernel.sysrq holds.
+# the session waits on it; it prints "boot=<id> armed=<time>": the boot id the
+# guest had, which a new boot replaces, and the guest's clock when it armed
+# the reset, a second before the reset, in the form journalctl's
+# short-iso-precise prints a kernel line's time, so that a run's log places
+# the reset beside another guest's kernel log (copy_member_wait) as long as
+# the two guests' clocks agree.
+# A write to /proc/sysrq-trigger takes effect for root whatever kernel.sysrq
+# holds.
 power_reset() {
 	local boot
 	boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || boot=""
 	setsid -f sh -c 'sleep 1; echo b > /proc/sysrq-trigger' \
 		</dev/null >/dev/null 2>&1
-	echo "boot=$boot"
+	echo "boot=$boot armed=$(date +%Y-%m-%dT%H:%M:%S.%6N%:z)"
 }
 
 
@@ -17547,9 +17552,12 @@ COPY_QUIET_LAST=""
 COPY_MEMBER_LAST=""
 # How long the two crashes of the destination's guest (copy_migr_crash,
 # copy_migr_crash_unflushed) wait for the moved leg's member to read in sync
-# before their read through the leg, a suite choice: after the guest is back
-# the primary can find the leg with no live path for a moment, fail its
-# member and put it back about ten seconds later.
+# before their read through the leg, a suite choice: md, or the primary's early fail of the leg, fails the member
+# while its path has no usable controller, seconds after the reset, and the
+# primary puts it back after the kernel's reconnect, which sets the
+# controller live,
+# which the steps wait for before they read the groups whole, so a member
+# that is not in sync there is a finding the steps log apart.
 COPY_MEMBER_WAIT=60
 # Copy steps 5 and 6, the two repairs, and what step 5 hands step 6
 # (copy_repair says what each is): the rep_ids CreateRepair returned; the
@@ -18291,17 +18299,20 @@ copy_member_in_sync() { # <dm name>
 
 # copy_member_wait <dm name> <what> waits up to COPY_MEMBER_WAIT for the
 # moved leg's member to read in sync on the primary before <what>, a read
-# through the leg after a crash of its guest. A member that does not read in
-# sync at the first look is a put-back after the reset, which the read would
-# fail on without the wait, and which only the run's log shows once the wait
-# passes: the step logs it apart, with the primary's kernel log, so a run
-# shows what the paths did.
+# through the leg after a crash of its guest. The steps read the groups whole
+# only after the path is live again, so a member that does not read in sync
+# at the first look is a finding: a put-back that came after that, which the
+# read would fail on without the wait, and which only the run's log shows
+# once the wait passes. The step logs it apart, with the primary's kernel log in wall clock
+# times, which the reset's time power_reset logs can be read against, so a
+# run shows what the paths did.
 copy_member_wait() { # <dm name> <what>
 	COPY_MEMBER_LAST=""
 	copy_member_in_sync "$1" && return 0
 	log "  member $1 is not in sync on the primary before $2, which waits for" \
 		"it; the primary's kernel log on cn$PRIMARY_CN:"
-	ssh_cn_ok "$PRIMARY_CN" "dmesg | tail -n 80" | sed 's/^/    cn kernel: /' >&2
+	ssh_cn_ok "$PRIMARY_CN" "journalctl -k -o short-iso-precise -n 80 --no-pager" |
+		sed 's/^/    cn kernel: /' >&2
 	wait_until "$COPY_MEMBER_WAIT" \
 		"member $1 on the primary to read in sync before $2" \
 		copy_member_in_sync "$1"
@@ -20035,9 +20046,14 @@ copy_mstamp_check() { # <leg id>
 # per-boot preparation runs (preflight_node) and its agents start again over
 # their backing files and stores (start_dn_vm), each reaching its node
 # state; the destination must serve again through a dm-clone, the primary's
-# path to it read optimized, md hold every group of the pool whole on the
-# primary, having written at most COPY_READD_MAX_SECTORS to the moved leg's
-# member from before the reset, so it took the member back by its bitmap and
+# path to it read optimized and its controller live, as a controller that is
+# down keeps its last ANA state: md, or the primary's early fail of the leg,
+# fails the moved leg's member while its path has no usable controller,
+# seconds after the reset, and the primary puts it back after the kernel's
+# reconnect, which sets the controller live; then a reading of the primary
+# made after the controller read live (copy_pool_whole) must show md hold
+# every group of the pool whole, having written at most
+# COPY_READD_MAX_SECTORS to the moved leg's member from before the reset, so it took the member back by its bitmap and
 # copied nothing onto it, and, with the cap off, the copy end, and the
 # migration is finished. Then, once the moved leg's member reads in sync on
 # the primary and md's writes to it are still within that bound
@@ -20132,11 +20148,22 @@ copy_md_clean_on() { # <v> <member>
 }
 
 # copy_pool_whole is true once the primary reports every group of the pool
-# whole and its array clean (status_array_fault), from one `cntlr inspect`.
+# whole and its array clean (status_array_fault), from one `cntlr inspect`
+# whose observation was read after the caller's obs_fresh_reset COPY
+# (obs_fresh, key COPY): `cntlr inspect` answers md's state from the agent's
+# latest observation (cnagent.md CN23), so a reading can be older than what
+# the caller waited for before. The two crashes of the destination's guest
+# reset the count once the primary's controller to the reset guest reads
+# live, so that a reading from before md failed the member, which it does
+# only while the path has no usable controller, is not taken.
 copy_pool_whole() { # <cntlr id> <grp ids…>
-	local id=$1 g st det whole sig=""
+	local id=$1 g st det whole sig="" fresh=no
 	shift
 	ctl_try cntlr inspect --id "$id" || return 1
+	if obs_fresh COPY "$id" "$(jq_of "$CTL_OUT" '.obs_stamp.obs_time // ""')"; then
+		fresh=yes
+	fi
+	sig=" known read after the controller read live: $fresh;"
 	for g in "$@"; do
 		st=$(jq_of "$CTL_OUT" ".cntlr_info.grp_id_to_md_raid[\"$g\"].status // \"absent\"")
 		det=$(jq_of "$CTL_OUT" ".cntlr_info.grp_id_to_md_raid[\"$g\"].details // \"\"")
@@ -20153,7 +20180,7 @@ copy_pool_whole() { # <cntlr id> <grp ids…>
 		whole=$(jq_of "$CTL_OUT" ".cntlr_info.grp_id_to_grp_info[\"$g\"].whole // false")
 		[ -z "$(status_array_fault "$st" "$det" "$whole")" ] || return 1
 	done
-	return 0
+	[ "$fresh" = yes ]
 }
 
 # copy_bitmap_clean is true once the plain `mdadm --examine-bitmap` of the
@@ -20415,10 +20442,12 @@ copy_migr_crash() {
 	# The crash.
 	out=$(helper_dn "$v" power_reset) || die "dn$v: the power_reset verb failed: $out"
 	t0=$SECONDS
-	boot=${out#boot=}
+	boot=$(kv_of "$out" boot)
 	case "$boot" in
 	'' | *[!0-9a-f-]*) die "dn$v: power_reset read the boot id '$boot'" ;;
 	esac
+	log "  dn$v armed its reset at $(kv_of "$out" armed) by its own clock, a" \
+		"second before the reset"
 	wait_until "$COPY_DCRASH_BOOT_WAIT" \
 		"dn$v to answer ssh again under a new boot id" \
 		dn_guest_rebooted "$v" "$boot"
@@ -20436,6 +20465,16 @@ copy_migr_crash() {
 		migr_dst_serving "$dstside"
 	cn_wait_ana "$PRIMARY_CN" "$legnqn" "$dsttraddr" "$dsttrsvcid" optimized \
 		"$WAIT_PROVISION"
+	# A controller that is down keeps its last ANA state, so the path must
+	# read live too: the kernel's reconnect, after which the primary puts
+	# back the member that md, or its early fail of the leg, failed while
+	# the path had no usable controller. Only a reading of the primary made
+	# after that counts.
+	REACT_MC_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"cn$PRIMARY_CN's controller to the destination $dsttraddr:$dsttrsvcid to read live again after the reset" \
+		react_mc_path_is "$PRIMARY_CN" "$legnqn" "$dsttraddr" "$dsttrsvcid" live
+	obs_fresh_reset COPY
 	STATUS_MD_LAST=""
 	wait_until "$WAIT_PROVISION" \
 		"md on the primary, cntlr $PRIMARY_CNTLR_ID, to hold every group of $SP whole again after dn$v's reset" \
@@ -20473,9 +20512,9 @@ copy_migr_crash() {
 	# before the crash, reads back from the side whose guest was reset, then
 	# a stamp written after the leg serves again, over the whole volume and
 	# so over the stamp before the create, reads back from it too. The read
-	# wants the moved leg's member in sync: the primary can fail the member
-	# for a moment after the groups read whole above and put it back seconds
-	# later (COPY_MEMBER_WAIT), and md's writes to the member, bounded above
+	# wants the moved leg's member in sync, which the waits above make the
+	# rule and copy_member_wait checks (COPY_MEMBER_WAIT), and md's writes
+	# to the member, bounded above
 	# from before the reset to the groups whole, are bounded again once it
 	# is, so a put-back that copied onto the member is not read as what the
 	# reset guest kept.
@@ -20511,8 +20550,9 @@ copy_migr_crash() {
 # bitmap dirty, so with no wait for md's flush, that guest is reset again. md
 # fails the leg's member at the IO's first error and the writes go on to the
 # other leg; once the guest answers, its agents start again, the primary's
-# path to the side reads optimized and md holds every group whole on the
-# primary again, the writer stops at the end of its pass in hand, and the
+# path to the side reads optimized and its controller live, and a reading of
+# the primary made after that shows md hold every group whole again
+# (copy_pool_whole), the writer stops at the end of its pass in hand, and the
 # writer's range is read back through the moved leg alone
 # (copy_leg_swrite_read), with the seeds of the last pass that passed, so a
 # block a failed pass wrote reads as lost too. A block that does not read back
@@ -20577,10 +20617,12 @@ copy_migr_crash_unflushed() {
 
 	out=$(helper_dn "$v" power_reset) || die "dn$v: the power_reset verb failed: $out"
 	t0=$SECONDS
-	boot=${out#boot=}
+	boot=$(kv_of "$out" boot)
 	case "$boot" in
 	'' | *[!0-9a-f-]*) die "dn$v: power_reset read the boot id '$boot'" ;;
 	esac
+	log "  dn$v armed its reset at $(kv_of "$out" armed) by its own clock, a" \
+		"second before the reset"
 	wait_until "$COPY_DCRASH_BOOT_WAIT" \
 		"dn$v to answer ssh again under a new boot id" \
 		dn_guest_rebooted "$v" "$boot"
@@ -20594,6 +20636,13 @@ copy_migr_crash_unflushed() {
 	done
 	cn_wait_ana "$PRIMARY_CN" "$legnqn" "$straddr" "$strsvcid" optimized \
 		"$WAIT_PROVISION"
+	# As after the first crash: the controller must read live, and only a
+	# reading of the primary made after that counts.
+	REACT_MC_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"cn$PRIMARY_CN's controller to dn$v's side $straddr:$strsvcid to read live again after the reset" \
+		react_mc_path_is "$PRIMARY_CN" "$legnqn" "$straddr" "$strsvcid" live
+	obs_fresh_reset COPY
 	STATUS_MD_LAST=""
 	wait_until "$WAIT_PROVISION" \
 		"md on the primary, cntlr $PRIMARY_CNTLR_ID, to hold every group of $SP whole again after dn$v's second reset" \
@@ -20623,8 +20672,8 @@ copy_migr_crash_unflushed() {
 			"dn$v's second reset: it did not write across it"
 
 	# As after the first crash: the read wants the moved leg's member in
-	# sync, which the primary can fail for a moment after the groups read
-	# whole and put back seconds later (COPY_MEMBER_WAIT).
+	# sync, which the waits above make the rule and copy_member_wait checks
+	# (COPY_MEMBER_WAIT).
 	copy_member_wait "$member" "the read through leg $legid"
 	copy_leg_swrite_read "$legid" "$UUID_SWRITE"
 	line=$(printf '%s\n' "$COPY_LEG_SWRITE_OUT" | head -n 1)
@@ -30823,7 +30872,7 @@ react_power_loss() { # <stage nn> <swrite|fsync>
 	# The flush stage's delay lives in the reset guest's kernel, and goes
 	# with it.
 	REACT_FSYNC_DELAY_CN=-1
-	REACT_PL_BOOT=${out#boot=}
+	REACT_PL_BOOT=$(kv_of "$out" boot)
 	case "$REACT_PL_BOOT" in
 	'' | *[!0-9a-f-]*)
 		die "cn$REACT_PL_CN: power_reset read the boot id '$REACT_PL_BOOT'"
@@ -34718,7 +34767,7 @@ reboot_reset() {
 	# power_reset arms the reset a second after it starts and returns first,
 	# so the times below count from a second after its return.
 	t_reset=$(awk -v t="$(date +%s.%N)" 'BEGIN { printf "%.6f", t + 1 }')
-	boot=${out#boot=}
+	boot=$(kv_of "$out" boot)
 	wait_until "$REACT_PL_BOOT_WAIT" \
 		"cn$REBOOT_CN to answer ssh again under a new boot id" \
 		react_guest_rebooted "$REBOOT_CN" "$boot"

@@ -978,16 +978,20 @@ host0 makes no IO from the reset until the leg serves again. Once the guest
 answers under a new boot id it gets its per-boot preparation (Preflight)
 and its agents start again over their backing files and stores, each
 reporting its node state; the destination must serve through its dm-clone
-again, the primary's path to it read optimized and md hold every group of
-the pool whole on the primary, having written to the moved leg's member
-since just before the reset, by the member device's own count of written
+again and the primary's path to it read optimized and its controller live,
+as a controller that is down keeps its last ANA state: md, or the
+primary's early fail of the leg, fails the moved leg's member only while its
+path has no usable controller, seconds after the reset, and the primary puts
+it back after the kernel's reconnect, which sets the controller live. Then a
+reading of the primary's agent made after the controller read live must show
+md hold every group of the pool whole, having written to the moved leg's
+member since just before the reset, by the member device's own count of written
 sectors, no more than a bound with room for its superblock and bitmap pages
 and far below the member's data area, so md took the member back by its
 bitmap and copied nothing onto it; with the bucket off the copy must end and
 the migration be finished. Then, once the moved leg's member reads in sync
-on the primary, which can fail it for a moment after the groups read whole
-and put it back seconds later, and once md's writes to the member from
-before the reset are still within the same bound, host0 reads the first
+on the primary, which the waits above make the rule, and once md's writes to
+the member from before the reset are still within the same bound, host0 reads the first
 part's stamp back through the moved leg alone, with the write-mostly flag
 on the other leg's member as for the first migration, and the member must
 still read in sync once the read is done, so every write of it, which fio was
@@ -1000,7 +1004,8 @@ volume of its own, made once the pool has room for it under its grow mark,
 and a few seconds into a pass, with the group's array active, the guest is
 reset; md fails the member at the IO's first error and the writes go on to
 the other leg. Once the guest's agents are back, the primary's path to the
-side reads optimized and md holds every group whole again, the writer stops
+side reads optimized and its controller live, and a reading of the primary's
+agent made after that shows md hold every group whole again, the writer stops
 at the end of its pass in hand and, once the moved leg's member reads in
 sync on the primary, as after the first reset, its range is read back
 through the moved leg alone, the member still in sync once the read is
