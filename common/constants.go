@@ -806,9 +806,9 @@ const (
 	// and sends no IO. 8 sectors are 4 KiB, a whole block of every logical
 	// block size a disk node or a loop device has.
 	DmErrorWcSectors = 8
-	// TdSizeFloor is the size in bytes a new thin device must exceed
-	// (architecture.md, Thin devices; gateway.md GW17): two
-	// DmErrorWcSectors blocks of 512-byte sectors, the largest device to
+	// TdSizeFloor is the size in bytes a size a CreateThinDevice request
+	// names must exceed (architecture.md, Thin devices; gateway.md GW17):
+	// two DmErrorWcSectors blocks of 512-byte sectors, the largest device to
 	// which agent.ErrorWcTable gives the one-target table, which reports no
 	// write cache.
 	TdSizeFloor = 2 * DmErrorWcSectors * 512

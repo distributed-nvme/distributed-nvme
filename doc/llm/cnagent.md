@@ -5036,7 +5036,7 @@ same status, and a row's epoch moves only when the state does:
   no one namespace" for a clone stored with such a number (CN18), or
   "source unknown: …" when the walk or the lookup did not answer, while
   step 1 does not read
-  the source as connected, both with the reason `RES_REASON_SOURCE_FAULT`
+  the source as connected, each with the reason `RES_REASON_SOURCE_FAULT`
   while the clone meta group is ready, save in the state below that a
   connect of the pass leaves, and with none while the group is not, and
   "metadata group not ready" beside a source step 1 reads as connected

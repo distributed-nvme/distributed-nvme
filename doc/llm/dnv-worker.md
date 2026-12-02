@@ -6959,7 +6959,10 @@ drain case, whose
 `workerctl` latches only stand in for the gateway's SPD3, SPD4, CLD1, CLD3
 and CLD4; MD2 to MD6, EU1 to EU6 and CM1 to CM6 by every case, every launch
 and the driver, save the parts below; and the log records by every
-assertion. Left to the unit tests: AR6's withdrawal of a stuck grow
+assertion. Left to the unit tests: AR5's test of the candidates'
+controller nodes (`electByNodes`) and its record, since no suite case sets
+a node's health epoch under a failover with more than one candidate; AR6's
+withdrawal of a stuck grow
 (`WithdrawGrow`, MD6) and its check of the CNs' budgets before a grow,
 AR16's end of a request past its bound and its pass over a group a check
 does not suit, AR2's pass-on of a leg repair create's scan that finds no
@@ -7427,7 +7430,7 @@ caught.
 ## Known limits
 
 * **A failover can choose a standby on a node whose write cache row reads
-  error, where no other candidate stands.** AR5's election passes over a
+  error, where no candidate on a node with no health epoch stands.** AR5's election passes over a
   standby on a controller node with a health epoch, as one that cannot
   make its write cache loop device (`cnagent.md` CN15), only while a
   candidate on a node with no health epoch stands: a lone candidate is
@@ -7990,7 +7993,7 @@ caught.
   whose old primary does not report its demotion applied holds its sides
   and its promotion for the whole `DemotionHoldTimeout` first, and its
   fence-last legs' sides and its promotion for RW24's fence round after it,
-  up to one more `cntlr_interval`; and a
+  up to `FenceRoundIntervals` more `cntlr_interval`s; and a
   replacement of the primary that RW22 finds holds its sides and its new
   primary for the whole `DemotionHoldTimeout`, since the deleted cntlr
   reports nothing (RW22). A side whose
@@ -8001,7 +8004,8 @@ caught.
   in sync by the fence readings whatever their epoch, unless that leg is its
   group's fence-last leg, whose sides the round holds and never waits for;
   so a dead disk node's side the round waits for costs a failover or a
-  replacement of the primary the round's bound of one `cntlr_interval`;
+  replacement of the primary the round's bound of `FenceRoundIntervals`
+  `cntlr_interval`s;
   a side so found that
   answers after all is not waited for by the other holds either, and the
   races the hold narrows stay open for it (RW14). Nor does `sp sides unsynced` count such

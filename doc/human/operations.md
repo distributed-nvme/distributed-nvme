@@ -430,9 +430,9 @@ after md wrote onto it (`FORCED_START_OVERRIDE_PARTIAL`, the word
 (`FORCED_START_OVERRIDE_BAD_BLOCKS`, `bad-blocks`), the same list on a
 named new leg of the open repair (`FORCED_START_OVERRIDE_COPY_TARGET`,
 `copy-target`), and each full member
-of the named leg's identity that it wipes whose change count is above the
-named leg's (`FORCED_START_OVERRIDE_OLDER_LEG`, `older-leg`), the open
-repair's bad leg among them while it serves, which the start neither wipes
+of the named leg's identity whose change count is above the named leg's
+(`FORCED_START_OVERRIDE_OLDER_LEG`, `older-leg`): each member it wipes, and
+the open repair's bad leg while it serves, which the start neither wipes
 nor puts in the array. It compares
 no other leg: a leg of another identity (rule 5), a half-copied leg and a
 leg with no superblock are never listed, whatever they hold. Each entry
@@ -8381,6 +8381,13 @@ file alone, only once both files are right does a refusal name every fact
 of the kernel it read wrong, and it reads the connections only once the
 kernel's facts are right. The plugin does not ask for nvme-tcp itself: the
 kernel loads it at the first connect.
+
+The check compares the host NQN alone. A host id file changed while the
+host NQN stays passes it: the plugin starts and drops nothing, but the
+kernel refuses every new connection of the node while its old connections
+carry the old host id, so no new path and no new volume can be made
+([the scope page](scope.md#54-hosts-and-the-kubernetes-driver)). Write
+back the host id its connections carry, as step 1 says.
 
 What dnv does alone: nothing; the worker reads no Kubernetes node.
 Kubernetes starts the container again and again, waiting longer each time,

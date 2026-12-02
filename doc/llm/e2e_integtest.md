@@ -1498,9 +1498,12 @@ keeps out only its group's disk nodes and, at the first tier, its group's
 guests (Per-operation allocation, CreateRepair). Such a guest is one the
 create left with as many of the pool's legs as it has disk nodes, or one it
 left one short, whose last disk node with no side such a repair took before
-the grow drew it. The create puts one side of a group on a guest, so at the
-dn agents per guest a run with the react case takes by default (E2E3) it
-leaves no guest so near full; a lower count given to the run can. The rest is measured, not
+the grow drew it. The create puts at most one side of each group on a
+guest, so a count of dn agents per guest at least two above the react
+pool's group count leaves no guest so near full; the default of a run with
+the react case (E2E3) gives that on four or five disk-node guests, and a
+lower count given to the run, or more guests at a low slice count, can
+leave one. The rest is measured, not
 asserted (`architecture.md`, Known limits, A group that loses every leg at
 once under IO is broken by md). Each cut's blocks are read once the writer has
 ended and the primary reads the groups whole or the pool needs_check, through
@@ -2257,8 +2260,9 @@ stage logs the median of those fsyncs.
   timers; the meta group (a cut whose data legs share a disk node with one
   of its legs is not made, which a grow, or a repair the worker makes while
   the pool builds, can meet on a guest whose every disk node holds a side,
-  as with fewer dn agents per guest than a run with the react case takes by
-  default (E2E3)), a
+  as with dn agents per guest fewer than two above the react pool's group
+  count, which the default of a run with the react case (E2E3) gives only
+  on four or five disk-node guests), a
   group of
   one leg and a cut of the standby are
   not exercised, and the stage cuts no more once a cut has left the pool

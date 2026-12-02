@@ -402,8 +402,9 @@ volumes attached under the old one, and drop their paths as after a detach.
 It does not compare the host id. A kept host NQN with a new host id drops
 nothing, as the plugin reads the cdcs through the discovery connections it
 holds under that host NQN and they list its paths; but every new connect of
-the node fails while its old connections hold the old pair, so a path to a
-cntlr a failover adds is never made (`scope.md` entry "A Kubernetes machine
+the node fails while its old connections hold the old pair, so the node
+makes no path to a cntlr it did not reach before, as a cntlr replacement's
+new cntlr (`scope.md` entry "A Kubernetes machine
 whose host id changes while it keeps its host NQN makes no new path"). Every
 connect
 carries both the host NQN and the host id, since the kernel keeps a one-to-one
@@ -871,8 +872,8 @@ default location is the host name, which a lab may share among its
 guests: `architecture.md`, Disk nodes), and a cluster with every node
 registered; the controller and disk nodes carry the udev rules of
 `deploy/udev/` (`architecture.md`, Components: invocation reference), the
-controller nodes the mask of the system's md check timers (the same
-section, The system's md check), which their agent's start reads back and
+controller nodes the mask of the system's md check timers (`architecture.md`,
+Components: invocation reference, The system's md check), which their agent's start reads back and
 their cleanup takes away, and the hosts the mask of nvme-cli's
 autoconnector, for the run. No cn agent
 of the suite runs with `--ignore-host-disconnection`, so every detach of the

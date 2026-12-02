@@ -240,10 +240,12 @@ type spOps interface {
 		ref model.CutoverRef,
 		cntlrId uint64,
 	) (uint64, error)
-	// clearCntlrDemotion is the end of RW22's demotion hold on a cntlr whose
-	// record named the demotion (MD6's ClearCntlrDemotion): it clears
-	// demoted_revision while the record still carries revision, bumps
-	// nothing, and reports whether it wrote.
+	// clearCntlrDemotion is the end of RW22's demotion hold, or of RW24's
+	// fence round after it, on a cntlr whose record named the demotion or a
+	// replacement's mark (MD6's ClearCntlrDemotion): it clears
+	// demoted_revision, and replaced_revision with replaced_cntlr_id, each
+	// while the record still carries revision there, bumps nothing, and
+	// reports whether it wrote.
 	clearCntlrDemotion(
 		ctx context.Context,
 		cid uint64,

@@ -30406,10 +30406,12 @@ react_fsync_kmsg() { # <tag>
 # (react_snapshot, CreateRepair), drew a guest every disk node of which held
 # a side: one the create left with as many of the pool's legs as it has disk
 # nodes, or one it left one short, whose last disk node with no side such a
-# repair took before the grow drew it. At the dn agents per guest a run with
-# the react case takes by default (E2E3, derive_params) the create, which puts
-# one side of a group on a guest, leaves no guest so near full, so that takes
-# a lower --dns-per-vm. A run without redundancy, whose groups have one
+# repair took before the grow drew it. The create puts at most one side of
+# each group on a guest, so dn agents per guest at least two above the react
+# pool's group count leave no guest so near full: the default of a run with
+# the react case (E2E3, derive_params) gives that on four or five disk-node
+# guests, and a lower --dns-per-vm, or more guests at a low slice count, can
+# leave one. A run without redundancy, whose groups have one
 # leg, skips the step.
 REACT_GCUT_SECS="3 8 20 60"
 REACT_GCUT_CN=-1
