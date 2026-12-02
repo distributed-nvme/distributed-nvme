@@ -2,6 +2,7 @@ package worker
 
 import (
 	"testing"
+	"time"
 
 	"github.com/distributed-nvme/distributed-nvme/common"
 	"github.com/distributed-nvme/distributed-nvme/model"
@@ -359,6 +360,195 @@ func TestARangesGroupWhoseCheckNeverEndsWaitsForItsTurn(t *testing.T) {
 			ask.To.GetBoundEpoch() != h.ago(interval) {
 			t.Fatalf("edit %+v, want the data group asked for at its "+
 				"time, its bound_epoch kept", ask)
+		}
+	})
+}
+
+// TestARequestThatStoodTheBoundWhileNoCheckSuitsIsDueAgainAtOnce pins
+// AR16's two ends at MdCheckRequestBound: a request that ends there while
+// a check still suits the group sets the group's time one interval ahead,
+// its check taken to have run and not reached its end; one that ends there
+// while no check suits the group — its array reads degraded, its row reads
+// other than OK, its primary does not answer or has not reported, its
+// record stopped suiting — sets the time to now, so the group is due again
+// at once and is asked for as soon as a check suits it, behind every group
+// already due. Both ends record their time as the group's bound_epoch, so
+// neither gives a repair for md's bad-block ranges a place ahead of the
+// others. Before the rule every such end set the time one interval ahead,
+// and a group whose check never ran waited the interval, its repair for
+// ranges with it.
+func TestARequestThatStoodTheBoundWhileNoCheckSuitsIsDueAgainAtOnce(t *testing.T) {
+	const days = 30
+	interval := uint64(days * 24 * 3600)
+	// stood makes the data group's request one that has stood the bound,
+	// the meta group not due.
+	stood := func(h *reactHarness) {
+		h.dataGrp().MdCheck = &pb.MdCheck{
+			NextEpoch:    h.ago(common.MdCheckRequestBound + 1),
+			RequestEpoch: h.ago(common.MdCheckRequestBound),
+			DoneEpoch:    h.ago(interval)}
+		h.metaGrp().MdCheck = &pb.MdCheck{NextEpoch: h.now() + 1000}
+	}
+	for _, tc := range []struct {
+		name   string
+		set    func(h *reactHarness)
+		atOnce bool
+		why    string
+	}{
+		{"a check still suits the group", func(h *reactHarness) {}, false,
+			"its check ran and did not reach its end"},
+		{"the array reads degraded", func(h *reactHarness) {
+			h.setGrpInfo(reactDataGrp, false, reactDataLegA)
+		}, true, "the primary stops a check on a degraded array"},
+		{"the array's row reads ERROR", func(h *reactHarness) {
+			h.setGrpRow(reactDataGrp, pb.ResStatus_RES_STATUS_ERROR)
+		}, true, "the array does not run, or its read did not answer"},
+		{"the primary does not answer", func(h *reactHarness) {
+			h.setGrpRow(reactDataGrp, pb.ResStatus_RES_STATUS_UNKNOWN)
+		}, true, "an unreachable primary's rows read UNKNOWN"},
+		{"no report of the primary", func(h *reactHarness) {
+			h.inSyncAll = false
+		}, true, "the pass holds no reading of the group"},
+		{"the group's record stopped suiting", func(h *reactHarness) {
+			h.dataGrp().OperatorInCharge = true
+		}, true, "the primary stops a check the group does not suit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := mdCheckHarness(t, days)
+			stood(h)
+			tc.set(h)
+			h.pass()
+			end := editOf(mdEdits(t, h), reactDataGrp)
+			want := h.now() + interval
+			if tc.atOnce {
+				want = h.now()
+			}
+			if end == nil || end.To.GetRequestEpoch() != 0 ||
+				end.To.GetBoundEpoch() != h.now() ||
+				end.To.GetDoneEpoch() != h.ago(interval) {
+				t.Fatalf("edit %+v, want the request ended, bound_epoch "+
+					"now, done_epoch kept", end)
+			}
+			if got := end.To.GetNextEpoch(); got != want {
+				t.Fatalf("next_epoch is now%+d, want now%+d: %s",
+					int64(got)-int64(h.now()), int64(want)-int64(h.now()),
+					tc.why)
+			}
+		})
+	}
+
+	// The whole path of a group that holds a candidate for a repair for
+	// ranges: its request stands the bound while its array reads degraded,
+	// the array reads whole again an hour later, and the next pass asks for
+	// its check, as a due group's, not ahead of the others.
+	t.Run("asked for again once the array reads whole", func(t *testing.T) {
+		h := mdCheckHarness(t, days)
+		setRanges(h, reactDataLegA)
+		h.dnCands(reactDnD)
+		stood(h)
+		reading := h.w.cntlrs[reactCntlrA].driver.lastInfo.
+			GrpIdToGrpInfo[reactDataGrp]
+		reading.Whole = false
+		reading.InSyncLegIdList = []uint64{reactDataLegA}
+		h.pass()
+		end := editOf(mdEdits(t, h), reactDataGrp)
+		if end == nil || end.To.GetRequestEpoch() != 0 ||
+			end.To.GetBoundEpoch() != h.now() {
+			t.Fatalf("edit %+v, want the request ended at the bound", end)
+		}
+		// The write lands, and the array reads whole an hour later.
+		h.dataGrp().MdCheck = end.To
+		h.rops.mu.Lock()
+		h.rops.mdChecks = nil
+		h.rops.mu.Unlock()
+		h.clk.advance(time.Hour)
+		reading.Whole = true
+		reading.InSyncLegIdList = []uint64{reactDataLegA, reactDataLegB}
+		h.pass()
+		ask := editOf(mdEdits(t, h), reactDataGrp)
+		if ask == nil || ask.To.GetRequestEpoch() != h.now() {
+			t.Fatalf("edit %+v an hour after a request that stood the bound "+
+				"with the array degraded: the group's time is now%+d, want "+
+				"it asked for at once", ask,
+				int64(h.dataGrp().GetMdCheck().GetNextEpoch())-
+					int64(h.now()))
+		}
+		if ask.To.GetBoundEpoch() != end.To.GetBoundEpoch() {
+			t.Fatalf("edit %+v, want its bound_epoch kept", ask)
+		}
+		recs := h.logs.withMsg(msgMdChecks)
+		if last := recs[len(recs)-1]; last["for_bad_blocks"] != false {
+			t.Fatalf("record %v, want a due group's request, not one "+
+				"ahead of the others", last)
+		}
+	})
+
+	// Once only: a request asked on the time such an end gave, which ends
+	// at the bound with no check suiting again, waits the interval, so a
+	// group whose array reads degraded at each end does not take the
+	// pool's one request pass after pass.
+	t.Run("a second such end in a row waits the interval", func(t *testing.T) {
+		h := mdCheckHarness(t, days)
+		stood(h)
+		mc := h.dataGrp().GetMdCheck()
+		h.dataGrp().MdCheck = &pb.MdCheck{
+			NextEpoch:    mc.GetNextEpoch(),
+			RequestEpoch: mc.GetRequestEpoch(),
+			DoneEpoch:    mc.GetDoneEpoch(),
+			BoundEpoch:   mc.GetNextEpoch()}
+		h.setGrpInfo(reactDataGrp, false, reactDataLegA)
+		h.pass()
+		end := editOf(mdEdits(t, h), reactDataGrp)
+		if end == nil || end.To.GetRequestEpoch() != 0 ||
+			end.To.GetBoundEpoch() != h.now() {
+			t.Fatalf("edit %+v, want the request ended at the bound", end)
+		}
+		if got, want := end.To.GetNextEpoch(), h.now()+interval; got != want {
+			t.Fatalf("next_epoch is now%+d, want now%+d: the group's last "+
+				"end at the bound already made it due at once",
+				int64(got)-int64(h.now()), int64(want)-int64(h.now()))
+		}
+	})
+
+	// A request on a group whose time was never stamped, as the ranges case
+	// asks one (next_epoch and bound_epoch zero), is no second such end.
+	t.Run("a request on a group never stamped", func(t *testing.T) {
+		h := mdCheckHarness(t, days)
+		stood(h)
+		h.dataGrp().MdCheck = &pb.MdCheck{
+			RequestEpoch: h.ago(common.MdCheckRequestBound)}
+		h.setGrpInfo(reactDataGrp, false, reactDataLegA)
+		h.pass()
+		end := editOf(mdEdits(t, h), reactDataGrp)
+		if end == nil || end.To.GetRequestEpoch() != 0 ||
+			end.To.GetBoundEpoch() != h.now() {
+			t.Fatalf("edit %+v, want the request ended at the bound", end)
+		}
+		if got := end.To.GetNextEpoch(); got != h.now() {
+			t.Fatalf("next_epoch is now%+d, want now+0: a group never "+
+				"stamped had no end at the bound before",
+				int64(got)-int64(h.now()))
+		}
+	})
+
+	// It takes its turn by its time: a group due before the request ended
+	// is asked for first.
+	t.Run("behind a group already due", func(t *testing.T) {
+		h := mdCheckHarness(t, days)
+		setRanges(h, reactDataLegA)
+		h.dnCands(reactDnD)
+		h.dataGrp().MdCheck = &pb.MdCheck{NextEpoch: h.ago(60),
+			BoundEpoch: h.ago(60)}
+		h.metaGrp().MdCheck = &pb.MdCheck{NextEpoch: h.ago(100)}
+		h.pass()
+		edits := mdEdits(t, h)
+		if ask := editOf(edits, reactMetaGrp); ask == nil ||
+			ask.To.GetRequestEpoch() != h.now() {
+			t.Fatalf("edits %+v, want the meta group, due first, asked for",
+				edits)
+		}
+		if data := editOf(edits, reactDataGrp); data != nil {
+			t.Fatalf("edits %+v, want the data group left", edits)
 		}
 	})
 }

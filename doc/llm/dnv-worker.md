@@ -5690,7 +5690,11 @@ step 1 records, and its `bound_epoch` but the end step 1 makes:
    reading names done (`md_check_done_epoch`; `cnagent.md` CN12, The md
    check), or whose request has stood `MdCheckRequestBound` or longer, has
    the request ended and its next time (`next_epoch`) set one interval
-   ahead of now, and the end of a done request records now as the group's
+   ahead of now, save a request that ends at the bound while no check
+   suits the group (step 3's test), whose group's time is set to now,
+   unless that time and the group's `bound_epoch` are equal and not zero,
+   which only such an end writes and every request keeps, so the request
+   was asked on the time such an end gave; the end of a done request records now as the group's
    `done_epoch`, which AR8's repair for bad-block ranges reads, and clears
    its `bound_epoch`, while the end of a request that stood the bound
    records now as its `bound_epoch`; any other group whose request stands while it no longer
@@ -5715,16 +5719,40 @@ step 1 records, and its `bound_epoch` but the end step 1 makes:
    operator-in-charge flag, whose row in the primary's latest report reads
    `RES_STATUS_OK` and whose reading says whole. A group whose last request
    ended at the bound, its check not having reached its end, waits for its
-   time as any other, its repair for ranges with it. Reason: a check that
+   time as any other, its repair for ranges with it: one interval when a
+   check still suited the group as the request ended; when none did, its
+   time is that end (step 1), so it is asked for once a check suits it,
+   no request stands and no group due earlier waits; once only, as a
+   second such end in a row waits the interval. Reason: a check that
    did not end in `MdCheckRequestBound` does not end sooner for being asked
-   again at once, and asked again at once it would take the pool's one
-   request pass after pass, the other groups getting a check only in the one
-   pass between, so md would find their legs' failing sectors that much
-   later. The cost: any request that stood the bound sets the time, a
-   check that never ran, as while the array read degraded or its read did
-   not answer, as much as one that never reached its end; the group's
-   repair for ranges then waits a whole interval, and the regions bad on
-   one of its legs keep a single copy meanwhile.
+   again at once, and a group asked again ahead of its time would take the
+   pool's one request pass after pass, the other groups getting a check only
+   in the one pass between, so md would find their legs' failing sectors
+   that much later. A request that ends at the bound while no check suits
+   the group is not taken for such a check: the primary stops a check on a
+   degraded array and on a group that does not suit one (`cnagent.md` CN12,
+   The md check), and under a row other than `RES_STATUS_OK`, as an
+   unreachable primary's (HL7), or with no report of the primary, the pass
+   reads no array to ask a check on; the request then says little of how
+   long the group's check takes, and an interval's wait would keep the
+   regions bad on one of its legs on a single copy that long where a new
+   request may end within hours. The group takes its turn by its time all
+   the same, and only one such end in a row makes it due at once, so one
+   whose array reads whole at each request and degraded at each end takes
+   the pool's one request at most twice an interval: due at once after
+   every such end, it would take that request whenever no group due
+   earlier waits, and another group's check, one a repair for ranges waits
+   for included, would wait up to the bound behind it again and again.
+   The cost: the test reads the group as its request ends, and the
+   primary's reading names a check's end and nothing of its start
+   (`cnagent.md` CN28). A check that started late in the bound, as after
+   the array read whole again or a failover started it again, and still
+   runs as the request ends waits the interval as one that ran the whole
+   bound, its repair for ranges with it, and the regions bad on one of its
+   legs keep a single copy meanwhile; and a group whose check ran the whole
+   bound is asked for once more, in its turn, when the pass that ends its
+   request reads no check suiting it, as a pass does whose primary missed
+   its last round.
 
 Each edit carries the schedule the snapshot read, and the op applies it
 only while the group still holds it, and a new request only while no group
@@ -8235,7 +8263,11 @@ caught.
   the whole flag only from an observation at the snapshot's revision or
   later, as AR8's gate does (AR12), so a leg that left md's in-sync
   set, or a group that turned degraded, since that observation is read as
-  it was. AR11's stage moves read the verdicts the same way,
+  it was. AR16's end of a request at its bound reads the group's row and
+  whole flag the same way, for the time it gives the group: a stale
+  reading leaves a group an interval's wait where a fresh one would have
+  it due again at once, or has it asked for once more where a fresh one
+  would have it wait. AR11's stage moves read the verdicts the same way,
   and `SetRepairStage` re-checks the stage, the `rep_id` and the flag a
   verdict answers (MD6). A promotion adds no further case: from the moment RW14's release
   hands a failover's promotion to the new primary's child until that

@@ -4819,8 +4819,10 @@ const (
 //   - a group whose request the primary's reading names done
 //     (md_check_done_epoch), or that has stood MdCheckRequestBound or
 //     longer, has the request ended and its next check set one interval
-//     ahead; an end for a done request also records its time as the
-//     group's done_epoch, which AR8's repair for md's bad-block ranges reads
+//     ahead, save a request that ends at the bound while no check suits the
+//     group (mdCheckSuits), whose group's time is the time of that end; an
+//     end for a done request also records its time as the group's
+//     done_epoch, which AR8's repair for md's bad-block ranges reads
 //     (mdCheckFresh), and clears its bound_epoch, while an end at the bound
 //     records its time as the group's bound_epoch;
 //   - a group never scheduled (next_epoch zero, no request) is stamped with
@@ -4835,10 +4837,16 @@ const (
 //     once, whatever its time; failing that, the due group of the earliest
 //     time that a check suits: request_epoch is now, the group's time kept.
 //     A group whose last request ended at the bound waits for its time as
-//     any other: its check did not reach its end in MdCheckRequestBound,
-//     and asked for again at once it would take the pool's one request
-//     pass after pass, the other groups getting a check only in the one
-//     pass between.
+//     any other: asked for again ahead of its time it would take the
+//     pool's one request pass after pass, the other groups getting a check
+//     only in the one pass between. Its time is one interval ahead when a
+//     check still suited it at that end, its check taken to have run and
+//     not reached its end in MdCheckRequestBound, and the time of that end
+//     when none did, as while its array read degraded or its primary did
+//     not answer: such a request says little of how long the group's
+//     check takes, so the group is due again at once, behind every group
+//     already due. Once only: when the request that ends so was asked on
+//     the time such an end gave, the group waits the interval.
 //
 // Every edit keeps the group's done_epoch but the end of a done request,
 // and its bound_epoch but an end, which sets or clears it. It
@@ -4880,8 +4888,33 @@ func (w *spWorker) scheduleMdChecks(ctx context.Context, p *spPass) {
 					ended = append(ended, grp.GetGrpId())
 				case p.now >= mc.GetRequestEpoch()+
 					common.MdCheckRequestBound:
+					// The request stood the bound. While a check still
+					// suits the group, its check is taken to have run and
+					// not reached its end, and the group waits one
+					// interval. Otherwise the pass reads no array a check
+					// could be asked on: the primary stops a check on a
+					// degraded array and on a group that does not suit
+					// one, and a row that is not OK, an unreachable
+					// primary's included, or no report at all shows none.
+					// The request is then taken to have stood the bound
+					// for another reason, and the group's time is now: it
+					// is due again at once, behind every group already
+					// due, with no place ahead of them, since the end
+					// sets its bound_epoch all the same. Once only: a
+					// group whose last end at the bound was such an end
+					// (its time equal to its bound_epoch, which no other
+					// edit writes and every request keeps) waits the
+					// interval, so a group whose array reads degraded at
+					// each end takes the pool's one request at most twice
+					// an interval.
+					next := p.now
+					again := mc.GetBoundEpoch() != 0 &&
+						mc.GetNextEpoch() == mc.GetBoundEpoch()
+					if again || w.mdCheckSuits(p, grp) {
+						next += interval
+					}
 					edits = append(edits, model.MdCheckEdit{Ref: ref,
-						From: mc, To: &pb.MdCheck{NextEpoch: p.now + interval,
+						From: mc, To: &pb.MdCheck{NextEpoch: next,
 							DoneEpoch: mc.GetDoneEpoch(), BoundEpoch: p.now}})
 					ended = append(ended, grp.GetGrpId())
 				case !mdCheckShapeSuits(grp):
@@ -4958,7 +4991,9 @@ func mdCheckSpread(grpId, interval uint64) uint64 {
 	return interval/2 + (grpId*0x9e3779b97f4a7c15>>32)%interval
 }
 
-// mdCheckSuits says whether a check may be asked for on a due group (AR16):
+// mdCheckSuits says whether a check may be asked for on a due group, and,
+// for a request that ends at MdCheckRequestBound, whether the group waits
+// the interval (AR16):
 // it has more than one leg and no leg with two sides (a check would read a
 // migrating leg whole through the destination's dm-clone), no repair, no
 // forced-start mark and no operator-in-charge flag, and the primary's
