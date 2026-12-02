@@ -507,7 +507,10 @@ host on the old primary's path reading zeros where it wrote (section 8).
   place report a write cache, while every IO through them fails: a
   standby's volume, a disabled cntlr's, a parked volume, one whose sides
   still zero, one that waits for its clone's copy, and one whose pool's
-  level builds no thin pool or no clone. So does the device by which a disk
+  level builds no thin pool or no clone; a volume of 8 KiB or less is too
+  small for such a device, and the gateway makes no new volume that small,
+  but one an older build made, and a snapshot of it, keep a device that
+  reports none. So does the device by which a disk
   node serves a standby's path to a leg. And a new primary scans again each
   path to a leg that reads no write cache while its disk node reports one,
   before it starts the arrays. Four cases are left. First, on a controller

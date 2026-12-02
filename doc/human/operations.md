@@ -4639,11 +4639,12 @@ Before you start, check five things:
    shows the second refusal before the create.
 5. The origin's size, `size` in `dnvctl --sp <source> td list`, must be a
    whole multiple of the destination pool's stripe times its slice count,
-   or step 2 is refused with the error code INVALID_ARGUMENT. A
-   destination volume of another size cannot take the copy: the clone's
-   build fails over a larger one, since the clone reads the source as far
-   as the destination reaches, and a smaller one is copied short. The
-   simple way of check 1 always passes this check.
+   and larger than 8 KiB, or step 2 is refused with the error code
+   INVALID_ARGUMENT. A destination volume of another size cannot take the
+   copy: the clone's build fails over a larger one, since the clone reads
+   the source as far as the destination reaches, and a smaller one is
+   copied short. The simple way of check 1 passes this check, unless the
+   origin is 8 KiB or less, which only an older build makes.
 
 Safe steps:
 
@@ -5088,9 +5089,10 @@ Safe steps for a target that is not dnv:
 3. Read the source namespace's size in bytes on a host:
    `blockdev --getsize64 <its device>`. The new volume must have exactly
    that size, and the destination pool must be able to make it: a whole
-   multiple of the pool's stripe times its slice count, as check 5 of the
-   move says. A volume of another size cannot take the copy. If the new
-   namespace is to keep the source's identity, read it there too:
+   multiple of the pool's stripe times its slice count, and larger than
+   8 KiB, as check 5 of the move says. A volume of another size cannot
+   take the copy. If the new namespace is to keep the source's identity,
+   read it there too:
    `nvme ns-descs <its device>` prints its `uuid`, and `nvme id-ns <its
    device>` its `nguid`, each in the form the gateway takes, the uuid with
    dashes and the nguid as 32 hex digits with none.

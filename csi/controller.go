@@ -168,8 +168,10 @@ func checkCapabilities(caps []*csi.VolumeCapability) error {
 // volumeSize is the thin device size a capacity range asks for, rounded up
 // to the pool's unit (csi.md, The volume model): the required bytes rounded
 // up, or the limit rounded down when only a limit is given, or the
-// driver's default when neither is. A range no multiple of the unit fits is
-// OUT_OF_RANGE.
+// driver's default when neither is, and in every case at least the smallest
+// multiple of the unit above common.TdSizeFloor, which the gateway refuses a
+// size at or below (gateway.md GW17). A range no such multiple of the unit
+// fits is OUT_OF_RANGE, before the pool's step makes anything.
 func volumeSize(rng *csi.CapacityRange, unit uint64) (uint64, error) {
 	required, limit := rng.GetRequiredBytes(), rng.GetLimitBytes()
 	if required < 0 || limit < 0 {
@@ -184,6 +186,9 @@ func volumeSize(rng *csi.CapacityRange, unit uint64) (uint64, error) {
 		size = uint64(limit) / unit * unit
 	default:
 		size = (defaultVolumeSize + unit - 1) / unit * unit
+	}
+	if floor := (common.TdSizeFloor/unit + 1) * unit; size < floor {
+		size = floor
 	}
 	if size == 0 || (limit > 0 && size > uint64(limit)) {
 		return 0, status.Errorf(codes.OutOfRange,

@@ -382,6 +382,48 @@ func TestCreateVolumeSizes(t *testing.T) {
 	}
 }
 
+// TestVolumeSizeIsAboveTheFloor pins csi.md CSI9 on a pool whose unit is
+// small: a size is at least the smallest multiple of the unit above
+// common.TdSizeFloor, which the gateway refuses a size at or below, and a
+// range that holds no such multiple is OUT_OF_RANGE before any pool is made.
+func TestVolumeSizeIsAboveTheFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rng  *csi.CapacityRange
+		unit uint64
+		want uint64
+		code codes.Code
+	}{
+		{"one byte on a 4 KiB unit", &csi.CapacityRange{RequiredBytes: 1},
+			4 << 10, 12 << 10, codes.OK},
+		{"the floor itself on a 4 KiB unit",
+			&csi.CapacityRange{RequiredBytes: common.TdSizeFloor},
+			4 << 10, 12 << 10, codes.OK},
+		{"one byte on an 8 KiB unit", &csi.CapacityRange{RequiredBytes: 1},
+			8 << 10, 16 << 10, codes.OK},
+		{"a limit at the floor",
+			&csi.CapacityRange{LimitBytes: common.TdSizeFloor},
+			4 << 10, 0, codes.OutOfRange},
+		{"a range up to the floor",
+			&csi.CapacityRange{RequiredBytes: 1,
+				LimitBytes: common.TdSizeFloor},
+			4 << 10, 0, codes.OutOfRange},
+		{"a range past the floor",
+			&csi.CapacityRange{RequiredBytes: 1, LimitBytes: 16 << 10},
+			4 << 10, 12 << 10, codes.OK},
+		{"one byte on a 64 KiB unit", &csi.CapacityRange{RequiredBytes: 1},
+			64 << 10, 64 << 10, codes.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := volumeSize(tc.rng, tc.unit)
+			wantCode(t, err, tc.code, tc.name)
+			if got != tc.want {
+				t.Errorf("size %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestDeleteVolume pins csi.md, The volume model: a delete removes the
 // namespace, the subsystem and the thin device, then marks the pool
 // deleting; a pool that is absent, already deleting or named by an id of

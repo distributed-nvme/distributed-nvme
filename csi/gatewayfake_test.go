@@ -541,7 +541,10 @@ func (g *fakeGateway) CreateThinDevice(
 	if err != nil {
 		return nil, err
 	}
-	if req.GetSize() == 0 || req.GetSize()%fakeStripe != 0 {
+	// As the gateway: a positive multiple of the stripe, larger than
+	// common.TdSizeFloor (gateway.md GW17).
+	if req.GetSize() == 0 || req.GetSize()%fakeStripe != 0 ||
+		req.GetSize() <= common.TdSizeFloor {
 		return nil, status.Errorf(codes.InvalidArgument, "size %d",
 			req.GetSize())
 	}

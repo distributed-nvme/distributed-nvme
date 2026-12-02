@@ -152,8 +152,11 @@ cluster stores, since a cluster's mark can switch auto-grow off and the volume
 model needs it on, and the cluster's defaults for the rest. The thin device,
 named as the volume and sized in whole units of the pool's stripe size: the
 required bytes rounded up, or the limit rounded down when only a limit is
-given, or the driver's default when neither is, and OUT_OF_RANGE when no
-multiple of the unit fits the range. The driver reads that stripe from the
+given, or the driver's default when neither is, and at least the smallest
+multiple of the unit above `common.TdSizeFloor`, the size at or below which
+`CreateThinDevice` refuses a volume (`gateway.md` GW17), and OUT_OF_RANGE
+when no such multiple of the unit fits the range, before the pool's step
+makes anything. The driver reads that stripe from the
 cluster on every create, ahead of the pool's step, as a one-slice pool that
 names no stripe takes its cluster's stripe unnarrowed (`architecture.md`,
 Common validation). The subsystem with the volume's NQN and no host. The

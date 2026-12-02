@@ -1322,7 +1322,15 @@ set.
 GW17. **A snapshot inherits its size.** `CreateThinDevice` accepts a `size`
 of zero exactly when `ori_name` is set, and the snapshot then takes its
 origin's size; a fresh device asking for a zero `size` is
-`INVALID_ARGUMENT` before any read.
+`INVALID_ARGUMENT` before any read. A `size` the request names must also
+be larger than `common.TdSizeFloor`, two `common.DmErrorWcSectors` blocks,
+judged inside the transaction after the multiple test (`INVALID_ARGUMENT`),
+so a request that also fails a read gets that read's code: a device that
+small cannot have the two-target table of a device that fails every IO
+and reports a write cache, so a host would read its path without a write
+cache while it serves no data (`cnagent.md` CN15). A snapshot that takes
+such a size from its origin is not refused, so one an older build made
+can still be snapshotted.
 
 * **DeleteThinDevice** — a plan, then a deciding STM, looped as a GW9 unit;
   why the snapshot walk stays out of the deciding transaction and how the

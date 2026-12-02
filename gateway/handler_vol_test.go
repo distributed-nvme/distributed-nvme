@@ -1171,6 +1171,62 @@ func TestCreateThinDeviceRefusals(t *testing.T) {
 	}
 }
 
+// TestCreateThinDeviceRefusesAVolumeOfTwoBlocksOrLess: a volume of two
+// DmErrorWcSectors blocks or less cannot have the table of a device that
+// fails every IO and reports a write cache (agent.ErrorWcTable), so its
+// create is refused on a pool whose geometry would take it, one slice with
+// the smallest stripe; a larger size is created, and a snapshot that takes
+// such a size from a stored volume, as an older build made one, is created.
+func TestCreateThinDeviceRefusesAVolumeOfTwoBlocksOrLess(t *testing.T) {
+	env := newVolEnv(t)
+	conf := env.spConf()
+	conf.BdevConf.DmRaid0Conf.StripeSize = common.MinDmRaid0StripeSize
+	env.putSpConf(conf)
+	create := func(name string, size uint64, ori string) error {
+		_, err := env.srv.CreateThinDevice(env.ctx,
+			&pb.CreateThinDeviceRequest{
+				ClusterName: env.cluster,
+				SpName:      volSpName,
+				SpRev:       env.token(),
+				TdName:      name,
+				Size:        size,
+				OriName:     ori,
+			})
+		return err
+	}
+	for _, size := range []uint64{4096, 8192} {
+		before := env.spConf()
+		beforeRev := env.spRev()
+		msg := volWantCode(t, create("tiny", size, ""), codes.InvalidArgument)
+		if !strings.Contains(msg, fmt.Sprintf("size %d", size)) ||
+			!strings.Contains(msg, "larger than 8192") {
+			t.Errorf("size %d: message %q, want the size and the bound", size,
+				msg)
+		}
+		env.wantUntouched(before, beforeRev)
+	}
+	if err := create("small", 12288, ""); err != nil {
+		t.Fatalf("a create of 12288 bytes: %v", err)
+	}
+	mustPut(t, env.cli, model.ThinDeviceKey(env.cid, volSpId, "old-tiny"),
+		&pb.ThinDevice{TdId: 900, DevId: 7, Size: 8192, Created: true})
+	conf = env.spConf()
+	conf.TdNameList = append(conf.GetTdNameList(), "old-tiny")
+	env.putSpConf(conf)
+	// A snapshot that names its size is judged as any create.
+	before := env.spConf()
+	beforeRev := env.spRev()
+	volWantCode(t, create("tiny-snap", 8192, "old-tiny"),
+		codes.InvalidArgument)
+	env.wantUntouched(before, beforeRev)
+	if err := create("old-tiny-snap", 0, "old-tiny"); err != nil {
+		t.Fatalf("a snapshot of a stored 8192-byte volume: %v", err)
+	}
+	if got := env.td("old-tiny-snap").GetSize(); got != 8192 {
+		t.Errorf("the snapshot's size: got %d, want the origin's 8192", got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // DeleteThinDevice (architecture.md, Thin devices)
 // ---------------------------------------------------------------------------

@@ -59,7 +59,13 @@ const msgSnapshotNotCreated = "snapshot %s of %s is not created yet"
 // — a positive multiple of `slice_cnt × stripe_size`, which is what lets
 // dm-striped take equal, chunk-aligned members — depends on the SP's stored
 // geometry and on the origin, so it is state-dependent and runs inside the
-// transaction (gateway.md, Thin devices).
+// transaction (gateway.md, Thin devices). The floor on a size the request
+// names (common.TdSizeFloor; gateway.md GW17), a refusal of
+// architecture.md, Thin devices, reads the request alone, yet runs there
+// too, after the multiple test, so the size rules are judged in one place: a
+// device that small cannot have the two-target table of a device that fails
+// every IO and reports a write cache (agent.ErrorWcTable), which a volume
+// serves from while it serves no data (cnagent.md CN15).
 //
 // architecture.md, Thin devices, names three refusals of this RPC that must
 // write literally nothing: the two snapshot refusals — an origin with
@@ -201,6 +207,16 @@ func (s *Server) CreateThinDevice(
 				"size %d must be a positive multiple of %d "+
 					"(slice_cnt %d x stripe_size %d)",
 				size, unit, sliceCnt, stripe)
+		}
+		// A size the request names must exceed common.TdSizeFloor; a
+		// snapshot that takes its size from its origin is let through, so a
+		// volume of that size an older build made can still be snapshotted.
+		if req.GetSize() != 0 && size <= common.TdSizeFloor {
+			return errInvalid(
+				"size %d is too small: a volume must be larger than %d "+
+					"bytes, since one that small cannot report a write "+
+					"cache while it serves no data",
+				size, common.TdSizeFloor)
 		}
 		// next_dev_id is the next thin id the pool hands out: dm-thin takes
 		// none above MaxThinDevId, and starting the counter over would hand

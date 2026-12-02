@@ -3919,7 +3919,10 @@ is larger than the two-target table's small part twice over, which names
 it, so the worker sends the syncup that loads it (CN30); a read reads the
 two-target table, and a one-target table it does not name, OK, and any
 other table, or a suspended device, `ERROR`. Nothing removes the loop
-device; a reboot does.
+device; a reboot does. A td no larger than the two-target table's small
+part twice over gets the one-target table, which reports no write cache;
+the gateway creates no new td that small (`gateway.md` GW17), so only a
+td an older build made, or a snapshot of one taken at its size, has it.
 
 CN16. Namespaces and host-facing nvmet (`td.go`, `plan.go`). Per
 `Namespace` of every `Subsystem` in `nqn_to_subsystem`, the namespace's

@@ -1097,7 +1097,11 @@ cache the serving one has, and a role change finds nothing to read again:
   one whose dm-clone does not serve, one at a level at or above
   `SP_LEVEL_NO_THINPOOL`, and a clone destination's at or above
   `SP_LEVEL_NO_CLONE` (`cnagent.md` CN16). A host reads each of them as
-  having a write cache from its first scan.
+  having a write cache from its first scan. A td of `common.TdSizeFloor`
+  or less is too small for the two targets and gets one, which reports no
+  write cache; `CreateThinDevice` makes no new td that small (Thin
+  devices), so only one an older build made, or a snapshot of one taken
+  at its size, has it.
 * A disk node's per-CN `DnErrorName` reports the node's disk's write
   cache: the last of its two error targets names the disk (`dnagent.md`
   DN10). A standby's leg path then reads what the side's own device, a
@@ -3786,7 +3790,11 @@ snapshot accepted before `CreateClone` named its origin is the clone's
 refusal (Clones); `INVALID_ARGUMENT`
 `size` zero without `ori_name`, or `size` not a multiple of `slice_cnt`
 times the SP's `DmRaid0Conf.stripe_size` (dm-striped needs equal,
-chunk-aligned members).
+chunk-aligned members), or a `size` the request names of
+`common.TdSizeFloor` or less, two `DmErrorWcSectors` blocks (a device
+that small cannot report a write cache while it serves no data, The write
+cache a path reads; `cnagent.md` CN15), a snapshot that takes such a size
+from its origin being let through.
 Defaults: `ori_name` empty (a fresh device, not a snapshot); when
 `ori_name` is set and `size` is zero, `size` is the origin's size (a
 snapshot may also be created larger). Action: STM: `td_id` from `next_id`,
@@ -10217,7 +10225,10 @@ document and only pointed to here.
   an fsync through the new primary after a failover completes with nothing
   committed, and a write to a new block is durable only at the pool's own
   commit, about once a second, which a new primary that dies first never
-  makes. The same holds for a path a host read from an agent whose
+  makes. The same holds for a path to a td of `common.TdSizeFloor` or
+  less, one an older build made or a snapshot of one taken at its size,
+  whose dm-error always has one target (The write cache a path reads),
+  and for a path a host read from an agent whose
   dm-error has one target, until the host rescans the controller or
   connects again: an older build's (`operations.md`, Upgrade dnv), and
   one of this build that could not make its write cache loop device, which
