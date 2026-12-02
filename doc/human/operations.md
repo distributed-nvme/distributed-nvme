@@ -2006,6 +2006,9 @@ Safe steps, as root on the machine:
    step 3). systemd mounts all three at boot on Ubuntu.
 6. Install the udev rules, and set the lvm2 and md settings that go with
    them: [Install the udev rules on a node](#install-the-udev-rules-on-a-node).
+   On a machine with a controller node, step 7 of that section also
+   switches off the system's own md check, which the mdadm package of step
+   2 brings.
 7. Open the network the machine's roles need, and no more: [The
    networks](#the-networks) lists who connects to whom, and gives the
    firewall example `deploy/nftables/dnv-filter.nft`, to load with your own
@@ -2226,6 +2229,17 @@ such as a leg's NVMe device before dnv writes its superblock there:
 lvm2 must read only the node's own physical volumes, and md must assemble
 by itself only the arrays that `/etc/mdadm/mdadm.conf` lists.
 
+A third setting is a controller node's alone: the system's own md check
+must be off (step 7). On Ubuntu the mdadm package checks every md array of
+the machine by two timers, `mdcheck_start.timer` and
+`mdcheck_continue.timer`: all arrays at once, dnv's among them, for up to
+six hours a day, starting when the machine's first array appears. dnv runs
+md's check itself, for one group of a pool at a time ([The md check's
+mismatch count](#the-md-checks-mismatch-count)), and it does not stop a
+check it did not start. While such a check runs, md starts no copy onto a
+new leg, so a repair waits behind it, and a check that the system took up
+part-way into an array can count as dnv's own whole check of the group.
+
 When: on every disk node and every controller node, before its first dnv
 agent starts, and again when a new release changes or adds a file of
 `deploy/udev/`, as the first release after 0.1 does on a node that ran 0.1,
@@ -2233,7 +2247,9 @@ which shipped none: then while the node's agents are stopped for the
 upgrade, before the new ones start. The rules need systemd 253 or newer;
 `systemctl --version` prints it. An older udev skips the lines of `63-zz-dnv-md-array.rules`
 that take the links away, with an error in the system log, and keeps the
-rest.
+rest. A controller node that was set up by the steps of an earlier
+release, which had no step 7, takes that step at its next upgrade, or at
+once.
 
 What dnv does alone: nothing. No agent installs or checks the rules or
 the settings; the node check reads them
@@ -2295,19 +2311,41 @@ Safe steps, before the node's first dnv agent starts:
    volume made from the same cloud image as the node carries the node's own
    labels and uuids. Check the file with `sudo findmnt --verify` before the
    next boot.
+7. On a controller node, switch off the system's own md check:
+
+   ```
+   sudo systemctl mask --now mdcheck_start.timer mdcheck_continue.timer
+   ```
+
+   It stops the two timers and keeps them from starting again, also after
+   a reboot. `systemctl is-enabled mdcheck_start.timer
+   mdcheck_continue.timer` must then print `masked` twice. A check the
+   system had started already ends by itself, within six hours. After an
+   update of the mdadm package, the node check, which such an update asks
+   for anyway, shows whether the mask still holds. The mask also ends the
+   system's check of the node's own md arrays, such as one under its
+   system disk: check those yourself, with a job of your own that writes
+   `check` into `/sys/block/<array>/md/sync_action` of each of them, and of
+   no array of dnv's. On another distribution, switch off whatever checks
+   md arrays there; the node check reads these two timers alone.
 
 To remove the rules from a node that runs no dnv agent any more: delete
 the three files from `/etc/udev/rules.d/` and run
 `sudo udevadm control --reload`. A device mapper device made while the
 rules were in place keeps their marks until it is removed, because the
 device mapper's own rules carry them over from udev's record of the
-device.
+device. On a machine that held a controller node, give the system its md
+check back: `sudo systemctl unmask mdcheck_start.timer
+mdcheck_continue.timer`, and, where the machine has md arrays of its own,
+`sudo systemctl start mdcheck_start.timer mdcheck_continue.timer`.
 
 Steps that can lose data: none of the steps writes to a device. Step 4
 can keep an array of the node's own from coming up at the next boot if
 its ARRAY line is missing; add the line and run step 5 again. Step 6 can
 keep the node from booting if an entry names a wrong device; that is what
-`findmnt --verify` is for.
+`findmnt --verify` is for. After step 7 nothing checks an md array of the
+node's own until you do, so a sector of it that fails shows only when a
+read meets it.
 
 Stop and ask for help when `udevadm verify` refuses a file, or when
 `sudo pvs` lists anything but the node's own physical volumes.
@@ -2318,7 +2356,11 @@ suite plants a host's md superblock, LVM volume, bcache superblock and file
 system at the start of a RAID1 array and an md superblock of version 1.0 at the end
 of its legs, and checks that the system made nothing of them on either
 controller node, through a failover. No test checks the lvm2, md and
-mount settings of steps 3, 4 and 6.
+mount settings of steps 3, 4 and 6. The e2e, controller node and csi
+suites mask the timers of step 7 on their controller nodes for their runs,
+read the masks back, and unmask them at cleanup; the node check's line for
+step 7 then passes there, and unit tests check its warnings on modelled
+nodes.
 
 ## Check a node before it joins
 
@@ -2380,7 +2422,9 @@ Safe steps:
    - Node settings to fix. The `lvm2 scan` and `mdadm.conf AUTO -all`
      warnings are the node settings of
      [Install the udev rules on a node](#install-the-udev-rules-on-a-node)
-     (steps 3 to 5). The `kernel modules at boot` warning names modules a
+     (steps 3 to 5). The `system md check timers` warning, on a controller
+     node, is that section's step 7: a timer of the system's own md check
+     is not masked, or is masked only until the next boot. The `kernel modules at boot` warning names modules a
      reboot would not load again; list them in a file under
      `/etc/modules-load.d`, since no agent loads a module. The
      `md format (the 6.19 line)` warning says a controller node's kernel
@@ -7251,8 +7295,8 @@ Safe steps, in this order, the order the e2e suite's upgrade case ran
    `udev rule 63-zz-dnv-md-array.rules` and `md assembly mask` fail or warn
    until step 6 installs the new rules: there those lines are expected,
    and the run of step 6 decides. A line that only warns, such as the ones
-   on lvm2's scan, mdadm.conf or the kernel modules at boot, does not stop
-   the upgrade; fix it as its text says.
+   on lvm2's scan, mdadm.conf, the system's md check timers or the kernel
+   modules at boot, does not stop the upgrade; fix it as its text says.
    On each host, compare `nvme list-subsys` with `dnvctl ss list`: a host
    that is off a subsystem's list but still connected loses its connection
    at the new agent's first converge, where the controller node's cn agent
@@ -7300,7 +7344,10 @@ Safe steps, in this order, the order the e2e suite's upgrade case ran
    `DNV_CDC_ETCD_DIAL_TIMEOUT`, are ignored.
 6. On every disk node and every controller node, install the udev rules of
    the new release's `deploy/udev/`, with the two settings that go with
-   them ([Install the udev rules on a node](#install-the-udev-rules-on-a-node)).
+   them, and on a controller node take that section's step 7, the mask of
+   the system's own md check, which a node set up by an earlier release's
+   steps does not have
+   ([Install the udev rules on a node](#install-the-udev-rules-on-a-node)).
    0.1 shipped none, so an upgrade from 0.1 installs them all. Then run the
    node check of step 1 again on the node: this run decides. No line may
    read `FAIL`; a `WARN` is handled as step 3 of [Check a node before it

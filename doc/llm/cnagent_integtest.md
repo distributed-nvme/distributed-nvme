@@ -182,7 +182,10 @@ measures as the dn suite's does; and on the dm-clone table. This suite adds:
   Components: invocation reference) for the run, from the texts the VM helper
   carries, checks that each file holds its text, and removes them at cleanup,
   the VMs being shared; the preflight checks that the stock incremental-assembly
-  rule honours the systemd-ready property the md mask sets.
+  rule honours the systemd-ready property the md mask sets. It masks the
+  system's md check timers on both VMs the same way (`architecture.md`,
+  Components: invocation reference, The system's md check), asserts that
+  `systemctl is-enabled` reads both masked, and unmasks them at cleanup.
 * mdadm takes the 1.2 superblock format (`--metadata=1.2`) in its create,
   assemble and misc modes and refuses it in its manage mode, and never as its
   first option (`cnagent.md` CN12, The superblock format). Its bitmap

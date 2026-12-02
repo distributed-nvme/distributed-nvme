@@ -157,7 +157,8 @@ sudo udevadm control --reload
 ```
 
 A node of a real cluster also sets lvm2 and mdadm.conf as the operations
-doc says; this test machine goes without those two settings.
+doc says, and a controller node switches off the system's own md check
+there; this test machine goes without those settings.
 
 One connector. nvme-cli installs a unit that connects to every subsystem a
 discovery change announces. nvme-stas is the only connector in this
@@ -274,8 +275,8 @@ disconnects, so two hosts can write one volume. Where the check's
 Each must end with `0 failures`; fix any `FAIL` line by its `fix:` line
 before you go on. Some `WARN` lines are normal on a machine like this one,
 such as modules that a reboot would not load again, no `AUTO -all` in
-mdadm.conf, or, on a kernel that cannot end a host's connection,
-`nvmet host cut (debugfs)`;
+mdadm.conf, the system's md check timers not masked, or, on a kernel that
+cannot end a host's connection, `nvmet host cut (debugfs)`;
 [operations](operations.md#check-a-node-before-it-joins) says what each
 means.
 

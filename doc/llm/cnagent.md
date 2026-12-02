@@ -3117,7 +3117,9 @@ settings. With no request, a check this process started and md still
 runs is stopped, and the memory of it goes once the stop is written: a
 stop whose write fails keeps the memory, so the next converge tries the
 stop again. Any other check, such as an operator's this process adopted,
-is left to run, and the memory of it goes at once. Every write that fails
+or one the system's own check timers start on a node that leaves them
+unmasked (`architecture.md`, Components: invocation reference), is left to
+run, and the memory of it goes at once. Every write that fails
 is logged, and the next converge tries it again. One decision
 (`mdCheckActionOf`) is what a converge does and what a cntlr's read names
 the group by (`mdCheckDue`): while the group's row of the read reads `OK`,

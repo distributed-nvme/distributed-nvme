@@ -1870,7 +1870,8 @@ each: what it read, its level, and for a warning or a failure one fix
 line. A failure is a fact the agent cannot work without or that safety
 rests on. A warning is one of four kinds (`nodecheck.Check`): a node
 setting the check warns for rather than fails, which must still be set
-(lvm2, mdadm.conf, the modules loaded at boot, a cn kernel before 6.19,
+(lvm2, mdadm.conf, a cn's md check timers of the system, the modules
+loaded at boot, a cn kernel before 6.19,
 where every controller node of the cluster must run one kernel series, and
 a dn's `nvme_core.io_timeout` at the value that never times out); a known
 limit, a disk whose IO size is above what nvmet-tcp takes, and a cn whose
@@ -1980,6 +1981,18 @@ node. The rows, by role:
   warns, and so does an ARRAY line of a dnv array, and one of the node's own
   arrays that no ARRAY line names, which `AUTO -all` then keeps from
   starting at boot;
+- cn only, the system's md check timers (`mdCheckTimerUnits`;
+  `architecture.md`, Components: invocation reference): for each, the unit
+  file systemd loads, the first of its name in systemd's order of unit
+  directories (`systemdUnitDirs`). A mask there, an empty file or a link to
+  /dev/null, passes, and so does a timer with no file in any directory,
+  which the node's mdadm does not ship. Any other file warns, as a setting
+  to fix, and so does a mask under /run, which a reboot takes away; a file
+  that cannot be read warns as not read. The row counts a mask alone, so a
+  timer that is disabled, or that a drop-in changes, warns. It reads the
+  files, not the units systemd has loaded, so a mask written by hand counts
+  before systemd has loaded it, and it reads no check another job of the
+  system starts;
 - the kernel modules: one that must be loaded before the agent starts and
   is neither loaded nor built in, one the kernel loads on demand that the
   running release does not ship, nvmet's configfs tree missing, and native

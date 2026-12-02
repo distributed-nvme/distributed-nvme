@@ -5776,6 +5776,9 @@ time per SP bounds the load, since a check reads every leg of a group across
 the network at md's own speed settings; a group in a repair, a migration or
 a forced start is in the middle of another copy, and a migrating leg would
 be read whole through the destination's dm-clone and so copied entirely.
+Both hold only where the schedule is the one starter of md's check, so a
+controller node masks the system's md check timers (`architecture.md`,
+Components: invocation reference).
 The bound ends a request the primary never reports done — a failover drops
 md's check, and the new primary starts one only for a request it still
 finds — so one group cannot stop the schedule of its SP. A clone meta group

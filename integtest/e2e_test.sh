@@ -4536,6 +4536,54 @@ remove_udev_rules() {
 	return 0
 }
 
+# --- the system's md check timers -------------------------------------------
+#
+# MD_CHECK_TIMERS are the two systemd timers by which the distribution's
+# mdadm package runs md's check on every md array of the machine
+# (architecture.md, Components: invocation reference, The system's md
+# check). A controller node masks them, so that no check but dnv's own runs
+# on a dnv array: md starts no recovery while a check runs, and a check the
+# system began can end a request of the worker's as done.
+MD_CHECK_TIMERS="mdcheck_start.timer mdcheck_continue.timer"
+
+# mask_md_timers masks the two timers and stops them, then reads them back:
+# it prints `masked` when `systemctl is-enabled` reads both masked, and the
+# states it read otherwise. The word is the evidence, as for the nvmf-connect
+# mask: a mask can fail on a read-only /etc or under no running systemd.
+mask_md_timers() {
+	local unit state out=""
+	# A mask in place is left alone: each mask reloads the system manager,
+	# and a suite starts its cn agents more than once.
+	for unit in $MD_CHECK_TIMERS; do
+		state=$(systemctl is-enabled "$unit" 2>/dev/null) || true
+		[ "$state" = masked ] || out=again
+	done
+	if [ -n "$out" ]; then
+		# shellcheck disable=SC2086 # two unit names, split on purpose
+		systemctl mask --now $MD_CHECK_TIMERS >/dev/null 2>&1 || true
+	fi
+	out=""
+	for unit in $MD_CHECK_TIMERS; do
+		state=$(systemctl is-enabled "$unit" 2>/dev/null) || true
+		[ "$state" = masked ] || out="$out $unit=${state:-unreadable}"
+	done
+	if [ -z "$out" ]; then
+		echo masked
+	else
+		echo "${out# }"
+	fi
+	return 0
+}
+
+# unmask_md_timers takes the masks away again, as the cleanup takes the udev
+# rules away.
+unmask_md_timers() {
+	# shellcheck disable=SC2086 # two unit names, split on purpose
+	systemctl unmask $MD_CHECK_TIMERS >/dev/null 2>&1 || true
+	echo unmasked
+	return 0
+}
+
 # install_udev_v010 gives a node of the upgrade case's v0.1.0 half the one
 # udev rule v0.1.0's suites installed, its mask of the stock md assembly
 # (v0.1.0's integtest/e2e_test.sh, install_udev_rule), as 0.1 shipped none of
@@ -6590,7 +6638,7 @@ dev_wsect() { # <major:minor>
 # mask (install_udev_v010) in place of the rules.
 cn_up() { # <dir> <store> <log> <ip> <grpc_port> <trsvcid> <capacity> [new|v010]
 	local dir=$1 store=$2 log=$3 ip=$4 gport=$5 svcid=$6 cap=$7 pid pat udev
-	local build=${8:-new}
+	local build=${8:-new} mdtimers
 	local -a lvl=(--log-level debug)
 
 	mkdir -p "$dir" "$store" || {
@@ -6608,6 +6656,7 @@ cn_up() { # <dir> <store> <log> <ip> <grpc_port> <trsvcid> <capacity> [new|v010]
 			"assemble an array the agent is building" >&2
 		return 1
 	}
+	mdtimers=$(mask_md_timers)
 
 	pat="[-]-grpc-address $ip:$gport "
 	pid=$(pgrep -f -- "$pat" | head -n 1) || pid=""
@@ -6632,7 +6681,8 @@ cn_up() { # <dir> <store> <log> <ip> <grpc_port> <trsvcid> <capacity> [new|v010]
 	# `v010` — `installed` when this call
 	# wrote a rule file, `present` when all were already exactly right — and
 	# not a constant, so the line cannot claim an install that did not happen.
-	printf 'pid=%s udev=%s\n' "$pid" "$udev"
+	# `mdtimers=` is mask_md_timers' word with its spaces made commas.
+	printf 'pid=%s udev=%s mdtimers=%s\n' "$pid" "$udev" "${mdtimers// /,}"
 	return 0
 }
 
@@ -6830,6 +6880,7 @@ cn_cleanup_phase2() { # [extra host nqn…]
 	hosts_drop "$@"
 	port_drop "$CN_PORT_ID"
 	remove_udev_rules >/dev/null
+	unmask_md_timers >/dev/null
 	rm -rf "$WORK" /var/tmp/dnv-panic-plant-e2e.*
 	echo cleaned
 	return 0
@@ -9827,6 +9878,11 @@ start_cn_agent() { # <v>
 		case "$kv" in
 		pid=*) pid=${kv#pid=} ;;
 		udev=*) NODE_UDEV[cn$v]=${kv#udev=} ;;
+		mdtimers=*)
+			[ "${kv#mdtimers=}" = masked ] ||
+				die "cn$v: the system's md check timers are not masked:" \
+					"${kv#mdtimers=}"
+			;;
 		esac
 	done
 	case "$pid" in

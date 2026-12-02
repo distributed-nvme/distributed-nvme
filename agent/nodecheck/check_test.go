@@ -40,7 +40,8 @@ func resultNamed(t *testing.T, rep *Report, name string) (Result, bool) {
 // The lab's guests, set up as the procedures say, pass every read on both
 // roles with no warning, and each role reads its rows alone.
 func TestLabNodePasses(t *testing.T) {
-	cnOnly := []string{"md format (the 6.19 line)", "nvmet host cut (debugfs)"}
+	cnOnly := []string{"md format (the 6.19 line)", mdTimersName,
+		"nvmet host cut (debugfs)"}
 	dnOnly := []string{"disk logical block size", "disk best IO size"}
 	for _, role := range []string{RoleDn, RoleCn} {
 		rep := runCheck(t, labTree(), role)
@@ -508,6 +509,22 @@ func TestEachRowAtEachLevel(t *testing.T) {
 				"UUID=5e7d1c2a:0b8f4e3d:9a6c2b1f:4d3e2a1b\n"),
 			"mdadm.conf AUTO -all", LevelOk},
 
+		// The system's md check timers, on a controller node: a mask of each
+		// in /etc, or no such unit, passes (TestSystemMdCheckTimersRow).
+		{"an md check timer not masked", []string{RoleCn},
+			dropFile(systemdMaskDir + "/" + mdCheckTimerUnits[1]),
+			mdTimersName, LevelWarn},
+		{"no md check timer shipped", []string{RoleCn}, func(t *tree) {
+			for _, unit := range mdCheckTimerUnits {
+				delete(t.files, systemdMaskDir+"/"+unit)
+				delete(t.files, stockUnitDir+"/"+unit)
+			}
+		}, mdTimersName, LevelOk},
+		{"an md check timer masked until the next boot", []string{RoleCn},
+			all(dropFile(systemdMaskDir+"/"+mdCheckTimerUnits[0]),
+				setFile("/run/systemd/system/"+mdCheckTimerUnits[0], "")),
+			mdTimersName, LevelWarn},
+
 		// The modules.
 		{"nvmet not loaded", both, func(t *tree) {
 			delete(t.dirs, sysModuleDir+"/nvmet")
@@ -798,6 +815,9 @@ func TestUnreadWarningsSayNotRead(t *testing.T) {
 			t.errs[confPath] = syscall.EIO
 		}, "mdadm.conf AUTO -all",
 			[]string{"/etc/mdadm.conf", "/etc/mdadm/mdadm.conf", "by hand"}},
+		{"an md check timer's unit file not read", RoleCn, func(t *tree) {
+			t.errs[systemdMaskDir+"/"+mdCheckTimerUnits[0]] = syscall.EIO
+		}, mdTimersName, []string{"by hand", "systemctl is-enabled"}},
 		{"an array's uuid not read", RoleCn, func(t *tree) {
 			dnvArray(t)
 			t.errs["/sys/block/md5/md/uuid"] = syscall.EIO

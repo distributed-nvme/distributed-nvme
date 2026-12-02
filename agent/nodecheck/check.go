@@ -142,6 +142,9 @@ func Check(ctx context.Context, env Env, opts CheckOptions) (*Report, error) {
 	}
 	c.rep.add(c.lvmRow(ctx))
 	c.rep.add(c.mdadmConfRow(ctx))
+	if cn {
+		c.rep.add(c.mdCheckTimersRow(ctx))
+	}
 	mods := c.readModules(ctx)
 	c.rep.add(c.modulesRow(ctx, mods))
 	c.rep.add(c.bootModulesRow(ctx, mods))

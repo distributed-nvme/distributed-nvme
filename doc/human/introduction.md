@@ -370,7 +370,8 @@ line of a dnv array and none that names devices but no uuid),
 `nvme_core.io_timeout` at its largest value on a controller node, or a disk
 without 512-byte blocks. It warns for four kinds of fact. Node settings to
 fix: lvm2 able to read dnv's own devices, mdadm.conf not set as the node
-settings below say, a module a reboot would not load again, a controller
+settings below say, on a controller node a timer of the system's own md
+check that is not masked, a module a reboot would not load again, a controller
 node's kernel older than 6.19, where every controller node of the cluster
 must run one kernel series (below), and `nvme_core.io_timeout` at its
 largest value on a disk node. A known limit: a disk whose best IO size is
@@ -460,13 +461,17 @@ lvm2 set to read only the node's own physical volumes; `AUTO -all` in
 `/etc/mdadm/mdadm.conf`, after an ARRAY line for each md array of the node's
 own, so that md assembles by itself only those; and, on a controller node,
 the node's own file systems mounted by device path, never by a label or a
-uuid a tenant could copy. [The operations
+uuid a tenant could copy, and the system's own md check switched off, on
+Ubuntu by a mask of `mdcheck_start.timer` and `mdcheck_continue.timer`,
+since dnv runs md's check itself and the system's would check every array
+of the node at once beside it. [The operations
 doc](operations.md#install-the-udev-rules-on-a-node) has the steps. The
 tutorials install the udev rules, and mask the nvmf-connect unit, so that
 nvme-stas is the only program that connects to what a discovery change
 announces. The node check fails a node where one of the three udev rules is
-missing or masked, and warns when lvm2 can read dnv's own devices or
-mdadm.conf is not set this way. It judges no udev rule of the node's own: a
+missing or masked, and warns when lvm2 can read dnv's own devices,
+mdadm.conf is not set this way, or a controller node has not masked those
+two timers. It judges no udev rule of the node's own: a
 rule that does the work of dnv's md rule does not count. It cannot tell
 whether lvm2 reads a leg's NVMe device or a clone's source, which carry no
 dnv name, and it does not read how the node's file systems are mounted.

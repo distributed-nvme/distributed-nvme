@@ -7809,7 +7809,9 @@ primary reports the request done once md ran the check to its end, and
 starts again a check md stopped (`cnagent.md` CN12, The md check); the
 worker then ends the request and sets the group's next time, as it does
 for a request that has stood `MdCheckRequestBound`; the schedule runs only
-where reactions run (`dnv-worker.md` AR16). md's check rewrites from
+where reactions run (`dnv-worker.md` AR16). The schedule is the one starter
+of md's check on a node set as the design asks: a controller node masks the
+system's md check timers (Components: invocation reference). md's check rewrites from
 another member a sector one member cannot read: a rewrite that lands heals the sector, and one that fails records a
 bad-block range on the member, which the primary's reading of the group
 counts, so leg repair replaces that leg from a leg clean of such ranges;
@@ -8888,9 +8890,31 @@ two ways alone: this rule in effect, byte for byte the shipped text, or an
 mdadm.conf that refuses every format in a strict form and names no dnv
 array; it judges no other rule (`dnagent.md` CM5).
 
+**The system's md check.** A controller node masks the two systemd timers
+by which the distribution's mdadm package runs md's check on every md array
+of the machine, "mdcheck_start.timer" and "mdcheck_continue.timer"
+(`mdCheckTimerUnits`): a node setting, as the two above, since the
+package's check takes every array it finds and nothing can key it on a dnv
+name. Reason: the sp worker schedules md's check itself, one group of an SP
+at a time and only on a group a check suits (`dnv-worker.md` AR16), while
+the system's timers start a check on every array of the node at once,
+whatever its group is in the middle of, and start with the node's first
+array, whose appearance starts the unit that wants them; the primary
+leaves a check it did not start to run while the group carries no request
+and takes it for the request's while it does (`cnagent.md` CN12, The md
+check), so a check the system began part-way into an array can end a
+request as done; and md starts no recovery while a check runs, so a
+repair's copy waits behind one. The mask ends the system's check of the
+node's own arrays too, which the operator then runs. A disk node masks
+nothing: it runs no array of dnv's, the md assembly mask keeping the
+members it holds from starting one, and the timers act on running arrays
+alone. The node check warns for a controller node with a timer that is
+not masked (`dnagent.md` CM5).
+
 **The install kit.** What an operator installs on a machine beside the
-binaries and the two node settings above is the udev rules above and,
-beside them in `deploy/`:
+binaries, the two node settings and a controller node's mask of the
+system's md check timers above is the udev rules above and, beside them in
+`deploy/`:
 
 * under `deploy/modules-load.d/`, one file for each role, `dnv-dn.conf` and
   `dnv-cn.conf`, each naming every module the node check lists for its role,
@@ -10344,8 +10368,10 @@ document and only pointed to here.
   mismatches.** The legs of a data group or of a clone meta group are
   never zeroed past their first data block, so they may differ wherever
   the pool or the clone's dm-clone has not written ([D15]), and an md
-  "check" of the array, dnv's own on a slice's group (The md check) or a
-  distribution's periodic scrub of any group, reports mismatches there. They are harmless, since
+  "check" of the array, dnv's own on a slice's group (The md check), an
+  operator's, or the distribution's own on any group of a controller node
+  that leaves its check timers unmasked (Components: invocation
+  reference), reports mismatches there. They are harmless, since
   neither the pool nor the dm-clone reads a block it has not written
   through the array (`cnagent.md` CN12), and no rule reads the count.
 * **Writes to a group wait out the keep-alive when a disk node dies, and

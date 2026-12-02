@@ -1747,6 +1747,54 @@ remove_udev_rules() {
 	return 0
 }
 
+# --- the system's md check timers -------------------------------------------
+#
+# MD_CHECK_TIMERS are the two systemd timers by which the distribution's
+# mdadm package runs md's check on every md array of the machine
+# (architecture.md, Components: invocation reference, The system's md
+# check). A controller node masks them, so that no check but dnv's own runs
+# on a dnv array: md starts no recovery while a check runs, and a check the
+# system began can end a request of the worker's as done.
+MD_CHECK_TIMERS="mdcheck_start.timer mdcheck_continue.timer"
+
+# mask_md_timers masks the two timers and stops them, then reads them back:
+# it prints `masked` when `systemctl is-enabled` reads both masked, and the
+# states it read otherwise. The word is the evidence, as for the nvmf-connect
+# mask: a mask can fail on a read-only /etc or under no running systemd.
+mask_md_timers() {
+	local unit state out=""
+	# A mask in place is left alone: each mask reloads the system manager,
+	# and a suite starts its cn agents more than once.
+	for unit in $MD_CHECK_TIMERS; do
+		state=$(systemctl is-enabled "$unit" 2>/dev/null) || true
+		[ "$state" = masked ] || out=again
+	done
+	if [ -n "$out" ]; then
+		# shellcheck disable=SC2086 # two unit names, split on purpose
+		systemctl mask --now $MD_CHECK_TIMERS >/dev/null 2>&1 || true
+	fi
+	out=""
+	for unit in $MD_CHECK_TIMERS; do
+		state=$(systemctl is-enabled "$unit" 2>/dev/null) || true
+		[ "$state" = masked ] || out="$out $unit=${state:-unreadable}"
+	done
+	if [ -z "$out" ]; then
+		echo masked
+	else
+		echo "${out# }"
+	fi
+	return 0
+}
+
+# unmask_md_timers takes the masks away again, as the cleanup takes the udev
+# rules away.
+unmask_md_timers() {
+	# shellcheck disable=SC2086 # two unit names, split on purpose
+	systemctl unmask $MD_CHECK_TIMERS >/dev/null 2>&1 || true
+	echo unmasked
+	return 0
+}
+
 # --- loop devices ---------------------------------------------------------------
 
 loop_devs() {
@@ -1865,16 +1913,24 @@ dn_residue() {
 # --- the controller node ------------------------------------------------------------
 
 # cn_up starts the one cn agent of this guest, the udev rules of deploy/udev/
-# before it, and is idempotent. <ip> <grpc_port> <trsvcid> <port_id>
+# and the mask of the system's md check timers before it, and is idempotent.
+# It fails when the timers do not read masked. <ip> <grpc_port> <trsvcid>
+# <port_id>
 cn_up() {
 	local ip=$1 gport=$2 svcid=$3 portid=$4
 	local dir="$WORK/cn" store="$WORK/cn/store" log="$WORK/cn/agent.log" pid pat
+	local mdtimers
 	mkdir -p "$dir" "$store" || {
 		echo "cn_up: mkdir $dir failed" >&2
 		return 1
 	}
 	install_udev_rules >/dev/null || {
 		echo "cn_up: installing the udev rules of deploy/udev failed" >&2
+		return 1
+	}
+	mdtimers=$(mask_md_timers)
+	[ "$mdtimers" = masked ] || {
+		echo "cn_up: the system's md check timers are not masked: $mdtimers" >&2
 		return 1
 	}
 	pat="[-]-grpc-address $ip:$gport "
@@ -1920,6 +1976,7 @@ cn_cleanup() { # [extra host nqn…]
 	hosts_drop "$@"
 	ports_sweep
 	remove_udev_rules >/dev/null
+	unmask_md_timers >/dev/null
 	rm -rf "$WORK"
 	echo cleaned
 	return 0

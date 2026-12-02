@@ -309,6 +309,16 @@ ACTION!="remove", IMPORT{program}="/usr/sbin/mdadm --incremental --export $devno
 LABEL="md_inc_end"
 `
 
+// stockUnitDir is where a package's units lie, and stockMdCheckTimer a check
+// timer of the mdadm package in the parts that matter here: a file that is
+// no mask.
+const (
+	stockUnitDir      = "/usr/lib/systemd/system"
+	stockMdCheckTimer = "[Unit]\nDescription=MD array scrubbing\n\n[Timer]\n" +
+		"OnCalendar=daily\nPersistent=true\n\n[Install]\n" +
+		"WantedBy=mdmonitor.service\n"
+)
+
 const thinDumpHelp = `Usage: thin_dump [OPTIONS] <INPUT>
       --dev-id <DEV_ID>
   -m, --metadata-snap [<BLOCKNR>]
@@ -342,6 +352,13 @@ func labTree() *tree {
 	}
 	f["/etc/mdadm/mdadm.conf"] = "HOMEHOST <system>\nMAILADDR root\n" +
 		"AUTO -all\n"
+	// The system's md check timers, as the mdadm package ships them, each
+	// masked as `systemctl mask` masks it: a link to /dev/null, which reads
+	// empty.
+	for _, unit := range mdCheckTimerUnits {
+		f[stockUnitDir+"/"+unit] = stockMdCheckTimer
+		f[systemdMaskDir+"/"+unit] = ""
+	}
 	t.cmd("udevadm --version", "257\n", "", 0)
 	lvmSettings(t, "1", `["a|.*|"]`, `["a|.*|"]`)
 	f[lvmDevicesFile] = "# LVM uses devices listed in this file.\n"

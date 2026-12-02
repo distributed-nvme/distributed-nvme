@@ -277,7 +277,11 @@ while its agents of the tree's build run, installed before an agent starts from 
 guest's helper carries: on a controller node the stock udev rule would
 otherwise race the agent for an array it is creating, and on a disk node it
 would assemble the superblocks the controller node writes there (Known
-limits). The suite computes the NQNs the
+limits). A controller-node guest also masks the system's md check timers
+(`architecture.md`, Components: invocation reference, The system's md
+check) before its agent starts, and the start reads the masks back and
+fails the run when either is not masked; the cleanup unmasks them, as it
+takes the rules away. The suite computes the NQNs the
 agents mint, mirroring `common/name_fmt.go`, and never mints one; it renders
 ids from dnvctl's decimal strings, never through shell arithmetic, as a cluster
 id can exceed the shell's signed range; each namespace has an explicit uuid, so

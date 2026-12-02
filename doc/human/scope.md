@@ -2117,7 +2117,7 @@ known today" below says what three of the longer procedures rest on.
 |---|---|---|---|
 | Add a disk node or a controller node | `dnvctl dn create`, `dnvctl cn create` | the tutorials | done |
 | Choose a node's location: the machine's host name by default, or a location the operator names | `--location` of `dnvctl dn create` and `dnvctl cn create` | the operations doc, Choose a node's location | procedure written |
-| Prepare a node: the kernel modules at boot, the udev rules on every node that keep the system's own md assembly, LVM and bcache off dnv's devices, the LVM and md settings that go with them, the network and the firewall, the agents' units and their start order | the kit in the release's `deploy/` folder: the module lists of `deploy/modules-load.d/`, the udev rules of `deploy/udev/`, the systemd units of `deploy/systemd/` and the firewall example `deploy/nftables/dnv-filter.nft`; `dnv-agent check dn`, `dnv-agent check cn`: the node check reports what a node lacks and how to fix it | [the operations doc, Prepare a node](operations.md#prepare-a-node), which leads to the udev rules and the two settings, the node check and the networks; the tutorials, for the udev rules | procedure written; the suites install the udev rules and run the node check, but load the modules by hand and start agents by hand, but for the e2e suite's reboot case, which starts the controller node agent from the kit's unit, with its module list, on one guest. A check by hand on one lab guest, on 2026-11-22, set the guest up from an archive that `make release` built from the repository, whose `deploy/` holds the kit. After a reboot its modules were loaded, every unit ran, the node check passed, and a volume read back the data written before the reboot. The check ran before a later change of the controller node agent's unit, which now stops only the agent's main process. The firewall's proof is in [the operations doc's network section](operations.md#the-networks). |
+| Prepare a node: the kernel modules at boot, the udev rules on every node that keep the system's own md assembly, LVM and bcache off dnv's devices, the LVM and md settings that go with them, the mask of the system's own md check on a controller node, the network and the firewall, the agents' units and their start order | the kit in the release's `deploy/` folder: the module lists of `deploy/modules-load.d/`, the udev rules of `deploy/udev/`, the systemd units of `deploy/systemd/` and the firewall example `deploy/nftables/dnv-filter.nft`; `dnv-agent check dn`, `dnv-agent check cn`: the node check reports what a node lacks and how to fix it | [the operations doc, Prepare a node](operations.md#prepare-a-node), which leads to the udev rules, the two settings and that mask, the node check and the networks; the tutorials, for the udev rules | procedure written; the suites install the udev rules and run the node check, but load the modules by hand and start agents by hand, but for the e2e suite's reboot case, which starts the controller node agent from the kit's unit, with its module list, on one guest. A check by hand on one lab guest, on 2026-11-22, set the guest up from an archive that `make release` built from the repository, whose `deploy/` holds the kit. After a reboot its modules were loaded, every unit ran, the node check passed, and a volume read back the data written before the reboot. The check ran before a later change of the controller node agent's unit, which now stops only the agent's main process. The firewall's proof is in [the operations doc's network section](operations.md#the-networks). |
 | Gather a node's state for a bug report | `dnv-agent collect` | the operations doc, Gather a node's state for a bug report | done |
 | Disable a node | `dnvctl dn set-disabled`, `dnvctl cn set-disabled` | [the operations doc, Disable a node](operations.md#disable-a-node), which says when to disable and what a disable does not do: a standby on a disabled controller node can still become the primary | procedure written; the e2e suite's ops case checks the refusals of new legs and new cntlrs on disabled nodes |
 | Remove a node | `dnvctl dn delete`, `dnvctl cn delete`. Refused while a side or a cntlr is on it, and until the node's agent shows the node clean; `--force` deletes without asking the agent. | the operations doc, Remove a node | procedure written |
@@ -3040,6 +3040,22 @@ design:
 - **An md check counts mismatches on never-written blocks.** The count
   means nothing, and dnv does not read it. State: accepted. Procedure
   written, [The md check's mismatch count](operations.md#the-md-checks-mismatch-count).
+- **The system's own md check must be switched off on a controller
+  node.** Ubuntu's mdadm package checks every md array of a machine by two
+  timers, dnv's arrays among them, all at once, beside the check dnv asks
+  for one group at a time. dnv does not stop a check it did not start.
+  While one runs, md starts no copy onto a new leg, so a repair waits
+  behind it, and a check that the system took up part-way into an array
+  can count as dnv's own whole check of the group. An operator masks the
+  two timers on every controller node, and the node check warns where one
+  is not masked; nothing else enforces it, and the node's own md arrays
+  then get no check from the system. On another distribution, whatever
+  checks md arrays must be switched off, and the node check does not read
+  it. State: procedure written, [Install the udev rules on a
+  node](operations.md#install-the-udev-rules-on-a-node), step 7. Seen in
+  the lab: the system's check started on a test array within a second of
+  its create, and md refused a member replacement meanwhile. Its effect
+  on a repair and on dnv's own check is read from the code, not seen.
 - **Steady control-plane cost.** The reaction pass reads the whole pool
   from etcd every interval. At the debug log level every check round logs
   two records per object; at the default log level, info, a round that
