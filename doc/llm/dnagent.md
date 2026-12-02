@@ -3485,7 +3485,9 @@ the primary's own IO for the pass that opens it. Its row reads
 and the dm-linears not fenced (DN18), which the side's verdict names
 (DN16), so the worker sends the `SyncupSide` again; the dm-linear that
 could not be fenced reads `RES_STATUS_ERROR`, or, when the request no
-longer names it, the sweep names it as a leftover (DN6). A finished
+longer names it, the sweep names it as a leftover (DN6). The worker's
+fence round reads a reply's `cn_id_to_dm_linear` rows, the standbys' and
+the primary's, to count the side as fenced (`dnv-worker.md` RW24). A finished
 migration's repoint of the primary's dm-linear off its dm-clone onto the
 side device (DN6) opens no path, since the dm-clone writes to the side
 device, and needs no check. The primary's namespace joins the optimized

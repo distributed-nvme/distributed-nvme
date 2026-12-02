@@ -1834,8 +1834,9 @@ cntlr child, the last standby leg row logged per leg, so HL2's standing row
 does not repeat every round — never record what is owed, and neither does
 a side or cntlr child's memo of what it REPORTED:
 the last revision it handed RW14's sides-first hold, RW22's demotion
-hold or RW24's fence round as applied, so a standing reply does not report
-it every round.
+hold or RW24's fence round as applied, and for a side the last it handed
+as one whose rows show the fence, so a standing reply does not report it
+every round.
 
 RW3. **Coalescing.** Desired changes arrive from the parent (shard worker
 or SP coordinator) over a channel of capacity one that is overwritten, so
@@ -2380,7 +2381,10 @@ reports nothing until the old child's stop has returned (RW1; the cost is
 below). A cntlr child the diff stops
 is stopped at once, beside the sides', and one it restarts is started with
 the release. A side child reports each accepted reply (RW5)
-whose revision is newer than the last one it reported, and a `CheckSide`
+whose revision is newer than the last one it reported, and, at the
+revision of its own plan, whether the reply's rows show the side's fence
+made, reporting again an accepted reply at that revision that shows it
+after one that did not (RW24, `sideShowsFence`); a `CheckSide`
 reply counts as much as a `SyncupSide` one, because a side whose agent
 already holds the revision is sent no `Syncup*` at all (RW4 step 5). A
 round that answers from an observation no round asked for reports nothing
@@ -2705,9 +2709,29 @@ side whose leg is no fence-last leg; the fence-last legs' sides, both
 sides of a migrating one included, are held until every side of the round
 that RW14's barrier would wait for — no `err_epoch` in the load, not
 retired — and every other side of the round of a leg md holds in sync by
-the fence readings, whatever its `err_epoch`, a retired one aside, has reported the
-revision applied, or until `FenceRoundIntervals` `cntlr_interval`s after
-the round began, whichever comes first. A side whose latest check round
+the fence readings, whatever its `err_epoch`, a retired one aside, has
+shown its fence at the revision, or until `FenceRoundIntervals`
+`cntlr_interval`s after the round began, whichever comes first. A side
+shows its fence at a revision when an accepted reply of its child at that
+revision, the revision of the child's own plan, has rows that show it
+(`sideShowsFence`): a side the request does not call provisioned has built
+nothing above its side device and shows it at once; a reply with no info
+does not; with no per-CN dm-linear row, at a level that builds no per-CN
+stack, the reply's code shows it, zero for a sweep that left nothing, with
+its side device row;
+otherwise the row of every standby's dm-linear must read `OK`, which the
+agent gives one that stands on its own dm-error, and the primary's must
+read `OK`, which the agent gives it only once no other dm-linear of the
+side, one the request no longer names included, stands but on its
+dm-error (`dnagent.md` DN10), or, with a reply code of zero, a sweep that
+left nothing, anything but `PENDING` or `PROVISIONING`, as `ERROR` when its
+own build failed before that check ran: a replaced primary's CN is in no
+standby's place and has no row, so only the sweep's removal of its stack
+or that check shows it shut out. Reason:
+the dn agent answers a syncup with the request's revision whatever its pass
+did, so a pass that could not fence, a side device not ready or a reload
+that failed, answers the revision too, and a later re-send would fence the
+side after the fence-last leg. A side whose latest check round
 got no answer is not waited for: its child marks it when a check round
 fails — no reply within the round's bound, a broken stream, an observation
 too old, a starting answer past the start hold (HL7, HL8), or an unknown
@@ -2756,8 +2780,11 @@ it either: waiting for it would only delay the failover to the bound. A
 round side not fenced by the bound can be fenced after the fence-last leg.
 Such a side, a side whose disk node misses its check rounds, or whose
 agent is down or restarting, while the node's kernel still serves the old
-primary, a side that
-reports the revision without its fence, a member md brings into sync in a
+primary, a migration source in the first phase of its cutover window,
+whose rows read `OK` while its dm-linears are only suspended and which the
+worker counts as fenced, as it reads no row's text, an unprovisioned side
+whose gate closed again over a side that already exports, which counts at
+once, a member md brings into sync in a
 lower slot after the group's fence reading, and a group whose fence no
 round orders — its fan-out runs none, or the coordinator has no fence
 reading of the group, from a report or its record — leave the loss open
@@ -6358,7 +6385,7 @@ fence round after it, that failed, with its error (RW22); `sp fence round
 ended` the end of RW24's fence
 round by its reports or its bound, one record per such end, with the count
 of the fence-last legs' sides handed, the count of the round's sides it
-waited for that had not reported, zero when the reports ended it, the
+waited for that had not shown their fence, zero when the reports ended it, the
 count of the sides it did not wait for as their latest check round got no
 answer (`unanswered_cnt`), and the wait in milliseconds, the round's cost
 in the failover's pause; a round a demotion ends logs none (RW24); `sp
@@ -7947,9 +7974,9 @@ caught.
   source connection the dn sweep runs under the side's lock, races the
   source disk node's `SyncupDn`, which no hold orders either and which takes
   that export away (`dnagent.md`, Known limits).
-* **The fence round orders only what the coordinator saw, and counts a
-  report as a fence** (RW24). A coordinator with no fence reading of a
-  group — no report of the primary that read the group since it started,
+* **The fence round orders only what the coordinator saw** (RW24). A
+  coordinator with no fence reading of a group — no report of the primary
+  that read the group since it started,
   and no fence-last leg in the group's record, as a group no worker has
   read since the upgrade, or one whose record's leg the group no longer
   holds — has no fence-last leg for it, so a
@@ -7960,11 +7987,10 @@ caught.
   md holds, which costs only time. A report reads a group only while the
   group's array row reads `OK` (`cnagent.md` CN28), so a primary that has
   reported since the coordinator started can still have left a group with
-  no fence reading. A side of the round counts as fenced once it reports the
-  revision applied, which a converge that could not fence does too: a
-  side device that failed (`dnagent.md` DN9) or a dm-error that could not
-  be built leaves the old primary's dm-linear live, and a later re-send
-  fences it. A side of the round that does not report within
+  no fence reading. A side of the round counts as fenced once its rows show
+  the fence, so a disk node that cannot fence holds the fence-last sides to
+  the round's bound at each failover while it stays so. A side of the round
+  that does not show its fence within
   `FenceRoundIntervals` `cntlr_interval`s is not waited for further, nor a
   side whose latest check round got no answer, though a disk node so
   loaded that it misses its check rounds, or whose agent is down or
@@ -7977,8 +8003,12 @@ caught.
   reports and converges, not
   their fence steps: a side reports with the accepted reply at the end of
   its converge (RW14), and its fence is one step inside that converge
-  (`dnagent.md` DN10). A side that reports without its fence, or not
-  within the bound, can be fenced after the fence-last leg. A write is lost when that
+  (`dnagent.md` DN10). A side that does not show its fence within the
+  bound, a migration source in the first phase of its cutover window,
+  whose rows read `OK` while its dm-linears are only suspended, and a side
+  the request does not call provisioned, which counts at once with none of
+  its rows read though a closed gate removes no stack the side already
+  exports (`dnagent.md` DN9), can be fenced after the fence-last leg. A write is lost when that
   side's fence falls after the write's copy landed on the side and before
   md's record of the fence-last leg's failure reaches it, since the start
   then copies the fence-last leg, which missed the write. That window

@@ -118,7 +118,8 @@ func newFenceHarnessWith(
 					<-h.gate(sideId, rev)
 				}
 			}
-			return &pb.SyncupSideReply{Revision: rev}
+			return &pb.SyncupSideReply{Revision: rev,
+				SideInfo: fencedSideInfo(req)}
 		}
 	}
 	for addr, stub := range h.cntlrs {
@@ -184,6 +185,20 @@ func (h *fenceHarness) releaseAll() {
 			h.release(sideId, revision)
 		}
 	}
+}
+
+// fencedSideInfo is the rows of a side whose converge of req held: the side
+// device and every per-CN dm-linear OK, which shows the fence made (RW24).
+func fencedSideInfo(req *pb.SyncupSideRequest) *pb.SideInfo {
+	ok := func() *pb.ResInfo {
+		return &pb.ResInfo{Status: pb.ResStatus_RES_STATUS_OK}
+	}
+	conf := req.GetSideConf()
+	rows := map[uint64]*pb.ResInfo{conf.GetPrimaryCnId(): ok()}
+	for _, cnId := range conf.GetStandbyIdList() {
+		rows[cnId] = ok()
+	}
+	return &pb.SideInfo{SideDevInfo: ok(), CnIdToDmLinear: rows}
 }
 
 // heldD holds leg D's side, of the fence-last leg's group, from revision on.
@@ -876,5 +891,257 @@ func TestARepairsNewLegIsAGroupLeg(t *testing.T) {
 	if got := w.fenceLast[101].last; got != newLeg {
 		t.Errorf("the seeded view's fence-last leg is %d, want %d", got,
 			newLeg)
+	}
+}
+
+// failedFenceInfo is a side's rows for req: every per-CN dm-linear OK, but
+// the one of bad, when bad is a CN of the request, which reads ERROR.
+func failedFenceInfo(req *pb.SyncupSideRequest, bad uint64) *pb.SideInfo {
+	rows := make(map[uint64]*pb.ResInfo)
+	conf := req.GetSideConf()
+	ids := append([]uint64{conf.GetPrimaryCnId()}, conf.GetStandbyIdList()...)
+	for _, cnId := range ids {
+		status := pb.ResStatus_RES_STATUS_OK
+		if cnId == bad {
+			status = pb.ResStatus_RES_STATUS_ERROR
+		}
+		rows[cnId] = &pb.ResInfo{Status: status}
+	}
+	return &pb.SideInfo{
+		SideDevInfo:    &pb.ResInfo{Status: pb.ResStatus_RES_STATUS_OK},
+		CnIdToDmLinear: rows,
+	}
+}
+
+// TestASideThatCouldNotFenceIsWaitedFor: leg D's side answers the failover's
+// revision at once, from a converge whose reload of the old primary's
+// dm-linear failed, so that row reads ERROR. The fence round must go on
+// waiting for the side, and end once a later reply of the side shows the row
+// OK (RW24).
+func TestASideThatCouldNotFenceIsWaitedFor(t *testing.T) {
+	const bump = testSpRev + 1
+	h := newFenceHarnessWith(t, spCnA, nil, nil, func(state *model.SpState) {
+		// The fixture leaves leg D's side unprovisioned; a leg md holds in
+		// sync has a provisioned side.
+		state.Slices[spSliceA].DataGrpList[0].LegList[1].SideList[0].
+			Provisioned = true
+	})
+	var mu sync.Mutex
+	fenceFails := true
+	for dn, stub := range h.sides {
+		isD := dn == spDnD
+		stub.mu.Lock()
+		stub.syncupReply = func(req *pb.SyncupSideRequest) *pb.SyncupSideReply {
+			rev := req.GetRevision()
+			if rev > testSpRev {
+				h.note(h.sideIn, req.GetSidePointer().GetSideId(), rev)
+			}
+			bad := uint64(0)
+			mu.Lock()
+			if isD && fenceFails && rev > testSpRev {
+				// The old primary's CN: a standby of the failover's request.
+				for _, cnId := range req.GetSideConf().GetStandbyIdList() {
+					bad = cnId
+					break
+				}
+			}
+			mu.Unlock()
+			return &pb.SyncupSideReply{
+				Revision: rev,
+				SideInfo: failedFenceInfo(req, bad),
+			}
+		}
+		stub.mu.Unlock()
+	}
+	first := failoverFixture(bump)
+	first.Slices[spSliceA].DataGrpList[0].LegList[1].SideList[0].
+		Provisioned = true
+	h.ops.setState(first)
+	h.w.update(desiredState{revision: bump, handle: testSpName})
+	h.awaitRoundSides(bump)
+	h.settleNoLast(bump, "while leg D's side reported a fence that failed")
+	mu.Lock()
+	fenceFails = false
+	mu.Unlock()
+	// The side's next syncup of the revision, which the worker re-sends on
+	// the reply's code in production; here a bump brings it.
+	next := failoverFixture(bump + 1)
+	next.Slices[spSliceA].DataGrpList[0].LegList[1].SideList[0].
+		Provisioned = true
+	h.ops.setState(next)
+	h.w.update(desiredState{revision: bump + 1, handle: testSpName})
+	h.awaitLast(bump + 1)
+}
+
+// TestSideShowsFence pins RW24's reading of a side's reply: an unprovisioned
+// side counts; a reply with no info does not; with no per-CN dm-linear row,
+// a level with no stack, the code and the side device row decide; otherwise
+// every standby's row must read OK and the primary's must read OK, or, with
+// a reply code of zero, a sweep that left nothing, anything but PENDING or
+// PROVISIONING.
+func TestSideShowsFence(t *testing.T) {
+	const (
+		prim = uint64(11)
+		sbA  = uint64(12)
+		sbB  = uint64(13)
+	)
+	conf := func(provisioned bool) *pb.SyncupSideRequest_SideConf {
+		return &pb.SyncupSideRequest_SideConf{Provisioned: provisioned,
+			PrimaryCnId: prim, StandbyIdList: []uint64{sbA, sbB}}
+	}
+	row := func(st pb.ResStatus) *pb.ResInfo { return &pb.ResInfo{Status: st} }
+	ok := pb.ResStatus_RES_STATUS_OK
+	info := func(p, a, b pb.ResStatus) *pb.SideInfo {
+		rows := map[uint64]*pb.ResInfo{prim: row(p), sbA: row(a)}
+		if b != pb.ResStatus_RES_STATUS_UNKNOWN {
+			rows[sbB] = row(b)
+		}
+		return &pb.SideInfo{SideDevInfo: row(ok), CnIdToDmLinear: rows}
+	}
+	noRows := &pb.SideInfo{SideDevInfo: row(ok)}
+	for _, tc := range []struct {
+		name string
+		code uint32
+		info *pb.SideInfo
+		prov bool
+		want bool
+	}{
+		{"unprovisioned", 0, nil, false, true},
+		{"no info", 0, nil, true, false},
+		{"no rows, code zero", 0, noRows, true, true},
+		{"no rows, leftover", common.ReplyCodeLeftover, noRows, true, false},
+		{"no rows, no side device row", 0, &pb.SideInfo{}, true, false},
+		{"all OK", 0, info(ok, ok, ok), true, true},
+		{"a standby ERROR", 0, info(ok, pb.ResStatus_RES_STATUS_ERROR, ok),
+			true, false},
+		{"a standby PROVISIONING", 0,
+			info(ok, pb.ResStatus_RES_STATUS_PROVISIONING, ok), true, false},
+		{"a standby missing", 0,
+			info(ok, ok, pb.ResStatus_RES_STATUS_UNKNOWN), true, false},
+		{"the primary PENDING", 0,
+			info(pb.ResStatus_RES_STATUS_PENDING, ok, ok), true, false},
+		{"the primary ERROR, code zero", 0,
+			info(pb.ResStatus_RES_STATUS_ERROR, ok, ok), true, true},
+		{"the primary ERROR, leftover", common.ReplyCodeLeftover,
+			info(pb.ResStatus_RES_STATUS_ERROR, ok, ok), true, false},
+		{"the primary PROVISIONING", 0,
+			info(pb.ResStatus_RES_STATUS_PROVISIONING, ok, ok), true, false},
+		{"the primary OK, leftover", common.ReplyCodeLeftover,
+			info(ok, ok, ok), true, true},
+	} {
+		if got := sideShowsFence(tc.code, tc.info, conf(tc.prov)); got != tc.want {
+			t.Errorf("%s: sideShowsFence = %v, want %v", tc.name, got,
+				tc.want)
+		}
+	}
+}
+
+// couldNotFenceSetup starts a failover's fence round in which leg D's side
+// answers the failover with the old primary's row ERROR and the leftover
+// code while fails() says so, and checks that the fence-last sides wait.
+func couldNotFenceSetup(t *testing.T, fails func() bool) (*fenceHarness, uint64) {
+	const bump = testSpRev + 1
+	h := newFenceHarnessWith(t, spCnA, nil, nil, func(state *model.SpState) {
+		state.Slices[spSliceA].DataGrpList[0].LegList[1].SideList[0].
+			Provisioned = true
+	})
+	for dn, stub := range h.sides {
+		isD := dn == spDnD
+		stub.mu.Lock()
+		stub.syncupReply = func(req *pb.SyncupSideRequest) *pb.SyncupSideReply {
+			rev := req.GetRevision()
+			if rev > testSpRev {
+				h.note(h.sideIn, req.GetSidePointer().GetSideId(), rev)
+			}
+			bad := uint64(0)
+			code := uint32(0)
+			if isD && rev > testSpRev && fails() {
+				for _, cnId := range req.GetSideConf().GetStandbyIdList() {
+					bad = cnId
+					break
+				}
+				code = common.ReplyCodeLeftover
+			}
+			return &pb.SyncupSideReply{
+				AgentReply: &pb.AgentReply{Code: code},
+				Revision:   rev,
+				SideInfo:   failedFenceInfo(req, bad),
+			}
+		}
+		stub.mu.Unlock()
+	}
+	first := failoverFixture(bump)
+	first.Slices[spSliceA].DataGrpList[0].LegList[1].SideList[0].
+		Provisioned = true
+	h.ops.setState(first)
+	h.w.update(desiredState{revision: bump, handle: testSpName})
+	h.awaitRoundSides(bump)
+	h.settleNoLast(bump, "while leg D's side reported a fence that failed")
+	return h, bump
+}
+
+// TestASameRevisionReplyThatShowsTheFenceEndsTheRound: the production path.
+// Leg D's side answers the failover at its revision with a fence that failed;
+// the next check round brings a syncup at the same revision, whose reply
+// shows the fence, and the round ends by its reports (RW24).
+func TestASameRevisionReplyThatShowsTheFenceEndsTheRound(t *testing.T) {
+	var mu sync.Mutex
+	failing := true
+	h, bump := couldNotFenceSetup(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return failing
+	})
+	mu.Lock()
+	failing = false
+	mu.Unlock()
+	// One round: the default check reply forces RW4 step 5's syncup at the
+	// same revision.
+	h.clk.advance(roundInterval)
+	h.awaitLast(bump)
+	recs := h.logs.withMsg(msgSpFenceRoundEnded)
+	if len(recs) != 1 {
+		t.Fatalf("%d %q records, want 1", len(recs), msgSpFenceRoundEnded)
+	}
+	if n, _ := recs[0]["side_cnt"].(float64); n != 0 {
+		t.Fatalf("side_cnt = %v, want 0", recs[0]["side_cnt"])
+	}
+}
+
+// TestACheckReplyThatShowsTheFenceEndsTheRound: a check round's reply at the
+// revision that shows the fence ends the round with no further syncup.
+func TestACheckReplyThatShowsTheFenceEndsTheRound(t *testing.T) {
+	h, bump := couldNotFenceSetup(t, func() bool { return true })
+	stub := h.sides[spDnD]
+	stub.mu.Lock()
+	stub.checkReply = func(req *pb.CheckSideRequest) *pb.CheckSideReply {
+		last := stub.syncupReqs[len(stub.syncupReqs)-1]
+		return &pb.CheckSideReply{
+			Revision: bump,
+			SideInfo: fencedSideInfo(last),
+		}
+	}
+	stub.mu.Unlock()
+	h.clk.advance(roundInterval)
+	h.awaitLast(bump)
+}
+
+// TestASideThatNeverFencesHoldsTheRoundToItsBound: a side that keeps
+// failing its fence holds the fence-last sides to the round's bound, and the
+// round's record counts it.
+func TestASideThatNeverFencesHoldsTheRoundToItsBound(t *testing.T) {
+	h, bump := couldNotFenceSetup(t, func() bool { return true })
+	for range common.FenceRoundIntervals - 1 {
+		h.clk.advance(roundInterval)
+	}
+	h.settleNoLast(bump, "before the bound")
+	h.clk.advance(roundInterval)
+	h.awaitLast(bump)
+	recs := h.logs.withMsg(msgSpFenceRoundEnded)
+	if len(recs) != 1 {
+		t.Fatalf("%d %q records, want 1", len(recs), msgSpFenceRoundEnded)
+	}
+	if n, _ := recs[0]["side_cnt"].(float64); n != 1 {
+		t.Fatalf("side_cnt = %v, want 1", recs[0]["side_cnt"])
 	}
 }

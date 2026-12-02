@@ -32541,7 +32541,7 @@ cut_fence_rounds() {
 		[ -n "$side" ] || continue
 		n=$((n + 1))
 		[ "$side" = 0 ] || die "a fence round of $SP ended by its bound" \
-			"after ${wait} ms with $side side(s) not reported" \
+			"after ${wait} ms with $side side(s) not shown fenced" \
 			"($unans not waited for): the fence order is open"
 		[ "$unans" = 0 ] || die "a fence round of $SP did not wait for" \
 			"$unans side(s) whose check round got no answer, though every" \

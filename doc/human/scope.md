@@ -573,8 +573,9 @@ host on the old primary's path reading zeros where it wrote (section 8).
   ended with the last report, after 0.8 to 1.3 seconds. A disk node whose agent is
   down or restarting at the failover, while the node's kernel still serves
   the old primary: its check rounds get no answer, so the worker does not
-  wait for it. A disk node that reports the failover without having
-  fenced, as one whose side device failed does. A worker that restarts or
+  wait for it. A disk node that is the source of a migration inside its
+  cutover window: it reports its paths as they should be while they only
+  hold IO, so the worker counts it as fenced. A worker that restarts or
   takes the pool over within three seconds after a cntlr replacement of
   the primary: it holds nothing before the fence, so it tells every disk
   node at once, in no order (section 8).
@@ -607,8 +608,10 @@ host on the old primary's path reading zeros where it wrote (section 8).
   the lab, in the e2e suite at 32 slices, with the paths fenced in no
   order, and shown with md alone: each run that began fencing md's first
   member first lost the last completed write, and each run that began it
-  last kept it. A disk node that reports without having fenced needs a
-  second fault, and a leg brought into sync needs md to change the array
+  last kept it. The worker counts a disk node as fenced only when its
+  report shows the fence made, so a disk node that cannot fence makes each
+  failover wait the five intervals before the leg md copies from is
+  fenced. A leg brought into sync needs md to change the array
   between the primary's last report and the failover. State: accepted for
   these cases. A disk node so loaded that it misses its check rounds but
   still serves, one whose agent is down or restarting, or one slower than

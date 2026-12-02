@@ -6572,8 +6572,9 @@ round's order is part of the write safety ([D16]):
   the round waits for (those the sides-first hold would wait for, and
   every side of a leg md holds in sync by those reports, whatever its
   health record, a retired side aside, and a side whose latest check
-  round got no answer aside) have reported the new revision applied, or
-  for `FenceRoundIntervals` `cntlr_interval`s at most, so that a write md
+  round got no answer aside) have shown their fence at the new revision
+  in their replies' rows, or for `FenceRoundIntervals` `cntlr_interval`s
+  at most, so that a write md
   acknowledged is on the leg the new primary's start copies from
   (`dnv-worker.md` RW24; Failover).
 * **Sides first.** The cntlrs' requests are then held until the sides
@@ -10251,12 +10252,15 @@ document and only pointed to here.
   runs no demotion hold (A replacement of the primary can fence the old
   primary first when the pool's coordinator changes during its demotion
   hold, below). And it stays open where a side of the round is fenced after
-  the fence-last leg: one that does not report within the round's bound of
-  `FenceRoundIntervals` `cntlr_interval`s, one whose latest check round
-  got no answer, as on a disk node whose agent is down or restarting,
-  while its kernel target still serves the old primary,
-  which the round does not wait for, and one that reports the revision
-  from a converge that could not fence, which a later re-send fences. And it stays open
+  the fence-last leg: one that does not show its fence within the round's
+  bound of `FenceRoundIntervals` `cntlr_interval`s, one whose latest check
+  round got no answer, as on a disk node whose agent is down or
+  restarting, while its kernel target still serves the old primary, which
+  the round does not wait for, a migration source in the first phase
+  of its cutover window, whose rows read OK while its dm-linears are only
+  suspended, and a side the request does not call provisioned, which the
+  round counts with none of its rows read though a closed gate removes no
+  stack the side already exports (`dnagent.md` DN9). And it stays open
   where the fence reading is older than md: a member md brings into sync
   in a lower slot after the primary's last report that reads the group,
   by a put-back or a repair's new leg, is fenced in the round, or not

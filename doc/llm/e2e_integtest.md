@@ -1637,7 +1637,7 @@ Last, the worker's fence round of each of the case's failovers must have
 ended by the reports (`dnv-worker.md` RW24): its `sp fence round ended`
 records of the case's pool since the case began must be one per failover
 the worker applied since then, and each must name no side it waited for
-that had not reported (`side_cnt` zero) and no side it did not wait for as
+that had not shown its fence (`side_cnt` zero) and no side it did not wait for as
 its latest check round got no answer (`unanswered_cnt` zero), since every
 disk node of the case answers; each round's wait is logged. A run with no
 redundancy skips this, as a group with no redundancy runs no round.

@@ -670,7 +670,8 @@ func TestACoordinatorThatStartsOnTheRecordFencesTheStoredLegLast(t *testing.T) {
 			if id == spSideD {
 				<-gate
 			}
-			return &pb.SyncupSideReply{Revision: req.GetRevision()}
+			return &pb.SyncupSideReply{Revision: req.GetRevision(),
+				SideInfo: fencedSideInfo(req)}
 		}
 	}
 	w := h.start()

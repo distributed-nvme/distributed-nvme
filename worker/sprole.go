@@ -126,11 +126,11 @@ const (
 	msgSpDemotionClearFailed = "sp demotion clear failed"
 	// msgSpFenceRoundEnded is the end of RW24's fence round by its reports or
 	// its bound: the sides of the fence-last legs are handed the fan-out, once
-	// the other sides the round waits for have reported it applied or
-	// common.FenceRoundIntervals cntlr_intervals have passed. One record per such
-	// end, with the wait it took, the count of sides that had not reported,
-	// and the count of sides it did not wait for because their latest check
-	// round got no answer.
+	// the other sides the round waits for have shown their fence at it
+	// (sideShowsFence) or common.FenceRoundIntervals cntlr_intervals have
+	// passed. One record per such end, with the wait it took, the count of
+	// sides that had not shown their fence, and the count of sides it did not
+	// wait for because their latest check round got no answer.
 	msgSpFenceRoundEnded = "sp fence round ended"
 	// msgSpFenceLastWriteFailed is a write of the groups' fence-last legs
 	// (RW24; MD6's SetFenceLastLegs) that failed: the coordinator keeps its
@@ -609,6 +609,10 @@ type sideChild struct {
 	// synced is the highest revision the child reported its agent holds
 	// (spReport.synced): what RW14's sides-first barrier waits for.
 	synced uint64
+	// fenced is the highest revision at which the child's reply showed the
+	// side's fence made (sideSynced.fenced): what RW24's fence round waits
+	// for.
+	fenced uint64
 	// unanswered says the child's latest check round got no answer
 	// (spReport.answer), so RW24's fence round does not wait for the side.
 	unanswered bool
@@ -672,7 +676,9 @@ type spReport struct {
 	cntlrId uint64
 	// synced is a side child's first accepted reply at a revision: the
 	// revision its agent now holds, which RW14's sides-first barrier waits
-	// for. nil on every other report.
+	// for, and whether its rows show the side's fence made, which RW24's
+	// fence round waits for; a later reply at the revision that first shows
+	// the fence reports again. nil on every other report.
 	synced *sideSynced
 	// cntlrSynced is the same for a cntlr child, the cntlr being cntlrId:
 	// the revision its agent now holds, which RW22's demotion hold waits
@@ -700,7 +706,11 @@ type sideAnswer struct {
 // sideSynced names one side and the revision its agent reported applied.
 type sideSynced struct {
 	key      sideKey
+	driver   *sideDriver
 	revision uint64
+	// fenced says the reply's own rows show the fence made at revision
+	// (sideShowsFence).
+	fenced bool
 }
 
 // pathReport is what one cntlr reply's own info says of the paths of the
@@ -2581,8 +2591,8 @@ func (w *spWorker) heldC() <-chan time.Time {
 
 // releaseHeld moves a held fan-out on as far as the reports allow: RW22's
 // demotion hold ends once every demoted cntlr reports its demotion applied,
-// RW24's fence round then once every other side it waits for reports the
-// revision, and RW14's barrier then releases once every side it waits for
+// RW24's fence round then once every other side it waits for shows its
+// fence at the revision, and RW14's barrier then releases once every side it waits for
 // reports the revision. A demoted cntlr whose child is gone reports nothing more, so only
 // the demotion hold's timer ends the wait for it.
 func (w *spWorker) releaseHeld(ctx context.Context) {
@@ -2596,8 +2606,9 @@ func (w *spWorker) releaseHeld(ctx context.Context) {
 		w.endDemotion(ctx, false)
 	}
 	if w.fencing() {
-		// RW24: the fence-last legs' sides go once every other side the round waits
-		// for holds the revision; a round that waits for none ends here.
+		// RW24: the fence-last legs' sides go once every other side the round
+		// waits for shows its fence at the revision; a round that waits for
+		// none ends here.
 		if w.fenceUnsynced() > 0 {
 			return
 		}
@@ -2722,7 +2733,7 @@ func fenceAwaitedSides(
 // cntlr_interval, for the round's bound, common.FenceRoundIntervals
 // cntlr_intervals: every side but the fence-last legs' is handed the fan-out
 // at once, and the fence-last legs' sides are held until every other side the
-// round waits for (fenceAwaitedSides) has reported the revision applied, or
+// round waits for (fenceAwaitedSides) has shown its fence at the revision, or
 // its latest check round got no answer (fenceUnsynced), or until the bound.
 // A fan-out whose sides hold no fence-last leg runs no round: it reports
 // false, re-arms nothing and hands nothing.
@@ -2767,14 +2778,14 @@ func (w *spWorker) holdFence(plan *spPlan) {
 }
 
 // fenceUnsynced counts the sides RW24's fence round waits for that have not
-// reported the held revision applied; a side of the set whose child the diff
+// shown their fence at the held revision (sideShowsFence); a side of the set whose child the diff
 // has stopped since is not waited for, nor one whose latest check round got
 // no answer, which the coordinator cannot fence in any case.
 func (w *spWorker) fenceUnsynced() int {
 	cnt := 0
 	for key := range w.held.fenceAwaited {
 		child, ok := w.sides[key]
-		if ok && !child.unanswered && child.synced < w.held.revision {
+		if ok && !child.unanswered && child.fenced < w.held.revision {
 			cnt++
 		}
 	}
@@ -2782,13 +2793,13 @@ func (w *spWorker) fenceUnsynced() int {
 }
 
 // fenceUnanswered counts the sides RW24's fence round would wait for but
-// does not, as their latest check round got no answer, that have not
-// reported the held revision applied.
+// does not, as their latest check round got no answer, that have not shown
+// their fence at the held revision.
 func (w *spWorker) fenceUnanswered() int {
 	cnt := 0
 	for key := range w.held.fenceAwaited {
 		child, ok := w.sides[key]
-		if ok && child.unanswered && child.synced < w.held.revision {
+		if ok && child.unanswered && child.fenced < w.held.revision {
 			cnt++
 		}
 	}
@@ -2800,7 +2811,7 @@ func (w *spWorker) fenceUnanswered() int {
 // barrier begins over every side of the round's newest fan-out, with its own
 // bound of one cntlr_interval from now, and the records of the demotions the
 // round held are cleared (clearDemotions). The record gives the round's wait
-// and the count of sides it waited for that had not reported.
+// and the count of sides it waited for that had not shown their fence.
 func (w *spWorker) endFence(ctx context.Context) {
 	held := w.held
 	slog.InfoContext(ctx, msgSpFenceRoundEnded,
@@ -3413,6 +3424,12 @@ func (w *spWorker) handleReports(first spReport) {
 			if ok && synced.revision > child.synced {
 				child.synced = synced.revision
 			}
+			// RW24: only the running child's own fence counts, so a stopped
+			// child's queued report never marks its successor fenced.
+			if ok && synced.fenced && child.driver == synced.driver &&
+				synced.revision > child.fenced {
+				child.fenced = synced.revision
+			}
 		}
 		if answer := rep.answer; answer != nil {
 			// RW24: only the running child's own report counts, so a
@@ -3958,6 +3975,9 @@ type sideDriver struct {
 	// synced is the last revision reportSynced handed the coordinator, so a
 	// standing reply does not report every round.
 	synced uint64
+	// fenced is the last revision reportSynced handed the coordinator as
+	// one whose reply showed the fence made (RW24).
+	fenced uint64
 	// quiet is whether the latest check round got no answer, which
 	// noteAnswer hands the coordinator on each change (RW24).
 	quiet bool
@@ -4542,7 +4562,7 @@ func (d *sideDriver) observe(ctx context.Context, r *replyState) {
 	d.setAwaiting(sideAwaitsCutover(info))
 	d.setCloneReady(accepted(r.code) &&
 		r.revision == plan.req.GetRevision() && migrCloneShown(info))
-	d.reportSynced(ctx, r)
+	d.reportSynced(ctx, r, plan)
 	if r.code != common.ReplyCodeUnknownObject {
 		// RW24: a side its node does not know is no side a fence reaches.
 		d.noteAnswer(ctx, true)
@@ -4626,19 +4646,82 @@ func (d *sideDriver) reportProvisioned(
 }
 
 // reportSynced hands the coordinator the revision this side's agent reports
-// applied, once per revision: RW14's barrier holds the cntlrs until every
-// side it waits for (awaitedSides) has. Any accepted reply counts, a Check
+// applied, once per revision, and whether the reply's rows show the side's
+// fence made at the revision of the child's own plan (sideShowsFence), again
+// for a later reply at that revision that first shows it: RW14's barrier
+// holds the cntlrs until every side it waits for (awaitedSides) has the
+// revision, and RW24's fence round waits for the fence. Any accepted reply counts, a Check
 // round's as much as a SyncupSide's, because an agent that already holds the
 // revision — after a handoff, say — is sent no Syncup* at all (RW4 step 5).
-func (d *sideDriver) reportSynced(ctx context.Context, r *replyState) {
-	if !accepted(r.code) || r.revision <= d.synced {
+func (d *sideDriver) reportSynced(
+	ctx context.Context,
+	r *replyState,
+	plan *sidePlan,
+) {
+	if !accepted(r.code) {
 		return
 	}
-	d.synced = r.revision
+	fenced := r.revision == plan.req.GetRevision() &&
+		sideShowsFence(r.code, d.ownInfo(r), plan.req.GetSideConf())
+	if r.revision <= d.synced && !(fenced && r.revision > d.fenced) {
+		return
+	}
+	d.synced = max(d.synced, r.revision)
+	if fenced {
+		d.fenced = r.revision
+	}
 	d.send(ctx, spReport{synced: &sideSynced{
 		key:      sideKey{legId: d.ptr.GetLegId(), sideId: d.ptr.GetSideId()},
+		driver:   d,
 		revision: r.revision,
+		fenced:   fenced,
 	}})
+}
+
+// sideShowsFence says whether an accepted reply's own rows show that the
+// side's converge or read left no cntlr but the request's primary a way to
+// the side (RW24; dnagent.md DN10): a side the request does not call
+// provisioned has built nothing above its side device (dnagent.md DN9); any
+// other shows it when the row of every standby's dm-linear reads OK, which
+// the agent gives one that stands on its own dm-error, and the primary's
+// reads OK, which the agent gives it only once no other dm-linear of the
+// side, one the request no longer names included, stands but on its
+// dm-error (fenceGap). A primary's row that reads anything but OK, PENDING
+// or PROVISIONING, as ERROR when its own build failed before that check
+// ran, counts only with a reply code of zero, a sweep that left nothing: a
+// replaced primary's CN is in no standby's place and has no row, so only
+// the sweep's removal of its stack, or the check, shows it shut out. A level
+// that builds no per-CN stack reports no such row: the side's sweep removes
+// them, so the reply's code says it, zero for a sweep that left nothing,
+// beside its side device row.
+func sideShowsFence(
+	code uint32,
+	info *pb.SideInfo,
+	conf *pb.SyncupSideRequest_SideConf,
+) bool {
+	if !conf.GetProvisioned() {
+		return true
+	}
+	if info == nil {
+		return false
+	}
+	rows := info.GetCnIdToDmLinear()
+	if len(rows) == 0 {
+		return code == 0 && info.GetSideDevInfo() != nil
+	}
+	for _, cnId := range conf.GetStandbyIdList() {
+		if rows[cnId].GetStatus() != pb.ResStatus_RES_STATUS_OK {
+			return false
+		}
+	}
+	switch rows[conf.GetPrimaryCnId()].GetStatus() {
+	case pb.ResStatus_RES_STATUS_OK:
+		return true
+	case pb.ResStatus_RES_STATUS_PENDING,
+		pb.ResStatus_RES_STATUS_PROVISIONING:
+		return false
+	}
+	return code == 0
 }
 
 // send hands one report to the coordinator. It blocks only until the child is
