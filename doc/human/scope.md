@@ -575,10 +575,13 @@ host on the old primary's path reading zeros where it wrote (section 8).
   the old primary: its check rounds get no answer, so the worker does not
   wait for it. A disk node that is the source of a migration inside its
   cutover window: it reports its paths as they should be while they only
-  hold IO, so the worker counts it as fenced. A worker that restarts or
-  takes the pool over within three seconds after a cntlr replacement of
-  the primary: it holds nothing before the fence, so it tells every disk
-  node at once, in no order (section 8).
+  hold IO, so the worker counts it as fenced. A cntlr replacement of the
+  primary that an older build committed: it leaves no mark in the new
+  cntlr's record, so a worker that restarts or takes the pool over within
+  three seconds after it, holds nothing before the fence, and tells every
+  disk node at once, in no order (section 8). The same holds when the new
+  primary fails over within those three seconds, as the failover clears
+  the mark.
   A group whose leg no worker has read: the primary's report covers a
   group only while the primary's row for the group's array has the status
   ok, and a group of a pool made before this record existed has no leg in
@@ -2467,18 +2470,18 @@ failover's among them.
   worker that restarts or takes the pool over during the failover holds
   the sides too. A cntlr replacement of the primary holds the sides the
   same way, so the old controller node usually tears its stack down
-  first. Three windows remain, all accepted
-  for their IO errors; in each, a write the host was told was done can
-  also be lost, in the cases section 5.1 lists. A slow old primary misses the hold. A
-  replaced primary whose controller node takes longer than the hold to
-  tear its stack down is fenced while it still serves.
-  A worker that restarts or takes the pool over within those three
-  seconds after a replacement of the primary does not hold the sides,
-  since the replaced cntlr leaves no record. What stays besides: a
-  Kubernetes host on an unreachable old node sees errors until the new
+  first, and writes the replaced cntlr into the new cntlr's record, so a
+  worker that restarts or takes the pool over during that wait holds the
+  sides too, save after a replacement an older build committed or one
+  whose new primary fails over within those three seconds. Two
+  windows remain, both accepted for their IO errors; in each, a write the
+  host was told was done can also be lost, in the cases section 5.1
+  lists. A slow old primary misses the hold. A replaced primary whose
+  controller node takes longer than the hold to tear its stack down is
+  fenced while it still serves. What stays besides: a Kubernetes host on an unreachable old node sees errors until the new
   path shows the volume, and can lose a write the same way. The e2e suite
   shows the first window, with an old primary whose agent is stopped; the
-  other windows and the Kubernetes case are not seen in the lab. A read
+  other window and the Kubernetes case are not seen in the lab. A read
   through the old path can return wrong data instead of failing. After the fence the old
   primary still runs its thin pools with the records they had, and a thin
   pool answers a read of a block it never mapped with zeros, with no leg

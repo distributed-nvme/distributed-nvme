@@ -481,7 +481,13 @@ type cntlrPlan struct {
 	// demotedRev is the loaded record's demoted_revision (RW22), which the
 	// request leaves out.
 	demotedRev uint64
-	req        *pb.SyncupCntlrRequest
+	// replacedRev and replacedId are the loaded record's replaced_revision
+	// and replaced_cntlr_id (RW22): on a primary a replacement created, the
+	// replacement's revision and the primary it deleted, zero once the
+	// demotion hold for that primary has ended.
+	replacedRev uint64
+	replacedId  uint64
+	req         *pb.SyncupCntlrRequest
 	// sliceIds are the SP's slice ids, ascending: RW19's condition (3)
 	// compares them with a reply's slice_id_to_dm_thin key set.
 	sliceIds []uint64
@@ -2297,12 +2303,14 @@ func (w *spWorker) buildCntlrPlans(
 			continue
 		}
 		out := &cntlrPlan{
-			addr:       cntlr.GetAddrPort(),
-			cnId:       cnId,
-			cntlrId:    cntlrId,
-			primary:    cntlr.GetPrimary(),
-			settling:   cntlr.GetSettling(),
-			demotedRev: cntlr.GetDemotedRevision(),
+			addr:        cntlr.GetAddrPort(),
+			cnId:        cnId,
+			cntlrId:     cntlrId,
+			primary:     cntlr.GetPrimary(),
+			settling:    cntlr.GetSettling(),
+			demotedRev:  cntlr.GetDemotedRevision(),
+			replacedRev: cntlr.GetReplacedRevision(),
+			replacedId:  cntlr.GetReplacedCntlrId(),
 			req: &pb.SyncupCntlrRequest{
 				ClusterId: w.cid,
 				CnId:      cnId,
@@ -2327,12 +2335,15 @@ func (w *spWorker) buildCntlrPlans(
 		}
 		// As for the sides: the cntlr requests of one SP share the whole
 		// loaded state, so each child gets its own copy to marshal. The
-		// record's demoted_revision is the worker's alone (RW22), and so is
-		// each group's fence_last_leg_id (RW24): their writes bump no
+		// record's demoted_revision, replaced_revision and replaced_cntlr_id
+		// are the worker's alone (RW22), and so is each group's
+		// fence_last_leg_id (RW24): their writes bump no
 		// revision, and a request that changed under one revision would
 		// restart the child (keepChild).
 		out.req = proto.Clone(out.req).(*pb.SyncupCntlrRequest)
 		out.req.Cntlr.DemotedRevision = 0
+		out.req.Cntlr.ReplacedRevision = 0
+		out.req.Cntlr.ReplacedCntlrId = 0
 		clearFenceLastLegs(out.req)
 		if out.primary {
 			// BM4: clone chunks go only to the CN hosting the primary.
@@ -2384,11 +2395,15 @@ type cntlrHold struct {
 	// of its demotion; nil when that hold is over, or never began.
 	demoted map[uint64]uint64
 	// marks maps each demoted cntlr whose record names a demotion
-	// (demoted_revision) to that revision: the hold's end clears them when no
-	// fence round follows, else the round keeps them and its end clears them
-	// (endFence), and a hold that ends a round takes them over; demotions
-	// takes no record a mark holds at that revision or a newer one for a new
-	// demotion.
+	// (demoted_revision) to that revision, and each primary whose record
+	// names a replacement (replaced_revision) whose deleted primary the hold
+	// waits for to the replacement's revision: the hold's end clears them
+	// when no fence round follows, else the round keeps them and its end
+	// clears them (endFence), and a hold that ends a round takes them over;
+	// demotions takes no record a mark holds at that revision or a newer one
+	// for a new demotion. A cntlr carries at most one mark here: a primary
+	// a replacement made has no demotion of its own, and the failover that
+	// demotes it clears the replacement's mark.
 	marks map[uint64]uint64
 	// sides are the side plans RW22's demotion hold keeps back.
 	sides map[sideKey]*sidePlan
@@ -2465,9 +2480,13 @@ func (w *spWorker) demoting() bool {
 // and a hold that ends a round takes over, hold it so; and a cntlr whose
 // child was last handed a
 // primary plan and that the SpConf no longer lists, in an SP that is not
-// being drained: one a replacement of the primary deleted. A primary the
-// conf still lists but the plan leaves idle (RW14), and one a drain
-// deletes, are no demotion.
+// being drained: one a replacement of the primary deleted; and, where no
+// child of it was, as after a restart or a handoff, the cntlr a primary's
+// record names as the primary its replacement deleted (replaced_revision,
+// replaced_cntlr_id), demoted at the replacement's revision, unless the
+// hold already waits for it at that revision or a newer one or the hold's
+// marks hold the replacement's mark so. A primary the conf still lists but
+// the plan leaves idle (RW14), and one a drain deletes, are no demotion.
 func (w *spWorker) demotions(plan *spPlan) map[uint64]uint64 {
 	demoted := make(map[uint64]uint64)
 	for cntlrId, next := range plan.cntlrs {
@@ -2491,6 +2510,27 @@ func (w *spWorker) demotions(plan *spPlan) map[uint64]uint64 {
 		if child.plan.primary && !plan.listed[cntlrId] && !plan.deleting {
 			demoted[cntlrId] = w.desired.revision
 		}
+	}
+	// A primary whose record names the primary it replaced (replaced_revision,
+	// replaced_cntlr_id): the deleted primary is demoted by the record where
+	// no child of this coordinator was handed its primary plan, unless the
+	// hold already waits for it, or holds its mark.
+	for cntlrId, next := range plan.cntlrs {
+		if !next.primary || next.replacedRev == 0 || plan.deleting {
+			continue
+		}
+		if _, found := demoted[next.replacedId]; found {
+			continue
+		}
+		if heldAt, held := w.held.demotedOf()[next.replacedId]; held &&
+			heldAt >= next.replacedRev {
+			continue
+		}
+		if markAt, marked := w.held.marksOf()[cntlrId]; marked &&
+			markAt >= next.replacedRev {
+			continue
+		}
+		demoted[next.replacedId] = next.replacedRev
 	}
 	if len(demoted) == 0 {
 		return nil
@@ -2563,6 +2603,17 @@ func (w *spWorker) holdDemotion(plan *spPlan, fresh map[uint64]uint64) {
 				held.marks = make(map[uint64]uint64)
 			}
 			held.marks[cntlrId] = next.demotedRev
+		}
+	}
+	for cntlrId, next := range plan.cntlrs {
+		if !next.primary || next.replacedRev == 0 {
+			continue
+		}
+		if _, ok := held.demoted[next.replacedId]; ok {
+			if held.marks == nil {
+				held.marks = make(map[uint64]uint64)
+			}
+			held.marks[cntlrId] = next.replacedRev
 		}
 	}
 	held.revision = w.desired.revision
@@ -2841,7 +2892,8 @@ func (w *spWorker) endFence(ctx context.Context) {
 
 // clearDemotions clears the demoted_revision of each cntlr whose record
 // named the demotion whose hold, or the fence round after it, has just ended
-// (RW22, RW24), in ascending cntlr id,
+// (RW22, RW24), and the replacement's mark of each primary whose record
+// named the deleted primary that hold waited for, in ascending cntlr id,
 // each only while its record still carries the revision the hold read, in a
 // write that bumps nothing. A clear that fails is logged; the record keeps
 // the revision, and a later fan-out that finds no report of the cntlr at it

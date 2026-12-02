@@ -237,8 +237,8 @@ func TestReplacementOfThePrimaryHoldsTheSides(t *testing.T) {
 			})
 			sides.start = h.clk.now()
 			loads := h.ops.loadCnt()
-			_, revision := h.ops.commitReplace(tc.oldId, replCnA, replCnIdA,
-				tc.asPrimary)
+			newId, revision := h.ops.commitReplace(tc.oldId, replCnA,
+				replCnIdA, tc.asPrimary)
 			w.update(desiredState{revision: revision, handle: testSpName})
 			waitFor(t, "the replacement's fan-out", func() bool {
 				return h.ops.loadCnt() > loads
@@ -249,6 +249,9 @@ func TestReplacementOfThePrimaryHoldsTheSides(t *testing.T) {
 				if recs := h.logs.withMsg(msgSpDemotionUnsynced); len(recs) != 0 {
 					t.Fatalf("a replacement of a standby ran a demotion "+
 						"hold: %v", recs)
+				}
+				if got := h.ops.clearCalls(); len(got) != 0 {
+					t.Fatalf("a replacement of a standby cleared %v", got)
 				}
 				return
 			}
@@ -292,6 +295,12 @@ func TestReplacementOfThePrimaryHoldsTheSides(t *testing.T) {
 				t.Fatalf("cntlr_ids = %v, want [%d]", recs[0]["cntlr_ids"],
 					tc.oldId)
 			}
+			// The replacement's mark on the new primary's record is cleared
+			// at the hold's end, as a demotion's record is.
+			waitFor(t, "the replacement's mark cleared", func() bool {
+				return slices.Equal(h.ops.clearCalls(), []demotionClear{
+					{newId, revision}})
+			})
 		})
 	}
 }
@@ -737,5 +746,151 @@ func TestADemotionDuringTheFenceRoundTakesItsRecordsOver(t *testing.T) {
 		got := h.ops.clearCalls()
 		return slices.Contains(got, demotionClear{spCntlrPrimary, rev}) &&
 			slices.Contains(got, demotionClear{spCntlrStandby, rev2})
+	})
+}
+
+// f3Start is a coordinator that starts after a replacement of the primary, as
+// a restarted worker or a new owner does. It has no child of the deleted
+// primary; the new primary's record names the replacement.
+func f3Start(t *testing.T) (*spHarness, *stampRecorder, uint64, uint64) {
+	t.Helper()
+	h := newSpHarness(t)
+	h.addFixtureAgents()
+	h.addCntlr(replCnA)
+	state := spFixture()
+	state.Conf.NextId = replFirstId
+	// The replacement's bump lands on the revision the coordinator starts at.
+	state.SpRevision = testSpRev - 1
+	h.ops.setState(state)
+	newId, revision := h.ops.commitReplace(spCntlrPrimary, replCnA,
+		replCnIdA, true)
+	sides := newStampRecorder(h, revision)
+	for _, stub := range h.sides {
+		stub.syncupReply = func(req *pb.SyncupSideRequest) *pb.SyncupSideReply {
+			sides.note(req.GetSidePointer().GetSideId(), req.GetRevision())
+			return &pb.SyncupSideReply{Revision: req.GetRevision()}
+		}
+	}
+	return h, sides, newId, revision
+}
+
+// The sides must be held for the demotion hold's whole time, and the mark
+// cleared at its end.
+func TestANewCoordinatorHoldsTheSidesAfterAReplacement(t *testing.T) {
+	h, sides, newId, revision := f3Start(t)
+	if revision != testSpRev {
+		t.Fatalf("the replacement wrote revision %d, want %d", revision,
+			testSpRev)
+	}
+	h.start()
+	wait := h.deps.tmo.demotionHold
+	h.clk.advance(wait - 250*time.Millisecond)
+	if !sides.settleEmpty() {
+		t.Fatalf("sides were sent the replacement inside the demotion "+
+			"hold: %v", sides.snapshot())
+	}
+	for step := 0; len(sides.snapshot()) < 5; step++ {
+		if step == 40 {
+			t.Fatalf("the sides were never sent the replacement: %v",
+				sides.snapshot())
+		}
+		h.clk.advance(250 * time.Millisecond)
+		settle := time.Now().Add(200 * time.Millisecond)
+		for time.Now().Before(settle) && len(sides.snapshot()) < 5 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitFor(t, "the replacement's mark cleared on the new primary's record",
+		func() bool {
+			return slices.Equal(h.ops.clearCalls(), []demotionClear{
+				{newId, revision}})
+		})
+	// The mark is the worker's alone: the new primary's request leaves it
+	// out, so its clear, which bumps no revision, changes no request.
+	waitFor(t, "the new primary sent the replacement", func() bool {
+		return len(h.cntlrs[replCnA].syncups()) > 0
+	})
+	for _, req := range h.cntlrs[replCnA].syncups() {
+		if c := req.GetCntlr(); c.GetReplacedRevision() != 0 ||
+			c.GetReplacedCntlrId() != 0 {
+			t.Fatalf("the new primary's request carries the mark: "+
+				"revision %d, cntlr %d", c.GetReplacedRevision(),
+				c.GetReplacedCntlrId())
+		}
+	}
+}
+
+// TestADrainRunsNoHoldFromTheReplacementsMark: a coordinator that starts on
+// a pool being drained finds the replacement's mark on the primary's record
+// and runs no demotion hold for it, as a drain's deletion of a primary is no
+// demotion (RW22).
+func TestADrainRunsNoHoldFromTheReplacementsMark(t *testing.T) {
+	h, _, newId, _ := f3Start(t)
+	h.ops.mu.Lock()
+	next := *h.ops.state
+	next.Conf = proto.Clone(next.Conf).(*pb.SpConf)
+	next.Conf.Deleting = true
+	h.ops.state = &next
+	marked := next.Cntlrs[newId].GetReplacedRevision() != 0
+	h.ops.mu.Unlock()
+	if !marked {
+		t.Fatalf("the replacement left no mark")
+	}
+	w := h.start()
+	h.reactWith(w, &fakeReactionOps{})
+	waitFor(t, "the drain's fan-out", func() bool { return h.ops.loadCnt() > 0 })
+	// The fan-out arms a hold's timer after its load; the clock moves once
+	// it has had the time to.
+	time.Sleep(100 * time.Millisecond)
+	h.clk.advance(h.deps.tmo.demotionHold + time.Second)
+	time.Sleep(200 * time.Millisecond)
+	if recs := h.logs.withMsg(msgSpDemotionUnsynced); len(recs) != 0 {
+		t.Fatalf("a demotion hold ran in a drain: %v", recs)
+	}
+}
+
+// TestAFanOutInTheReplacementsFenceRoundRunsNoSecondDemotionHold: a
+// replacement of the primary, whose deleted primary never reports, so the
+// demotion hold ends by its timer and the fence round keeps the
+// replacement's mark; a bump during the round, whose load still reads the
+// mark, must run no second demotion hold: the fence-last sides go as soon
+// as leg D's side reports, and the mark is cleared once.
+func TestAFanOutInTheReplacementsFenceRoundRunsNoSecondDemotionHold(
+	t *testing.T,
+) {
+	const bump = testSpRev + 1
+	h := newFenceHarnessWith(t, spCnA, heldD(bump), nil,
+		func(state *model.SpState) { state.Conf.NextId = replFirstId })
+	h.addCntlr(replCnA)
+	newId, rev := h.ops.commitReplace(spCntlrPrimary, replCnA, replCnIdA,
+		true)
+	h.w.update(desiredState{revision: rev, handle: testSpName})
+	h.settleNoLast(rev, "before the demotion hold's end")
+	h.clk.advance(h.deps.tmo.demotionHold)
+	h.awaitRoundSides(rev)
+	if n := len(h.logs.withMsg(msgSpDemotionUnsynced)); n != 1 {
+		t.Fatalf("%d %q records after the hold's timer, want 1", n,
+			msgSpDemotionUnsynced)
+	}
+	if got := h.ops.clearCalls(); len(got) != 0 {
+		t.Fatalf("cleared during the fence round: %v", got)
+	}
+	loads := h.ops.loadCnt()
+	next := h.ops.commitBump()
+	h.w.update(desiredState{revision: next, handle: testSpName})
+	waitFor(t, "the bump's fan-out", func() bool {
+		return h.ops.loadCnt() > loads
+	})
+	time.Sleep(100 * time.Millisecond)
+	h.release(spSideD, rev)
+	h.release(spSideD, next)
+	h.awaitLast(next)
+	if n := len(h.logs.withMsg(msgSpDemotionUnsynced)); n != 1 {
+		t.Fatalf("%d %q records, want the replacement's one: the bump ran "+
+			"a second demotion hold", n, msgSpDemotionUnsynced)
+	}
+	waitFor(t, "the replacement's mark cleared once", func() bool {
+		return slices.Equal(h.ops.clearCalls(), []demotionClear{
+			{newId, rev}})
 	})
 }

@@ -2961,10 +2961,12 @@ func (o *fakeSpOps) clearCntlrDemotion(
 	if o.clearErr != nil {
 		return false, o.clearErr
 	}
-	// As model.ClearCntlrDemotion: the record loses the revision only while
-	// it still carries it, and the store's revision does not move.
+	// As model.ClearCntlrDemotion: the record loses each mark, its demotion
+	// or its replacement's, only while that mark still carries the revision,
+	// and the store's revision does not move.
 	cntlr, ok := o.state.Cntlrs[cntlrId]
-	if !ok || cntlr.GetDemotedRevision() != revision {
+	if !ok || (cntlr.GetDemotedRevision() != revision &&
+		cntlr.GetReplacedRevision() != revision) {
 		return false, nil
 	}
 	next := *o.state
@@ -2973,7 +2975,13 @@ func (o *fakeSpOps) clearCntlrDemotion(
 		next.Cntlrs[id] = rec
 	}
 	cleared := proto.Clone(cntlr).(*pb.Cntlr)
-	cleared.DemotedRevision = 0
+	if cleared.GetDemotedRevision() == revision {
+		cleared.DemotedRevision = 0
+	}
+	if cleared.GetReplacedRevision() == revision {
+		cleared.ReplacedRevision = 0
+		cleared.ReplacedCntlrId = 0
+	}
 	next.Cntlrs[cntlrId] = cleared
 	o.state = &next
 	return true, nil
@@ -6731,8 +6739,9 @@ func (o *fakeSpOps) commitBump() uint64 {
 // commitFailover applies what model.Failover commits to the stored state,
 // copy-on-write as putCntlrErrEpoch does: the role moves from oldId to newId,
 // the new primary is settling and the old one no longer (HL2), the old one's
-// record names the new revision as its demotion and the new one's none
-// (RW22), and SpRev bumps. It returns the new revision.
+// record names the new revision as its demotion and the new one's none, and
+// both lose a replacement's mark (RW22), and SpRev bumps. It returns
+// the new revision.
 func (o *fakeSpOps) commitFailover(oldId uint64, newId uint64) uint64 {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -6745,9 +6754,11 @@ func (o *fakeSpOps) commitFailover(oldId uint64, newId uint64) uint64 {
 	old := proto.Clone(o.state.Cntlrs[oldId]).(*pb.Cntlr)
 	old.Primary, old.Settling = false, false
 	old.DemotedRevision = next.SpRevision
+	old.ReplacedRevision, old.ReplacedCntlrId = 0, 0
 	fresh := proto.Clone(o.state.Cntlrs[newId]).(*pb.Cntlr)
 	fresh.Primary, fresh.Settling = true, true
 	fresh.DemotedRevision = 0
+	fresh.ReplacedRevision, fresh.ReplacedCntlrId = 0, 0
 	next.Cntlrs[oldId], next.Cntlrs[newId] = old, fresh
 	o.state = &next
 	return next.SpRevision
@@ -6757,8 +6768,10 @@ func (o *fakeSpOps) commitFailover(oldId uint64, newId uint64) uint64 {
 // copy-on-write as putCntlrErrEpoch does: oldId leaves cntlr_id_list and its
 // record goes, a new cntlr numbered by the SP's next_id takes its cntlid_slot
 // on the CN at addrPort — primary and settling iff asPrimary, with no
-// err_epoch — the CN's record joins the ones the SP's load reads (MD3), and
-// SpRev bumps. It returns the new cntlr_id and the new revision.
+// err_epoch, and, when it replaces the primary, the replacement's mark
+// (replaced_revision, replaced_cntlr_id) — the CN's record joins the ones the
+// SP's load reads (MD3), and SpRev bumps. It returns the new cntlr_id and the
+// new revision.
 func (o *fakeSpOps) commitReplace(
 	oldId uint64,
 	addrPort string,
@@ -6797,6 +6810,10 @@ func (o *fakeSpOps) commitReplace(
 	}
 	next.CnByAddr[addrPort] = &pb.CnConf{CnId: cnId}
 	next.SpRevision++
+	if asPrimary && o.state.Cntlrs[oldId].GetPrimary() {
+		next.Cntlrs[newId].ReplacedRevision = next.SpRevision
+		next.Cntlrs[newId].ReplacedCntlrId = oldId
+	}
 	o.state = &next
 	return newId, next.SpRevision
 }

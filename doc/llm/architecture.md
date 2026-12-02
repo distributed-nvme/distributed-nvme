@@ -373,6 +373,16 @@ always means the SP's `DmPoolConf.data_block_size`.
   round follows the hold, once that round ends (`dnv-worker.md` RW22,
   RW24), or by a failover that makes the cntlr the primary again. The
   worker's alone: the cntlr's request leaves it out.
+* **replaced_revision**, **replaced_cntlr_id** — `Cntlr.replaced_revision`
+  and `Cntlr.replaced_cntlr_id`: on a primary a replacement created in
+  place of the primary it deleted, the replacement's revision and the
+  deleted primary's cntlr id, written by that replacement's transaction
+  and cleared by the sp worker, in a write that bumps no revision, once
+  its demotion hold for the deleted primary ends, or, where a fence round
+  follows the hold, once that round ends (`dnv-worker.md` RW22, RW24), or
+  by a failover, on the cntlr it demotes and on the one it promotes. Zero
+  when none is pending. The
+  worker's alone: the cntlr's request leaves them out.
 * **primary_revision** — `Cntlr.primary_revision`: the revision of the
   failover that made the cntlr the primary, its **term**, written by that
   failover's transaction, which sets the old primary's to zero, or the
@@ -6559,9 +6569,12 @@ round's order is part of the write safety ([D16]):
   demoted cntlr has reported the new revision applied, or for
   `DemotionHoldTimeout` at most (`dnv-worker.md` RW22).
   The failover's transaction writes its revision into the old primary's
-  record (`Cntlr.demoted_revision`), so a worker that takes the pool over,
-  or restarts, during the failover runs the same hold, and the hold's end,
-  or the end of the fence round that follows it, clears it. The worker
+  record (`Cntlr.demoted_revision`), and a replacement of the primary its
+  revision and the deleted primary's id into the new primary's record
+  (`Cntlr.replaced_revision`, `Cntlr.replaced_cntlr_id`), so a worker that
+  takes the pool over, or restarts, during the failover or the replacement
+  runs the same hold, and the hold's end, or the end of the fence round
+  that follows it, clears the mark. The worker
   judges no reachability: a reachable old primary
   that applies its demotion within the bound is ANA inaccessible before any
   side fences it, and the bound lets the hosts of an unreachable one drop
@@ -6590,7 +6603,10 @@ with its CN's `SyncupCn` (dn / cn roles), so the sp role has no request to
 hand that cntlr first and nothing reports for it; its fan-out still holds
 the sides and the other cntlrs for the whole `DemotionHoldTimeout`, so that
 the old CN's teardown usually comes before the sides fence it
-(`dnv-worker.md` RW22). A replacement of a standby holds nothing more than
+(`dnv-worker.md` RW22). The replacement's transaction marks the new
+primary's record with its revision and the deleted primary's id, so a
+worker that takes the pool over, or restarts, before that hold ends runs
+it too. A replacement of a standby holds nothing more than
 the sides-first hold, unless it comes during a demotion hold, which holds
 it like any other fan-out.
 
@@ -6993,8 +7009,8 @@ a listed cntlr that shows the volume's namespace, a discovery view a cdc
 instance keeps stale, or a demotion its agent cannot apply within the
 demotion hold. A primary that a cntlr replacement deleted is in the same
 place, with no demotion to apply, when its CN's teardown outlasts the
-demotion hold or the pool's coordinator changes before that hold ends
-(Known limits). The md arrays of such an old primary fail once the sides
+demotion hold, or when the pool's coordinator changes before that hold
+ends after a replacement an older build committed (Known limits). The md arrays of such an old primary fail once the sides
 have fenced its legs ([D16], whose write-safety, and its gap, the
 paragraph above explains), and the errors nvmet returns on the
 still-optimized path are target-internal (DNR), not path errors — host
@@ -8539,7 +8555,8 @@ request from the upgraded worker, which re-sends one only for a revision
 or a code (`dnv-worker.md` RW4) (Controller nodes,
 CheckControllerNodeRestore). A `Cntlr` that
 carries no `demoted_revision` names no demotion that waits for its hold,
-which is how the build that wrote it stood after any worker restart
+and one that carries no `replaced_revision` no replaced primary, which is
+how the build that wrote it stood after any worker restart
 (`dnv-worker.md` RW22). A `Cntlr` that carries no `primary_revision` has
 no term, and its cn agent never tears its stack down for a term
 (`cnagent.md` CN35): a primary that served before the upgrade keeps its
@@ -10248,10 +10265,11 @@ document and only pointed to here.
   group since it started, as while the group's array row did not read
   `OK` (`cnagent.md` CN28), and no fence-last leg in the group's record,
   as for a group no worker has read since the upgrade; a replacement
-  of the primary fanned out by a coordinator that has just started, which
-  runs no demotion hold (A replacement of the primary can fence the old
-  primary first when the pool's coordinator changes during its demotion
-  hold, below). And it stays open where a side of the round is fenced after
+  of the primary an older build committed, fanned out by a coordinator
+  that has just started, which runs no demotion hold (A replacement of the
+  primary an older build committed can fence the old primary first when
+  the pool's coordinator changes during its demotion hold, below). And it
+  stays open where a side of the round is fenced after
   the fence-last leg: one that does not show its fence within the round's
   bound of `FenceRoundIntervals` `cntlr_interval`s, one whose latest check
   round got no answer, as on a disk node whose agent is down or
@@ -10952,7 +10970,8 @@ document and only pointed to here.
   for `DemotionHoldTimeout`, which no report ends (`dnv-worker.md` RW22),
   so that its CN, which learns of the replacement from its own node's
   syncup, usually tears its stack down first. A teardown slower than that
-  bound, or a coordinator that changes before the hold ends (below), lets
+  bound, or a coordinator that changes before the hold ends after a
+  replacement an older build committed (below), lets
   the sides drop its exports first, and until that teardown it answers IO
   errors on its still-optimized path to every host still on it. The case
   needs a pool with no failover candidate — the sole-primary replacement
@@ -11052,21 +11071,29 @@ document and only pointed to here.
   `FinishMigration` say (Migrations): where one side is gone for good, the
   end that keeps that side alone leaves the leg for leg repair to replace
   (`operations.md`, Ending a migration with force).
-* **A replacement of the primary can fence the old primary first when the
-  pool's coordinator changes during its demotion hold**
+* **A replacement of the primary an older build committed can fence the
+  old primary first when the pool's coordinator changes during its
+  demotion hold**
   (`dnv-worker.md` RW22 and Known limits). A replacement deletes the old
-  cntlr and leaves no record of it, and a coordinator that has just
-  started has no child of it, so when the pool's coordinator restarts, or
-  the pool's shard changes owner, after a replacement of the primary and
-  before that fan-out's demotion hold has ended, the new coordinator tells
-  the sides at once, and they can fence the old primary while it still
+  cntlr, and a coordinator that has just started has no child of it; it
+  finds the deleted primary by the mark the replacement leaves on the new
+  primary's record (`replaced_revision`, `replaced_cntlr_id`), which an
+  older build does not write. So when the pool's coordinator restarts, or
+  the pool's shard changes owner, after such a replacement of the primary
+  and before that fan-out's demotion hold has ended, the new coordinator
+  tells the sides at once, and they can fence the old primary while it still
   serves; until its CN tears its stack down, it answers IO errors on its
   still-optimized path to every host still on that path, and such a host
   can also lose an acknowledged write (A failover while the old primary
   serves can lose an acknowledged write, above). A failover has
   this window only when a replacement deletes its old primary inside the
-  demotion hold and the pool's coordinator changes before that hold ends;
-  otherwise the old primary's record names the demotion.
+  demotion hold and the pool's coordinator changes before that hold ends,
+  as a replacement of a standby leaves no mark; otherwise the old
+  primary's record names the demotion. A replacement whose new primary a
+  failover demotes inside the replacement's demotion hold has it too when
+  the pool's coordinator changes before that hold ends, since the failover
+  clears the mark and the new coordinator's hold then waits only for the
+  demoted cntlr's report.
 * **Read-only reaches a CN only with its converge.** A CN that has not yet
   converged to a revision carrying `SP_LEVEL_READONLY` keeps serving
   writes until it syncs; there is no DN-side enforcement point that could

@@ -1105,6 +1105,18 @@ message Cntlr {
     // save a stack whose namespaces serve while it keeps no term (cnagent.md
     // CN35). Appended, never renumbered.
     uint64 primary_revision = 9;
+    // The pool revision of the replacement that created this cntlr as the
+    // primary in place of a primary it deleted (model.ReplaceCntlr), and
+    // that primary's cntlr id; both zero when none is pending. The sp
+    // worker runs its demotion hold for the deleted primary from them
+    // when no child of its was handed that primary's plan, as after a
+    // restart or a handoff (dnv-worker.md RW22), and clears them, in a
+    // write that bumps no revision, once that hold and its fence round
+    // end. A failover clears them on the cntlr it demotes and on the one
+    // it promotes. The worker's alone: the cntlr's request leaves them out.
+    // Appended, never renumbered.
+    uint64 replaced_revision = 10;
+    uint64 replaced_cntlr_id = 11;
 }
 
 // {dnv_prefix} slice {cluster_id} {sp_id} {slice_id}

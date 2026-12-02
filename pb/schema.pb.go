@@ -5039,8 +5039,20 @@ type Cntlr struct {
 	// save a stack whose namespaces serve while it keeps no term (cnagent.md
 	// CN35). Appended, never renumbered.
 	PrimaryRevision uint64 `protobuf:"varint,9,opt,name=primary_revision,json=primaryRevision,proto3" json:"primary_revision,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The pool revision of the replacement that created this cntlr as the
+	// primary in place of a primary it deleted (model.ReplaceCntlr), and
+	// that primary's cntlr id; both zero when none is pending. The sp
+	// worker runs its demotion hold for the deleted primary from them
+	// when no child of its was handed that primary's plan, as after a
+	// restart or a handoff (dnv-worker.md RW22), and clears them, in a
+	// write that bumps no revision, once that hold and its fence round
+	// end. A failover clears them on the cntlr it demotes and on the one
+	// it promotes. The worker's alone: the cntlr's request leaves them out.
+	// Appended, never renumbered.
+	ReplacedRevision uint64 `protobuf:"varint,10,opt,name=replaced_revision,json=replacedRevision,proto3" json:"replaced_revision,omitempty"`
+	ReplacedCntlrId  uint64 `protobuf:"varint,11,opt,name=replaced_cntlr_id,json=replacedCntlrId,proto3" json:"replaced_cntlr_id,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *Cntlr) Reset() {
@@ -5132,6 +5144,20 @@ func (x *Cntlr) GetDemotedRevision() uint64 {
 func (x *Cntlr) GetPrimaryRevision() uint64 {
 	if x != nil {
 		return x.PrimaryRevision
+	}
+	return 0
+}
+
+func (x *Cntlr) GetReplacedRevision() uint64 {
+	if x != nil {
+		return x.ReplacedRevision
+	}
+	return 0
+}
+
+func (x *Cntlr) GetReplacedCntlrId() uint64 {
+	if x != nil {
+		return x.ReplacedCntlrId
 	}
 	return 0
 }
@@ -21551,7 +21577,7 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x0exfer_name_list\x18\x0f \x03(\tR\fxferNameList\x12$\n" +
 	"\x0emigr_name_list\x18\x10 \x03(\tR\fmigrNameList\x12(\n" +
 	"\x10repair_name_list\x18\x11 \x03(\tR\x0erepairNameList\x12-\n" +
-	"\x13retired_leg_id_list\x18\x12 \x03(\x04R\x10retiredLegIdList\"\xb9\x02\n" +
+	"\x13retired_leg_id_list\x18\x12 \x03(\x04R\x10retiredLegIdList\"\x92\x03\n" +
 	"\x05Cntlr\x12\x1b\n" +
 	"\taddr_port\x18\x01 \x01(\tR\baddrPort\x12-\n" +
 	"\fnvme_tr_conf\x18\x02 \x01(\v2\v.NvmeTrConfR\n" +
@@ -21563,7 +21589,10 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\terr_epoch\x18\x06 \x01(\x04R\berrEpoch\x12\x1a\n" +
 	"\bsettling\x18\a \x01(\bR\bsettling\x12)\n" +
 	"\x10demoted_revision\x18\b \x01(\x04R\x0fdemotedRevision\x12)\n" +
-	"\x10primary_revision\x18\t \x01(\x04R\x0fprimaryRevision\"|\n" +
+	"\x10primary_revision\x18\t \x01(\x04R\x0fprimaryRevision\x12+\n" +
+	"\x11replaced_revision\x18\n" +
+	" \x01(\x04R\x10replacedRevision\x12*\n" +
+	"\x11replaced_cntlr_id\x18\v \x01(\x04R\x0freplacedCntlrId\"|\n" +
 	"\x05Slice\x12\x1b\n" +
 	"\tslice_idx\x18\x01 \x01(\rR\bsliceIdx\x12*\n" +
 	"\rmeta_grp_list\x18\x02 \x03(\v2\x06.GroupR\vmetaGrpList\x12*\n" +

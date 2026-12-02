@@ -1901,6 +1901,16 @@ func FailoverPassingOver(
 		old.Settling = false
 		old.DemotedRevision = revision
 		old.PrimaryRevision = 0
+		// A replacement's mark (replaced_revision) belongs to a primary a
+		// replacement made: the failover clears it on the old primary,
+		// which leaves that role, and on the new one, which takes the role
+		// from no replacement. A coordinator that starts inside the mark's
+		// demotion hold after such a failover so waits for the old
+		// primary's demotion alone (dnv-worker.md, Known limits).
+		old.ReplacedRevision = 0
+		old.ReplacedCntlrId = 0
+		fresh.ReplacedRevision = 0
+		fresh.ReplacedCntlrId = 0
 		fresh.Primary = true
 		fresh.Settling = true
 		fresh.DemotedRevision = 0
@@ -1921,11 +1931,13 @@ func FailoverPassingOver(
 
 // ClearCntlrDemotion clears the demoted_revision of cntlr cntlrId once the
 // sp worker's demotion hold for it, or the fence round after that hold, has
-// ended (dnv-worker.md RW22, RW24): only
-// while the record still carries revision, so that a later failover's value
-// is never lost. It bumps no revision: no agent reads the field, which the
-// cntlr's request leaves out. It reports whether it wrote; a cntlr that is
-// gone is no error, there being nothing left to clear.
+// ended (dnv-worker.md RW22, RW24), and also the replaced_revision and
+// replaced_cntlr_id a replacement of the primary left on it: each mark only
+// while the record still carries revision in it, so that a later failover's
+// or replacement's value is never lost. It bumps no revision: no agent reads
+// the fields, which the cntlr's request leaves out. It reports whether it
+// wrote; a cntlr that is gone is no error, there being nothing left to
+// clear.
 func ClearCntlrDemotion(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -1939,13 +1951,21 @@ func ClearCntlrDemotion(
 		cleared = false
 		key := CntlrKey(cid, spId, cntlrId)
 		cntlr := &pb.Cntlr{}
-		if !s.Get(key, cntlr) ||
-			cntlr.GetDemotedRevision() != revision {
+		if !s.Get(key, cntlr) {
 			return nil
 		}
-		cntlr.DemotedRevision = 0
-		s.Put(key, cntlr)
-		cleared = true
+		if cntlr.GetDemotedRevision() == revision {
+			cntlr.DemotedRevision = 0
+			cleared = true
+		}
+		if cntlr.GetReplacedRevision() == revision {
+			cntlr.ReplacedRevision = 0
+			cntlr.ReplacedCntlrId = 0
+			cleared = true
+		}
+		if cleared {
+			s.Put(key, cntlr)
+		}
 		return nil
 	})
 	if err != nil {
@@ -2730,6 +2750,14 @@ func ReplaceCntlrPassingOver(
 			// A primary replacement's term (cnagent.md CN35): its node
 			// may still hold a stack an earlier cntlr of the pool left.
 			replacement.PrimaryRevision = revision
+			if old.GetPrimary() {
+				// The mark of the primary it deleted (dnv-worker.md RW22):
+				// a coordinator with no child of that primary runs the
+				// demotion hold for it from here, and clears the mark
+				// once that hold and its fence round end.
+				replacement.ReplacedRevision = revision
+				replacement.ReplacedCntlrId = oldId
+			}
 			s.Put(CntlrKey(cid, spId, newId), replacement)
 		}
 		return nil

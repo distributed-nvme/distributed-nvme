@@ -177,8 +177,9 @@ the sp worker alone writes; a record that lacks it reads as a group never
 scheduled, one that lacks `done_epoch` as a group with no check ended so,
 and one that lacks `bound_epoch` as a group whose last request did not end
 at the bound (AR16). Nothing else in the
-schema is this document's; in particular `Cntlr.demoted_revision`, which
-RW22's demotion hold reads and RW22 and RW24 clear, is `architecture.md`'s
+schema is this document's; in particular `Cntlr.demoted_revision`,
+`replaced_revision` and `replaced_cntlr_id`, which RW22's demotion hold
+reads and RW22 and RW24 clear, are `architecture.md`'s
 (Terminology and object model), and `Migration` carries no other field of this
 document's, because no reaction starts a migration (Automatic reactions),
 and leg repair's end of one (AR8) reads its `cutover_pending` and deletes
@@ -830,7 +831,8 @@ list; the flip, which reads the repair's key alone, and
   which the STM could read and takes on the worker's word as the rest. It flips both `primary` booleans, sets the
   new cntlr's `settling` and clears the old one's (HL2), writes the
   revision its own bump writes into the old cntlr's `demoted_revision` and
-  clears the new one's (RW22), writes the same revision into the new
+  clears the new one's, and clears both cntlrs' `replaced_revision` and
+  `replaced_cntlr_id` (RW22), writes the same revision into the new
   cntlr's `primary_revision`, its term, and zeroes the old one's
   (`cnagent.md` CN35), rewrites the SP's
   `CdcEntry` records as `SetCntlrErrEpoch` does — which takes an enabled old
@@ -911,7 +913,9 @@ list; the flip, which reads the repair's key alone, and
   capacity, `CnRev`); creates the new `Cntlr` with the old one's
   `cntlid_slot`, `primary` as requested, `disabled` false, `settling` equal
   to `primary` (HL2) and, when primary, its own bump's revision as its
-  `primary_revision`, its term (`cnagent.md` CN35), its `cntlr_id` the next id (new CN: pointer in,
+  `primary_revision`, its term (`cnagent.md` CN35), and, when the old cntlr
+  was the primary, that revision as its `replaced_revision` and the old
+  cntlr's id as its `replaced_cntlr_id` (RW22), its `cntlr_id` the next id (new CN: pointer in,
   footprint out, capacity, `CnRev`); rewrites the SP's `CdcEntry` records as
   `SetCntlrErrEpoch` does, which drops the old cntlr and lists the new one;
   the `SpConf`; one `SpRev` bump for both halves. It reads no clone: a clone
@@ -1122,8 +1126,10 @@ list; the flip, which reads the repair's key alone, and
   bumped (AR8; `architecture.md`, Migrations).
 * `ClearCntlrDemotion` takes a cntlr id and a revision, and clears the
   cntlr's `demoted_revision` only while the record still carries that
-  revision, with no expected revision and no bump of any revision, since no
-  agent reads the field; a cntlr that is gone is no error (RW22).
+  revision there, and its `replaced_revision` with its `replaced_cntlr_id`
+  only while `replaced_revision` carries it, with no expected revision and
+  no bump of any revision, since no agent reads the fields; a cntlr that is
+  gone is no error (RW22).
 * `SetFenceLastLegs` takes a list of edits, each a group's `GrpRef` and a
   leg id, zero for none, and writes each group's `fence_last_leg_id` where
   it differs, in one STM with no expected revision, no level check and no
@@ -2433,10 +2439,10 @@ legs until its agent has applied its demotion (`architecture.md`, Failover, and
 (`cnagent.md` CN34) — therefore remains only for an old primary that
 does not apply its demotion, or a deleted primary whose controller node
 does not tear its stack down, within RW22's wait; for a primary a
-replacement deletes when a coordinator that has just started fans the
-replacement out; and for a failed-over primary that a replacement deletes
-inside the demotion hold when the pool's owner changes before that hold
-ends (Known limits).
+replacement an older build committed deletes when a coordinator that has
+just started fans the replacement out; and for a failed-over primary that
+a replacement deletes inside the demotion hold when the pool's owner
+changes before that hold ends (Known limits).
 Hosts that follow the discovery log have dropped the path of one that
 cannot be reached by the end of the whole wait (RW22; `architecture.md`,
 Known limits). The wait is the demotion hold's own cost: a failover whose
@@ -2560,7 +2566,7 @@ agent answers the first Check at that revision with a clean standby shape,
 RW4 step 5 finds nothing to re-sync, and HL2 would settle the promoted
 cntlr on that reply.
 
-RW22. **Demotion hold.** A fan-out **demotes** a cntlr in three cases: the
+RW22. **Demotion hold.** A fan-out **demotes** a cntlr in four cases: the
 cntlr's running child was last handed a primary plan and the fan-out's plan
 makes it a standby, which only a failover does in production, on either of
 AR5's triggers; the fan-out's plan makes it a standby and its record names
@@ -2572,9 +2578,16 @@ record at that revision or a newer one in the marks a fence round keeps and
 a hold that ends a round takes over (below); and the cntlr's
 running child was last handed a primary plan and the `SpConf` no longer
 lists it, in an SP that is not being drained, as after a cntlr replacement
-of the primary (AR7), which deleted it. A primary the conf still lists but
-the fan-out leaves idle (RW14), and one the sp drain deletes (SPD8), are no
-demotion. Such a fan-out runs a
+of the primary (AR7), which deleted it; and, where no child of the
+coordinator's was handed that deleted primary's plan, in an SP that is not
+being drained, the cntlr a primary's record names as the primary its
+replacement deleted (`replaced_cntlr_id`, with the replacement's revision
+in `replaced_revision`, which `model.ReplaceCntlr` writes in the
+replacement's own transaction, MD6), demoted at that revision, unless the
+demotion hold already waits for it at that revision or a newer one, or
+holds the primary's mark at that revision or a newer one in the marks. A
+primary the conf still lists but the fan-out leaves idle (RW14), and one
+the sp drain deletes (SPD8), are no demotion. Such a fan-out runs a
 demotion hold ahead of RW14's sides-first
 hold: the demoted cntlr is handed its plan at once (RW6), and the side half
 and every other cntlr's request are held until each demoted cntlr's child
@@ -2668,9 +2681,15 @@ path see their IO wait for the new path instead of failing on the fence. A
 replacement of a standby is no demotion and keeps RW14's order, unless it
 comes during a demotion hold, which holds it like any other fan-out
 (above). A coordinator that has just started after a replacement of the
-primary has neither a child of the deleted cntlr nor its record, so its
-fan-out keeps RW14's order (Known limits). The demotion hold is no
-correctness dependency (`architecture.md`, [D16]): at its end the sides go
+primary, with no child of the deleted cntlr, demotes that cntlr by the
+new primary's mark, and its demotion hold, for which nothing reports,
+runs to its timer; the demotion hold's end, or its fence round's, clears
+the mark as it clears a record's demotion, only while the record still
+carries the revision, in a write that bumps no revision, and keeps it
+while the round runs, so a coordinator that starts then still finds it. A
+replacement an older build committed leaves no mark, so its fan-out by a
+coordinator that has just started keeps RW14's order (Known limits). The
+demotion hold is no correctness dependency (`architecture.md`, [D16]): at its end the sides go
 whether the old primary reported or not.
 
 RW24. **Fence round.** At the end of RW22's demotion hold, by its reports
@@ -2841,8 +2860,8 @@ length to zero, was refused by RW14's gate instead.
 RW16. **Cntlr request.** A `SyncupCntlrRequest` carrying `cluster_id`,
 `cn_id`, the `cntlr_pointer` (sp id, cntlr id), the revision, `bdev_conf`
 from the `SpConf`, `sp_level`, `cntlr` (the `Cntlr` record, its
-`demoted_revision` left out: RW22's field is the worker's alone, and its
-clear bumps no revision), `id_to_slice`
+`demoted_revision`, `replaced_revision` and `replaced_cntlr_id` left out:
+RW22's fields are the worker's alone, and their clear bumps no revision), `id_to_slice`
 keyed by the slice id rendered with `IdKeyFmt` — the key the cn agent reads
 —, every group's `fence_last_leg_id` left out of it and of `clone_list`'s
 clone meta groups for the same reason (RW24), `td_list` in `td_name_list` order, `nqn_to_subsystem`, `clone_list`,
@@ -4788,8 +4807,9 @@ scan could not exclude: `reaction skipped` (`candidate changed`), and the next
 pass plans from a snapshot that holds it. The fan-out of a replacement of
 the primary runs RW22's demotion hold for the deleted cntlr before it tells
 the sides, when the coordinator has a running child of that cntlr last
-handed the primary plan; a coordinator that has just started holds
-nothing (RW22; Known limits).
+handed the primary plan, and otherwise by the mark the replacement leaves
+on the new primary's record; a coordinator that has just started holds
+nothing for a replacement an older build committed (RW22; Known limits).
 
 The new CN takes no clone's metadata: a primary on it builds every clone
 of the SP over the clone's clone meta group (`cnagent.md` CN18), so the
@@ -6377,10 +6397,10 @@ end of RW22's demotion
 hold by its timer, one record per demotion hold and never per round, and expected
 at every failover whose old primary does not report its demotion applied
 within the wait — always for an old primary on a dead CN, or one cut off
-from the worker — and at a replacement of the primary fanned out by a
-coordinator with a running child of the deleted cntlr, which then reports
-nothing (RW22); `sp demotion clear failed` a clear of a
-demoted cntlr's `demoted_revision` at the end of that hold, or of the
+from the worker — and at a replacement of the primary, whose deleted
+cntlr reports nothing (RW22); `sp demotion clear failed` a clear of a
+demoted cntlr's `demoted_revision`, or of a replacement's mark, at the end
+of that hold, or of the
 fence round after it, that failed, with its error (RW22); `sp fence round
 ended` the end of RW24's fence
 round by its reports or its bound, one record per such end, with the count
@@ -6913,9 +6933,9 @@ future revision, which no suite's etcd answers, no case reading from a
 member that lags behind the read; AR8's
 end of a bad leg's migration, its repair of a leg for md's bad-block
 ranges and its cancel joined to the next create
-(`CancelAndCreateRepair`); RW22's demotion read from a cntlr's record by a
-coordinator with no running child of it, the clear of the record at the
-hold's end, and the hold at a replacement of the primary, which the
+(`CancelAndCreateRepair`); RW22's demotion read from a cntlr's record, or
+from a replacement's mark, by a coordinator with no running child of it,
+the clear of either at the hold's end, and the hold at a replacement of the primary, which the
 reaction case's replacement of its sole primary runs and no assertion
 reads; RW24's fence round, since no fake reports md's slot of a member,
 so no case's fan-out runs a round, the end-to-end suite running it with
@@ -7957,8 +7977,8 @@ caught.
   only when it does not apply it within that wait, or when a replacement
   deletes it inside the demotion hold and the pool's owner changes before
   the hold ends (below); a replaced primary is
-  fenced at the end of that wait, or at once by a coordinator that fans
-  the replacement out with no running child of it (below). Hosts that follow the discovery log have dropped the path
+  fenced at the end of that wait, save after a replacement an older build
+  committed (below). Hosts that follow the discovery log have dropped the path
   of one that cannot be reached by the end of the whole wait (RW22), a
   stale discovery view aside (`architecture.md`, Known limits); one whose
   agent applies its demotion late — a converge that waits for the cntlr's
@@ -7981,8 +8001,7 @@ caught.
   read since the upgrade, or one whose record's leg the group no longer
   holds — has no fence-last leg for it, so a
   failover or a replacement of the primary that it fans out hands that
-  group's sides at once, as does a replacement of the primary fanned out
-  with no demotion hold (below). A reading taken from the record holds
+  group's sides at once. A reading taken from the record holds
   every leg of the group in sync, so the round waits for more sides than
   md holds, which costs only time. A report reads a group only while the
   group's array row reads `OK` (`cnagent.md` CN28), so a primary that has
@@ -8044,19 +8063,27 @@ caught.
   destination whose child has not reported since that child started —
   after a worker restart, a handoff or the diff's restart of the child —
   shows no copy either, so its migration waits as well until it reports.
-* **A replacement of the primary fanned out by a coordinator that has just
-  started holds nothing.** RW22 finds a deleted primary only through its
-  running child, and a replacement leaves no record of the cntlr it
-  deleted. A coordinator that has just started, after a restart or a
-  handoff, has no cntlr child until its first hold starts them, so a
-  replacement of the primary whose fan-out reaches it then runs in RW14's
-  order, and its sides can fence the old primary while that primary still
-  serves its hosts: RW14's fence-first window, for any host still on the
-  old primary's path (`architecture.md`, Known limits). A failover has
-  this window only when a replacement deletes its old primary inside the
-  demotion hold and the pool's owner changes before the hold ends, since
-  the record goes with the cntlr; otherwise its record names the demotion
-  (RW22).
+* **A replacement of the primary an older build committed holds nothing
+  at a coordinator that has just started.** RW22 finds a deleted primary
+  through its running child or through the mark the replacement leaves on
+  the new primary's record (`replaced_revision`, `replaced_cntlr_id`),
+  which a build without the mark does not write. A coordinator that has
+  just started, after a restart or a handoff, has no cntlr child until its
+  first hold starts them, so a replacement of the primary with no mark
+  whose fan-out reaches it then runs in RW14's order, and its sides can
+  fence the old primary while that primary still serves its hosts: RW14's
+  fence-first window, for any host still on the old primary's path
+  (`architecture.md`, Known limits). A failover has this window only when
+  a replacement deletes its old primary inside the demotion hold and the
+  pool's owner changes before the hold ends, since the record goes with
+  the cntlr and a replacement of a standby leaves no mark; otherwise its
+  record names the demotion (RW22). A replacement of the primary whose new
+  primary a failover demotes inside the replacement's demotion hold has
+  the same window when the pool's owner changes before that hold ends:
+  the failover clears the mark (MD6), and the hold the new coordinator
+  runs from the failover's record waits for the demoted cntlr's report
+  alone, which its live agent gives at once, and not for the deleted
+  primary's teardown.
 * **A lost thin id costs a failover or a replacement, and the second refusals
   that bound them are a memory.** The same holds for a new volume's thin id
   the cn agent does not adopt (`cnagent.md` CN14). A report marks a created td's lost thin

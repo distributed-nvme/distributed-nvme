@@ -2036,6 +2036,14 @@ func TestFailover(t *testing.T) {
 	stale := env.cntlr(opsCntlrB)
 	stale.DemotedRevision = 7
 	mustPut(t, env.cli, CntlrKey(env.cid, opsSpId, opsCntlrB), stale)
+	// The mark of a replacement that made the old primary (RW22), and a
+	// stale one on the standby, as an older build's rewrite can leave.
+	marked := env.cntlr(opsCntlrA)
+	marked.ReplacedRevision, marked.ReplacedCntlrId = 6, 99
+	mustPut(t, env.cli, CntlrKey(env.cid, opsSpId, opsCntlrA), marked)
+	stale = env.cntlr(opsCntlrB)
+	stale.ReplacedRevision, stale.ReplacedCntlrId = 5, 98
+	mustPut(t, env.cli, CntlrKey(env.cid, opsSpId, opsCntlrB), stale)
 	revBefore := env.spRev()
 	now := uint64(1000 + common.DefaultPrimaryUnhealthy)
 	if err := Failover(
@@ -2081,6 +2089,15 @@ func TestFailover(t *testing.T) {
 	}
 	if got := env.cntlr(opsCntlrB).GetDemotedRevision(); got != 0 {
 		t.Errorf("the new primary's demoted_revision: got %d, want 0", got)
+	}
+	// RW22: the failover clears a replacement's mark on both cntlrs.
+	for _, id := range []uint64{opsCntlrA, opsCntlrB} {
+		if got := env.cntlr(id); got.GetReplacedRevision() != 0 ||
+			got.GetReplacedCntlrId() != 0 {
+			t.Errorf("cntlr %d's replacement mark: revision %d, cntlr %d;"+
+				" want none", id, got.GetReplacedRevision(),
+				got.GetReplacedCntlrId())
+		}
 	}
 	// Re-running is refused: the old cntlr is not primary any more.
 	err := Failover(
@@ -3130,6 +3147,11 @@ func TestReplaceCntlr(t *testing.T) {
 	if fresh.GetSettling() {
 		t.Errorf("a standby replacement must not be settling (HL2)")
 	}
+	// RW22: only a replacement of the primary leaves a mark.
+	if fresh.GetReplacedRevision() != 0 || fresh.GetReplacedCntlrId() != 0 {
+		t.Errorf("a standby replacement's mark: revision %d, cntlr %d; want "+
+			"none", fresh.GetReplacedRevision(), fresh.GetReplacedCntlrId())
+	}
 	conf := env.spConf()
 	if conf.GetNextId() != opsNextId+1 {
 		t.Errorf("next_id: got %d, want %d", conf.GetNextId(), opsNextId+1)
@@ -3219,6 +3241,14 @@ func TestReplaceCntlrSolePrimary(t *testing.T) {
 	// cnagent.md CN35: a primary replacement's term is its own revision.
 	if got := fresh.GetPrimaryRevision(); got != revBefore+1 {
 		t.Errorf("primary_revision: got %d, want %d", got, revBefore+1)
+	}
+	// dnv-worker.md RW22: the replacement's mark names its revision and the
+	// primary it deleted.
+	if fresh.GetReplacedRevision() != revBefore+1 ||
+		fresh.GetReplacedCntlrId() != opsCntlrA {
+		t.Errorf("the replacement's mark: revision %d, cntlr %d; want %d, %d",
+			fresh.GetReplacedRevision(), fresh.GetReplacedCntlrId(),
+			revBefore+1, opsCntlrA)
 	}
 	if !fresh.GetSettling() {
 		t.Errorf("a primary replacement must be settling (HL2)")
@@ -3661,6 +3691,69 @@ func TestClearCntlrDemotion(t *testing.T) {
 		999, 40)
 	if err != nil || cleared {
 		t.Fatalf("a cntlr that is gone: cleared %v, err %v", cleared, err)
+	}
+}
+
+// TestReplaceCntlrAsPrimaryOfAStandbyLeavesNoMark: a replacement asked as
+// primary of a standby, in a pool with no primary, deletes no primary, so
+// it leaves no replacement's mark (dnv-worker.md RW22).
+func TestReplaceCntlrAsPrimaryOfAStandbyLeavesNoMark(t *testing.T) {
+	env := newOpsEnv(t)
+	noPrimary := env.cntlr(opsCntlrA)
+	noPrimary.Primary = false
+	mustPut(t, env.cli, CntlrKey(env.cid, opsSpId, opsCntlrA), noPrimary)
+	env.setCntlrErr(opsCntlrB, 1000)
+	now := uint64(1000 + common.DefaultCntlrUnhealthy)
+	newId, err := ReplaceCntlr(
+		env.ctx, env.cli, env.cid, opsShard, opsSpId, opsSpName,
+		opsCntlrB, env.cnCand(opsCnC), []string{opsCnA}, true, now,
+	)
+	if err != nil {
+		t.Fatalf("ReplaceCntlr: %v", err)
+	}
+	fresh := env.cntlr(newId)
+	if !fresh.GetPrimary() {
+		t.Fatalf("the replacement is not the primary: %v", fresh)
+	}
+	if fresh.GetReplacedRevision() != 0 || fresh.GetReplacedCntlrId() != 0 {
+		t.Errorf("a replacement of a standby left a mark: revision %d, "+
+			"cntlr %d", fresh.GetReplacedRevision(),
+			fresh.GetReplacedCntlrId())
+	}
+}
+
+// TestClearCntlrDemotionClearsTheReplacementMark: one call clears whichever
+// mark carries its revision, the replacement's (replaced_revision with
+// replaced_cntlr_id) or the demotion's, and leaves the other.
+func TestClearCntlrDemotionClearsTheReplacementMark(t *testing.T) {
+	env := newOpsEnv(t)
+	cntlr := env.cntlr(opsCntlrA)
+	cntlr.DemotedRevision = 40
+	cntlr.ReplacedRevision, cntlr.ReplacedCntlrId = 50, 99
+	mustPut(t, env.cli, CntlrKey(env.cid, opsSpId, opsCntlrA), cntlr)
+	spRev := env.spRev()
+	store := env.storeRev()
+	cleared, err := ClearCntlrDemotion(env.ctx, env.cli, env.cid, opsSpId,
+		opsCntlrA, 49)
+	if err != nil || cleared || env.storeRev() != store {
+		t.Fatalf("a clear of another revision: cleared %v, err %v; want "+
+			"no write", cleared, err)
+	}
+	cleared, err = ClearCntlrDemotion(env.ctx, env.cli, env.cid, opsSpId,
+		opsCntlrA, 50)
+	if err != nil || !cleared {
+		t.Fatalf("the clear: cleared %v, err %v", cleared, err)
+	}
+	got := env.cntlr(opsCntlrA)
+	if got.GetReplacedRevision() != 0 || got.GetReplacedCntlrId() != 0 {
+		t.Errorf("the replacement's mark after its clear: %v", got)
+	}
+	if got.GetDemotedRevision() != 40 {
+		t.Errorf("demoted_revision: got %d, want 40 kept",
+			got.GetDemotedRevision())
+	}
+	if env.spRev() != spRev {
+		t.Errorf("SpRev moved: %d, want %d", env.spRev(), spRev)
 	}
 }
 
