@@ -44,11 +44,13 @@ import (
 
 // groupOverrideWords are the words of --override, each naming one kind of
 // forced-start refusal the start passes (cnagent.md CN12): an older named
-// leg, a bad-block list on the named leg, and a partial taken-back leg.
+// leg, a bad-block list on the named leg, a named new leg of the open repair
+// that carries one, and a partial taken-back leg.
 var groupOverrideWords = map[string]pb.ForcedStartOverride{
-	"older-leg":  pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG,
-	"bad-blocks": pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS,
-	"partial":    pb.ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL,
+	"older-leg":   pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG,
+	"bad-blocks":  pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS,
+	"partial":     pb.ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL,
+	"copy-target": pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET,
 }
 
 // groupOverridesOf is --override, a comma-split list of groupOverrideWords
@@ -68,7 +70,7 @@ func groupOverridesOf() ([]pb.ForcedStartOverride, error) {
 		override, ok := groupOverrideWords[strings.TrimSpace(item)]
 		if !ok {
 			return nil, fmt.Errorf("invalid --override %q: want a comma "+
-				"list of older-leg, bad-blocks and partial", item)
+				"list of older-leg, bad-blocks, partial and copy-target", item)
 		}
 		out = append(out, override)
 	}
@@ -82,8 +84,11 @@ const groupOverrideHelp = "comma list of the forced-start refusals to " +
 	"higher md change count of the same array, so newer data, which is " +
 	"lost or left out; bad-blocks, the named leg carries a bad-block list, " +
 	"which the start drops, so md serves the listed regions as written; " +
-	"partial, the named leg is a taken-back leg md once wrote onto. A " +
-	"start passes only the kinds named"
+	"partial, the named leg is a taken-back leg md once wrote onto; " +
+	"copy-target, the named leg is a new leg of the open repair, which md " +
+	"copies onto, and carries a bad-block list, which can name regions md " +
+	"never copied (such a start needs bad-blocks too). A start passes only " +
+	"the kinds named"
 
 // registerGroup adds the `group` noun to the root. The two writes carry an
 // `sp_rev` token when --rev is given (CT3); the inspect, a read, carries
@@ -160,8 +165,9 @@ func groupInspectCmd() *cobra.Command {
 // below that of a full member of the same array the start would zero, or of
 // the open repair's bad leg, which the start leaves out of the array;
 // bad-blocks, a named leg that carries a bad-block list, which the start
-// drops (cnagent.md CN12); partial, a taken-back leg that carries the
-// partial mark (architecture.md, Retired legs). A start passes a refusal
+// drops (cnagent.md CN12); copy-target, a named new leg of the open repair
+// that carries one, which so needs bad-blocks too; partial, a taken-back leg
+// that carries the partial mark (architecture.md, Retired legs). A start passes a refusal
 // only when its word is named, so an override given for one passes no
 // other. dnvctl checks the words alone and none of the pairings: a
 // --cancel with a non-zero --leg or with --override, a word typed twice and

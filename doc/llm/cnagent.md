@@ -2606,7 +2606,20 @@ dm-clone (CN18).
      a half-copied leg that md marked in sync by mistake (Known limits)
      those are regions it never copied, another pool's bytes among them, so
      the drop is the operator's choice, which `InspectGrp`'s list length per
-     member and the dry run's update show first.
+     member and the dry run's update show first. A named leg that is a new
+     leg of the open repair, which is no leg of the `leg_list`, and carries
+     a bad-block list is a second refusal, of the kind `COPY_TARGET`
+     (`copyTargetRefusal`), met right after the list's and judged the same
+     way. Reason: md ends a copy onto a repair's new leg, once the leg it
+     copied from comes back before the broken array is stopped, by marking
+     the new leg in sync with the regions it never copied in its list, and
+     writes a list onto the leg that came back too, with the same change
+     count (Known limits); the leg that kept the data is the one to start
+     from, and a word of its own for the new leg keeps `BAD_BLOCKS`, which
+     that leg needs, from also passing a start from the copy. The guard
+     holds while the repair is open: after its finish the leg is a leg of
+     the `leg_list`, and a leg of the list md re-added earlier looks the
+     same.
   3. Every other member the forced start keeps, the open repair's bad leg
      excepted, is available this pass and its superblock read answers, each
      read before step 4 zeroes any; otherwise the row names the first that is
@@ -2625,7 +2638,8 @@ dm-clone (CN18).
      (`ForcedStart.force`; `forcedStartPasses`; `architecture.md`, Upgrade in
      lockstep); the gateway alone judges `PARTIAL`, at the mark's write.
      Nothing is zeroed. The error reads "forced start refused (", the kinds'
-     words ("bad-blocks", "older-leg"), each once in the order met, joined by
+     words ("bad-blocks", "copy-target", "older-leg"), each once in the order
+     met, joined by
      ", ", then "): ", then each refusal, joined by "; ", so the row, cut to
      the row text cap (`architecture.md`, Live-state reporting), keeps the
      kinds at its head; and a Warn record, `forced start refused`, names the
@@ -2779,8 +2793,10 @@ dm-clone (CN18).
   above that holds the array, and, with no array of the group there,
   nothing for a refusal that lasts — a named leg
   that is no full member, carries a bad-block list under a mark that does
-  not pass `BAD_BLOCKS`, or is older than a member the start would zero
-  under a mark that does not pass `OLDER_LEG` — nor while the
+  not pass `BAD_BLOCKS`, is a new leg of the open repair that carries one
+  under a mark that does not pass `COPY_TARGET`, or is older than a member
+  the start would zero under a mark that does not pass `OLDER_LEG` — nor
+  while the
   named leg or a member the start would zero is not available, a kept new
   leg still provisioning among them, whose sides' provisioned flip raises
   the pool's revision (`dnv-worker.md` RW18); the open repair's bad leg,
@@ -6185,8 +6201,8 @@ the refusals the request does not pass, make the refusal, word for word the
 real start's, both cut alike to the row text cap (`architecture.md`,
 Live-state reporting), or else the reply names the members it would zero,
 in order, and the assembly's update; and, beside either, the list of every refusal an
-override passes that the checks met (CN12, step 2's bad-block list and step
-3's older members), passed or not, in that order, each with its kind
+override passes that the checks met (CN12, step 2's bad-block list and
+copy target and step 3's older members), passed or not, in that order, each with its kind
 (`ForcedStartOverride`), its text cut to the row text cap and whether the
 request names its kind, so one dry run shows them all, where the row
 of a start they refuse is cut to the cap with their kinds at its head. The
@@ -7707,9 +7723,14 @@ stores instead is CN23's.
   the stop writes one onto it, both with the same change count. The forced
   start refuses a named leg with a list unless the mark passes
   `BAD_BLOCKS`, and passing it drops the list (CN12). That is right for the
-  leg that kept the data. When the mark names the new leg and passes the
-  list, the array serves the regions md never copied onto it as whatever
-  that leg held there, with no error. The leg md copied from holds the
+  leg that kept the data. While the repair is open the leg md copied onto
+  is its new leg, and a named new leg with a list is refused of the kind
+  `COPY_TARGET` too (`copyTargetRefusal`), so a mark that names it passes
+  both kinds by name. After the repair's finish the leg is a leg of the
+  `leg_list` like any other, and so is a leg of the list md re-added
+  earlier: when the mark names such a leg and passes the list, the array
+  serves the regions md never copied onto it as whatever that leg held
+  there, with no error. The leg md copied from holds the
   data, not the new leg it copied onto, and only the operator can tell them
   apart; the override is their choice, which the list's length per member
   in `InspectGrp` shows first. A mark written while the leg that kept the

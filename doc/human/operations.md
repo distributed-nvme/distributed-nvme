@@ -381,15 +381,18 @@ everything the wiped legs hold that the named leg does not hold.
   old identity. Change counts can be compared only between legs of the
   same identity.
 - An **override** of a mark lets the start go on past one kind of
-  refusal. There are three kinds, each named by a word: `older-leg`, a
+  refusal. There are four kinds, each named by a word: `older-leg`, a
   full member of the named leg's identity that the start wipes, or the open
   repair's bad leg, which the start leaves out of the array, has a higher
   change count than the named leg (a leg of another identity, a half-copied
   leg or a leg with no superblock is never compared);
   `bad-blocks`, the named leg carries a bad-block list, which the start
-  drops; and `partial`, a repair took the named leg back after md wrote
-  onto it. A start passes a refusal only when the mark names its word, so
-  an override given for one kind passes no other.
+  drops; `copy-target`, the named leg is a new leg of the open repair, the
+  leg md copies onto, and carries a bad-block list, which can name regions
+  md never copied, so such a start needs `bad-blocks` too; and `partial`,
+  a repair took the named leg back after md wrote onto it. A start passes
+  a refusal only when the mark names its word, so an override given for
+  one kind passes no other.
 - The **keep flag** of a retired leg keeps the worker from deleting it.
 - The **operator-in-charge flag** of a group is the operator's mark that
   keeps the worker's repairs off the group.
@@ -424,7 +427,9 @@ the real start. Beside that, its `refusal_list` lists each refusal an
 override passes that it meets, in this order: a leg a repair took back
 after md wrote onto it (`FORCED_START_OVERRIDE_PARTIAL`, the word
 `partial`), a bad-block list on the named leg
-(`FORCED_START_OVERRIDE_BAD_BLOCKS`, `bad-blocks`), and each full member
+(`FORCED_START_OVERRIDE_BAD_BLOCKS`, `bad-blocks`), the same list on a
+named new leg of the open repair (`FORCED_START_OVERRIDE_COPY_TARGET`,
+`copy-target`), and each full member
 of the named leg's identity that it wipes whose change count is above the
 named leg's (`FORCED_START_OVERRIDE_OLDER_LEG`, `older-leg`), the open
 repair's bad leg among them while it serves, which the start neither wipes
@@ -451,7 +456,7 @@ named leg carries a bad-block list. The cn agent suite's stage `badstart` reads 
 refusals, and so do its stage `forced` and the end-to-end suite's react
 case when the named leg carries a bad-block list; a start that names one
 override and is refused for another kind is tested only by unit tests:
-those of the cn agent for `older-leg` and `bad-blocks`, and those of the
+those of the cn agent for `older-leg`, `bad-blocks` and `copy-target`, and those of the
 gateway for `partial`. A start refused as older than the open repair's bad
 leg is tested only by unit tests of the cn agent. The dry run over an array that a device holds open
 is tested only by a unit test of the cn agent, for a slice's group.
@@ -514,7 +519,11 @@ Choose the leg with these rules:
    `bad-blocks`. The start drops the list, and md then serves the listed
    regions from what the leg holds there. That is right for the leg md
    copied from, whose list the array's stop wrote, and wrong for the leg it
-   copied onto. `dnvctl group inspect` shows each leg's list length.
+   copied onto. While the repair is open, the leg md copied onto is its new
+   leg, and a mark naming it is refused also as `copy-target` unless the
+   mark passes that word too. Once the repair has finished, that leg is a
+   leg of the list like any other, and only rule 3 tells them apart.
+   `dnvctl group inspect` shows each leg's list length.
 5. A leg of another identity is from before an earlier forced start.
    Nothing compares it with the others: a mark naming it wipes the legs of
    the current identity, with no refusal and no warning in the dry run.
@@ -603,6 +612,9 @@ Steps that can lose data:
 - `--override bad-blocks` drops the named leg's bad-block list. If two legs
   have the same change count and you name the wrong one, hosts read the
   regions md never copied as whatever that leg's disk held, with no error.
+  While the repair is open, a mark naming its new leg also needs
+  `--override copy-target`; after the repair's finish, nothing but you
+  tells the two legs apart.
 - A start from an older copy restores this group alone. The pool's other
   groups keep their newer state, so the pool's volumes can mix old and new
   blocks. For a data group, a block first written since that copy can read
@@ -674,9 +686,10 @@ bad-block lists on both legs, and you can no longer tell the two legs
 apart.
 
 Steps that can lose data: if md has already marked the half-copied leg in
-sync, a mark naming it is refused for its bad-block list only while it
-does not pass `bad-blocks`. Passing it, hosts read the regions md never
-copied as whatever that leg's disk held.
+sync, a mark naming it is refused for its bad-block list unless it passes
+`bad-blocks`, and, while the repair is open, as the repair's new leg
+unless it passes `copy-target` too. Passing both, hosts read the regions md
+never copied as whatever that leg's disk held.
 
 When to stop: the leg that kept the data will never come back. A retired
 leg of the group may still hold an older copy: see "Starting from a
@@ -716,7 +729,9 @@ Safe steps:
    a list from its time in the array, for example when md recorded bad
    blocks on it before a repair replaced it. `--override bad-blocks` drops
    the list, and md then serves those regions from what the leg holds
-   there. Add `--override bad-blocks` to the dry run and to the mark only
+   there. A taken-back leg is a new leg of the repair, so with a list the
+   dry run also lists `copy-target`, and the start needs both words. Add
+   `--override bad-blocks,copy-target` to the dry run and to the mark only
    if you accept that; otherwise stop. If the repair's bad leg serves and
    is newer than the taken-back leg, the dry run lists it as `older-leg`:
    the start would leave its newer data out of the array, so stop and read
@@ -734,7 +749,8 @@ pool's bytes. For a slice's meta group, a start from an older copy costs
 more: the steps that can lose data of "Which leg to choose" say what.
 
 When to stop: as in steps 2, 4 and 5, the refusal for a bad-block list
-included when you do not accept what `--override bad-blocks` does.
+included when you do not accept what `--override bad-blocks` and
+`--override copy-target` do.
 
 Tested: the cn agent suite, repair case, stage `restore`; the end-to-end
 suite, react case, its second forced start.

@@ -853,7 +853,9 @@ words each sent as its kind in `override_list`, in the order typed:
 is below that of a full member of the same array, which it overwrites, or
 of the open repair's bad leg, which it leaves out of the array;
 `bad-blocks`, from a named leg that carries a bad-block list, which it
-drops (`architecture.md`, Repair, Forced start); and `partial`, so that
+drops (`architecture.md`, Repair, Forced start); `copy-target`, from a
+named leg that is a new leg of the open repair and carries a bad-block
+list, which so needs `bad-blocks` too; and `partial`, so that
 the mark may name a taken-back leg that carries the partial mark
 (`architecture.md`, Retired legs). A start passes a refusal only when its
 word is named, which the leaf's help says. An item that is no word, an

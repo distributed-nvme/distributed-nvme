@@ -228,7 +228,7 @@ func setupInspectGrp(fs *flag.FlagSet) job {
 	fs.Var(&leg, "leg", "leg_id of the dry run's named leg (optional)")
 	var overrides overrideList
 	fs.Var(&overrides, "override",
-		"override_list: older-leg,bad-blocks,partial or raw numbers")
+		"override_list: older-leg,bad-blocks,partial,copy-target or raw numbers")
 	return func(
 		ctx context.Context,
 		client pb.GatewayClient,
@@ -261,7 +261,7 @@ func setupForceStartGrp(fs *flag.FlagSet) job {
 		"cancel — withdraw the group's forced-start mark")
 	var overrides overrideList
 	fs.Var(&overrides, "override",
-		"override_list: older-leg,bad-blocks,partial or raw numbers")
+		"override_list: older-leg,bad-blocks,partial,copy-target or raw numbers")
 	return func(
 		ctx context.Context,
 		client pb.GatewayClient,

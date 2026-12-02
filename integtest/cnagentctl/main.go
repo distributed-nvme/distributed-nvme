@@ -56,17 +56,19 @@ func (h *hexUint) Set(s string) error {
 }
 
 // overrideList is a forced start's comma list of refusals to pass, each by
-// dnvctl's word (older-leg, bad-blocks, partial), as InspectGrp's
-// override_list (cnagent.md CN31); an unknown word is a parse error.
+// dnvctl's word (older-leg, bad-blocks, partial, copy-target), as
+// InspectGrp's override_list (cnagent.md CN31); an unknown word is a parse
+// error.
 type overrideList []pb.ForcedStartOverride
 
 func (o *overrideList) String() string { return fmt.Sprint([]pb.ForcedStartOverride(*o)) }
 
 func (o *overrideList) Set(s string) error {
 	words := map[string]pb.ForcedStartOverride{
-		"older-leg":  pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG,
-		"bad-blocks": pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS,
-		"partial":    pb.ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL,
+		"older-leg":   pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG,
+		"bad-blocks":  pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS,
+		"partial":     pb.ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL,
+		"copy-target": pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET,
 	}
 	*o = nil
 	for _, item := range strings.Split(s, ",") {
@@ -756,7 +758,7 @@ func cmdInspectGrp(args []string) {
 	fs.Var(&leg, "leg", "the dry run's named leg (optional)")
 	var overrides overrideList
 	fs.Var(&overrides, "override",
-		"the dry run's refusals to pass: older-leg,bad-blocks,partial")
+		"the dry run's refusals to pass: older-leg,bad-blocks,partial,copy-target")
 	parseFlags(fs, args)
 
 	conn, client, err := g.dial()

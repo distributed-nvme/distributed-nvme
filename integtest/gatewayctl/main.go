@@ -136,18 +136,20 @@ func (h *hexUint) Set(s string) error {
 }
 
 // overrideList is a forced start's comma list of refusals to pass
-// (ForceStartGroupRequest.override_list): each item dnvctl's word (older-leg,
-// bad-blocks, partial) or a raw number, so the suite can send a value that
-// names no refusal and see the gateway refuse it.
+// (ForceStartGroupRequest.override_list): each item dnvctl's word
+// (older-leg, bad-blocks, partial, copy-target) or a raw number, so the
+// suite can send a value that names no refusal and see the gateway refuse
+// it.
 type overrideList []pb.ForcedStartOverride
 
 func (o *overrideList) String() string { return fmt.Sprint([]pb.ForcedStartOverride(*o)) }
 
 func (o *overrideList) Set(s string) error {
 	words := map[string]pb.ForcedStartOverride{
-		"older-leg":  pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG,
-		"bad-blocks": pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS,
-		"partial":    pb.ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL,
+		"older-leg":   pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG,
+		"bad-blocks":  pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS,
+		"partial":     pb.ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL,
+		"copy-target": pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET,
 	}
 	*o = nil
 	for _, item := range strings.Split(s, ",") {

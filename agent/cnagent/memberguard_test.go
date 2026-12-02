@@ -1,6 +1,8 @@
 package cnagent
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1005,4 +1007,128 @@ func TestForcedStartDoesNotWaitForTheRepairsBadLeg(t *testing.T) {
 		assertNoCall(t, f.node, zeroOf(f.leg1))
 		assertOk(t, info.GetGrpIdToMdRaid()[testDataGrp], "grp data")
 	})
+}
+
+// TestForcedStartRefusesACopyTargetWithAList pins CN12's copy-target
+// refusal: a named leg that is a new leg of the group's open repair and
+// carries a bad-block list may be a copy md ended by marking it in sync,
+// the regions it never copied in the list, which the start's drop of the
+// list would serve from what the leg's disk held. The mark that passes
+// bad-blocks alone is refused for the copy target, with nothing zeroed;
+// the dry run lists the list as passed and the copy target as not; a mark
+// that passes both starts the array from the leg and drops its list.
+func TestForcedStartRefusesACopyTargetWithAList(t *testing.T) {
+	f := downFix(t, repairReq(3, pb.RepStage_REP_STAGE_CREATED, false,
+		repOpts{standby: true}))
+	f.badLegDead()
+	f.node.setSuperblock(f.newLegDev, fakeSuperblock{
+		role: "Active device 1", events: 40, badBlocks: 3})
+	f.node.forgetTraces()
+	info := f.syncup(t, withOverrides(
+		repairReq(4, pb.RepStage_REP_STAGE_CREATED, false), repNewLeg,
+		pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS))
+	assertErrorDetails(t, info.GetGrpIdToMdRaid()[testDataGrp],
+		"forced start refused (copy-target): named leg 0x7b is a new leg",
+		"grp data")
+	assertNoCall(t, f.node, "--zero-superblock")
+	assertNoCall(t, f.node, "cmd mdadm --assemble "+f.mdDev)
+	f.assertForcedStartUnnamed(t, 4, "a copy target with a list")
+
+	f.node.Reset()
+	dry := f.inspect(t, repNewLeg,
+		pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS).GetDryRun()
+	var kinds []string
+	for _, r := range dry.GetRefusalList() {
+		kinds = append(kinds, fmt.Sprintf("%v:%v", r.GetOverride(),
+			r.GetOverridden()))
+	}
+	want := []string{
+		"FORCED_START_OVERRIDE_BAD_BLOCKS:true",
+		"FORCED_START_OVERRIDE_COPY_TARGET:false",
+	}
+	if !slices.Equal(kinds, want) {
+		t.Errorf("the dry run's list is %v, want %v", kinds, want)
+	}
+	if !strings.Contains(dry.GetRefusal(), "copy-target") {
+		t.Errorf("the dry run refuses %q, want the copy target", dry.GetRefusal())
+	}
+	assertNoCall(t, f.node, "cmd mdadm")
+
+	info = f.syncup(t, withOverrides(
+		repairReq(5, pb.RepStage_REP_STAGE_CREATED, false), repNewLeg,
+		pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS,
+		pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET))
+	assertOrder(t, f.node,
+		zeroOf(f.leg2),
+		f.forced(f.newLegDev, mdUpdateUuid),
+		f.forced(f.newLegDev, mdUpdateForceNoBbl))
+	assertOk(t, info.GetGrpIdToMdRaid()[testDataGrp], "grp data")
+}
+
+// TestACopyTargetIsARepairsNewLegOnly pins that the copy-target refusal is
+// for a new leg of the open repair alone: a leg of the group's list that
+// carries a bad-block list is refused for the list alone, and a mark that
+// passes bad-blocks starts from it.
+func TestACopyTargetIsARepairsNewLegOnly(t *testing.T) {
+	f := downFix(t, repairReq(3, pb.RepStage_REP_STAGE_CREATED, false,
+		repOpts{standby: true}))
+	f.badLegDead()
+	f.node.setSuperblock(f.leg2, fakeSuperblock{badBlocks: 3})
+	info := f.syncup(t, withMark(
+		repairReq(4, pb.RepStage_REP_STAGE_CREATED, false), testDataLeg2))
+	details := info.GetGrpIdToMdRaid()[testDataGrp].GetDetails()
+	if !strings.Contains(details, "forced start refused (bad-blocks)") ||
+		strings.Contains(details, "copy-target") {
+		t.Fatalf("a list leg with a list reads %q, want the list's "+
+			"refusal alone", details)
+	}
+	f.node.Reset()
+	info = f.syncup(t, withOverrides(
+		repairReq(5, pb.RepStage_REP_STAGE_CREATED, false), testDataLeg2,
+		pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS))
+	assertOrder(t, f.node,
+		f.forced(f.leg2, mdUpdateUuid),
+		f.forced(f.leg2, mdUpdateForceNoBbl))
+	assertOk(t, info.GetGrpIdToMdRaid()[testDataGrp], "grp data")
+}
+
+// TestTheCopyTargetRefusalOnEveryNewLeg pins the copy-target refusal on each
+// kind of new leg the mark may name, a STARTED repair's and one taken back
+// from a retired leg among them, and that each word passes its own kind
+// alone: a mark that passes copy-target still meets the list's refusal.
+func TestTheCopyTargetRefusalOnEveryNewLeg(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  func(revision uint64, opts ...repOpts) *pb.SyncupCntlrRequest
+	}{
+		{"a started repair's new leg", func(
+			revision uint64, opts ...repOpts,
+		) *pb.SyncupCntlrRequest {
+			return repairReq(revision, pb.RepStage_REP_STAGE_STARTED, false,
+				opts...)
+		}},
+		{"a taken-back new leg", func(
+			revision uint64, opts ...repOpts,
+		) *pb.SyncupCntlrRequest {
+			return takenBackReq(revision, pb.RepStage_REP_STAGE_CREATED, false,
+				opts...)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := downFix(t, tc.req(3, repOpts{standby: true}))
+			f.badLegDead()
+			f.node.setSuperblock(f.newLegDev, fakeSuperblock{
+				role: "Active device 1", events: 40, badBlocks: 3})
+			info := f.syncup(t, withOverrides(tc.req(4), repNewLeg,
+				pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS))
+			assertErrorDetails(t, info.GetGrpIdToMdRaid()[testDataGrp],
+				"forced start refused (copy-target)", "grp data")
+			info = f.syncup(t, withOverrides(tc.req(5), repNewLeg,
+				pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET))
+			assertErrorDetails(t, info.GetGrpIdToMdRaid()[testDataGrp],
+				"forced start refused (bad-blocks)", "grp data")
+			assertNoCall(t, f.node, "--zero-superblock")
+			assertNoCall(t, f.node, "cmd mdadm --assemble "+f.mdDev)
+		})
+	}
 }

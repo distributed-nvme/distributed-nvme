@@ -718,12 +718,19 @@ The entries:
   is stopped. The leg that died gets a bad-block list too. The forced
   start refuses a named leg that carries a bad-block list unless the mark
   passes that refusal by name (`--override bad-blocks`), and then drops the
-  list, which is right for the leg that died. When such a mark names the
-  half-copied leg instead, hosts read, over the regions md never copied,
-  whatever that leg's disk held there, possibly another pool's bytes, with
-  no error. Both legs show the same change count. The override passes no
-  other refusal of the start, and the dry run lists each refusal the start
-  meets. State: accepted, the override is the operator's choice; procedure
+  list, which is right for the leg that died. While the group's repair is
+  open, the leg md copied onto is the repair's new leg, and a mark that
+  names it needs a second override (`--override copy-target`) beside
+  `bad-blocks`, so that one override never covers the half-copied leg. The
+  limit stays for a leg whose repair has finished, which is then a leg of
+  the group's list like any other, and for a leg of the list that md
+  added back into the array after it had failed: when a mark with
+  `bad-blocks` names such a half-copied leg, hosts read, over the regions md
+  never copied, whatever that leg's disk held there, possibly another
+  pool's bytes, with no error. Both legs show
+  the same change count. Each override passes no other refusal of the
+  start, and the dry run lists each refusal the start meets. State:
+  accepted, the overrides are the operator's choice; procedure
   written,
   [the forced-start guide](operations.md#the-forced-start-guide): name the
   leg md copied from, not the new leg it copied onto; `dnvctl group

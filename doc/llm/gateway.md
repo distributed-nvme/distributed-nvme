@@ -1839,7 +1839,8 @@ pool's repairs, retired legs and groups still answer.
   group and the leg in its STM. The gateway makes no refusal of a named
   leg's bad-block list: the primary reads the leg's superblock at the start
   and refuses a list unless the mark passes `BAD_BLOCKS` (`cnagent.md`
-  CN12), as it refuses an older named leg unless the mark passes
+  CN12), a named new leg of the open repair with a list unless it passes
+  `COPY_TARGET` too, and an older named leg unless the mark passes
   `OLDER_LEG`. Its `model.ReasonLegNotNamable`, a leg a
   write took away after the planning read, and its
   `model.ReasonLegPartial`, a leg a write marked partial since, are

@@ -2036,7 +2036,7 @@ func TestForceFlagsAreSent(t *testing.T) {
 	})
 	start := runArgv(t, "ForceStartGroup", "group", "force-start",
 		"--grp", "1", "--leg", "2",
-		"--override", "partial, bad-blocks,older-leg,partial")
+		"--override", "partial, bad-blocks,older-leg,partial,copy-target")
 	wantRequest(t, start, &pb.ForceStartGroupRequest{
 		ClusterName: itCluster,
 		SpName:      itSp,
@@ -2047,6 +2047,7 @@ func TestForceFlagsAreSent(t *testing.T) {
 			pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS,
 			pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG,
 			pb.ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL,
+			pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET,
 		},
 	})
 	both := runArgv(t, "ForceStartGroup", "group", "force-start",

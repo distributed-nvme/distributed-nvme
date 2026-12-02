@@ -299,10 +299,11 @@ func TestForcedStartForceStaysReservedOnTheRequests(t *testing.T) {
 	}
 	values := (pb.ForcedStartOverride(0)).Descriptor().Values()
 	for name, number := range map[protoreflect.Name]protoreflect.EnumNumber{
-		"FORCED_START_OVERRIDE_NONE":       0,
-		"FORCED_START_OVERRIDE_OLDER_LEG":  1,
-		"FORCED_START_OVERRIDE_BAD_BLOCKS": 2,
-		"FORCED_START_OVERRIDE_PARTIAL":    3,
+		"FORCED_START_OVERRIDE_NONE":        0,
+		"FORCED_START_OVERRIDE_OLDER_LEG":   1,
+		"FORCED_START_OVERRIDE_BAD_BLOCKS":  2,
+		"FORCED_START_OVERRIDE_PARTIAL":     3,
+		"FORCED_START_OVERRIDE_COPY_TARGET": 4,
 	} {
 		if v := values.ByName(name); v == nil || v.Number() != number {
 			t.Errorf("ForcedStartOverride.%s is %v, want %d", name, v, number)

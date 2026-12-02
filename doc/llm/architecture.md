@@ -5009,7 +5009,7 @@ Reply `rep_id`.
 `override_list`: the forced start of the group's array from the leg
 `leg_id` names (Repair, Forced start), passing the kinds of refusal
 `override_list` names (`ForcedStartOverride`: `OLDER_LEG`, `BAD_BLOCKS`,
-`PARTIAL`), or, with `cancel`, the withdrawal of the group's mark. Errors, in
+`PARTIAL`, `COPY_TARGET`), or, with `cancel`, the withdrawal of the group's mark. Errors, in
 the order a request meets them: `INVALID_ARGUMENT` when `leg_id` is set with
 `cancel`, or zero without it, when an entry of `override_list` names no
 refusal (`NONE` or a number the enum does not declare) or a kind is named
@@ -5064,7 +5064,8 @@ cannot be written. No confirm flag guards the call: its name, and its help in
 the start go on over a member that holds newer data of the same array, or
 past the open repair's bad leg that does,
 `BAD_BLOCKS` over a named leg's bad-block list, which the start drops
-(Repair, Forced start), and `PARTIAL` lets the mark name a taken-back leg
+(Repair, Forced start), `COPY_TARGET` past a named new leg of the open
+repair that carries such a list, and `PARTIAL` lets the mark name a taken-back leg
 that carries the partial mark (Retired legs), each only when named.
 Action: STM:
 without `cancel`, set the group's `forced_start` to the leg's id, the
@@ -5150,8 +5151,9 @@ member already blank counted among them, the assembly's update and
 whether it stops an array that does not run first; and, beside either,
 the list of every refusal an override passes that the checks met, passed
 or not, in the order they meet them: the partial mark first, the
-gateway's, then the agent's, the named leg's bad-block list and each older
-member, each with its kind, its text cut to the row text cap and whether
+gateway's, then the agent's, the named leg's bad-block list, the named new
+leg of the open repair that carries one, and each older member, each with
+its kind, its text cut to the row text cap and whether
 the request's `override_list` names its kind (`cnagent.md` CN12, CN31). A
 refusal no override passes ends the agent's checks, so the agent lists
 what they met before it. Nothing is written and no mdadm command runs. Reasons: the choice of a forced start's leg rests
@@ -7637,20 +7639,24 @@ regions the leg holds unless the stop between the two runs fails
 not answer or that is not a full member of the old array, or another
 member that is not available or whose read does not answer, the open
 repair's bad leg excepted, is the group's error for the pass, before
-anything is zeroed, and ends its checks. Two refusals do not end them: a named leg that carries a
-bad-block list, which the start drops, and each other member that is a
-full member of the named leg's identity with a higher change count, which
-holds newer data, the open repair's bad leg among them while it serves,
-which the start never zeroes and leaves out of the array. The checks go on past each, and once every other check
+anything is zeroed, and ends its checks. Three refusals do not end them:
+a named leg that carries a bad-block list, which the start drops; a named
+leg that is a new leg of the open repair and carries a bad-block list,
+which can name regions md never copied onto it; and each other member that
+is a full member of the named leg's identity with a higher change count,
+which holds newer data, the open repair's bad leg among them while it
+serves, which the start never zeroes and leaves out of the array. The
+checks go on past each, and once every other check
 holds, those the mark does not pass are the group's error, before
 anything is zeroed: the row names their kinds first and then each, as far
 as the row text cap allows, and the agent's record of the refused start
 names each whole (`cnagent.md` CN12); a zero that the read back does not
 prove is the group's error before the assembly. A mark passes a refusal
 only when its overrides name the refusal's kind
-(`ForcedStart.override_list`): `BAD_BLOCKS` the list, `OLDER_LEG` the older
-members, and `PARTIAL` a mark naming a taken-back leg with the partial mark
-(`ForceStartGroup`), each the operator's choice. A mark an older gateway
+(`ForcedStart.override_list`): `BAD_BLOCKS` the list, `COPY_TARGET` the
+open repair's new leg with a list, which so needs both, `OLDER_LEG` the
+older members, and `PARTIAL` a mark naming a taken-back leg with the
+partial mark (`ForceStartGroup`), each the operator's choice. A mark an older gateway
 wrote with its force (`ForcedStart.force`) passes every kind, since marks
 stay in etcd across a lockstep upgrade (Upgrade in lockstep); no build
 writes the force. Reason for naming each: an override given for
@@ -10565,8 +10571,11 @@ document and only pointed to here.
   (`cnagent.md`, Known limits). The forced start refuses a named leg with
   a list unless the mark passes `BAD_BLOCKS`, and passing it drops the
   list (Repair, Forced start), which is right for the leg that kept the
-  data; passed on the new leg, it serves the regions md never copied as
-  whatever that leg held there. Which leg died last is the operator's to
+  data. While the repair is open a named new leg with a list needs
+  `COPY_TARGET` as well; once the repair has finished, the new leg is a
+  leg of the `leg_list` like any other, as is a leg md re-added earlier,
+  and `BAD_BLOCKS` passed on such a half-copied leg serves the regions md
+  never copied as whatever that leg held there. Which leg died last is the operator's to
   read in the leg rows, and the list's length per member in
   `InspectGroup`.
 * **A forced start from an older copy restores one group, not the pool.**

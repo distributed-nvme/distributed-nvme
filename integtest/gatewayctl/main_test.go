@@ -571,11 +571,13 @@ func TestForceStartGrpRequest(t *testing.T) {
 			cancel.SpRev)
 	}
 	overridden := runArgv(t, "force-start-grp", "--sp", "sp0",
-		"--grp", "0x11", "--leg", "5", "--override", "older-leg, partial,0,9",
+		"--grp", "0x11", "--leg", "5", "--override",
+		"older-leg, partial,copy-target,0,9",
 	).(*pb.ForceStartGroupRequest)
 	if want := []pb.ForcedStartOverride{
 		pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG,
 		pb.ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL,
+		pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET,
 		0, 9,
 	}; !reflect.DeepEqual(overridden.GetOverrideList(), want) {
 		t.Errorf("--override sent %v, want %v",

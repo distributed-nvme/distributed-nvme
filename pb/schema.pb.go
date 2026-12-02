@@ -40,6 +40,11 @@ const (
 	// The named leg is a new leg the group's repair took back from a retired
 	// leg that carries the partial mark (Repair.new_leg_id_to_partial).
 	ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL ForcedStartOverride = 3
+	// The named leg is a new leg of the group's open repair and carries a
+	// bad-block list: md may have ended its copy onto the leg by marking it
+	// in sync with the regions it never copied in the list. Appended, never
+	// renumbered.
+	ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET ForcedStartOverride = 4
 )
 
 // Enum value maps for ForcedStartOverride.
@@ -49,12 +54,14 @@ var (
 		1: "FORCED_START_OVERRIDE_OLDER_LEG",
 		2: "FORCED_START_OVERRIDE_BAD_BLOCKS",
 		3: "FORCED_START_OVERRIDE_PARTIAL",
+		4: "FORCED_START_OVERRIDE_COPY_TARGET",
 	}
 	ForcedStartOverride_value = map[string]int32{
-		"FORCED_START_OVERRIDE_NONE":       0,
-		"FORCED_START_OVERRIDE_OLDER_LEG":  1,
-		"FORCED_START_OVERRIDE_BAD_BLOCKS": 2,
-		"FORCED_START_OVERRIDE_PARTIAL":    3,
+		"FORCED_START_OVERRIDE_NONE":        0,
+		"FORCED_START_OVERRIDE_OLDER_LEG":   1,
+		"FORCED_START_OVERRIDE_BAD_BLOCKS":  2,
+		"FORCED_START_OVERRIDE_PARTIAL":     3,
+		"FORCED_START_OVERRIDE_COPY_TARGET": 4,
 	}
 )
 
@@ -2803,14 +2810,14 @@ type ForcedStart struct {
 	Revision uint64                 `protobuf:"varint,2,opt,name=revision,proto3" json:"revision,omitempty"`
 	// The force of a mark an older gateway wrote, which passes every kind of
 	// refusal an override names; this build never writes it, and a mark
-	// stored with it still passes all three, since marks stay in etcd across
+	// stored with it still passes every kind, since marks stay in etcd across
 	// a lockstep upgrade (cnagent.md CN12). Appended, never renumbered.
 	Force bool `protobuf:"varint,3,opt,name=force,proto3" json:"force,omitempty"`
 	// The kinds of refusal the start passes (ForceStartGroupRequest.
-	// override_list), each named once: OLDER_LEG and BAD_BLOCKS, which the
-	// primary meets (cnagent.md CN12), and PARTIAL, which lets the mark name
-	// a taken-back leg that carries the partial mark (Repair.
-	// new_leg_id_to_partial). Appended, never renumbered.
+	// override_list), each named once: OLDER_LEG, BAD_BLOCKS and
+	// COPY_TARGET, which the primary meets (cnagent.md CN12), and PARTIAL,
+	// which lets the mark name a taken-back leg that carries the partial
+	// mark (Repair.new_leg_id_to_partial). Appended, never renumbered.
 	OverrideList  []ForcedStartOverride `protobuf:"varint,4,rep,packed,name=override_list,json=overrideList,proto3,enum=ForcedStartOverride" json:"override_list,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -15116,10 +15123,11 @@ type ForceStartGroupRequest struct {
 	// The kinds of refusal the start passes, each named once, none NONE:
 	// OLDER_LEG, a full member the start would zero, or the open repair's
 	// bad leg, that holds a higher md change count of the named leg's
-	// identity; BAD_BLOCKS, a bad-block list
-	// on the named leg, which the start drops; PARTIAL, a named taken-back
-	// leg that carries the partial mark. Empty with cancel. Appended, never
-	// renumbered.
+	// identity; BAD_BLOCKS, a bad-block list on the named leg, which the
+	// start drops; COPY_TARGET, a named new leg of the open repair that
+	// carries a bad-block list, which so needs BAD_BLOCKS too; PARTIAL, a
+	// named taken-back leg that carries the partial mark. Empty with cancel.
+	// Appended, never renumbered.
 	OverrideList  []ForcedStartOverride `protobuf:"varint,8,rep,packed,name=override_list,json=overrideList,proto3,enum=ForcedStartOverride" json:"override_list,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -18706,7 +18714,8 @@ type ForcedStartDryRun struct {
 	StopsArray bool `protobuf:"varint,4,opt,name=stops_array,json=stopsArray,proto3" json:"stops_array,omitempty"`
 	// Every refusal an override passes that the start's checks met, passed
 	// or not, in the order they meet them: the gateway's partial mark first,
-	// then the named leg's bad-block list, then each older member.
+	// then the named leg's bad-block list, then the named new leg of the
+	// open repair that carries one, then each older member.
 	RefusalList   []*ForcedStartRefusal `protobuf:"bytes,5,rep,name=refusal_list,json=refusalList,proto3" json:"refusal_list,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -22854,12 +22863,13 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\n" +
 	"unit_start\x18\x03 \x01(\x04R\tunitStart\x12\x1d\n" +
 	"\n" +
-	"unit_count\x18\x04 \x01(\x04R\tunitCount*\xa3\x01\n" +
+	"unit_count\x18\x04 \x01(\x04R\tunitCount*\xca\x01\n" +
 	"\x13ForcedStartOverride\x12\x1e\n" +
 	"\x1aFORCED_START_OVERRIDE_NONE\x10\x00\x12#\n" +
 	"\x1fFORCED_START_OVERRIDE_OLDER_LEG\x10\x01\x12$\n" +
 	" FORCED_START_OVERRIDE_BAD_BLOCKS\x10\x02\x12!\n" +
-	"\x1dFORCED_START_OVERRIDE_PARTIAL\x10\x03*\xc8\x01\n" +
+	"\x1dFORCED_START_OVERRIDE_PARTIAL\x10\x03\x12%\n" +
+	"!FORCED_START_OVERRIDE_COPY_TARGET\x10\x04*\xc8\x01\n" +
 	"\aSpLevel\x12\x16\n" +
 	"\x12SP_LEVEL_READWRITE\x10\x00\x12\x15\n" +
 	"\x11SP_LEVEL_READONLY\x10\x10\x12\x15\n" +

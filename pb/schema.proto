@@ -367,14 +367,14 @@ message ForcedStart {
     uint64 revision = 2;
     // The force of a mark an older gateway wrote, which passes every kind of
     // refusal an override names; this build never writes it, and a mark
-    // stored with it still passes all three, since marks stay in etcd across
+    // stored with it still passes every kind, since marks stay in etcd across
     // a lockstep upgrade (cnagent.md CN12). Appended, never renumbered.
     bool force = 3;
     // The kinds of refusal the start passes (ForceStartGroupRequest.
-    // override_list), each named once: OLDER_LEG and BAD_BLOCKS, which the
-    // primary meets (cnagent.md CN12), and PARTIAL, which lets the mark name
-    // a taken-back leg that carries the partial mark (Repair.
-    // new_leg_id_to_partial). Appended, never renumbered.
+    // override_list), each named once: OLDER_LEG, BAD_BLOCKS and
+    // COPY_TARGET, which the primary meets (cnagent.md CN12), and PARTIAL,
+    // which lets the mark name a taken-back leg that carries the partial
+    // mark (Repair.new_leg_id_to_partial). Appended, never renumbered.
     repeated ForcedStartOverride override_list = 4;
 }
 
@@ -393,6 +393,11 @@ enum ForcedStartOverride {
     // The named leg is a new leg the group's repair took back from a retired
     // leg that carries the partial mark (Repair.new_leg_id_to_partial).
     FORCED_START_OVERRIDE_PARTIAL = 3;
+    // The named leg is a new leg of the group's open repair and carries a
+    // bad-block list: md may have ended its copy onto the leg by marking it
+    // in sync with the regions it never copied in the list. Appended, never
+    // renumbered.
+    FORCED_START_OVERRIDE_COPY_TARGET = 4;
 }
 
 // One refusal of a forced start that an override passes, as the dry run
@@ -2483,10 +2488,11 @@ message ForceStartGroupRequest {
     // The kinds of refusal the start passes, each named once, none NONE:
     // OLDER_LEG, a full member the start would zero, or the open repair's
     // bad leg, that holds a higher md change count of the named leg's
-    // identity; BAD_BLOCKS, a bad-block list
-    // on the named leg, which the start drops; PARTIAL, a named taken-back
-    // leg that carries the partial mark. Empty with cancel. Appended, never
-    // renumbered.
+    // identity; BAD_BLOCKS, a bad-block list on the named leg, which the
+    // start drops; COPY_TARGET, a named new leg of the open repair that
+    // carries a bad-block list, which so needs BAD_BLOCKS too; PARTIAL, a
+    // named taken-back leg that carries the partial mark. Empty with cancel.
+    // Appended, never renumbered.
     repeated ForcedStartOverride override_list = 8;
 }
 
@@ -3226,7 +3232,8 @@ message ForcedStartDryRun {
     bool stops_array = 4;
     // Every refusal an override passes that the start's checks met, passed
     // or not, in the order they meet them: the gateway's partial mark first,
-    // then the named leg's bad-block list, then each older member.
+    // then the named leg's bad-block list, then the named new leg of the
+    // open repair that carries one, then each older member.
     repeated ForcedStartRefusal refusal_list = 5;
 }
 

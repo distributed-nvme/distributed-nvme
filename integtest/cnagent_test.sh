@@ -8981,8 +8981,8 @@ repair_taken_back() { # file name leg
 # mark_set puts the forced-start mark naming <leg> on the A-shaped data group
 # of a request file, as the fan-out carries it (architecture.md, Repair),
 # passing the kinds of refusal the third word names, a comma list of
-# dnvctl's words (older-leg, bad-blocks, partial), or, with the file alone,
-# takes it away, as the worker's clear does (dnv-worker.md AR13). The mark's
+# dnvctl's words (older-leg, bad-blocks, partial, copy-target), or, with
+# the file alone, takes it away, as the worker's clear does (dnv-worker.md AR13). The mark's
 # revision is the worker's to compare with a report, which no cn agent
 # reads, so the next revision of the file stands in for it.
 mark_set() { # file [leg [words]]
@@ -8994,7 +8994,7 @@ mark_set() { # file [leg [words]]
 	fi
 	for word in $(printf '%s' "${3:-}" | tr ',' ' '); do
 		case "$word" in
-		older-leg | bad-blocks | partial) ;;
+		older-leg | bad-blocks | partial | copy-target) ;;
 		*) die "mark_set: '$word' is no override word" ;;
 		esac
 		list="$list${list:+, }\"FORCED_START_OVERRIDE_$(printf '%s' "$word" |
@@ -9570,9 +9570,10 @@ repair_forced_start() {
 	rev2=${CNREV[2]}
 	out=$(cn_syncup_cntlr 2 "$req2")
 	# O may carry a bad-block list from its time in the array; the start
-	# then refuses it unless the mark passes bad-blocks and zeroes nothing,
-	# and the mark goes again passing it (cnagent.md CN12), the choice read
-	# at run time. Z, the other leg, is of another identity, so no older-leg
+	# then refuses it unless the mark passes bad-blocks and, O being the
+	# open repair's new leg, copy-target too, and zeroes nothing, and the
+	# mark goes again passing both (cnagent.md CN12), the choice read at
+	# run time. Z, the other leg, is of another identity, so no older-leg
 	# refusal arises; nor from Y, the repair's bad leg, which the start
 	# compares while it serves: it holds newer data, but under the earlier
 	# forced start's identity, not O's.
@@ -9582,7 +9583,7 @@ repair_forced_start() {
 		assert_eq "$(event_cnt "$seq" '^mdadm --zero-superblock ')" 0 \
 			"repair restore: superblocks zeroed by the refused start"
 		for f in "$req1" "$req2"; do
-			mark_set "$f" "${A_DLEG[1]}" bad-blocks
+			mark_set "$f" "${A_DLEG[1]}" bad-blocks,copy-target
 		done
 		bump_cn_rev 2
 		rev2=${CNREV[2]}

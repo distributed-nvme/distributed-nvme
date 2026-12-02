@@ -981,7 +981,8 @@ retired leg taken back — read the named leg's list at run time and, when
 it carries one, meet the refusal with no override and then pass
 bad-blocks: the first in the dry run, which lists that list alone, before
 its mark passes it; the second in a converge, which zeroes nothing, before
-the same mark goes again passing it. The other leg of each is half-copied
+the same mark goes again passing it and, the taken-back leg being the open
+repair's new leg, copy-target too. The other leg of each is half-copied
 or of another identity, so no older-leg refusal arises; the open repair's
 bad leg, which the start compares too while it serves, brings none either,
 as its change count is the lower one or its identity another. Then the

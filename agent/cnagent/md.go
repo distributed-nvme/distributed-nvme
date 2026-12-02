@@ -2418,8 +2418,9 @@ func errForcedStartStopDue(dev string) error {
 // of the group that holds a member that is no leg of this pool or that a
 // device above holds; and, with no array of the group there, nothing for
 // the refusals that last — a named leg that is no full member, carries a
-// bad-block list or is older than another under a mark that does not pass
-// it — and nothing while a member the start keeps is not available, a kept
+// bad-block list, is a new leg of the open repair that carries one, or is
+// older than another under a mark that does not pass it — and nothing
+// while a member the start keeps is not available, a kept
 // new leg that is still provisioning among them, whose provisioned flip
 // raises the pool's revision. A process that holds the array open shows in
 // no holders listing, and the stop it refuses is named on every read
@@ -2487,9 +2488,10 @@ type forcedStartRefusal struct {
 // forcedStartWords are the words that name each kind of refusal an override
 // passes, in a row's text and in the record of a refused start.
 var forcedStartWords = map[pb.ForcedStartOverride]string{
-	pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG:  "older-leg",
-	pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS: "bad-blocks",
-	pb.ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL:    "partial",
+	pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG:   "older-leg",
+	pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS:  "bad-blocks",
+	pb.ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL:     "partial",
+	pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET: "copy-target",
 }
 
 // forcedStartPasses reports whether the group's mark passes a refusal of
@@ -2531,10 +2533,11 @@ func (e *forcedStartRefused) Error() string {
 // when it is available, and compared when its read answers. The first of
 // these that does not hold is its error, the group's, and ends the checks. On
 // the way it meets the refusals an override passes and goes on past each: a
-// named leg that carries a bad-block list (badBlocksRefusal), and each other
+// named leg that carries a bad-block list (badBlocksRefusal), a named new leg
+// of the open repair that carries one (copyTargetRefusal), and each other
 // member, the bad leg among them, that is a full member of the named leg's
-// identity with a higher change count (olderNamedLeg). refusals are every such refusal met before
-// the checks ended, passed or not, in that order; when every check held and
+// identity with a higher change count (olderNamedLeg). refusals are every
+// such refusal met before the checks ended, passed or not, in that order; when every check held and
 // the mark does not pass one of them (forcedStartPasses), the error is
 // forcedStartRefused, naming those. The real start (forceStartGroup) and
 // the dry run of InspectGrp both run it, so a broken check fails the tests
@@ -2574,6 +2577,10 @@ func (s *CnAgentServer) planForcedStart(
 	if text := badBlocksRefusal(named, sb); text != "" {
 		refusals = append(refusals, forcedStartRefusal{
 			pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS, text})
+	}
+	if text := copyTargetRefusal(gp, named, sb); text != "" {
+		refusals = append(refusals, forcedStartRefusal{
+			pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET, text})
 	}
 	fp := &forcedStartPlan{named: named, sb: sb, blank: map[uint64]bool{}}
 	for _, lp := range kept {
@@ -2716,6 +2723,33 @@ func badBlocksRefusal(named *legPlan, namedSb *mdSuperblock) string {
 	return fmt.Sprintf("named leg %#x carries a bad-block list of %d "+
 		"entries, which the start drops, so md would serve the regions it "+
 		"lists as written", named.legId, namedSb.BadBlocks)
+}
+
+// copyTargetRefusal is CN12's refusal of a named leg that is a new leg of
+// the group's open repair and carries a bad-block list, "" otherwise. While
+// md copies onto a repair's new leg and the leg it copies from dies, md can
+// end the copy, once the dead leg comes back before the broken array is
+// stopped, by marking the new leg in sync with the regions it never copied
+// in that leg's bad-block list; the leg that died gets a list too, with the
+// same change count. The start drops the named leg's list, which past
+// bad-blocks alone would serve those regions from what the new leg's disk
+// held, and nothing else tells the two legs apart, so the copy target needs
+// a word of its own. A named leg not in the group's leg_list is a new leg of
+// the open repair, as forcedStartLegs keeps no other; the guard holds while
+// the repair is open, after which the leg is a leg of the list like any
+// other.
+func copyTargetRefusal(
+	gp *grpPlan,
+	named *legPlan,
+	namedSb *mdSuperblock,
+) string {
+	if namedSb.BadBlocks == 0 || slices.Contains(gp.legs, named) {
+		return ""
+	}
+	return fmt.Sprintf("named leg %#x is a new leg of the group's repair "+
+		"and carries a bad-block list, which can name regions md never "+
+		"copied; the start would serve them from the leg's old bytes",
+		named.legId)
 }
 
 // olderNamedLeg is CN12's refusal of a named leg older than a member the

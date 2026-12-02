@@ -12,8 +12,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
 // TestCloneSampleReadsTheMetadataMode pins the sample wait-hydrated takes
@@ -331,5 +334,27 @@ func TestMainRefusesAStrayWord(t *testing.T) {
 			t.Errorf("%v: exit %d, stderr %q; want exit 2 naming %q",
 				tc.argv, code, stderr, tc.word)
 		}
+	}
+}
+
+// TestOverrideListTakesEveryWord pins --override's words, one for each kind
+// of refusal an override passes, as dnvctl names them, and that an unknown
+// word is a parse error.
+func TestOverrideListTakesEveryWord(t *testing.T) {
+	var o overrideList
+	if err := o.Set("older-leg, bad-blocks,partial,copy-target"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	want := overrideList{
+		pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG,
+		pb.ForcedStartOverride_FORCED_START_OVERRIDE_BAD_BLOCKS,
+		pb.ForcedStartOverride_FORCED_START_OVERRIDE_PARTIAL,
+		pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET,
+	}
+	if !slices.Equal(o, want) {
+		t.Errorf("Set gave %v, want %v", o, want)
+	}
+	if err := o.Set("copy-targets"); err == nil {
+		t.Errorf("Set took an unknown word")
 	}
 }
