@@ -4439,7 +4439,11 @@ error` at Info when it empties, whatever emptied it: after a promotion,
 a health epoch or a disable of the candidate the pass compares the
 candidates left again, so the set changes, logged at Warn, or empties,
 where one is left or those left read equal counts, and the standbys it
-named may still read their legs in error. Reason: a standby cut off from a disk node
+named may still read their legs in error. Where the test of the
+candidates' controller nodes above changes that set, the record follows the
+final election, and a later pass whose count before that test gives the set
+it replaced logs nothing for it, so a failover held over several passes
+logs each record once. Reason: a standby cut off from a disk node
 another standby reaches reaches one leg fewer of a RAID1 group, and mdadm
 does not start the array from one leg whose superblock still counts the
 other in sync, so the pool would serve nothing until the role moved again
@@ -6453,7 +6457,7 @@ over for legs in error` at Info its end, whatever ended it (AR5);
 `standby passed over for its node's health epoch` at Warn the standbys the
 failover's election passes over for their controller node's health epoch,
 with the candidate (`cntlr_ids`, `cand_cntlr_id`), once per change of that
-set (AR5).
+set and again after each applied failover (AR5).
 
 **Bitmap pushes.** `bitmap pushed` every push that got a reply, with the
 agent's code (BM3); `bitmap push failed` a push that got none — the chunk
@@ -8114,7 +8118,8 @@ caught.
   the failover clears the mark (MD6), and the hold the new coordinator
   runs from the failover's record waits for the demoted cntlr's report
   alone, which its live agent gives at once, and not for the deleted
-  primary's teardown.
+  primary's teardown; its fence round still fences the legs in order
+  (RW24).
 * **A lost thin id costs a failover or a replacement, and the second refusals
   that bound them are a memory.** The same holds for a new volume's thin id
   the cn agent does not adopt (`cnagent.md` CN14). A report marks a created td's lost thin

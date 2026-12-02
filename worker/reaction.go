@@ -2029,7 +2029,10 @@ func (w *spWorker) reactionPass(ctx context.Context) {
 		return
 	}
 	p := w.newPass(state, cc)
-	w.logMoreErrLegs(ctx, p)
+	if !w.moreErrLegsReplacing ||
+		!slices.Equal(p.moreErrLegs, w.moreErrLegsReplaced) {
+		w.logMoreErrLegs(ctx, p)
+	}
 	// AR5: each pass, whatever it goes on to do, reads every cntlr's
 	// stretch of unhealthy verdicts with no counted round (uncountedFor).
 	w.reactor().noteStretches(p)
@@ -2331,16 +2334,22 @@ func (w *spWorker) electByNodes(ctx context.Context, p *spPass) bool {
 		well = append(well, id)
 	}
 	if len(sick) == 0 || len(well) == 0 {
+		w.moreErrLegsReplaced, w.moreErrLegsReplacing = nil, false
 		w.logSickNodes(ctx, p, nil)
 		return true
 	}
+	before := p.moreErrLegs
 	p.failoverCand, p.moreErrLegs = fewestErrLegs(well, p.judged.errLegs)
 	p.passedOver = append(append(slices.Clone(p.passedBase), sick...),
 		p.moreErrLegs...)
 	slices.Sort(p.passedOver)
 	w.logSickNodes(ctx, p, sick)
 	// The pass logged the standbys that read more legs in error before this
-	// test; log them again as the final election has them.
+	// test; log them again as the final election has them, and remember the
+	// set this test replaced, so that a later pass whose count gives it
+	// again does not log it over the final one.
+	w.moreErrLegsReplaced = slices.Clone(before)
+	w.moreErrLegsReplacing = !slices.Equal(before, p.moreErrLegs)
 	w.logMoreErrLegs(ctx, p)
 	return true
 }
@@ -2634,6 +2643,7 @@ func (w *spWorker) tryFailover(ctx context.Context, p *spPass) bool {
 	// The next failover's election logs its own standbys passed over for
 	// their node, though the set be the same.
 	w.sickNodesLogged = nil
+	w.moreErrLegsReplaced, w.moreErrLegsReplacing = nil, false
 	w.reactionApplied(ctx, reactionFailover, ids...)
 	return true
 }

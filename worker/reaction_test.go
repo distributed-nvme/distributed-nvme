@@ -5321,6 +5321,25 @@ func TestTheNodeTestOfTheElectionInEveryShape(t *testing.T) {
 				len(recs), msgSpStandbyErrLegsEven)
 		}
 	})
+	t.Run("a held failover logs each record once", func(t *testing.T) {
+		h := withC(t)
+		h.state.CnByAddr[reactCnB].ErrEpoch = h.ago(5)
+		h.w.verdicts.noteErrLegs(reactCntlrC, 2)
+		h.rops.opErr = errors.New("etcd down")
+		for range 3 {
+			h.pass()
+		}
+		for msg, want := range map[string]int{
+			msgSpStandbyMoreErrLegs: 1,
+			msgSpStandbyErrLegsEven: 1,
+			msgSpStandbySickNode:    1,
+		} {
+			if n := len(h.logs.withMsg(msg)); n != want {
+				t.Errorf("%d %q records over three passes of a held "+
+					"failover, want %d", n, msg, want)
+			}
+		}
+	})
 	t.Run("a later failover logs its sick standbys again", func(t *testing.T) {
 		h := withCD(t)
 		h.state.CnByAddr[reactCnB].ErrEpoch = h.ago(5)

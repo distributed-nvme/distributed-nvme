@@ -7360,8 +7360,10 @@ nothing for a member that is no leg of this pool, a device above that holds
 the array, or an array that reads running, where the mark waits, and, with
 no array of the group there, nothing for a refusal that lasts — a named leg
 that is no full member, carries a bad-block list under a mark that does not
-pass it, or is older than a member the start would zero under a mark that
-does not pass that — nor while the named leg or a member the start would
+pass it, is a new leg of the open repair that carries one under a mark that
+does not pass `COPY_TARGET`, or is older than a member the start would zero,
+or than the open repair's bad leg while it serves, under a mark that does
+not pass that — nor while the named leg or a member the start would
 zero is not available, a kept new leg still provisioning among them (the
 open repair's bad leg is not waited for, and is compared only when it
 serves: CN12 step 3); a process that holds the
@@ -8367,8 +8369,9 @@ stores instead is CN23's.
 * A thin `delete` message that fails after its volume's removal is
   re-driven only once, by the sweep of that pool's ids its own pass runs
   under a request that counts as delivered (CN8, CN14), and nothing of it
-  is remembered. When that sweep fails too, or the pass's request does not
-  count as delivered, no pass aims at the id again: only the next sweep of
+  is remembered. When that sweep fails too, no pass aims at the id again (a
+  pass whose request does not count as delivered sends no delete: CN21
+  L7): only the next sweep of
   that pool's ids that gets through deletes it — the sweep after a later
   failed delete in that pool, or an activation sweep, which the pool
   device's creation alone arms — and until then its blocks stay allocated,
@@ -8481,9 +8484,11 @@ stores instead is CN23's.
   request the startup reconcile loaded (CN2), since the `SyncupCntlr` the
   worker sends again for it (CN30) is refused as well — so a group whose
   array does not run stays down until a save holds. Neither of CN14's
-  thin-id sweeps runs from the held request either, so a pending activation
-  sweep waits, and a thin id whose delete message fails in that time waits
-  for a later sweep of its pool's ids (CN14). A request refused at the held
+  thin-id sweeps, nor CN21 L7's discard and delete of a thin id, runs from
+  the held request either. So a pending activation sweep waits, and after
+  an agent restart in that time the startup reconcile keeps each thin
+  volume its request does not list, with its thin id, naming it as a
+  leftover, until a save holds (CN14). A request refused at the held
   revision changes nothing: the held request keeps counting as delivered,
   or not counting (CN8). But a request at the held revision whose save
   holds makes the held request count again (CN8), so a mark whose clear or

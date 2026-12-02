@@ -2235,10 +2235,12 @@ the machine by two timers, `mdcheck_start.timer` and
 `mdcheck_continue.timer`: all arrays at once, dnv's among them, for up to
 six hours a day, starting when the machine's first array appears. dnv runs
 md's check itself, for one group of a pool at a time ([The md check's
-mismatch count](#the-md-checks-mismatch-count)), and it does not stop a
-check it did not start. While such a check runs, md starts no copy onto a
-new leg, so a repair waits behind it, and a check that the system took up
-part-way into an array can count as dnv's own whole check of the group.
+mismatch count](#the-md-checks-mismatch-count)), and it leaves a check it
+did not start to run, save on the group whose check it has asked for,
+where it takes that check as its own. While such a check runs, md starts
+no copy onto a new leg, so a repair waits behind it, and a check that the
+system took up part-way into an array can count as dnv's own whole check
+of the group.
 
 When: on every disk node and every controller node, before its first dnv
 agent starts, and again when a new release changes or adds a file of
@@ -4688,7 +4690,8 @@ Before you start, check five things:
    copy: the clone's build fails over a larger one, since the clone reads
    the source as far as the destination reaches, and a smaller one is
    copied short. The simple way of check 1 passes this check, unless the
-   origin is 8 KiB or less, which only an older build makes.
+   origin is 8 KiB or less, as a volume an older build made, or a snapshot
+   of one, can be.
 
 Safe steps:
 
@@ -8429,7 +8432,9 @@ for c in /sys/class/nvme/nvme*; do
   nqn.2024-01.io.dnv.csi:*) cat "$c/hostnqn" ;;
   esac
 done | sort -u
-``` A node plugin that refuses to start leaves the paths
+```
+
+A node plugin that refuses to start leaves the paths
 and the mounts of its node in place, but it unmounts nothing: a pod on that
 node that stops stays `Terminating`, and a `kubectl drain` of the node, which
 moves its pods to other nodes, waits, until the plugin starts.

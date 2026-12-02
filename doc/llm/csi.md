@@ -403,7 +403,9 @@ It does not compare the host id. A kept host NQN with a new host id drops
 nothing, as the plugin reads the cdcs through the discovery connections it
 holds under that host NQN and they list its paths; but every new connect of
 the node fails while its old connections hold the old pair, so a path to a
-cntlr a failover adds is never made (`scope.md`, section 5.4). Every connect
+cntlr a failover adds is never made (`scope.md` entry "A Kubernetes machine
+whose host id changes while it keeps its host NQN makes no new path"). Every
+connect
 carries both the host NQN and the host id, since the kernel keeps a one-to-one
 map between them.
 The files are the operator's; the plugin never writes them. With its id the

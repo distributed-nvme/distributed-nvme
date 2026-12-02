@@ -2877,8 +2877,9 @@ give the rest. A pool's rows are:
   does, each whose latest report reads more legs in error
   (`model.ErrorLegs`) than another's, one row naming both counts, which
   the failover passes over too, the read comparing as AR5 does but for a
-  refusing agent's, which only the worker knows, and for one report
-  standing for two, and leaving out of that comparison a reply with no
+  refusing agent's, which only the worker knows, for one report standing
+  for two, and for the controller nodes' health epochs, which AR5 reads
+  and the read does not, and leaving out of that comparison a reply with no
   report and a report whose sweep left a stack; a standby whose call fails
   gives no row.
 
@@ -9786,8 +9787,9 @@ document and only pointed to here.
   included.
 * **A record stored before a request rule keeps what the rule refuses.**
   No call changes a cluster's extent size, a node's address, a namespace's
-  `ns_idx` or a clone's `src_ns_idx`, and no reader judges them again
-  (Common validation). An extent size that is not a whole number of sectors
+  `ns_idx` or a clone's `src_ns_idx`, and no reader judges them again but
+  the cn agent, which builds no clone whose stored `src_ns_idx` names no
+  one namespace (`cnagent.md` CN18) (Common validation). An extent size that is not a whole number of sectors
   builds a side of one run of extents, but a side of two or more runs can
   floor its runs to sectors on their own and sum a sector or more short of
   the side, as the size and the runs' extent counts fall, so the disk
@@ -11127,10 +11129,12 @@ document and only pointed to here.
   demotion hold and the pool's coordinator changes before that hold ends,
   as a replacement of a standby leaves no mark; otherwise the old
   primary's record names the demotion. A replacement whose new primary a
-  failover demotes inside the replacement's demotion hold has it too when
-  the pool's coordinator changes before that hold ends, since the failover
-  clears the mark and the new coordinator's hold then waits only for the
-  demoted cntlr's report.
+  failover demotes inside the replacement's demotion hold has the window
+  of IO errors too when the pool's coordinator changes before that hold
+  ends, since the failover clears the mark and the new coordinator's hold
+  then waits only for the demoted cntlr's report; its fence round still
+  orders the legs' fences, so the loss of an acknowledged write does not
+  follow.
 * **Read-only reaches a CN only with its converge.** A CN that has not yet
   converged to a revision carrying `SP_LEVEL_READONLY` keeps serving
   writes until it syncs; there is no DN-side enforcement point that could

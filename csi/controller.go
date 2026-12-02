@@ -193,7 +193,8 @@ func volumeSize(rng *csi.CapacityRange, unit uint64) (uint64, error) {
 	if size == 0 || (limit > 0 && size > uint64(limit)) {
 		return 0, status.Errorf(codes.OutOfRange,
 			"no size from %d to %d bytes is a multiple of the pool's unit of "+
-				"%d bytes", required, limit, unit)
+				"%d bytes larger than %d bytes, the smallest volume dnv makes",
+			required, limit, unit, common.TdSizeFloor)
 	}
 	return size, nil
 }

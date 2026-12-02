@@ -1815,8 +1815,11 @@ func Failover(
 // latest answer was "unknown object", whose reports read ERROR on every leg
 // of some group while another candidate stands, whose reports read more
 // legs in error than the candidate's, or whose reports say their sweep left
-// a stack of the cntlr, which the worker alone knows of from their replies
-// (dnv-worker.md HL9, RW5, AR5; cnagent.md CN35).
+// a stack of the cntlr, which the worker alone knows of from their replies,
+// and the standbys whose controller node's record carries a health epoch
+// while a candidate on a node with none stands, which the STM could read
+// and takes on the worker's word as the rest (dnv-worker.md HL9, RW5, AR5;
+// cnagent.md CN35).
 func FailoverPassingOver(
 	ctx context.Context,
 	cli *etcdutil.Client,

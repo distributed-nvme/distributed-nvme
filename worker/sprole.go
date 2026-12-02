@@ -120,9 +120,10 @@ const (
 	// are sent the fan-out all the same.
 	msgSpDemotionUnsynced = "sp demotion unsynced"
 	// msgSpDemotionClearFailed is a clear of a demoted cntlr's
-	// demoted_revision, at the end of RW22's demotion hold, that failed: the
-	// record keeps it, and a later fan-out with no report of the cntlr at
-	// that revision runs the hold again.
+	// demoted_revision, or of a replacement's mark on a primary's record, at
+	// the end of RW22's demotion hold or of RW24's fence round after it, that
+	// failed: the record keeps it, and a later fan-out with no report of the
+	// cntlr at that revision runs the hold again.
 	msgSpDemotionClearFailed = "sp demotion clear failed"
 	// msgSpFenceRoundEnded is the end of RW24's fence round by its reports or
 	// its bound: the sides of the fence-last legs are handed the fan-out, once
@@ -484,7 +485,8 @@ type cntlrPlan struct {
 	// replacedRev and replacedId are the loaded record's replaced_revision
 	// and replaced_cntlr_id (RW22): on a primary a replacement created, the
 	// replacement's revision and the primary it deleted, zero once the
-	// demotion hold for that primary has ended.
+	// demotion hold for that primary, and the fence round after it where one
+	// runs, has ended.
 	replacedRev uint64
 	replacedId  uint64
 	req         *pb.SyncupCntlrRequest
@@ -850,6 +852,13 @@ type spWorker struct {
 	// reading more legs in error than the failover's candidate, so a
 	// standing set logs once.
 	moreErrLegsLogged []uint64
+	// moreErrLegsReplaced is the set a pass's count before AR5's node test
+	// gave, which the last election's node test replaced, and
+	// moreErrLegsReplacing whether it holds one: a pass whose count gives
+	// that set again logs nothing for it, so a failover held over several
+	// passes does not log the two sets in turn.
+	moreErrLegsReplaced  []uint64
+	moreErrLegsReplacing bool
 	// sickNodesLogged is the last set of standbys logSickNodes logged as
 	// passed over for their node's health epoch, so it logs only a change.
 	sickNodesLogged []uint64

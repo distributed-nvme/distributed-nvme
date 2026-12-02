@@ -9322,8 +9322,8 @@ repair_forced_start() {
 		"repair copydeath: the pool at the level with no pools"
 	# Leg 2 stops serving CN2, so the repair's add takes it out (the add
 	# stage's way), and serves again once md copies, so that the bad leg is
-	# no late member later on (cnagent.md CN12): the forced start leaves it
-	# alone.
+	# no late member later on (cnagent.md CN12): the forced start reads and
+	# compares it but never waits for it or zeroes it.
 	dn_side 2 "$sp" "${A_DLEG[2]}" "${A_DSIDE[2]}" 2 "$RAID1_DGRP_ZERO_BYTES" \
 		"${CNID[1]}" "${CNID[2]}"
 	leg_wait_ana 2 "$sp" "${A_DLEG[2]}" "${CNID[2]}" 2 non-optimized 20
@@ -9458,7 +9458,8 @@ repair_forced_start() {
 	# The mark names Y now. The forced start reads it, zeroes Z, which the
 	# group keeps as the STARTED repair's new leg (leg 2, the bad leg, is
 	# read and compared but never zeroed: its change count is below Y's, as
-	# its add failed before Z's copy raised Y's count), and starts the array
+	# the repair's add took it out of the array before Z's copy raised Y's
+	# count), and starts the array
 	# from Y alone under a new identity,
 	# then the repair's add adds the blank Z, which md copies whole
 	# (cnagent.md CN12).

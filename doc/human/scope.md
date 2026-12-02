@@ -582,9 +582,7 @@ host on the old primary's path reading zeros where it wrote (section 8).
   primary that an older build committed: it leaves no mark in the new
   cntlr's record, so a worker that restarts or takes the pool over within
   three seconds after it, holds nothing before the fence, and tells every
-  disk node at once, in no order (section 8). The same holds when the new
-  primary fails over within those three seconds, as the failover clears
-  the mark.
+  disk node at once, in no order (section 8).
   A group whose leg no worker has read: the primary's report covers a
   group only while the primary's row for the group's array has the status
   ok, and a group of a pool made before this record existed has no leg in
@@ -3019,8 +3017,10 @@ design:
 - **The system's own md check must be switched off on a controller
   node.** Ubuntu's mdadm package checks every md array of a machine by two
   timers, dnv's arrays among them, all at once, beside the check dnv asks
-  for one group at a time. dnv does not stop a check it did not start.
-  While one runs, md starts no copy onto a new leg, so a repair waits
+  for one group at a time. dnv leaves a check it did not start to run,
+  save on the one group whose check it has asked for, where it takes that
+  check as its own. While one runs, md starts no copy onto a new leg, so a
+  repair waits
   behind it, and a check that the system took up part-way into an array
   can count as dnv's own whole check of the group. An operator masks the
   two timers on every controller node, and the node check warns where one

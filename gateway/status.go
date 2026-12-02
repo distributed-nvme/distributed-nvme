@@ -2012,9 +2012,11 @@ func (b *statusBuilder) tornRows() {
 // whose report reads more legs in error (model.ErrorLegs) than another's
 // gives one row too: the failover passes over it, by the legs two of its
 // reports in a row read so. The read compares the standbys AR5 would,
-// but for two of its tests: a standby whose agent refuses its syncups,
-// which only the worker knows, is compared, and one report stands for two,
-// so a row can name a standby the failover would still choose. A
+// but for three of its tests: a standby whose agent refuses its syncups,
+// which only the worker knows, is compared, one report stands for two, and
+// the controller nodes' health epochs, by which AR5 passes over a standby
+// on a node that has one while a candidate on a well node stands, are not
+// read, so a row can name a standby the failover would still choose. A
 // standby whose call failed gives no row; its health epoch shows it once the worker reads it
 // so.
 func (b *statusBuilder) standbyRows() {

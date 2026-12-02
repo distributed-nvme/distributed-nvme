@@ -637,7 +637,10 @@ rebuilt; or the one a
 behind when it was refused for a save whose rename held and whose
 directory sync failed (SH5): it is not deleted when its object's pointer
 leaves the list. The sweep still removes the object's resources
-by name, and a later restart that decodes the file finds the pointer
+by name, save those of a side that holds a revision floor (DN2): it counts
+as known (`knownSides`), so nothing of it is removed until a later start,
+whose node-level sweep names it. A later restart that decodes the file
+finds the pointer
 absent and deletes it.
 
 ### Revision gate — `revision.go`
