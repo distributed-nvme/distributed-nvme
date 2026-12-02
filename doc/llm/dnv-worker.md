@@ -822,10 +822,12 @@ list; the flip, which reads the repair's key alone, and
   it the standbys whose agents refuse their own `SyncupCntlr` (AR5, HL9),
   those whose latest answer was unknown object (AR5, RW5), those whose
   reports read `ERROR` on every leg of some group while another candidate
-  stands (AR5), those whose reports read more legs in error than the
-  candidate's (AR5) and those whose
-  report says their sweep left a stack (AR5, `cnagent.md` CN35), which no
-  STM can see. It flips both `primary` booleans, sets the
+  stands (AR5), those on a controller node whose record carries a health
+  epoch while a candidate on a node with none stands (AR5), those whose reports
+  read more legs in error than the candidate's (AR5) and those whose
+  report says their sweep left a stack (AR5, `cnagent.md` CN35); no STM
+  sees why any of those is passed over, but for the node's health epoch,
+  which the STM could read and takes on the worker's word as the rest. It flips both `primary` booleans, sets the
   new cntlr's `settling` and clears the old one's (HL2), writes the
   revision its own bump writes into the old cntlr's `demoted_revision` and
   clears the new one's (RW22), writes the same revision into the new
@@ -3011,7 +3013,9 @@ missed round on `DnConf.err_epoch` or `CnConf.err_epoch`:
   whose local store refuses writes gets no new side or cntlr, and no
   failover, leg repair or cntlr replacement starts from it, and so does a
   cn's write cache row's (`cnagent.md` CN15), which a failover's choice of
-  a standby does not read (Known limits) — the failover
+  a standby reads through the node's health epoch (AR5): it passes over a
+  standby on such a node while a candidate on a node with none stands (Known
+  limits) — the failover
   of a primary there whose `SyncupCntlr` is refused starts from that
   cntlr's own verdict (HL9); it alone
   withdraws no stuck grow, though it completes AR6's condition for a side
@@ -3955,8 +3959,10 @@ refusal), and its uncounted stretches (AR10) — and a copy of AR10's memo
 of the coordinator's own verdicts.
 An idle pass reads no node record; a step that is about to allocate or
 needs a node's record reads them, once a pass, at the revision of the
-pass's load (`LoadNodesAt`): AR6's CN budget check, its withdrawal once a
-side qualifies, and AR7's and AR8's locations. AR7 also reads, after the
+pass's load (`LoadNodesAt`): AR5's test of the candidates' nodes once a
+failover's thresholds and candidate tests have passed with more than one
+candidate, AR6's CN budget check, its withdrawal once a side qualifies, and
+AR7's and AR8's locations. AR7 also reads, after the
 load and at the current revision, the CNs of the other pools that share an
 NQN with the SP (`model.SharedNqnCnAddrs`), which every pool record and the
 sharing pools' cntlr records give. A failed read is that step's failed
@@ -4356,7 +4362,16 @@ and whose latest report does not say that its sweep left a stack of the
 cntlr (`CntlrInfo.stack_left`, `cnagent.md` CN35), since a promotion would
 serve nothing until the removal goes through, and which moves no health
 epoch — and, of the cntlrs those tests leave, or of the marked ones where
-every candidate reaches no leg of some group, whose reports read the
+every candidate reaches no leg of some group, those on a controller node
+whose record carries no health epoch, whatever row set it (HL1), where at
+least one such candidate stands; each candidate on a node with one is then
+passed over and logged `standby passed over for its node's health epoch`
+at Warn with the candidate when that set changes (`electByNodes`; the pass
+reads the node records for it only when it is about to fail over with more
+than one candidate, AR1, and a cntlr whose node record is missing counts as
+on a well node; a lone candidate is taken, and where every candidate is on
+such a node the count below elects among all of them) — and, of those,
+whose reports read the
 fewest legs in error (`fewestErrLegs`: the legs with one side, two
 reports in a row at its plan's revision reading their rows
 `RES_STATUS_ERROR`, HL2; a leg with no row, or a migrating one, does not
@@ -4378,8 +4393,8 @@ none means `reaction skipped` (`no candidate`, naming the standbys passed
 over) and the
 pass continues (AR2); else `model.FailoverPassingOver` of the old primary
 and the candidate, handed the standbys passed over for their refusal,
-their unknown object, their unreached group, their stack or their legs in
-error, so the election it re-validates
+their unknown object, their unreached group, their stack, their node's
+health epoch or their legs in error, so the election it re-validates
 inside its STM passes over them as well (MD6),
 unless one of the three refusals below holds it, the first two only an
 enabled primary. The first is
@@ -4519,8 +4534,8 @@ it. The first two read a report and the
 third the memo of a refusal (AR10), none of which an STM sees, so
 `model.Failover` does not re-validate them, nor AR10's verdict, which no
 STM sees either; it takes the standbys the pass passes over for a refusal,
-an unknown object, an unreached group, a left stack or more legs in error
-than the candidate's on the worker's word, and re-validates the election among the rest. The second
+an unknown object, an unreached group, a left stack, a node's health epoch
+or more legs in error than the candidate's on the worker's word, and re-validates the election among the rest. The second
 rests on the coordinator's record of the last failover it applied, one of
 the records of its own a pass decides by (AR7's second refusal rests on
 the last replacement's): why the role moved is kept in no etcd record. A coordinator
@@ -6344,7 +6359,11 @@ more legs in error` at Warn the standbys the failover's election passes
 over for more legs in error than its candidate's, with their counts, the
 candidate and its count (`cntlr_ids`, `err_leg_cnts`, `cand_cntlr_id`,
 `cand_err_leg_cnt`), once per change of that set, and `no standby passed
-over for legs in error` at Info its end, whatever ended it (AR5).
+over for legs in error` at Info its end, whatever ended it (AR5);
+`standby passed over for its node's health epoch` at Warn the standbys the
+failover's election passes over for their controller node's health epoch,
+with the candidate (`cntlr_ids`, `cand_cntlr_id`), once per change of that
+set (AR5).
 
 **Bitmap pushes.** `bitmap pushed` every push that got a reply, with the
 agent's code (BM3); `bitmap push failed` a push that got none — the chunk
@@ -7314,13 +7333,22 @@ caught.
 ## Known limits
 
 * **A failover can choose a standby on a node whose write cache row reads
-  error.** AR5's election (`failoverCandidate`) reads each standby's own
-  `err_epoch`, not its node's, so a cntlr on a controller node that cannot
-  make its write cache loop device (`cnagent.md` CN15) stays a candidate.
-  A host that connected to that standby meanwhile read its path as having
-  no write cache, and after the failover its fsyncs through it send no
-  flush. The row keeps new cntlrs off the node (HL1) and the status read
-  lists it; nothing moves the cntlrs already there.
+  error, where no other candidate stands.** AR5's election passes over a
+  standby on a controller node with a health epoch, as one that cannot
+  make its write cache loop device (`cnagent.md` CN15), only while a
+  candidate on a node with no health epoch stands: a lone candidate is
+  taken, and where every candidate is on such a node the count of legs in
+  error elects among them. A host that
+  connected to that standby meanwhile read its path as having no write
+  cache, and after such a failover its fsyncs through it send no flush.
+  The row keeps new cntlrs off the node (HL1) and the status read lists
+  it; nothing moves the cntlrs already there. The cost of the test: a
+  failover may start the pool on a standby that reads more legs in error,
+  so with degraded arrays, to avoid such a node; any row of the node sets
+  its health epoch (HL1), a missed round among them, so a short fault of
+  the node of the standby that reads fewer legs in error can send the
+  failover to one that reaches too few legs to start an array, and the
+  pool serves nothing until the role moves again at `cntlr_unhealthy`.
 * **An agent that is alive but slow holds its object's rounds.** A syncup
   holds its object's loop (RW1) until the agent answers or the syncup
   timeout ends it. The keepalive ends it early only when the agent stops

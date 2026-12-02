@@ -6278,8 +6278,9 @@ What dnv does alone:
   the worker's syncups, the one with the smallest id; it passes over a
   standby its node does not know and one whose node left an old stack
   behind, and, while another one can take the role, one that reaches no
-  leg of some group and one that reads more legs in error than another
-  (each a `standby` line of the status read). When the agent of
+  leg of some group, one on a controller node with a health epoch, and one
+  that reads more legs in error than another (each a `standby` or `health`
+  line of the status read). When the agent of
   each enabled standby with no health epoch refuses the worker's syncups,
   no failover comes, and the worker logs `reaction skipped` with the
   reason `candidate_refuses`. The worker holds an agent as refusing from
@@ -9129,8 +9130,9 @@ It takes, of the other cntlrs that are enabled and have no health epoch,
 the one with the smallest id, and passes over one whose agent refuses its
 syncups, one its node does not know, one whose node left an old stack
 behind, and, while another can take the role, one that reaches no leg of
-some group and one that reads more legs in error than another (each a
-`standby` line of the status read). It does not ask whether
+some group, one on a controller node with a health epoch, and one that
+reads more legs in error than another (each a `standby` or `health` line of
+the status read). It does not ask whether
 the hosts reach that cntlr. It
 first gives the old primary its demotion and waits up to three seconds for
 it to report the demotion done; then the disk nodes fence the old primary,

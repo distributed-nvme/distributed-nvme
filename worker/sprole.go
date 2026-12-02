@@ -88,6 +88,10 @@ const (
 	// Info: the standbys it named may still read their legs in error.
 	msgSpStandbyMoreErrLegs = "standby reads more legs in error"
 	msgSpStandbyErrLegsEven = "no standby passed over for legs in error"
+	// msgSpStandbySickNode names the standbys a failover's election passes
+	// over for their controller node's health epoch (AR5, electByNodes),
+	// logged at Warn when that set changes and again at each failover.
+	msgSpStandbySickNode = "standby passed over for its node's health epoch"
 	// msgSpSubObjectMissing names the keys MD3 reported missing that the
 	// fan-out drives past: node records, which RW14 leaves to its endpoint
 	// rule, and any record of a latched SP. A live SP's missing listed record
@@ -830,6 +834,9 @@ type spWorker struct {
 	// reading more legs in error than the failover's candidate, so a
 	// standing set logs once.
 	moreErrLegsLogged []uint64
+	// sickNodesLogged is the last set of standbys logSickNodes logged as
+	// passed over for their node's health epoch, so it logs only a change.
+	sickNodesLogged []uint64
 	// react is the reaction half of the coordinator (AR1-AR13): the model
 	// surface of the automatic reactions, the little memo their log records
 	// need, and the records AR5 and AR7 decide by, of the last failover and the

@@ -1889,19 +1889,28 @@ type spPass struct {
 	// clear with a mark's revision (forcedStartDone).
 	info    *pb.CntlrInfo
 	infoRev uint64
-	// failoverCand is AR5's election, computed once because AR7's
-	// sole-primary variant is defined as "AR5 found none". 0 = none.
-	// refusingCand is the smallest standby passed over because its agent
-	// refuses its own SyncupCntlr (HL9), 0 = none, and passedOver every
-	// standby passed over, for such a refusal, for a latest answer of
-	// unknown object (HL2), for a report that reads ERROR on every leg of
-	// a group, for a report that its sweep left a stack (CN35), or for
-	// more legs in error than the candidate's, which the ops' own checks
-	// pass over too. moreErrLegs are the last of those (fewestErrLegs).
+	// failoverCand is AR5's election, computed in newPass because AR7's
+	// sole-primary variant is defined as "AR5 found none", and elected
+	// again by a pass about to fail over once it has read the node records
+	// (electByNodes). 0 = none. refusingCand is the smallest standby passed
+	// over because its agent refuses its own SyncupCntlr (HL9), 0 = none,
+	// and passedOver every standby passed over, for such a refusal, for a
+	// latest answer of unknown object (HL2), for a report that reads ERROR
+	// on every leg of a group, for a report that its sweep left a stack
+	// (CN35), for a controller node with a health epoch (electByNodes), or
+	// for more legs in error than the candidate's, which the ops' own
+	// checks pass over too. moreErrLegs are the last of those
+	// (fewestErrLegs).
 	failoverCand uint64
 	refusingCand uint64
 	passedOver   []uint64
 	moreErrLegs  []uint64
+	// cands are the candidates the first tests of the election leave,
+	// ascending, before the count of legs in error, and passedBase the
+	// standbys those tests pass over: what a pass about to fail over elects
+	// from again once it has read the node records (electByNodes).
+	cands      []uint64
+	passedBase []uint64
 	// judged is AR10's memo as the pass began: the objects this coordinator
 	// last judged unhealthy, which alone a threshold may fire on, and each
 	// cntlr's run of unhealthy verdicts from its rounds.
@@ -1927,8 +1936,9 @@ type spPass struct {
 // passNodes reads the pool's node records into the pass's state, once a
 // pass, at the revision of the pass's load (MD3): the pass loads the pool
 // without them (AR1), and only a step that is about to allocate or that
-// needs a node's record reads them — AR6's CN budget check and withdrawal,
-// AR7's and AR8's locations. A failed read is recorded as the step's failed
+// needs a node's record reads them — AR5's test of the candidates' nodes
+// (electByNodes), AR6's CN budget check and withdrawal, AR7's and AR8's
+// locations. A failed read is recorded as the step's failed
 // reaction and false is returned, after which the step ends the pass, as
 // after a failed scan (AR2).
 func (w *spWorker) passNodes(
@@ -2275,6 +2285,10 @@ func (w *spWorker) newPass(state *model.SpState, cc *pb.ClusterConf) *spPass {
 	}
 	// AR5: of those, the one whose reports read the fewest legs in error,
 	// the smallest id between equals; each that reads more is passed over.
+	// A pass about to fail over first passes over the standbys on a
+	// controller node with a health epoch (electByNodes).
+	p.cands = left
+	p.passedBase = slices.Clone(p.passedOver)
 	p.failoverCand, p.moreErrLegs = fewestErrLegs(left, p.judged.errLegs)
 	p.passedOver = append(p.passedOver, p.moreErrLegs...)
 	slices.Sort(p.passedOver)
@@ -2282,6 +2296,70 @@ func (w *spWorker) newPass(state *model.SpState, cc *pb.ClusterConf) *spPass {
 		p.info, p.infoRev = w.primaryInfo(p.primaryId)
 	}
 	return p
+}
+
+// electByNodes is AR5's test of the candidates' controller nodes, run by a
+// pass about to fail over, after the election's other tests and before the
+// count of legs in error: a standby whose controller node's record carries a
+// health epoch, whatever row set it (HL1), is passed over while a candidate
+// on a node with no health epoch stands. It reads the node records
+// (passNodes) only once the failover's thresholds and candidate tests have
+// passed and more than one candidate stands, so a pass that fails nothing
+// over, or a failover with one candidate, reads none (AR1); a pass that the
+// same-error refusal then holds reads them. A lone candidate is taken, and
+// where every candidate is on such a node the count of legs in error elects
+// among them; a cntlr whose node record is missing counts as on a well node. It elects
+// again among the well ones and puts every standby it passes over into the
+// list the failover op checks (model.Failover elects again in its own
+// transaction). False when the node read failed, which passNodes recorded as
+// the failover's failed reaction.
+func (w *spWorker) electByNodes(ctx context.Context, p *spPass) bool {
+	if len(p.cands) < 2 {
+		return true
+	}
+	if !w.passNodes(ctx, p, reactionFailover,
+		slog.Uint64("old_cntlr_id", p.primaryId)) {
+		return false
+	}
+	var well, sick []uint64
+	for _, id := range p.cands {
+		cn, ok := p.state.CnByAddr[p.state.Cntlrs[id].GetAddrPort()]
+		if ok && cn.GetErrEpoch() != 0 {
+			sick = append(sick, id)
+			continue
+		}
+		well = append(well, id)
+	}
+	if len(sick) == 0 || len(well) == 0 {
+		w.logSickNodes(ctx, p, nil)
+		return true
+	}
+	p.failoverCand, p.moreErrLegs = fewestErrLegs(well, p.judged.errLegs)
+	p.passedOver = append(append(slices.Clone(p.passedBase), sick...),
+		p.moreErrLegs...)
+	slices.Sort(p.passedOver)
+	w.logSickNodes(ctx, p, sick)
+	// The pass logged the standbys that read more legs in error before this
+	// test; log them again as the final election has them.
+	w.logMoreErrLegs(ctx, p)
+	return true
+}
+
+// logSickNodes logs the standbys electByNodes passes over for their node's
+// health epoch (msgSpStandbySickNode), when that set changes.
+func (w *spWorker) logSickNodes(ctx context.Context, p *spPass, sick []uint64) {
+	if slices.Equal(sick, w.sickNodesLogged) {
+		return
+	}
+	w.sickNodesLogged = slices.Clone(sick)
+	if len(sick) == 0 {
+		return
+	}
+	slog.WarnContext(ctx, msgSpStandbySickNode,
+		slog.Uint64("cluster_id", w.cid),
+		slog.Uint64("sp_id", w.spId),
+		slog.Any("cntlr_ids", sick),
+		slog.Uint64("cand_cntlr_id", p.failoverCand))
 }
 
 // logMoreErrLegs logs the standbys the pass passes over for more legs in
@@ -2518,6 +2596,11 @@ func (w *spWorker) tryFailover(ctx context.Context, p *spPass) bool {
 		)
 		return false
 	}
+	// AR5's test of the candidates' nodes, before ids and errorFollowedRole,
+	// which read the candidate.
+	if !w.electByNodes(ctx, p) {
+		return true
+	}
 	ids := []slog.Attr{
 		slog.Uint64("old_cntlr_id", p.primaryId),
 		slog.Uint64("new_cntlr_id", p.failoverCand),
@@ -2548,6 +2631,9 @@ func (w *spWorker) tryFailover(ctx context.Context, p *spPass) bool {
 		// cntlr_unhealthy (errorFollowedRole).
 		unbounded: released,
 	}
+	// The next failover's election logs its own standbys passed over for
+	// their node, though the set be the same.
+	w.sickNodesLogged = nil
 	w.reactionApplied(ctx, reactionFailover, ids...)
 	return true
 }

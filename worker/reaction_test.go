@@ -5139,3 +5139,205 @@ func TestVerdictMemoAnotherServes(t *testing.T) {
 		t.Fatalf("a cntlr the pool no longer lists still serves")
 	}
 }
+
+// TestFailoverPassesOverAStandbyOnANodeWithAHealthEpoch pins AR5's test of
+// the candidates' controller nodes: a standby whose node's record carries a
+// health epoch is passed over while a candidate on a node with no health
+// epoch stands, and the test reads the node records once, and only for a
+// failover with more than one candidate; a lone candidate is taken, and the
+// count of legs in error decides between several that are all on such
+// nodes.
+func TestFailoverPassesOverAStandbyOnANodeWithAHealthEpoch(t *testing.T) {
+	withC := func(t *testing.T) *reactHarness {
+		state := reactFixture(t)
+		state.Conf.CntlrIdList = append(state.Conf.CntlrIdList, reactCntlrC)
+		state.Cntlrs[reactCntlrC] = &pb.Cntlr{AddrPort: reactCnC}
+		state.CnByAddr[reactCnC] = &pb.CnConf{FreeExtCnt: 1 << 20}
+		h := newReactHarness(t, state)
+		h.state.Cntlrs[reactCntlrA].Disabled = true
+		return h
+	}
+	one := func(t *testing.T) *reactHarness {
+		h := newReactHarness(t, reactFixture(t))
+		h.state.Cntlrs[reactCntlrA].Disabled = true
+		return h
+	}
+	for _, tc := range []struct {
+		name       string
+		harn       func(t *testing.T) *reactHarness
+		sick       []string
+		errB, errC int
+		want       uint64
+		passed     []uint64
+		loads      int
+	}{
+		{"the smaller standby's node is sick", withC,
+			[]string{reactCnB}, 0, 0, reactCntlrC, []uint64{reactCntlrB}, 1},
+		{"the larger standby's node is sick", withC,
+			[]string{reactCnC}, 0, 0, reactCntlrB, []uint64{reactCntlrC}, 1},
+		{"both nodes are sick", withC,
+			[]string{reactCnB, reactCnC}, 0, 0, reactCntlrB, nil, 1},
+		{"no node is sick", withC, nil, 0, 0, reactCntlrB, nil, 1},
+		{"one standby, on a sick node", one,
+			[]string{reactCnB}, 0, 0, reactCntlrB, nil, 0},
+		{"the well node's standby reads more legs in error", withC,
+			[]string{reactCnB}, 0, 2, reactCntlrC, []uint64{reactCntlrB}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := tc.harn(t)
+			for _, addr := range tc.sick {
+				h.state.CnByAddr[addr].ErrEpoch = h.ago(5)
+			}
+			h.w.verdicts.noteErrLegs(reactCntlrB, tc.errB)
+			h.w.verdicts.noteErrLegs(reactCntlrC, tc.errC)
+			h.pass()
+			calls := h.wantOps("failover")
+			if calls[0].newId != tc.want ||
+				!slices.Equal(calls[0].passed, tc.passed) {
+				t.Fatalf("failover to %d passing over %v, want %d "+
+					"passing over %v", calls[0].newId, calls[0].passed,
+					tc.want, tc.passed)
+			}
+			if h.ops.nodeLoads != tc.loads {
+				t.Errorf("the pass read the node records %d times, "+
+					"want %d", h.ops.nodeLoads, tc.loads)
+			}
+		})
+	}
+}
+
+// TestNoFailoverReadsNoNodeRecordForItsElection pins that a pass that fails
+// nothing over reads no node record for AR5's test of the candidates'
+// nodes, though a standby's node carries a health epoch (AR1).
+func TestNoFailoverReadsNoNodeRecordForItsElection(t *testing.T) {
+	state := reactFixture(t)
+	state.Conf.CntlrIdList = append(state.Conf.CntlrIdList, reactCntlrC)
+	state.Cntlrs[reactCntlrC] = &pb.Cntlr{AddrPort: reactCnC}
+	state.CnByAddr[reactCnC] = &pb.CnConf{FreeExtCnt: 1 << 20}
+	h := newReactHarness(t, state)
+	h.state.CnByAddr[reactCnB].ErrEpoch = h.ago(5)
+	h.pass()
+	h.wantOps()
+	if h.ops.nodeLoads != 0 {
+		t.Errorf("the pass read the node records %d times, want none",
+			h.ops.nodeLoads)
+	}
+}
+
+// TestTheNodeTestOfTheElectionInEveryShape pins AR5's test of the
+// candidates' nodes beside the election's other tests: a standby passed over
+// for its refusal stays in the list the op checks; among candidates that
+// all reach no leg of some group the node test still decides; a cntlr whose
+// node record is missing counts as on a well node; a node read that fails is
+// the failover's failed reaction, with no failover; where every candidate is
+// on a node with a health epoch the count of legs in error elects; the
+// record of the standbys that read more legs in error names the candidate
+// the node test elected; and a later failover logs its standbys passed over
+// for their node again.
+func TestTheNodeTestOfTheElectionInEveryShape(t *testing.T) {
+	const cnD = "rcn3:9620"
+	const cntlrD = uint64(4)
+	withCD := func(t *testing.T) *reactHarness {
+		state := reactFixture(t)
+		state.Conf.CntlrIdList = append(state.Conf.CntlrIdList, reactCntlrC,
+			cntlrD)
+		state.Cntlrs[reactCntlrC] = &pb.Cntlr{AddrPort: reactCnC}
+		state.Cntlrs[cntlrD] = &pb.Cntlr{AddrPort: cnD}
+		state.CnByAddr[reactCnC] = &pb.CnConf{FreeExtCnt: 1 << 20}
+		state.CnByAddr[cnD] = &pb.CnConf{FreeExtCnt: 1 << 20}
+		h := newReactHarness(t, state)
+		h.state.Cntlrs[reactCntlrA].Disabled = true
+		return h
+	}
+	withC := func(t *testing.T) *reactHarness {
+		state := reactFixture(t)
+		state.Conf.CntlrIdList = append(state.Conf.CntlrIdList, reactCntlrC)
+		state.Cntlrs[reactCntlrC] = &pb.Cntlr{AddrPort: reactCnC}
+		state.CnByAddr[reactCnC] = &pb.CnConf{FreeExtCnt: 1 << 20}
+		h := newReactHarness(t, state)
+		h.state.Cntlrs[reactCntlrA].Disabled = true
+		return h
+	}
+	failover := func(t *testing.T, h *reactHarness, want uint64,
+		passed []uint64) {
+		t.Helper()
+		calls := h.wantOps("failover")
+		if calls[0].newId != want || !slices.Equal(calls[0].passed, passed) {
+			t.Fatalf("failover to %d passing over %v, want %d passing "+
+				"over %v", calls[0].newId, calls[0].passed, want, passed)
+		}
+	}
+	t.Run("a refusing standby stays passed over", func(t *testing.T) {
+		h := withCD(t)
+		h.w.verdicts.noteRefusing(reactCntlrB, true)
+		h.state.CnByAddr[reactCnC].ErrEpoch = h.ago(5)
+		h.pass()
+		failover(t, h, cntlrD, []uint64{reactCntlrB, reactCntlrC})
+	})
+	t.Run("every candidate reaches no leg", func(t *testing.T) {
+		h := withC(t)
+		h.w.verdicts.noteNoLeg(reactCntlrB, true)
+		h.w.verdicts.noteNoLeg(reactCntlrC, true)
+		h.state.CnByAddr[reactCnB].ErrEpoch = h.ago(5)
+		h.pass()
+		failover(t, h, reactCntlrC, []uint64{reactCntlrB})
+	})
+	t.Run("a missing node record counts as well", func(t *testing.T) {
+		h := withC(t)
+		delete(h.state.CnByAddr, reactCnC)
+		h.state.CnByAddr[reactCnB].ErrEpoch = h.ago(5)
+		h.pass()
+		failover(t, h, reactCntlrC, []uint64{reactCntlrB})
+	})
+	t.Run("a failed node read fails the failover", func(t *testing.T) {
+		h := withC(t)
+		h.ops.nodesErr = errors.New("etcd down")
+		h.pass()
+		h.wantOps()
+		recs := h.logs.withMsg(msgReactionSkipped)
+		if len(recs) != 1 || recs[0]["kind"] != reactionFailover ||
+			recs[0]["reason"] != reasonOpFailed {
+			t.Fatalf("records %v, want the failover's failed reaction", recs)
+		}
+	})
+	t.Run("every candidate sick: legs in error elect", func(t *testing.T) {
+		h := withC(t)
+		h.state.CnByAddr[reactCnB].ErrEpoch = h.ago(5)
+		h.state.CnByAddr[reactCnC].ErrEpoch = h.ago(5)
+		h.w.verdicts.noteErrLegs(reactCntlrB, 2)
+		h.pass()
+		failover(t, h, reactCntlrC, []uint64{reactCntlrB})
+	})
+	t.Run("the legs record names the elected candidate", func(t *testing.T) {
+		h := withC(t)
+		h.state.CnByAddr[reactCnB].ErrEpoch = h.ago(5)
+		h.w.verdicts.noteErrLegs(reactCntlrC, 2)
+		h.pass()
+		failover(t, h, reactCntlrC, []uint64{reactCntlrB})
+		recs := h.logs.withMsg(msgSpStandbyErrLegsEven)
+		if len(recs) != 1 {
+			t.Fatalf("%d %q records, want 1: the node test emptied the set "+
+				"of standbys passed over for legs in error",
+				len(recs), msgSpStandbyErrLegsEven)
+		}
+	})
+	t.Run("a later failover logs its sick standbys again", func(t *testing.T) {
+		h := withCD(t)
+		h.state.CnByAddr[reactCnB].ErrEpoch = h.ago(5)
+		h.pass()
+		failover(t, h, reactCntlrC, []uint64{reactCntlrB})
+		a, c := h.state.Cntlrs[reactCntlrA], h.state.Cntlrs[reactCntlrC]
+		a.Primary = false
+		c.Primary, c.Disabled = true, true
+		h.pass()
+		calls := h.wantOps("failover", "failover")
+		if calls[1].newId != cntlrD {
+			t.Fatalf("the second failover went to %d, want %d",
+				calls[1].newId, cntlrD)
+		}
+		if n := len(h.logs.withMsg(msgSpStandbySickNode)); n != 2 {
+			t.Errorf("%d %q records over two failovers that each passed B "+
+				"over, want 2", n, msgSpStandbySickNode)
+		}
+	})
+}

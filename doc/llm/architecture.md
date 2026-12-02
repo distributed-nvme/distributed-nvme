@@ -10203,7 +10203,9 @@ document and only pointed to here.
   one of this build that could not make its write cache loop device, which
   loads the one-target table and does not try again before
   `CnWcacheRetry` (`cnagent.md` CN15), its node's write cache row reading
-  error meanwhile, so the node takes no new cntlr (`cnagent.md` CN28); the
+  error meanwhile, so the node takes no new cntlr (`cnagent.md` CN28) and
+  a failover passes over a standby there while a candidate on a node with
+  no health epoch stands (`dnv-worker.md` AR5); the
   later reload to the two-target table does not make the host read
   again. A primary's leg path that
   reads "write through" over a target that reports a write cache is
