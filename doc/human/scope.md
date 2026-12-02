@@ -790,16 +790,6 @@ The entries:
   doc](operations.md#move-a-volume-to-another-pool) stops the hosts'
   discards during the copy. Read from the kernel's code; not seen in the
   lab.
-- **A migration that dnv 0.1 started lets a host's discard reach its new
-  side.** Silent. A migration's new side copies its leg while the hosts
-  write, and dnv waits, before the new side serves, until the pool keeps
-  the hosts' discards from the leg. A migration record that 0.1 wrote
-  carries no mark of that wait, so after an upgrade it moves to the new
-  side as soon as that side is ready, and a host's discard can still reach
-  the new side during its copy and undo a later write, as in the entry
-  above. State: procedure written: [the upgrade](operations.md#upgrade-dnv)
-  finishes or cancels every migration first. Read from dnv's code; not
-  seen in the lab.
 
 ### 5.4 Hosts and the Kubernetes driver
 
@@ -992,22 +982,6 @@ The entries:
   sync and a rename, so a damaged file means a fault of the store disk. A full fix would keep the revisions a
   second time in a file of their own, which adds a second save to every
   syncup. Read from dnv's code; not seen in the lab.
-- **Making the old primary the primary again right after a failed fence
-  lands its held writes late.** A fence that suspends the old primary's
-  path and then fails to load the error target leaves that path suspended
-  on the side, holding the old primary's writes. If the next change makes
-  that controller node the primary again before any later converge fences
-  it, those held writes land on the side. Nothing is lost by it. The other
-  primary could not write this side meanwhile, since its path there stays
-  closed while the fence has failed. It writes the group's other leg only
-  where it can start the array from that leg alone, which mdadm does only
-  where the old primary's md had already recorded this leg as failed on
-  the other leg; md's next start then takes this leg as behind and copies
-  over the held writes. Otherwise the other primary starts no array of the
-  group, and the held writes land on a group nothing else wrote. What
-  stays is a write the host saw fail, or never saw end, that lands after
-  all, which is no loss (section 4). State: accepted. Not seen in the
-  lab.
 - **An older build started after a newer one can lose data.** Silent. No
   program checks which build its peers run, and a build reads only what
   older builds wrote. An older build ignores what a newer one added. An

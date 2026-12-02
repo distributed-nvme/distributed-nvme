@@ -7303,10 +7303,10 @@ Safe steps, in this order, the order the e2e suite's upgrade case ran
    ends connections; stop the volume's users on it and run
    `nvme disconnect -n <subsystem nqn>` first. Before an upgrade from 0.1,
    finish or cancel every migration, so that every pool's
-   `migr_name_list` in `dnvctl --sp <pool> sp get` is empty: a migration
-   record 0.1 wrote lets a host's discard reach the new side during its
-   copy once the new build runs ([the scope
-   page](scope.md#53-transfers-clones-and-migrations)). Read each clone
+   `migr_name_list` in `dnvctl --sp <pool> sp get` is empty: the upgrade
+   that was tested had no migration open, and 0.1 lets a host's discard
+   reach a migration's new side during its copy, which only the new
+   build's rule for the pool ends. Read each clone
    with `dnvctl clone get --name <clone>`: one whose `src_ns_idx` is 0 was
    stored by an older build that read 0 as any namespace of the source, so
    its copy may hold another namespace's data. The new build builds no such
