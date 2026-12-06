@@ -7113,6 +7113,9 @@ blob_persist_md_exhausted_fails_write(void)
 		poll_threads();
 		SPDK_CU_ASSERT_FATAL(g_bserrno == 0);
 	}
+	/* What bdev_lvol_get_lvstores reports (F7 checks the same in the VM) */
+	CU_ASSERT(spdk_bs_total_md_page_count(bs) == 64);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == spdk_bs_total_md_page_count(bs) - 1);
 
 	/* The write into range r takes the last md page for its extent page, and
 	 * the md that points at the extent page needs one more page. */
@@ -7126,6 +7129,7 @@ blob_persist_md_exhausted_fails_write(void)
 	CU_ASSERT(write_rc == -ENOSPC);
 	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
 	CU_ASSERT(ut_md_pages_used(bs) == md_before);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == spdk_bs_total_md_page_count(bs) - 1);
 	CU_ASSERT(blob->active.clusters[r * SPDK_EXTENTS_PER_EP] == 0);
 	CU_ASSERT(blob->active.extent_pages[r] == 0);
 	ut_check_cluster_map(blob);
@@ -7157,6 +7161,154 @@ blob_persist_md_exhausted_fails_write(void)
 	poll_threads();
 	CU_ASSERT(g_bserrno == 0);
 	g_bs = NULL;
+}
+
+/* Write one io_unit at the start of cluster `cluster` of `blob`. */
+static void
+ut_write_cluster(struct spdk_blob *blob, struct spdk_io_channel *channel, uint64_t cluster)
+{
+	uint8_t payload[BLOCKLEN];
+	uint64_t cluster_io = spdk_bs_get_cluster_size(blob->bs) / spdk_bs_get_io_unit_size(blob->bs);
+
+	memset(payload, 0x5A, sizeof(payload));
+	g_bserrno = 1;
+	spdk_blob_io_write(blob, channel, payload, cluster * cluster_io, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+}
+
+/*
+ * spdk_bs_total_md_page_count() is md_len: num_md_pages at init (one per cluster by default),
+ * the super block's md_len on a load. spdk_bs_used_md_page_count() counts the md pages in use,
+ * one per page of each blob's md chain and one per extent page: creating a blob adds 1, the
+ * first write into a 512-cluster range adds 1 for its extent page (extent table only), a write
+ * into a range that has one adds nothing, a chain grown to two pages adds 1, and deleting a blob
+ * subtracts all of its pages. A clean reload and a recovery report the same counts, and the used
+ * count can be read on any thread.
+ */
+static void
+bs_md_page_counters(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_bs_dev *dev;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob, *blob2;
+	struct spdk_io_channel *channel;
+	spdk_blob_id blobid;
+	const uint64_t num_md_pages = 100;
+	const uint64_t ep = g_use_extent_table ? 1 : 0;
+	char *big;
+	int rc;
+
+	/* The default: one md page per cluster */
+	dev = init_dev();
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	g_bs = NULL;
+	spdk_bs_init(dev, &bs_opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	CU_ASSERT(spdk_bs_total_md_page_count(g_bs) == g_bs->total_clusters);
+	CU_ASSERT(spdk_bs_total_md_page_count(g_bs) == DEV_BUFFER_SIZE / bs_opts.cluster_sz);
+	CU_ASSERT(spdk_bs_used_md_page_count(g_bs) == 0);
+	ut_bs_unload_clear(g_bs);
+
+	dev = init_dev();
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	bs_opts.num_md_pages = num_md_pages;
+	spdk_bs_init(dev, &bs_opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	CU_ASSERT(spdk_bs_total_md_page_count(bs) == num_md_pages);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 0);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+
+	/* A thin blob over three 512-cluster ranges: its root page */
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 3 * SPDK_EXTENTS_PER_EP;
+	blob = ut_blob_create_and_open(bs, &opts);
+	blobid = spdk_blob_get_id(blob);
+	CU_ASSERT(blob->active.num_pages == 1);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 1);
+
+	/* Range 0: a new extent page; another cluster of range 0: nothing */
+	ut_write_cluster(blob, channel, 0);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 1 + ep);
+	ut_write_cluster(blob, channel, 1);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 1 + ep);
+	/* Range 2 (range 1 stays unwritten): a new extent page */
+	ut_write_cluster(blob, channel, 2 * SPDK_EXTENTS_PER_EP);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 1 + 2 * ep);
+	CU_ASSERT(blob->active.num_pages == 1);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == ut_md_pages_used(bs));
+
+	/* A second blob: its root page; two xattrs that need a page each: one more chain page */
+	blob2 = ut_blob_create_and_open(bs, NULL);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 2 + 2 * ep);
+	big = malloc(UT_MDX_XATTR_LEN);
+	SPDK_CU_ASSERT_FATAL(big != NULL);
+	memset(big, 0x42, UT_MDX_XATTR_LEN);
+	rc = spdk_blob_set_xattr(blob2, "x1", big, UT_MDX_XATTR_LEN);
+	CU_ASSERT(rc == 0);
+	rc = spdk_blob_set_xattr(blob2, "x2", big, UT_MDX_XATTR_LEN);
+	CU_ASSERT(rc == 0);
+	free(big);
+	ut_sync(blob2, 0);
+	CU_ASSERT(blob2->active.num_pages == 2);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 3 + 2 * ep);
+
+	/* Any SPDK thread may ask */
+	set_thread(1);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 3 + 2 * ep);
+	CU_ASSERT(spdk_bs_total_md_page_count(bs) == num_md_pages);
+	set_thread(0);
+
+	/* Deleting a blob gives back all of its pages */
+	ut_blob_close_and_delete(bs, blob2);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 1 + 2 * ep);
+	CU_ASSERT(spdk_bs_total_md_page_count(bs) == num_md_pages);
+
+	/* A clean reload reads the counts back from the masks */
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	ut_bs_reload(&bs, NULL);
+	CU_ASSERT(spdk_bs_total_md_page_count(bs) == num_md_pages);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 1 + 2 * ep);
+
+	/* Range 1 (the write marks the store dirty), then a crash: recovery rebuilds the counts */
+	spdk_bs_open_blob(bs, blobid, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
+	blob = g_blob;
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_write_cluster(blob, channel, SPDK_EXTENTS_PER_EP);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 1 + 3 * ep);
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	ut_bs_dirty_load(&bs, NULL);
+	CU_ASSERT(spdk_bs_total_md_page_count(bs) == num_md_pages);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 1 + 3 * ep);
+
+	/* Deleting the last blob: nothing in use */
+	spdk_bs_delete_blob(bs, blobid, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(spdk_bs_used_md_page_count(bs) == 0);
+
+	ut_bs_unload_clear(bs);
 }
 
 /*
@@ -15952,6 +16104,7 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite_bs, blob_persist_error_reaches_all_waiters);
 		CU_ADD_TEST(suite, blob_persist_md_exhausted_fails_write);
 		CU_ADD_TEST(suite_bs, blob_snapshot_newblob_md_exhausted);
+		CU_ADD_TEST(suite, bs_md_page_counters);
 		CU_ADD_TEST(suite_bs, blob_close_frees_on_io_error_keeps_on_enomem);
 		CU_ADD_TEST(suite_bs, blob_persist_serialize_enomem_keeps_blob);
 		CU_ADD_TEST(suite, blob_persist_queued_uses_own_seq);

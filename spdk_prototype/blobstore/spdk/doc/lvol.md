@@ -106,7 +106,8 @@ also completes with Capacity Exceeded.
   COMMAND.
 * The status does not tell a lack of clusters, which growing the lvolstore cures
   (`bdev_lvol_grow_lvstore` after the base bdev grew), from a lack of metadata pages, which it does
-  not cure. The `free_clusters` count of `bdev_lvol_get_lvstores` tells whether clusters are left.
+  not cure. The `free_clusters` count of `bdev_lvol_get_lvstores` tells whether clusters are left,
+  and `total_md_pages` and `used_md_pages` whether metadata pages are.
 * With zero on allocate, a Write Zeroes to a never-written cluster of a thin provisioned lvol that
   reads zeros (no snapshot below it holds data there) normally completes without allocating, so it
   succeeds in a full lvolstore too. It does allocate, and can fail, when a snapshot holds data for
@@ -142,7 +143,9 @@ count: enough to map every cluster of the final size about six times over, if lv
 clusters densely; lvols that allocate sparsely over many ranges need more. When no metadata page is
 left, a write that needs one fails with Capacity Exceeded (see @ref lvol_full) while clusters may
 still be free, and growing the lvolstore does not help. Choose the ratio for the metadata pages the
-lvolstore will need at its final size.
+lvolstore will need at its final size. `bdev_lvol_get_lvstores` reports the metadata pages as
+`total_md_pages` and those in use as `used_md_pages` (the lvolstore itself uses one), so their use
+can be watched.
 
 ### Snapshots and clone {#lvol_snapshots}
 

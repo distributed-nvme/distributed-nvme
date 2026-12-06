@@ -519,6 +519,31 @@ uint64_t spdk_bs_free_cluster_count(struct spdk_blob_store *bs);
 uint64_t spdk_bs_total_data_cluster_count(struct spdk_blob_store *bs);
 
 /**
+ * Get the number of metadata pages: the pages blob metadata and extent pages are allocated
+ * from (md_len in the super block). It is fixed when the blobstore is created
+ * (spdk_bs_opts.num_md_pages) and does not change when the blobstore grows.
+ *
+ * \param bs blobstore to query.
+ *
+ * \return the total number of metadata pages.
+ */
+uint64_t spdk_bs_total_md_page_count(struct spdk_blob_store *bs);
+
+/**
+ * Get the number of metadata pages in use: every page of every blob's metadata chain, every
+ * extent page, and the pages claimed for allocations in flight. When no page is free, creating
+ * a blob fails with -ENOMEM, and a write that needs a new extent page or a longer metadata
+ * chain fails (-ENOSPC); spdk_bs_grow_live() adds clusters but no metadata pages.
+ *
+ * Must be called on an SPDK thread.
+ *
+ * \param bs blobstore to query.
+ *
+ * \return the number of metadata pages in use.
+ */
+uint64_t spdk_bs_used_md_page_count(struct spdk_blob_store *bs);
+
+/**
  * Get the blob id.
  *
  * \param blob Blob struct to query.

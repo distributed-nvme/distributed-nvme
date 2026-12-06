@@ -6722,6 +6722,26 @@ spdk_bs_total_data_cluster_count(struct spdk_blob_store *bs)
 	return bs->total_data_clusters;
 }
 
+uint64_t
+spdk_bs_total_md_page_count(struct spdk_blob_store *bs)
+{
+	return bs->md_len;
+}
+
+uint64_t
+spdk_bs_used_md_page_count(struct spdk_blob_store *bs)
+{
+	uint64_t used;
+
+	/* IO threads claim md pages for extent pages under used_lock (bs_allocate_cluster()).
+	 * A popcount over 64-bit words: cheap even for millions of md pages. */
+	spdk_spin_lock(&bs->used_lock);
+	used = spdk_bit_array_count_set(bs->used_md_pages);
+	spdk_spin_unlock(&bs->used_lock);
+
+	return used;
+}
+
 static int
 bs_register_md_thread(struct spdk_blob_store *bs)
 {

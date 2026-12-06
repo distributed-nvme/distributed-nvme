@@ -7751,6 +7751,15 @@ If both uuid and lvs_name are omitted, information about all logical volume stor
 
 {{ bdev_lvol_get_lvstores_params }}
 
+#### Response
+
+An array with one object per logical volume store. `total_md_pages` is the number of metadata
+pages, fixed at creation (`num_md_pages_per_cluster_ratio` percent of the clusters then), and
+`used_md_pages` the number in use: one for the store itself, one per page of each lvol's metadata,
+and one per range of 512 clusters in which an lvol has clusters allocated. When none is free,
+creating an lvol fails, and a write that needs a metadata page fails with Capacity Exceeded;
+growing the store adds clusters, not metadata pages.
+
 #### Example
 
 Example request:
@@ -7772,7 +7781,9 @@ Example response:
       "total_data_clusters": 31,
       "block_size": 4096,
       "name": "LVS0",
-      "max_growable_size": 137271181312
+      "max_growable_size": 137271181312,
+      "total_md_pages": 32,
+      "used_md_pages": 1
    }
   ]
 }
