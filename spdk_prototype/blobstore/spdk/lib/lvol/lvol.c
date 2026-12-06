@@ -468,6 +468,8 @@ lvs_load(struct spdk_bs_dev *bs_dev, const struct spdk_lvs_opts *_lvs_opts,
 		bs_opts.esnap_bs_dev_create = lvs_esnap_bs_dev_create;
 		bs_opts.esnap_ctx = req->lvol_store;
 	}
+	/* Not stored on disk: the loader says it every time. */
+	bs_opts.zero_on_alloc = lvs_opts.zero_on_alloc;
 
 	spdk_bs_load(bs_dev, &bs_opts, lvs_load_cb, req);
 }
@@ -620,6 +622,7 @@ spdk_lvs_opts_init(struct spdk_lvs_opts *o)
 	o->clear_method = LVS_CLEAR_WITH_UNMAP;
 	o->num_md_pages_per_cluster_ratio = 100;
 	o->opts_size = sizeof(*o);
+	o->zero_on_alloc = false;
 }
 
 static inline int
@@ -646,12 +649,13 @@ lvs_opts_copy(const struct spdk_lvs_opts *src, struct spdk_lvs_opts *dst)
 	SET_FIELD(opts_size);
 	SET_FIELD(esnap_bs_dev_create);
 	SET_FIELD(md_page_size);
+	SET_FIELD(zero_on_alloc);
 
 	dst->opts_size = src->opts_size;
 
 	/* You should not remove this statement, but need to update the assert statement
 	 * if you add a new field, and also add a corresponding SET_FIELD statement */
-	SPDK_STATIC_ASSERT(sizeof(struct spdk_lvs_opts) == 92, "Incorrect size");
+	SPDK_STATIC_ASSERT(sizeof(struct spdk_lvs_opts) == 93, "Incorrect size");
 
 #undef FIELD_OK
 #undef SET_FIELD
@@ -671,6 +675,7 @@ setup_lvs_opts(struct spdk_bs_opts *bs_opts, const struct spdk_lvs_opts *o, uint
 	bs_opts->md_page_size = o->md_page_size;
 	bs_opts->esnap_bs_dev_create = o->esnap_bs_dev_create;
 	bs_opts->esnap_ctx = esnap_ctx;
+	bs_opts->zero_on_alloc = o->zero_on_alloc;
 	snprintf(bs_opts->bstype.bstype, sizeof(bs_opts->bstype.bstype), "LVOLSTORE");
 }
 

@@ -164,12 +164,18 @@ spdk_bs_set_super(struct spdk_blob_store *bs, spdk_blob_id blobid,
 	cb_fn(cb_arg, 0);
 }
 
+/* The options of the last spdk_bs_load() */
+static struct spdk_bs_opts g_bs_load_opts;
+
 void
 spdk_bs_load(struct spdk_bs_dev *dev, struct spdk_bs_opts *opts,
 	     spdk_bs_op_with_handle_complete cb_fn, void *cb_arg)
 {
 	struct lvol_ut_bs_dev *ut_dev = SPDK_CONTAINEROF(dev, struct lvol_ut_bs_dev, bs_dev);
 	struct spdk_blob_store *bs = NULL;
+
+	SPDK_CU_ASSERT_FATAL(opts != NULL);
+	memcpy(&g_bs_load_opts, opts, sizeof(g_bs_load_opts));
 
 	if (ut_dev->load_status == 0) {
 		bs = ut_dev->bs;
@@ -793,6 +799,7 @@ lvs_init_short_opts(void)
 	struct spdk_lvs_opts *opts;
 	uint8_t buf[sizeof(struct spdk_lvs_opts) + 64];
 	const size_t fields_end[] = {
+		offsetof(struct spdk_lvs_opts, zero_on_alloc),
 		offsetof(struct spdk_lvs_opts, md_page_size),
 		offsetof(struct spdk_lvs_opts, esnap_bs_dev_create),
 	};
@@ -827,6 +834,45 @@ lvs_init_short_opts(void)
 		CU_ASSERT(dev.bs->bs_opts.md_page_size == defaults.md_page_size);
 		CU_ASSERT(dev.bs->bs_opts.esnap_bs_dev_create == NULL);
 		CU_ASSERT(dev.bs->esnap_bs_dev_create == NULL);
+		CU_ASSERT(dev.bs->bs_opts.zero_on_alloc == 0);
+
+		g_lvserrno = -1;
+		rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_lvserrno == 0);
+		g_lvol_store = NULL;
+
+		free_dev(&dev);
+	}
+}
+
+/* spdk_lvs_init passes zero_on_alloc to the blobstore; it is off by default. */
+static void
+lvs_init_zero_on_alloc(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvs_opts opts;
+	const bool values[] = { false, true };
+	size_t i;
+	int rc;
+
+	spdk_lvs_opts_init(&opts);
+	CU_ASSERT(opts.zero_on_alloc == false);
+
+	for (i = 0; i < SPDK_COUNTOF(values); i++) {
+		init_dev(&dev);
+		spdk_lvs_opts_init(&opts);
+		snprintf(opts.name, sizeof(opts.name), "lvs");
+		opts.zero_on_alloc = values[i];
+
+		g_lvserrno = -1;
+		g_lvol_store = NULL;
+		rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_lvserrno == 0);
+		SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+		SPDK_CU_ASSERT_FATAL(dev.bs != NULL);
+		CU_ASSERT(dev.bs->bs_opts.zero_on_alloc == values[i]);
 
 		g_lvserrno = -1;
 		rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
@@ -1365,6 +1411,63 @@ test_lvs_load(void)
 	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
 
 	free(req);
+	free_dev(&dev);
+}
+
+/*
+ * spdk_lvs_load_ext passes zero_on_alloc to spdk_bs_load; spdk_lvs_load, which
+ * takes no options, loads with it off. It is not on disk: every load says it.
+ */
+static void
+lvs_load_zero_on_alloc(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_lvs_opts opts;
+	struct spdk_blob *super_blob;
+	const bool values[] = { true, false, true };
+	bool want;
+	size_t i;
+	int rc;
+
+	init_dev(&dev);
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	snprintf(bs_opts.bstype.bstype, sizeof(bs_opts.bstype.bstype), "LVOLSTORE");
+	spdk_bs_init(&dev.bs_dev, &bs_opts, null_cb, NULL);
+	SPDK_CU_ASSERT_FATAL(dev.bs != NULL);
+	super_blob = calloc(1, sizeof(*super_blob));
+	SPDK_CU_ASSERT_FATAL(super_blob != NULL);
+	super_blob->id = 0x100;
+	spdk_blob_set_xattr(super_blob, "uuid", uuid, SPDK_UUID_STRING_LEN);
+	spdk_blob_set_xattr(super_blob, "name", "lvs", strlen("lvs") + 1);
+	TAILQ_INSERT_TAIL(&dev.bs->blobs, super_blob, link);
+	dev.bs->super_blobid = 0x100;
+
+	for (i = 0; i <= SPDK_COUNTOF(values); i++) {
+		memset(&g_bs_load_opts, 0xA5, sizeof(g_bs_load_opts));
+		g_lvserrno = -1;
+		g_lvol_store = NULL;
+		if (i < SPDK_COUNTOF(values)) {
+			want = values[i];
+			spdk_lvs_opts_init(&opts);
+			opts.zero_on_alloc = want;
+			spdk_lvs_load_ext(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete,
+					  NULL);
+		} else {
+			want = false;
+			spdk_lvs_load(&dev.bs_dev, lvol_store_op_with_handle_complete, NULL);
+		}
+		CU_ASSERT(g_lvserrno == 0);
+		SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+		CU_ASSERT(g_bs_load_opts.zero_on_alloc == want);
+
+		g_lvserrno = -1;
+		rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_lvserrno == 0);
+		g_lvol_store = NULL;
+	}
+
 	free_dev(&dev);
 }
 
@@ -3648,6 +3751,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, lvs_init_destroy_success);
 	CU_ADD_TEST(suite, lvs_init_opts_success);
 	CU_ADD_TEST(suite, lvs_init_short_opts);
+	CU_ADD_TEST(suite, lvs_init_zero_on_alloc);
+	CU_ADD_TEST(suite, lvs_load_zero_on_alloc);
 	CU_ADD_TEST(suite, lvs_unload_lvs_is_null_fail);
 	CU_ADD_TEST(suite, lvs_names);
 	CU_ADD_TEST(suite, lvol_create_destroy_success);

@@ -72,8 +72,17 @@ struct spdk_lvs_opts {
 
 	/** Metadata page size */
 	uint32_t                md_page_size;
+
+	/**
+	 * Zero a newly allocated cluster of a thin lvol before it is mapped, when no data is
+	 * copied into it from a snapshot; a Write Zeroes to never-written space of a thin lvol
+	 * then completes without allocating (spdk_bs_opts.zero_on_alloc). Thick lvols are not
+	 * zeroed. Applies to spdk_lvs_init() and spdk_lvs_load_ext(); it is not stored on disk,
+	 * so every load must pass it again. Default: false.
+	 */
+	bool			zero_on_alloc;
 } __attribute__((packed));
-SPDK_STATIC_ASSERT(sizeof(struct spdk_lvs_opts) == 92, "Incorrect size");
+SPDK_STATIC_ASSERT(sizeof(struct spdk_lvs_opts) == 93, "Incorrect size");
 
 /**
  * Initialize an spdk_lvs_opts structure to the defaults.
