@@ -44,6 +44,8 @@ int g_blob_io_rc;
 bool g_bdev_is_missing = false;
 /* zero_on_alloc of the last spdk_lvs_init() and spdk_lvs_load_ext() */
 bool g_lvs_init_zero_on_alloc;
+/* max_growable_size of the last spdk_lvs_init() */
+uint64_t g_lvs_init_max_growable_size;
 bool g_lvs_load_zero_on_alloc;
 /* When set, spdk_lvs_init() and spdk_lvs_load_ext() keep their completion for the test to
  * call, so that the create or load stays in flight. */
@@ -486,6 +488,7 @@ spdk_lvs_opts_init(struct spdk_lvs_opts *opts)
 	opts->num_md_pages_per_cluster_ratio = 100;
 	memset(opts->name, 0, sizeof(opts->name));
 	opts->zero_on_alloc = false;
+	opts->max_growable_size = 0;
 }
 
 int
@@ -500,6 +503,7 @@ spdk_lvs_init(struct spdk_bs_dev *bs_dev, struct spdk_lvs_opts *o,
 	}
 
 	g_lvs_init_zero_on_alloc = o->zero_on_alloc;
+	g_lvs_init_max_growable_size = o->max_growable_size;
 
 	if (lvol_store_initialize_cb_fail) {
 		bs_dev->destroy(bs_dev);
@@ -2371,6 +2375,34 @@ ut_lvol_set_opts(void)
 	g_lvol_store = NULL;
 }
 
+/* vbdev_lvs_create_ext() passes max_growable_size to spdk_lvs_init(); vbdev_lvs_create() 0. */
+static void
+ut_lvs_create_max_growable_size(void)
+{
+	int rc;
+
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	g_lvs_init_max_growable_size = 0;
+	g_lvol_store = NULL;
+	rc = vbdev_lvs_create_ext(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0, 0,
+				  64ULL << 30, lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	CU_ASSERT(g_lvs_init_max_growable_size == 64ULL << 30);
+	ut_lvs_destruct_first();
+
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	g_lvs_init_max_growable_size = 1;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	CU_ASSERT(g_lvs_init_max_growable_size == 0);
+	ut_lvs_destruct_first();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2406,6 +2438,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, ut_lvol_shallow_copy);
 	CU_ADD_TEST(suite, ut_lvol_set_external_parent);
 	CU_ADD_TEST(suite, ut_lvol_set_opts);
+	CU_ADD_TEST(suite, ut_lvs_create_max_growable_size);
 
 	allocate_threads(1);
 	set_thread(0);

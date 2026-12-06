@@ -623,6 +623,7 @@ spdk_lvs_opts_init(struct spdk_lvs_opts *o)
 	o->num_md_pages_per_cluster_ratio = 100;
 	o->opts_size = sizeof(*o);
 	o->zero_on_alloc = false;
+	o->max_growable_size = 0;
 }
 
 static inline int
@@ -650,17 +651,25 @@ lvs_opts_copy(const struct spdk_lvs_opts *src, struct spdk_lvs_opts *dst)
 	SET_FIELD(esnap_bs_dev_create);
 	SET_FIELD(md_page_size);
 	SET_FIELD(zero_on_alloc);
+	SET_FIELD(max_growable_size);
 
 	dst->opts_size = src->opts_size;
 
 	/* You should not remove this statement, but need to update the assert statement
 	 * if you add a new field, and also add a corresponding SET_FIELD statement */
-	SPDK_STATIC_ASSERT(sizeof(struct spdk_lvs_opts) == 93, "Incorrect size");
+	SPDK_STATIC_ASSERT(sizeof(struct spdk_lvs_opts) == 101, "Incorrect size");
 
 #undef FIELD_OK
 #undef SET_FIELD
 
 	return 0;
+}
+
+/* The clusters max_growable_size asks for, rounded up (without overflow). */
+static uint64_t
+lvs_max_growable_clusters(const struct spdk_lvs_opts *o)
+{
+	return o->max_growable_size / o->cluster_sz + (o->max_growable_size % o->cluster_sz != 0);
 }
 
 static void
@@ -676,6 +685,7 @@ setup_lvs_opts(struct spdk_bs_opts *bs_opts, const struct spdk_lvs_opts *o, uint
 	bs_opts->esnap_bs_dev_create = o->esnap_bs_dev_create;
 	bs_opts->esnap_ctx = esnap_ctx;
 	bs_opts->zero_on_alloc = o->zero_on_alloc;
+	bs_opts->max_growable_clusters = lvs_max_growable_clusters(o);
 	snprintf(bs_opts->bstype.bstype, sizeof(bs_opts->bstype.bstype), "LVOLSTORE");
 }
 
@@ -712,6 +722,14 @@ spdk_lvs_init(struct spdk_bs_dev *bs_dev, struct spdk_lvs_opts *o,
 		return -EINVAL;
 	}
 	total_clusters = bs_dev->blockcnt / (lvs_opts.cluster_sz / bs_dev->blocklen);
+
+	/* The blobstore counts clusters in 32 bits. */
+	if (lvs_max_growable_clusters(&lvs_opts) > UINT32_MAX) {
+		SPDK_ERRLOG("max_growable_size %" PRIu64 " is more than %" PRIu32 " clusters of %"
+			    PRIu32 " bytes\n", lvs_opts.max_growable_size, UINT32_MAX,
+			    lvs_opts.cluster_sz);
+		return -EINVAL;
+	}
 
 	lvs = lvs_alloc();
 	if (!lvs) {

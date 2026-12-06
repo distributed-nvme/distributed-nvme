@@ -50,9 +50,14 @@ int vbdev_lvol_set_opts(const struct vbdev_lvol_opts *opts);
 int vbdev_lvs_create(const char *base_bdev_name, const char *name, uint32_t cluster_sz,
 		     enum lvs_clear_method clear_method, uint32_t num_md_pages_per_cluster_ratio,
 		     spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg);
+/*
+ * max_growable_size: the size in bytes the lvol store must be able to grow to
+ * (spdk_lvs_opts.max_growable_size); 0 for the default.
+ */
 int vbdev_lvs_create_ext(const char *base_bdev_name, const char *name, uint32_t cluster_sz,
 			 enum lvs_clear_method clear_method, uint32_t num_md_pages_per_cluster_ratio,
-			 uint32_t md_page_size, spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg);
+			 uint32_t md_page_size, uint64_t max_growable_size,
+			 spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg);
 void vbdev_lvs_destruct(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg);
 void vbdev_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg);
 

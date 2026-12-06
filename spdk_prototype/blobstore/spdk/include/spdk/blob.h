@@ -327,8 +327,21 @@ struct spdk_bs_opts {
 	 * natively. This is a uint64_t for padding reasons, treated as a bool. Default: false.
 	 */
 	uint64_t zero_on_alloc;
+
+	/**
+	 * Used by spdk_bs_init() only: reserve room in the metadata area for the used-cluster mask
+	 * of this many clusters, so that spdk_bs_grow_live() and spdk_bs_grow() can grow the
+	 * blobstore that far (spdk_bs_get_max_growable_size()). The room is otherwise sized for
+	 * the larger of num_md_pages and the cluster count at creation; a smaller value changes
+	 * nothing. It costs about one metadata page per 32,768 clusters (with 4 KiB metadata
+	 * pages) and adds no metadata pages for blobs: num_md_pages stays as given. At most
+	 * UINT32_MAX, else spdk_bs_init() fails with -EINVAL; if the metadata area no longer fits
+	 * on the device, spdk_bs_init() fails with -ENOMEM. Nothing new is stored on disk: the
+	 * room is part of the existing layout. Default: 0.
+	 */
+	uint64_t max_growable_clusters;
 } __attribute__((packed));
-SPDK_STATIC_ASSERT(sizeof(struct spdk_bs_opts) == 96, "Incorrect size");
+SPDK_STATIC_ASSERT(sizeof(struct spdk_bs_opts) == 104, "Incorrect size");
 
 /**
  * Initialize a spdk_bs_opts structure to the default blobstore option values.

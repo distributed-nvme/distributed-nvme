@@ -32,7 +32,8 @@ def add_parser(subparsers):
                                                      cluster_sz=args.cluster_sz,
                                                      clear_method=args.clear_method,
                                                      num_md_pages_per_cluster_ratio=args.num_md_pages_per_cluster_ratio,
-                                                     md_page_size=args.md_page_size))
+                                                     md_page_size=args.md_page_size,
+                                                     max_growable_size=args.max_growable_size))
 
     p = subparsers.add_parser('bdev_lvol_create_lvstore', help='Add logical volume store on base bdev')
     p.add_argument('bdev_name', help='Bdev on which to construct the logical volume store')
@@ -45,6 +46,10 @@ def add_parser(subparsers):
                    help='Reserved metadata pages per cluster, as a percentage', type=int)
     p.add_argument('-s', '--md-page-size',
                    help='Metadata page size in bytes', type=int)
+    p.add_argument('--max-growable-size', dest='max_growable_size',
+                   help='Size in bytes the logical volume store must be able to grow to with '
+                   'bdev_lvol_grow_lvstore, rounded up to whole clusters (default: the limit set by '
+                   'the metadata pages and the size at creation); adds no metadata pages', type=int)
     p.set_defaults(func=bdev_lvol_create_lvstore)
 
     def bdev_lvol_rename_lvstore(args):

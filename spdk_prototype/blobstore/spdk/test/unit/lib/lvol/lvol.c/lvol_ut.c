@@ -799,6 +799,7 @@ lvs_init_short_opts(void)
 	struct spdk_lvs_opts *opts;
 	uint8_t buf[sizeof(struct spdk_lvs_opts) + 64];
 	const size_t fields_end[] = {
+		offsetof(struct spdk_lvs_opts, max_growable_size),
 		offsetof(struct spdk_lvs_opts, zero_on_alloc),
 		offsetof(struct spdk_lvs_opts, md_page_size),
 		offsetof(struct spdk_lvs_opts, esnap_bs_dev_create),
@@ -835,6 +836,7 @@ lvs_init_short_opts(void)
 		CU_ASSERT(dev.bs->bs_opts.esnap_bs_dev_create == NULL);
 		CU_ASSERT(dev.bs->esnap_bs_dev_create == NULL);
 		CU_ASSERT(dev.bs->bs_opts.zero_on_alloc == 0);
+		CU_ASSERT(dev.bs->bs_opts.max_growable_clusters == 0);
 
 		g_lvserrno = -1;
 		rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
@@ -882,6 +884,100 @@ lvs_init_zero_on_alloc(void)
 
 		free_dev(&dev);
 	}
+}
+
+/*
+ * spdk_lvs_init passes max_growable_size (bytes) to the blobstore as max_growable_clusters,
+ * rounded up to whole clusters; it is 0 by default. A size of more than UINT32_MAX clusters is
+ * refused with -EINVAL before anything is created (no callback, the name stays free).
+ */
+static void
+lvs_init_max_growable_size(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvs_opts opts;
+	const uint64_t cs = 1024 * 1024;
+	const struct {
+		uint64_t size;
+		uint64_t clusters;
+	} ok[] = {
+		{ 0, 0 },
+		{ 1, 1 },
+		{ 10 * cs, 10 },
+		{ 10 * cs + 1, 11 },
+		{ 64ULL << 30, 65536 },
+		{ (uint64_t)UINT32_MAX * cs, UINT32_MAX },
+	};
+	const uint64_t bad[] = { (uint64_t)UINT32_MAX * cs + 1, UINT64_MAX };
+	size_t i;
+	int rc;
+
+	spdk_lvs_opts_init(&opts);
+	CU_ASSERT(opts.max_growable_size == 0);
+
+	for (i = 0; i < SPDK_COUNTOF(ok); i++) {
+		init_dev(&dev);
+		spdk_lvs_opts_init(&opts);
+		snprintf(opts.name, sizeof(opts.name), "lvs");
+		opts.cluster_sz = cs;
+		opts.max_growable_size = ok[i].size;
+
+		g_lvserrno = -1;
+		g_lvol_store = NULL;
+		rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_lvserrno == 0);
+		SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+		SPDK_CU_ASSERT_FATAL(dev.bs != NULL);
+		CU_ASSERT(dev.bs->bs_opts.max_growable_clusters == ok[i].clusters);
+
+		g_lvserrno = -1;
+		rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_lvserrno == 0);
+		g_lvol_store = NULL;
+
+		free_dev(&dev);
+	}
+
+	for (i = 0; i < SPDK_COUNTOF(bad); i++) {
+		init_dev(&dev);
+		spdk_lvs_opts_init(&opts);
+		snprintf(opts.name, sizeof(opts.name), "lvs");
+		opts.cluster_sz = cs;
+		opts.max_growable_size = bad[i];
+
+		g_lvserrno = -1;
+		g_lvol_store = NULL;
+		rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
+		CU_ASSERT(rc == -EINVAL);
+		CU_ASSERT(g_lvserrno == -1);
+		CU_ASSERT(g_lvol_store == NULL);
+		CU_ASSERT(dev.bs == NULL);
+		if (rc == 0 && g_lvol_store != NULL) {
+			/* Created by mistake: unload it, or it stays registered under its name
+			 * and the failure shows up in the tests after this one. */
+			spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+			g_lvol_store = NULL;
+		}
+		free_dev(&dev);
+	}
+
+	/* The refused inits left nothing behind: the name is free. */
+	init_dev(&dev);
+	spdk_lvs_opts_init(&opts);
+	snprintf(opts.name, sizeof(opts.name), "lvs");
+	g_lvserrno = -1;
+	rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	g_lvserrno = -1;
+	rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	g_lvol_store = NULL;
+	free_dev(&dev);
 }
 
 static void
@@ -3752,6 +3848,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, lvs_init_opts_success);
 	CU_ADD_TEST(suite, lvs_init_short_opts);
 	CU_ADD_TEST(suite, lvs_init_zero_on_alloc);
+	CU_ADD_TEST(suite, lvs_init_max_growable_size);
 	CU_ADD_TEST(suite, lvs_load_zero_on_alloc);
 	CU_ADD_TEST(suite, lvs_unload_lvs_is_null_fail);
 	CU_ADD_TEST(suite, lvs_names);

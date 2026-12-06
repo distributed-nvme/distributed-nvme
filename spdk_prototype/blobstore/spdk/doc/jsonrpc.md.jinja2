@@ -7664,16 +7664,29 @@ The num_md_pages_per_cluster_ratio defines the amount of metadata to
 allocate when the logical volume store is created. The default value
 is '100', which translates to 1 4KiB per cluster. For the default 4MiB
 cluster size, this equates to about 0.1% of the underlying block
-device allocated for metadata. Logical volume stores can be grown, if
-the size of the underlying block device grows in the future, but only
-if enough metadata pages were allocated to support the growth. So
-num_md_pages_per_cluster_ratio should be set to a higher value if
-wanting to support future growth. For example,
-num_md_pages_per_cluster_ratio = 200 would support future 2x growth of
-the logical volume store, and would result in 0.2% of the underlying
-block device allocated for metadata (with a default 4MiB cluster
-size). The amount of future growth can be determined with the `max_growable_size`
-parameter from the bdev_lvol_get_lvstores RPC.
+device allocated for metadata. The number of metadata pages is fixed
+at creation; growing the logical volume store does not add any.
+
+Logical volume stores can be grown with bdev_lvol_grow_lvstore if the
+size of the underlying block device grows in the future. How far is
+fixed at creation by the room reserved for the bitmap of used
+clusters: enough for the largest of the number of metadata pages, the
+number of clusters at creation, and `max_growable_size` (rounded up to
+whole clusters). One 4KiB page of that bitmap tracks 32,768 clusters
+(the first one 32,728).
+`max_growable_size` reserves room for growth without adding metadata
+pages: a reserve of 64GiB at 1MiB clusters takes 3 pages. Raising
+num_md_pages_per_cluster_ratio also allows growth, and adds metadata
+pages: num_md_pages_per_cluster_ratio = 200 would support future 2x
+growth of the logical volume store, and would result in 0.2% of the
+underlying block device allocated for metadata (with a default 4MiB
+cluster size). A store grown far beyond its size at creation with
+few metadata pages can run out of metadata pages before it runs out
+of clusters (see @ref lvol_grow). The amount of future growth can be
+determined with the `max_growable_size` parameter from the
+bdev_lvol_get_lvstores RPC. A `max_growable_size` of more than
+4294967295 clusters is refused (Invalid argument); one whose metadata
+area does not fit on the bdev fails the creation (Cannot allocate memory).
 
 {{ bdev_lvol_create_lvstore_params }}
 

@@ -268,7 +268,8 @@ end:
 int
 vbdev_lvs_create_ext(const char *base_bdev_name, const char *name, uint32_t cluster_sz,
 		     enum lvs_clear_method clear_method, uint32_t num_md_pages_per_cluster_ratio,
-		     uint32_t md_page_size, spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg)
+		     uint32_t md_page_size, uint64_t max_growable_size,
+		     spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg)
 {
 	struct spdk_bs_dev *bs_dev;
 	struct spdk_lvs_with_handle_req *lvs_req;
@@ -338,6 +339,7 @@ vbdev_lvs_create_ext(const char *base_bdev_name, const char *name, uint32_t clus
 	}
 
 	opts.md_page_size = md_page_size;
+	opts.max_growable_size = max_growable_size;
 	opts.zero_on_alloc = g_vbdev_lvol_opts.zero_on_allocate;
 	lvs_req->bs_dev = bs_dev;
 	lvs_req->base_bdev = bs_dev->get_base_bdev(bs_dev);
@@ -363,9 +365,11 @@ vbdev_lvs_create(const char *base_bdev_name, const char *name, uint32_t cluster_
 		 spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg)
 {
 	uint32_t md_page_size = 0;
+	uint64_t max_growable_size = 0;
 
 	return vbdev_lvs_create_ext(base_bdev_name, name, cluster_sz, clear_method,
-				    num_md_pages_per_cluster_ratio, md_page_size, cb_fn, cb_arg);
+				    num_md_pages_per_cluster_ratio, md_page_size, max_growable_size,
+				    cb_fn, cb_arg);
 }
 
 static void

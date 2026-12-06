@@ -113,6 +113,37 @@ also completes with Capacity Exceeded.
   the cluster. And when it is issued while another allocation is in flight on the same channel, it
   waits behind that allocation, and fails with Capacity Exceeded if that allocation fails.
 
+### Growing an lvolstore {#lvol_grow}
+
+`bdev_lvol_grow_lvstore` grows an lvolstore to fill its base bdev after the bdev grew. The limit is
+fixed when the lvolstore is created, by the room reserved for its bitmap of used clusters. That room
+holds the bitmap for the largest of:
+
+* the number of metadata pages (`num_md_pages_per_cluster_ratio` percent of the clusters at creation);
+* the number of clusters at creation;
+* `max_growable_size` of `bdev_lvol_create_lvstore`, rounded up to whole clusters (default 0).
+
+With 4 KiB metadata pages, one page of the bitmap tracks 32,768 clusters (the first one 32,728), and
+the room is whole pages. `bdev_lvol_get_lvstores` reports the limit as `max_growable_size`, in
+bytes; it does not change when the lvolstore grows. A grow past it fails with ENOSPC ("No space left
+on device").
+
+`max_growable_size` lets an lvolstore start small and grow far without a high ratio: a reserve of
+64 GiB with 1 MiB clusters takes 3 metadata pages. It adds no metadata pages for lvols, and nothing
+new is stored on disk: the room is part of the existing layout.
+
+The metadata pages stay as allocated at creation: `num_md_pages_per_cluster_ratio` percent of the
+clusters the lvolstore had then. Growing adds clusters, not metadata pages. Each lvol needs a
+metadata page of its own, plus one for every range of 512 clusters in which it has clusters
+allocated: a thick provisioned lvol for its whole size when it is created, a thin provisioned lvol
+or a clone as it writes, and a snapshot keeps those of the clusters it holds. For example, an lvolstore
+created at 1/8 of its final size with ratio 10 has metadata pages for 1/80 of its final cluster
+count: enough to map every cluster of the final size about six times over, if lvols allocate their
+clusters densely; lvols that allocate sparsely over many ranges need more. When no metadata page is
+left, a write that needs one fails with Capacity Exceeded (see @ref lvol_full) while clusters may
+still be free, and growing the lvolstore does not help. Choose the ratio for the metadata pages the
+lvolstore will need at its final size.
+
 ### Snapshots and clone {#lvol_snapshots}
 
 Logical volumes support snapshots and clones functionality. User may at any given time create snapshot of existing
@@ -189,6 +220,8 @@ bdev_lvol_create_lvstore [-h] [-c CLUSTER_SZ] bdev_name lvs_name
     -h  show help
     -c  CLUSTER_SZ Specifies the size of cluster. By default its 4MiB.
     --clear-method specify data region clear method "none", "unmap" (default), "write_zeroes"
+    --max-growable-size MAX_GROWABLE_SIZE size in bytes the lvolstore must be
+    able to grow to with bdev_lvol_grow_lvstore (see Growing an lvolstore)
 bdev_lvol_delete_lvstore [-h] [-u UUID] [-l LVS_NAME]
     Destroy lvolstore on specified bdev. Removes lvolstore along with lvols on
     it. User can identify lvol store by UUID or its name. Note that destroying

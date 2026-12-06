@@ -81,8 +81,21 @@ struct spdk_lvs_opts {
 	 * so every load must pass it again. Default: false.
 	 */
 	bool			zero_on_alloc;
+
+	/**
+	 * Used by spdk_lvs_init() only: the size in bytes the lvolstore must be able to grow to
+	 * (spdk_lvs_grow_live()), rounded up to whole clusters
+	 * (spdk_bs_opts.max_growable_clusters). The room for the used-cluster mask is otherwise
+	 * sized for the larger of the metadata pages (num_md_pages_per_cluster_ratio) and the size
+	 * at creation; a smaller value changes nothing. Metadata pages for lvols are not added:
+	 * they still follow num_md_pages_per_cluster_ratio and the size at creation.
+	 * spdk_lvs_init() fails with -EINVAL if the size is more than UINT32_MAX clusters; its
+	 * callback gets -ENOMEM if the metadata area no longer fits on the device. The room is part
+	 * of the existing on-disk layout, so loads keep it without being told. Default: 0.
+	 */
+	uint64_t		max_growable_size;
 } __attribute__((packed));
-SPDK_STATIC_ASSERT(sizeof(struct spdk_lvs_opts) == 93, "Incorrect size");
+SPDK_STATIC_ASSERT(sizeof(struct spdk_lvs_opts) == 101, "Incorrect size");
 
 /**
  * Initialize an spdk_lvs_opts structure to the defaults.

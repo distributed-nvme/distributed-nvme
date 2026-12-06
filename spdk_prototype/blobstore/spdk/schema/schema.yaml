@@ -4472,6 +4472,13 @@ methods:
       - name: md_page_size
         type: uint32
         description: Metadata page size in bytes
+      - name: max_growable_size
+        type: uint64
+        description: |-
+          Size in bytes the logical volume store must be able to grow to with
+          bdev_lvol_grow_lvstore, rounded up to whole clusters; 0 (the default) keeps the
+          growth limit set by the metadata pages and the size at creation. It does not add
+          metadata pages for logical volumes
   - name: bdev_lvol_delete_lvstore
     description: Destroy a logical volume store.
     result:
@@ -4511,9 +4518,10 @@ methods:
     description: |
       Grow the logical volume store to fill the underlying bdev
 
-      Growth is limited by the number of metadata pages allocated when the lvstore was created,
-      and its specific max size can be found using the `max_growable_size` parameter from the
-      bdev_lvol_get_lvstores RPC.
+      Growth is limited by the room for the used-cluster bitmap reserved when the lvstore was
+      created: enough for the largest of the number of metadata pages, the size at creation,
+      and the `max_growable_size` parameter of bdev_lvol_create_lvstore. The resulting limit
+      is reported as `max_growable_size` by the bdev_lvol_get_lvstores RPC.
 
       This RPC can be called to grow an lvolstore when the underlying bdev has increased in size.
     result:

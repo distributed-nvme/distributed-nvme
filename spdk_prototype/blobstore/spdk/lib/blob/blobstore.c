@@ -4385,6 +4385,7 @@ spdk_bs_opts_init(struct spdk_bs_opts *opts, size_t opts_size)
 	SET_FIELD(esnap_bs_dev_create, NULL);
 	SET_FIELD(esnap_ctx, NULL);
 	SET_FIELD(zero_on_alloc, false);
+	SET_FIELD(max_growable_clusters, 0);
 
 #undef FIELD_OK
 #undef SET_FIELD
@@ -4402,6 +4403,13 @@ bs_opts_verify(struct spdk_bs_opts *opts)
 	if ((opts->cluster_sz % SPDK_BS_PAGE_SIZE) != 0) {
 		SPDK_ERRLOG("Cluster size %" PRIu32 " is not an integral multiple of blocklen %" PRIu32"\n",
 			    opts->cluster_sz, SPDK_BS_PAGE_SIZE);
+		return -1;
+	}
+
+	/* The used-cluster bit pool and the mask's length on disk are 32-bit. */
+	if (opts->max_growable_clusters > UINT32_MAX) {
+		SPDK_ERRLOG("max_growable_clusters %" PRIu64 " is more than %" PRIu32 "\n",
+			    opts->max_growable_clusters, UINT32_MAX);
 		return -1;
 	}
 
@@ -5594,12 +5602,13 @@ bs_opts_copy(struct spdk_bs_opts *src, struct spdk_bs_opts *dst)
 	SET_FIELD(esnap_bs_dev_create);
 	SET_FIELD(esnap_ctx);
 	SET_FIELD(zero_on_alloc);
+	SET_FIELD(max_growable_clusters);
 
 	dst->opts_size = src->opts_size;
 
 	/* You should not remove this statement, but need to update the assert statement
 	 * if you add a new field, and also add a corresponding SET_FIELD statement */
-	SPDK_STATIC_ASSERT(sizeof(struct spdk_bs_opts) == 96, "Incorrect size");
+	SPDK_STATIC_ASSERT(sizeof(struct spdk_bs_opts) == 104, "Incorrect size");
 
 #undef FIELD_OK
 #undef SET_FIELD
@@ -6095,6 +6104,7 @@ spdk_bs_init(struct spdk_bs_dev *dev, struct spdk_bs_opts *o,
 	uint64_t		num_md_pages;
 	uint64_t		num_md_clusters;
 	uint64_t		max_used_cluster_mask_len;
+	uint64_t		reserved_mask_len;
 	uint32_t		i;
 	struct spdk_bs_opts	opts = {};
 	int			rc;
@@ -6205,13 +6215,18 @@ spdk_bs_init(struct spdk_bs_dev *dev, struct spdk_bs_opts *o,
 					    ctx->super->md_page_size);
 	/* The blobstore might be extended, then the used_cluster bitmap will need more space.
 	 * Here we calculate the max clusters we can support according to the
-	 * num_md_pages (bs->md_len).
+	 * num_md_pages (bs->md_len), the current size, and the clusters the caller asked
+	 * to be able to grow to (opts.max_growable_clusters).
 	 */
 	max_used_cluster_mask_len = spdk_divide_round_up(sizeof(struct spdk_bs_md_mask) +
 				    spdk_divide_round_up(bs->md_len, 8),
 				    ctx->super->md_page_size);
 	max_used_cluster_mask_len = spdk_max(max_used_cluster_mask_len,
 					     ctx->super->used_cluster_mask_len);
+	reserved_mask_len = spdk_divide_round_up(sizeof(struct spdk_bs_md_mask) +
+			    spdk_divide_round_up(opts.max_growable_clusters, 8),
+			    ctx->super->md_page_size);
+	max_used_cluster_mask_len = spdk_max(max_used_cluster_mask_len, reserved_mask_len);
 	num_md_pages += max_used_cluster_mask_len;
 	bs->max_used_cluster_mask_len = max_used_cluster_mask_len;
 
