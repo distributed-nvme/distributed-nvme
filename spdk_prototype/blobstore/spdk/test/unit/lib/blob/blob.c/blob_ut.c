@@ -6262,6 +6262,906 @@ blob_resize_waits_for_cluster_free(void)
 	ut_blob_close_and_delete(bs, blob);
 }
 
+static uint64_t
+ut_md_pages_used(struct spdk_blob_store *bs)
+{
+	return spdk_bit_array_count_set(bs->used_md_pages);
+}
+
+static void
+ut_write_unit(struct spdk_blob *blob, struct spdk_io_channel *channel, uint64_t unit, uint8_t val)
+{
+	uint8_t buf[BLOCKLEN];
+
+	memset(buf, val, sizeof(buf));
+	g_bserrno = 1;
+	spdk_blob_io_write(blob, channel, buf, unit, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+}
+
+/* The parent of `blob` is `parent_id`: its parent_id, its BLOB_SNAPSHOT xattr
+ * and the blob list agree. */
+static void
+ut_check_parent(struct spdk_blob *blob, spdk_blob_id parent_id)
+{
+	spdk_blob_id ids[8], value_id;
+	size_t count = SPDK_COUNTOF(ids), len, i;
+	const void *value;
+	bool found = false;
+	int rc;
+
+	CU_ASSERT(blob->parent_id == parent_id);
+	rc = blob_get_xattr_value(blob, BLOB_SNAPSHOT, &value, &len, true);
+	if (parent_id == SPDK_BLOBID_INVALID || parent_id == SPDK_BLOBID_EXTERNAL_SNAPSHOT) {
+		CU_ASSERT(rc == -ENOENT);
+		return;
+	}
+	CU_ASSERT(rc == 0 && len == sizeof(value_id));
+	if (rc == 0 && len == sizeof(value_id)) {
+		memcpy(&value_id, value, sizeof(value_id));
+		CU_ASSERT(value_id == parent_id);
+	}
+	CU_ASSERT(spdk_blob_get_clones(blob->bs, parent_id, ids, &count) == 0);
+	for (i = 0; i < count; i++) {
+		found = found || ids[i] == blob->id;
+	}
+	CU_ASSERT(found);
+}
+
+/* No cluster and no extent page is mapped by both blobs. */
+static void
+ut_check_no_shared_clusters(struct spdk_blob *a, struct spdk_blob *b)
+{
+	uint64_t i, j;
+
+	for (i = 0; i < a->active.num_clusters; i++) {
+		for (j = 0; a->active.clusters[i] != 0 && j < b->active.num_clusters; j++) {
+			CU_ASSERT(a->active.clusters[i] != b->active.clusters[j]);
+		}
+	}
+	for (i = 0; i < a->active.num_extent_pages; i++) {
+		for (j = 0; a->active.extent_pages[i] != 0 && j < b->active.num_extent_pages; j++) {
+			CU_ASSERT(a->active.extent_pages[i] != b->active.extent_pages[j]);
+		}
+	}
+}
+
+/*
+ * Creating a snapshot syncs the new snapshot, then the blob it snaps
+ * (origblob), which becomes the snapshot's clone. If origblob's sync fails, the
+ * snapshot fails, and origblob must be what it was before: its parent, thin
+ * flag and cluster map. The revert marks it dirty, and its close writes it.
+ * Before the fix only the cluster map was put back, and the half-reverted
+ * origblob reached the disk at its next md write (here, in the thin clone, the
+ * write to a new cluster; the extent page configs write only the extent page
+ * then): origblob with the snapshot as its parent and its own clusters, next to
+ * the snapshot that maps the same clusters, and after a reload the load kept
+ * the snapshot, which shared every cluster with origblob.
+ * Run for a thick blob without a parent and for a thin clone of a snapshot.
+ * After the failure a write goes to a cluster not allocated before.
+ */
+static void
+blob_snapshot_origblob_sync_fails(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	struct spdk_io_channel *channel;
+	spdk_blob_id id, parent_id, snap_id;
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
+	uint64_t free_before, alloc_before, md_before, free_written;
+	bool thin, with_parent;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		with_parent = i == 1;
+		channel = spdk_bs_alloc_io_channel(bs);
+		SPDK_CU_ASSERT_FATAL(channel != NULL);
+		ut_spdk_blob_opts_init(&opts);
+		opts.thin_provision = with_parent;
+		opts.num_clusters = 4;
+		blob = ut_blob_create_and_open(bs, &opts);
+		id = spdk_blob_get_id(blob);
+		parent_id = SPDK_BLOBID_INVALID;
+		if (with_parent) {
+			/* Unit 1 of cluster 1 is read through the parent. */
+			ut_write_unit(blob, channel, cluster_io + 1, 0xCD);
+			spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+			poll_threads();
+			CU_ASSERT(g_bserrno == 0);
+			parent_id = g_blobid;
+		}
+		ut_write_unit(blob, channel, 1, 0xAB);
+		thin = spdk_blob_is_thin_provisioned(blob);
+		alloc_before = blob->active.num_allocated_clusters;
+		free_before = spdk_bs_free_cluster_count(bs);
+		md_before = ut_md_pages_used(bs);
+
+		/* origblob's sync fails: the write of its root page. */
+		ut_hold_io(bs, false, bs_md_page_to_lba(bs, bs_blobid_to_page(id)));
+		g_bserrno = 1;
+		spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_held_io.held);
+		ut_release_held_io(bs, true);
+		poll_threads();
+		CU_ASSERT(g_bserrno == -EIO);
+		snap_id = g_blobid;
+
+		ut_check_parent(blob, parent_id);
+		CU_ASSERT(spdk_blob_is_thin_provisioned(blob) == thin);
+		CU_ASSERT(blob->active.num_allocated_clusters == alloc_before);
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+		ut_check_cluster_map(blob);
+		ut_read_unit_is(blob, channel, 1, 0xAB);
+		if (with_parent) {
+			ut_read_unit_is(blob, channel, cluster_io + 1, 0xCD);
+		}
+		/* A cluster not allocated before (in the thin clone). */
+		ut_write_unit(blob, channel, 2 * cluster_io + 1, 0xEF);
+		free_written = spdk_bs_free_cluster_count(bs);
+
+		spdk_bs_free_io_channel(channel);
+		poll_threads();
+		spdk_blob_close(blob, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+
+		ut_bs_reload(&bs, NULL);
+		channel = spdk_bs_alloc_io_channel(bs);
+		SPDK_CU_ASSERT_FATAL(channel != NULL);
+		spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+		blob = g_blob;
+		ut_check_parent(blob, parent_id);
+		CU_ASSERT(spdk_blob_is_thin_provisioned(blob) == thin);
+		ut_check_cluster_map(blob);
+		ut_read_unit_is(blob, channel, 1, 0xAB);
+		ut_read_unit_is(blob, channel, 2 * cluster_io + 1, 0xEF);
+		if (with_parent) {
+			ut_read_unit_is(blob, channel, cluster_io + 1, 0xCD);
+		}
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_written);
+		/* The snapshot never completed: the load removed it, and its md page. */
+		CU_ASSERT(ut_md_pages_used(bs) == md_before);
+		spdk_bs_open_blob(bs, snap_id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == -ENOENT);
+		if (g_bserrno == 0) {
+			ut_check_no_shared_clusters(blob, g_blob);
+			spdk_blob_close(g_blob, blob_op_complete, NULL);
+			poll_threads();
+		}
+
+		spdk_bs_free_io_channel(channel);
+		poll_threads();
+		ut_blob_close_and_delete(bs, blob);
+		if (with_parent) {
+			spdk_bs_open_blob(bs, parent_id, blob_op_with_handle_complete, NULL);
+			poll_threads();
+			SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+			ut_blob_close_and_delete(bs, g_blob);
+		}
+	}
+}
+
+/*
+ * Deleting a snapshot that has one clone gives the clone the snapshot's
+ * clusters and the snapshot's parent, then syncs the clone. If that sync
+ * fails, the delete fails, and the clone must keep the snapshot as its parent
+ * and map none of the snapshot's clusters. The revert marks it dirty, and the
+ * delete writes it before it fails. Before the fix the clone kept in memory the
+ * snapshot's cluster (and extent page) without the snapshot as its parent,
+ * which its next md write would put on disk next to the snapshot (after a
+ * reload both mapped the same cluster); with a parent snapshot, the bs_dev the
+ * clone shared with the snapshot was destroyed twice. Run for a snapshot
+ * without a parent and for one whose parent is another snapshot.
+ */
+static void
+blob_delete_snapshot_clone_sync_fails(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob, *snap;
+	struct spdk_io_channel *channel;
+	spdk_blob_id id, parent_id, snap_id;
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
+	uint64_t free_before, md_before;
+	bool with_parent;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		with_parent = i == 1;
+		channel = spdk_bs_alloc_io_channel(bs);
+		SPDK_CU_ASSERT_FATAL(channel != NULL);
+		ut_spdk_blob_opts_init(&opts);
+		opts.thin_provision = true;
+		opts.num_clusters = 4;
+		blob = ut_blob_create_and_open(bs, &opts);
+		id = spdk_blob_get_id(blob);
+		ut_write_unit(blob, channel, 1, 0xAB);
+		spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		snap_id = g_blobid;
+		parent_id = SPDK_BLOBID_INVALID;
+		if (with_parent) {
+			ut_write_unit(blob, channel, cluster_io + 1, 0xCD);
+			spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+			poll_threads();
+			CU_ASSERT(g_bserrno == 0);
+			parent_id = snap_id;
+			snap_id = g_blobid;
+		}
+		CU_ASSERT(blob->active.num_allocated_clusters == 0);
+		free_before = spdk_bs_free_cluster_count(bs);
+		md_before = ut_md_pages_used(bs);
+
+		/* The clone's sync fails: the write of its root page. */
+		ut_hold_io(bs, false, bs_md_page_to_lba(bs, bs_blobid_to_page(id)));
+		g_bserrno = 1;
+		spdk_bs_delete_blob(bs, snap_id, blob_op_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_held_io.held);
+		ut_release_held_io(bs, true);
+		poll_threads();
+		CU_ASSERT(g_bserrno == -EIO);
+
+		ut_check_parent(blob, snap_id);
+		CU_ASSERT(blob->active.num_allocated_clusters == 0);
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+		CU_ASSERT(ut_md_pages_used(bs) == md_before);
+		ut_read_unit_is(blob, channel, 1, 0xAB);
+		if (with_parent) {
+			ut_read_unit_is(blob, channel, cluster_io + 1, 0xCD);
+		}
+
+		spdk_bs_free_io_channel(channel);
+		poll_threads();
+		spdk_blob_close(blob, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+
+		ut_bs_reload(&bs, NULL);
+		channel = spdk_bs_alloc_io_channel(bs);
+		SPDK_CU_ASSERT_FATAL(channel != NULL);
+		spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+		blob = g_blob;
+		ut_check_parent(blob, snap_id);
+		CU_ASSERT(blob->active.num_allocated_clusters == 0);
+		ut_read_unit_is(blob, channel, 1, 0xAB);
+		if (with_parent) {
+			ut_read_unit_is(blob, channel, cluster_io + 1, 0xCD);
+		}
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+		CU_ASSERT(ut_md_pages_used(bs) == md_before);
+		spdk_bs_open_blob(bs, snap_id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+		snap = g_blob;
+		ut_check_parent(snap, parent_id);
+		ut_check_no_shared_clusters(blob, snap);
+
+		/* Deleting the snapshot now succeeds. */
+		ut_blob_close_and_delete(bs, snap);
+		ut_check_parent(blob, parent_id);
+		ut_read_unit_is(blob, channel, 1, 0xAB);
+		if (with_parent) {
+			ut_read_unit_is(blob, channel, cluster_io + 1, 0xCD);
+		}
+
+		spdk_bs_free_io_channel(channel);
+		poll_threads();
+		ut_blob_close_and_delete(bs, blob);
+		if (with_parent) {
+			spdk_bs_open_blob(bs, parent_id, blob_op_with_handle_complete, NULL);
+			poll_threads();
+			SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+			ut_blob_close_and_delete(bs, g_blob);
+		}
+	}
+}
+
+static struct spdk_bs_dev_cb_args g_landed_fail_cb_args;
+
+static void
+held_io_landed_fail_cb(struct spdk_io_channel *channel, void *cb_arg, int bserrno)
+{
+	struct spdk_bs_dev_cb_args *cb_args = cb_arg;
+
+	CU_ASSERT(bserrno == 0);
+	cb_args->cb_fn(cb_args->channel, cb_args->cb_arg, -EIO);
+}
+
+/* Release a held write so that it reaches the device but completes with -EIO,
+ * as a write that some legs of a mirror took and others failed. */
+static void
+ut_release_held_write_landed_fail(struct spdk_blob_store *bs)
+{
+	SPDK_CU_ASSERT_FATAL(g_held_io.held && g_held_io.kind == HELD_WRITE);
+	bs->dev->write = g_held_io_dev_fns.write;
+	g_held_io.held = false;
+	g_landed_fail_cb_args.cb_fn = held_io_landed_fail_cb;
+	g_landed_fail_cb_args.channel = g_held_io.cb_args->channel;
+	g_landed_fail_cb_args.cb_arg = g_held_io.cb_args;
+	g_held_io_dev_fns.write(g_held_io.dev, g_held_io.channel, g_held_io.payload, g_held_io.lba,
+				g_held_io.lba_count, &g_landed_fail_cb_args);
+}
+
+/*
+ * As blob_delete_snapshot_clone_sync_fails, but the clone's failed root page
+ * write reached the disk: the clone on disk no longer has the snapshot as its
+ * parent and maps its cluster. The snapshot keeps SNAPSHOT_PENDING_REMOVAL
+ * until the clone is on disk again as it was, so a crash at any point leaves a
+ * state the load resolves. Crash when the clone's next root page write is
+ * submitted (copy the device image then). Before the fix nothing rewrote the
+ * clone (the test stops at the missing write): the snapshot lost the mark
+ * while the clone on disk stayed as the failed write left it, and after a
+ * reload both blobs mapped the cluster.
+ */
+static void
+blob_delete_snapshot_clone_sync_landed_fails(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_bs_dev *dev;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob, *snap;
+	struct spdk_io_channel *channel;
+	spdk_blob_id id, snap_id;
+	uint64_t lba;
+	uint8_t *image;
+
+	image = malloc(DEV_BUFFER_SIZE);
+	SPDK_CU_ASSERT_FATAL(image != NULL);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 4;
+	blob = ut_blob_create_and_open(bs, &opts);
+	id = spdk_blob_get_id(blob);
+	ut_write_unit(blob, channel, 1, 0xAB);
+	spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	snap_id = g_blobid;
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+
+	lba = bs_md_page_to_lba(bs, bs_blobid_to_page(id));
+	ut_hold_io(bs, false, lba);
+	g_bserrno = 1;
+	spdk_bs_delete_blob(bs, snap_id, blob_op_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_held_io.held);
+	ut_release_held_write_landed_fail(bs);
+	ut_hold_io(bs, false, lba);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_held_io.held);
+	/* The crash: the image of the device now. */
+	memcpy(image, g_dev_buffer, DEV_BUFFER_SIZE);
+	ut_release_held_io(bs, false);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+	ut_check_parent(blob, snap_id);
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	memcpy(g_dev_buffer, image, DEV_BUFFER_SIZE);
+	free(image);
+	dev = init_dev();
+	spdk_bs_load(dev, NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_bs != NULL);
+	bs = g_bs;
+
+	spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	blob = g_blob;
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_read_unit_is(blob, channel, 1, 0xAB);
+	ut_check_cluster_map(blob);
+	/* The snapshot still had SNAPSHOT_PENDING_REMOVAL and the clone on disk
+	 * was the one of the landed write: the load finished the delete. */
+	ut_check_parent(blob, SPDK_BLOBID_INVALID);
+	CU_ASSERT(blob->active.num_allocated_clusters == 1);
+	spdk_bs_open_blob(bs, snap_id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -ENOENT);
+	if (g_bserrno == 0) {
+		snap = g_blob;
+		ut_check_no_shared_clusters(blob, snap);
+		spdk_blob_close(snap, blob_op_complete, NULL);
+		poll_threads();
+	}
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+}
+
+/* Unit `unit` of `blob` reads the external snapshot's content. */
+static void
+ut_read_unit_is_esnap(struct spdk_blob *blob, struct spdk_io_channel *channel, uint64_t unit)
+{
+	uint32_t io_unit = spdk_bs_get_io_unit_size(blob->bs);
+	uint8_t buf[BLOCKLEN];
+
+	SPDK_CU_ASSERT_FATAL(io_unit <= sizeof(buf));
+	memset(buf, 0x5C, sizeof(buf));
+	g_bserrno = 1;
+	spdk_blob_io_read(blob, channel, buf, unit, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	/* The test's esnap device fills each block with its lba, and blob id 0. */
+	CU_ASSERT(ut_esnap_content_is_correct(buf, io_unit, 0, unit * io_unit, io_unit));
+}
+
+/* The id of the next blob created: bs_create_blob() takes the first free md page. */
+static spdk_blob_id
+ut_next_blobid(struct spdk_blob_store *bs)
+{
+	return bs_page_to_blobid(spdk_bit_array_find_first_clear(bs->used_md_pages, 0));
+}
+
+/*
+ * Creating a snapshot first syncs the new snapshot, which has taken origblob's
+ * cluster map and parent and shares origblob's back_bs_dev
+ * (bs_snapshot_freeze_cpl()). If that sync fails, the snapshot fails and its
+ * cleanup closes the new snapshot. Before the fix that close destroyed the
+ * shared back_bs_dev: origblob read through freed memory (ASAN
+ * heap-use-after-free) and destroyed it again at its close. Run for a thin
+ * clone of a snapshot (the bs_dev reads through the snapshot) and for an esnap
+ * clone (the esnap device). The new snapshot's root page is written by its
+ * create, then by its sync, which fails. The cleanup close writes the new
+ * snapshot (SNAPSHOT_IN_PROGRESS), and the load removes it.
+ */
+static void
+blob_snapshot_newblob_sync_fails(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_blob_opts opts;
+	struct ut_esnap_opts esnap_opts;
+	struct spdk_blob *blob;
+	struct spdk_io_channel *channel;
+	spdk_blob_id id, parent_id, snap_id;
+	uint32_t io_unit = spdk_bs_get_io_unit_size(bs);
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / io_unit;
+	uint64_t free_before, md_before, lba;
+	bool esnap;
+	int i;
+
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	bs_opts.esnap_bs_dev_create = ut_esnap_create;
+
+	for (i = 0; i < 2; i++) {
+		esnap = i == 1;
+		channel = spdk_bs_alloc_io_channel(bs);
+		SPDK_CU_ASSERT_FATAL(channel != NULL);
+		ut_spdk_blob_opts_init(&opts);
+		opts.num_clusters = 4;
+		if (esnap) {
+			ut_esnap_opts_init(io_unit, 4 * cluster_io, __func__, NULL, &esnap_opts);
+			opts.esnap_id = &esnap_opts;
+			opts.esnap_id_len = sizeof(esnap_opts);
+		} else {
+			opts.thin_provision = true;
+		}
+		blob = ut_blob_create_and_open(bs, &opts);
+		id = spdk_blob_get_id(blob);
+		parent_id = SPDK_BLOBID_EXTERNAL_SNAPSHOT;
+		if (!esnap) {
+			/* Unit 1 is read through the parent snapshot. */
+			ut_write_unit(blob, channel, 1, 0xAB);
+			spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+			poll_threads();
+			CU_ASSERT(g_bserrno == 0);
+			parent_id = g_blobid;
+		}
+		/* Unit 1 of cluster 1 is the blob's own. */
+		ut_write_unit(blob, channel, cluster_io + 1, 0xCD);
+		CU_ASSERT(blob->active.num_allocated_clusters == 1);
+		free_before = spdk_bs_free_cluster_count(bs);
+		md_before = ut_md_pages_used(bs);
+
+		/* The new snapshot's sync fails: the second write of its root page. */
+		snap_id = ut_next_blobid(bs);
+		lba = bs_md_page_to_lba(bs, bs_blobid_to_page(snap_id));
+		ut_hold_io(bs, false, lba);
+		g_bserrno = 1;
+		spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_held_io.held);
+		ut_release_held_io(bs, false);
+		ut_hold_io(bs, false, lba);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_held_io.held);
+		ut_release_held_io(bs, true);
+		poll_threads();
+		CU_ASSERT(g_bserrno == -EIO);
+		CU_ASSERT(g_blobid == snap_id);
+
+		/* The blob is what it was, and reads through its back_bs_dev. */
+		ut_check_parent(blob, parent_id);
+		if (esnap) {
+			UT_ASSERT_IS_ESNAP_CLONE(blob, &esnap_opts, sizeof(esnap_opts));
+		}
+		CU_ASSERT(spdk_blob_is_thin_provisioned(blob));
+		CU_ASSERT(blob->active.num_allocated_clusters == 1);
+		ut_check_cluster_map(blob);
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+		if (esnap) {
+			ut_read_unit_is_esnap(blob, channel, 1);
+			ut_read_unit_is_esnap(blob, channel, 2 * cluster_io + 1);
+		} else {
+			ut_read_unit_is(blob, channel, 1, 0xAB);
+			ut_read_unit_is(blob, channel, 2 * cluster_io + 1, 0);
+		}
+		ut_read_unit_is(blob, channel, cluster_io + 1, 0xCD);
+		/* A write to a cluster not allocated before (copy on write for the
+		 * thin clone: reads through the back_bs_dev). */
+		ut_write_unit(blob, channel, 3 * cluster_io + 1, 0xEF);
+
+		spdk_bs_free_io_channel(channel);
+		poll_threads();
+		spdk_blob_close(blob, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+
+		ut_bs_reload(&bs, &bs_opts);
+		channel = spdk_bs_alloc_io_channel(bs);
+		SPDK_CU_ASSERT_FATAL(channel != NULL);
+		spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+		blob = g_blob;
+		ut_check_parent(blob, parent_id);
+		if (esnap) {
+			UT_ASSERT_IS_ESNAP_CLONE(blob, &esnap_opts, sizeof(esnap_opts));
+			ut_read_unit_is_esnap(blob, channel, 1);
+		} else {
+			ut_read_unit_is(blob, channel, 1, 0xAB);
+		}
+		ut_read_unit_is(blob, channel, cluster_io + 1, 0xCD);
+		ut_read_unit_is(blob, channel, 3 * cluster_io + 1, 0xEF);
+		CU_ASSERT(blob->active.num_allocated_clusters == 2);
+		ut_check_cluster_map(blob);
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before - 1);
+		/* The snapshot never completed: the load removed it, and its md page. */
+		CU_ASSERT(ut_md_pages_used(bs) == md_before);
+		spdk_bs_open_blob(bs, snap_id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == -ENOENT);
+		if (g_bserrno == 0) {
+			spdk_blob_close(g_blob, blob_op_complete, NULL);
+			poll_threads();
+		}
+
+		spdk_bs_free_io_channel(channel);
+		poll_threads();
+		ut_blob_close_and_delete(bs, blob);
+		if (!esnap) {
+			spdk_bs_open_blob(bs, parent_id, blob_op_with_handle_complete, NULL);
+			poll_threads();
+			SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+			ut_blob_close_and_delete(bs, g_blob);
+		}
+	}
+}
+
+/*
+ * Deleting a snapshot that has one clone syncs the clone with the snapshot's
+ * clusters and the snapshot's parent, then syncs the snapshot once more,
+ * without those clusters, and deletes it. If that last sync fails, the clone is
+ * already on disk with its new parent. Before the fix the delete failed there
+ * and skipped the switch of the clone lists: the clone stayed in the snapshot's
+ * list and not in its new parent's, and the next list operation on it (here a
+ * snapshot of it, which takes it out of its parent's list) asserted
+ * `*clone_entry != NULL` in blob_get_snapshot_and_clone_entries(). The
+ * snapshot's SNAPSHOT_PENDING_REMOVAL is on disk, so a load deletes the
+ * snapshot, its map cleared, whether the last sync reached the disk or not; the
+ * delete goes on and deletes it. If the delete's own md write fails too, the
+ * delete fails and the snapshot is gone from memory, but its root page stays on
+ * disk with its old map. The clone still exists here, so a dirty load removes
+ * the snapshot. (Had the clone been deleted first, that load would fail with
+ * -EILSEQ with an extent table, or could keep the snapshot.)
+ * Run for a snapshot without and with a parent snapshot, and (with a parent)
+ * with the delete's md write failing as well.
+ */
+static void
+blob_delete_snapshot_last_sync_fails(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_power_failure_thresholds thresholds = {};
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob, *snap;
+	struct spdk_io_channel *channel;
+	spdk_blob_id id, parent_id, snap_id, snap2_id, ids[4];
+	size_t count;
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
+	uint64_t free_before, md_before, md_written, lba, num_allocated;
+	bool with_parent, delete_fails;
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		with_parent = i >= 1;
+		delete_fails = i == 2;
+		channel = spdk_bs_alloc_io_channel(bs);
+		SPDK_CU_ASSERT_FATAL(channel != NULL);
+		ut_spdk_blob_opts_init(&opts);
+		opts.thin_provision = true;
+		opts.num_clusters = 4;
+		blob = ut_blob_create_and_open(bs, &opts);
+		id = spdk_blob_get_id(blob);
+		ut_write_unit(blob, channel, 1, 0xAB);
+		parent_id = SPDK_BLOBID_INVALID;
+		if (with_parent) {
+			spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+			poll_threads();
+			CU_ASSERT(g_bserrno == 0);
+			parent_id = g_blobid;
+		}
+		ut_write_unit(blob, channel, cluster_io + 1, 0xCD);
+		spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		snap_id = g_blobid;
+		CU_ASSERT(blob->active.num_allocated_clusters == 0);
+		/* What the delete gives the blob: the snapshot's clusters. */
+		num_allocated = with_parent ? 1 : 2;
+		free_before = spdk_bs_free_cluster_count(bs);
+		md_before = ut_md_pages_used(bs);
+
+		/* The snapshot's root page: written with SNAPSHOT_PENDING_REMOVAL, then
+		 * by its last sync, which fails. */
+		lba = bs_md_page_to_lba(bs, bs_blobid_to_page(snap_id));
+		ut_hold_io(bs, false, lba);
+		g_bserrno = 1;
+		spdk_bs_delete_blob(bs, snap_id, blob_op_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_held_io.held);
+		ut_release_held_io(bs, false);
+		ut_hold_io(bs, false, lba);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_held_io.held);
+		if (delete_fails) {
+			/* The delete zeroes the snapshot's md page: that fails. */
+			thresholds.write_zero_threshold = 1;
+			dev_set_power_failure_thresholds(thresholds);
+		}
+		ut_release_held_io(bs, true);
+		poll_threads();
+		CU_ASSERT(g_bserrno == (delete_fails ? -EIO : 0));
+		dev_reset_power_failure_event();
+
+		/* The blob has the snapshot's parent and clusters, and the lists agree. */
+		ut_check_parent(blob, parent_id);
+		CU_ASSERT(blob->active.num_allocated_clusters == num_allocated);
+		ut_check_cluster_map(blob);
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+		if (with_parent) {
+			count = SPDK_COUNTOF(ids);
+			CU_ASSERT(spdk_blob_get_clones(bs, parent_id, ids, &count) == 0);
+			CU_ASSERT(count == 1 && ids[0] == id);
+		}
+		count = SPDK_COUNTOF(ids);
+		CU_ASSERT(spdk_blob_get_clones(bs, snap_id, ids, &count) == 0);
+		CU_ASSERT(count == 0);
+		/* Deleted; after a failed delete, gone from memory until a load. */
+		spdk_bs_open_blob(bs, snap_id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == -ENOENT);
+		if (g_bserrno == 0) {
+			spdk_blob_close(g_blob, blob_op_complete, NULL);
+			poll_threads();
+		}
+		CU_ASSERT(ut_md_pages_used(bs) == md_before - (delete_fails ? 0 : 1));
+		ut_read_unit_is(blob, channel, 1, 0xAB);
+		ut_read_unit_is(blob, channel, cluster_io + 1, 0xCD);
+
+		/* A list operation on the blob: a snapshot of it. */
+		spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		snap2_id = g_blobid;
+		ut_check_parent(blob, snap2_id);
+		ut_write_unit(blob, channel, 2 * cluster_io + 1, 0xEF);
+		md_written = ut_md_pages_used(bs);
+
+		spdk_bs_free_io_channel(channel);
+		poll_threads();
+		spdk_blob_close(blob, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		if (delete_fails) {
+			/* The snapshot is on disk, SNAPSHOT_PENDING_REMOVAL. */
+			ut_bs_dirty_load(&bs, NULL);
+		} else {
+			ut_bs_reload(&bs, NULL);
+		}
+		channel = spdk_bs_alloc_io_channel(bs);
+		SPDK_CU_ASSERT_FATAL(channel != NULL);
+		spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+		blob = g_blob;
+		ut_check_parent(blob, snap2_id);
+		ut_read_unit_is(blob, channel, 1, 0xAB);
+		ut_read_unit_is(blob, channel, cluster_io + 1, 0xCD);
+		ut_read_unit_is(blob, channel, 2 * cluster_io + 1, 0xEF);
+		ut_check_cluster_map(blob);
+		/* A completed delete freed the md page, and with it the id, that the
+		 * new snapshot then took. */
+		CU_ASSERT((snap2_id == snap_id) == !delete_fails);
+		if (snap2_id != snap_id) {
+			spdk_bs_open_blob(bs, snap_id, blob_op_with_handle_complete, NULL);
+			poll_threads();
+			CU_ASSERT(g_bserrno == -ENOENT);
+			if (g_bserrno == 0) {
+				spdk_blob_close(g_blob, blob_op_complete, NULL);
+				poll_threads();
+			}
+		}
+		spdk_bs_open_blob(bs, snap2_id, blob_op_with_handle_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+		snap = g_blob;
+		ut_check_parent(snap, parent_id);
+		CU_ASSERT(snap->active.num_allocated_clusters == num_allocated);
+		ut_check_cluster_map(snap);
+		ut_check_no_shared_clusters(blob, snap);
+		/* After the failed delete, the load freed the snapshot's md page. A
+		 * dirty load counts the snapshot's clusters, mapped on disk also by
+		 * the new snapshot, twice in the free count (not checked). */
+		CU_ASSERT(ut_md_pages_used(bs) == md_written - (delete_fails ? 1 : 0));
+		if (!delete_fails) {
+			CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before - 1);
+		}
+
+		spdk_bs_free_io_channel(channel);
+		poll_threads();
+		ut_blob_close_and_delete(bs, blob);
+		ut_blob_close_and_delete(bs, snap);
+		if (with_parent) {
+			spdk_bs_open_blob(bs, parent_id, blob_op_with_handle_complete, NULL);
+			poll_threads();
+			SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+			ut_blob_close_and_delete(bs, g_blob);
+		}
+	}
+}
+
+/*
+ * blob_snapshot_origblob_sync_fails and blob_delete_snapshot_clone_sync_fails
+ * for an esnap clone: after the failed snapshot the blob is still the esnap
+ * clone; after the failed delete the snapshot still is, and the blob is its
+ * clone.
+ */
+static void
+blob_esnap_snapshot_sync_fails(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_blob_opts opts;
+	struct ut_esnap_opts esnap_opts;
+	struct spdk_blob *blob, *snap;
+	struct spdk_io_channel *channel;
+	spdk_blob_id id, snap_id;
+	uint32_t io_unit = spdk_bs_get_io_unit_size(bs);
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / io_unit;
+
+	ut_spdk_blob_opts_init(&opts);
+	ut_esnap_opts_init(io_unit, 4 * cluster_io, __func__, NULL, &esnap_opts);
+	opts.esnap_id = &esnap_opts;
+	opts.esnap_id_len = sizeof(esnap_opts);
+	opts.num_clusters = 4;
+	blob = ut_blob_create_and_open(bs, &opts);
+	id = spdk_blob_get_id(blob);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_write_unit(blob, channel, 1, 0xAB);
+
+	/* The snapshot fails at origblob's sync. */
+	ut_hold_io(bs, false, bs_md_page_to_lba(bs, bs_blobid_to_page(id)));
+	g_bserrno = 1;
+	spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_held_io.held);
+	ut_release_held_io(bs, true);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+	snap_id = g_blobid;
+	UT_ASSERT_IS_ESNAP_CLONE(blob, &esnap_opts, sizeof(esnap_opts));
+	ut_check_parent(blob, SPDK_BLOBID_EXTERNAL_SNAPSHOT);
+	ut_read_unit_is(blob, channel, 1, 0xAB);
+	ut_read_unit_is_esnap(blob, channel, cluster_io + 1);
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	bs_opts.esnap_bs_dev_create = ut_esnap_create;
+	ut_bs_reload(&bs, &bs_opts);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	blob = g_blob;
+	UT_ASSERT_IS_ESNAP_CLONE(blob, &esnap_opts, sizeof(esnap_opts));
+	ut_check_parent(blob, SPDK_BLOBID_EXTERNAL_SNAPSHOT);
+	ut_read_unit_is(blob, channel, 1, 0xAB);
+	ut_read_unit_is_esnap(blob, channel, cluster_io + 1);
+	spdk_bs_open_blob(bs, snap_id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -ENOENT);
+
+	/* A snapshot succeeds; deleting it fails at the clone's sync. */
+	spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	snap_id = g_blobid;
+	ut_hold_io(bs, false, bs_md_page_to_lba(bs, bs_blobid_to_page(id)));
+	g_bserrno = 1;
+	spdk_bs_delete_blob(bs, snap_id, blob_op_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_held_io.held);
+	ut_release_held_io(bs, true);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+	UT_ASSERT_IS_NOT_ESNAP_CLONE(blob);
+	ut_check_parent(blob, snap_id);
+	CU_ASSERT(blob->active.num_allocated_clusters == 0);
+	ut_read_unit_is(blob, channel, 1, 0xAB);
+	ut_read_unit_is_esnap(blob, channel, cluster_io + 1);
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	ut_bs_reload(&bs, &bs_opts);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	blob = g_blob;
+	UT_ASSERT_IS_NOT_ESNAP_CLONE(blob);
+	ut_check_parent(blob, snap_id);
+	CU_ASSERT(blob->active.num_allocated_clusters == 0);
+	ut_read_unit_is(blob, channel, 1, 0xAB);
+	ut_read_unit_is_esnap(blob, channel, cluster_io + 1);
+	spdk_bs_open_blob(bs, snap_id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	snap = g_blob;
+	UT_ASSERT_IS_ESNAP_CLONE(snap, &esnap_opts, sizeof(esnap_opts));
+	ut_check_no_shared_clusters(blob, snap);
+
+	/* Deleting the snapshot now succeeds: the blob is the esnap clone again. */
+	ut_blob_close_and_delete(bs, snap);
+	UT_ASSERT_IS_ESNAP_CLONE(blob, &esnap_opts, sizeof(esnap_opts));
+	ut_read_unit_is(blob, channel, 1, 0xAB);
+	ut_read_unit_is_esnap(blob, channel, cluster_io + 1);
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+}
+
 static void
 blob_thin_prov_rw(void)
 {
@@ -12319,6 +13219,10 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite_bs, blob_alloc_md_sync_fails);
 		CU_ADD_TEST(suite_bs, blob_snapshot_waits_for_cluster_free);
 		CU_ADD_TEST(suite_bs, blob_resize_waits_for_cluster_free);
+		CU_ADD_TEST(suite_bs, blob_snapshot_origblob_sync_fails);
+		CU_ADD_TEST(suite_bs, blob_delete_snapshot_clone_sync_fails);
+		CU_ADD_TEST(suite_bs, blob_delete_snapshot_last_sync_fails);
+		CU_ADD_TEST(suite_bs, blob_delete_snapshot_clone_sync_landed_fails);
 		CU_ADD_TEST(suite_bs, blob_thin_prov_rw);
 		CU_ADD_TEST(suite, blob_thin_prov_write_count_io);
 		CU_ADD_TEST(suite, blob_thin_prov_unmap_cluster);
@@ -12366,6 +13270,8 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite_bs, blob_shallow_copy);
 		CU_ADD_TEST(suite_esnap_bs, blob_set_parent);
 		CU_ADD_TEST(suite_esnap_bs, blob_set_external_parent);
+		CU_ADD_TEST(suite_esnap_bs, blob_snapshot_newblob_sync_fails);
+		CU_ADD_TEST(suite_esnap_bs, blob_esnap_snapshot_sync_fails);
 	}
 
 	allocate_threads(2);

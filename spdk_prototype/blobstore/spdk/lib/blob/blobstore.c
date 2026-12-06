@@ -351,6 +351,53 @@ xattrs_free(struct spdk_xattr_tailq *xattrs)
 }
 
 static void
+xattr_free(struct spdk_xattr *xattr)
+{
+	free(xattr->name);
+	free(xattr->value);
+	free(xattr);
+}
+
+/*
+ * Take internal xattr `name` out of `blob` without freeing it, so that an
+ * operation that fails later can put it back without allocating
+ * (blob_xattr_internal_attach()). Does not change the blob's state: the caller
+ * marks the blob dirty if it is to be persisted without the xattr.
+ */
+static struct spdk_xattr *
+blob_xattr_internal_detach(struct spdk_blob *blob, const char *name)
+{
+	struct spdk_xattr *xattr;
+
+	TAILQ_FOREACH(xattr, &blob->xattrs_internal, link) {
+		if (!strcmp(name, xattr->name)) {
+			TAILQ_REMOVE(&blob->xattrs_internal, xattr, link);
+			if (TAILQ_EMPTY(&blob->xattrs_internal)) {
+				blob->invalid_flags &= ~SPDK_BLOB_INTERNAL_XATTR;
+			}
+			return xattr;
+		}
+	}
+
+	return NULL;
+}
+
+/* Put a detached internal xattr into `blob`, replacing one of the same name. */
+static void
+blob_xattr_internal_attach(struct spdk_blob *blob, struct spdk_xattr *xattr)
+{
+	struct spdk_xattr *old;
+
+	old = blob_xattr_internal_detach(blob, xattr->name);
+	if (old != NULL) {
+		xattr_free(old);
+	}
+	TAILQ_INSERT_TAIL(&blob->xattrs_internal, xattr, link);
+	blob->invalid_flags |= SPDK_BLOB_INTERNAL_XATTR;
+	blob->state = SPDK_BLOB_STATE_DIRTY;
+}
+
+static void
 blob_unref_back_bs_dev(struct spdk_blob *blob)
 {
 	blob->back_bs_dev->destroy(blob->back_bs_dev);
@@ -4470,6 +4517,15 @@ bs_delete_corrupted_blob(void *cb_arg, int bserrno)
 
 	ctx->blob->md_ro = false;
 
+	/* The snapshot is in no clone list (bs_load_iter() lists only blobs that
+	 * are not corrupted), and deleting it would look for it in its parent's:
+	 * detach it from its parent. */
+	if (ctx->blob->parent_id != SPDK_BLOBID_INVALID &&
+	    ctx->blob->parent_id != SPDK_BLOBID_EXTERNAL_SNAPSHOT) {
+		blob_remove_xattr(ctx->blob, BLOB_SNAPSHOT, true);
+		ctx->blob->parent_id = SPDK_BLOBID_INVALID;
+	}
+
 	blob_set_thin_provision(ctx->blob);
 
 	ctx->blobid = ctx->blob->id;
@@ -6872,19 +6928,82 @@ bs_snapshot_copy_xattr(struct spdk_blob *toblob, struct spdk_blob *fromblob, con
 	return 0;
 }
 
+/*
+ * origblob's md sync failed: the snapshot fails. Whatever is in memory reaches
+ * the disk at origblob's next md write. That must be origblob as it was before
+ * the snapshot, not a clone of the new snapshot that maps its own clusters
+ * again: on disk the snapshot (still marked SNAPSHOT_IN_PROGRESS) maps the same
+ * clusters, and a load keeps it when origblob's parent is the snapshot
+ * (bs_examine_clone()), so both would map them. Give origblob back its cluster
+ * map and what the snapshot inherited from it in bs_snapshot_freeze_cpl(): its
+ * parent (id, xattr, place in the blob list, back_bs_dev) and its thin flag,
+ * and mark it dirty, so that its next persist (at the latest its close) writes
+ * it. Nothing here allocates. The snapshot is closed: its bs_dev in origblob
+ * held the reference from its open. It stays on disk marked
+ * SNAPSHOT_IN_PROGRESS. A load normally removes it, but it still names
+ * origblob's extent pages: once origblob frees or rewrites them, a dirty load
+ * fails (not fixed here).
+ */
+static void
+bs_snapshot_origblob_revert(struct spdk_clone_snapshot_ctx *ctx)
+{
+	struct spdk_blob *origblob = ctx->original.blob;
+	struct spdk_blob *newblob = ctx->new.blob;
+	struct spdk_blob_list *snapshot_entry, *clone_entry;
+	struct spdk_bs_dev *snapshot_dev;
+	struct spdk_xattr *xattr = NULL;
+
+	bs_snapshot_swap_cluster_maps(newblob, origblob);
+
+	/* In the parent's clone list, newblob took origblob's place. */
+	blob_get_snapshot_and_clone_entries(newblob, &snapshot_entry, &clone_entry);
+	if (clone_entry != NULL) {
+		clone_entry->id = origblob->id;
+	}
+	origblob->parent_id = newblob->parent_id;
+	newblob->parent_id = SPDK_BLOBID_INVALID;
+
+	blob_remove_xattr(origblob, BLOB_SNAPSHOT, true);
+	switch (origblob->parent_id) {
+	case SPDK_BLOBID_INVALID:
+		break;
+	case SPDK_BLOBID_EXTERNAL_SNAPSHOT:
+		xattr = blob_xattr_internal_detach(newblob, BLOB_EXTERNAL_SNAPSHOT_ID);
+		origblob->invalid_flags |= SPDK_BLOB_EXTERNAL_SNAPSHOT;
+		break;
+	default:
+		xattr = blob_xattr_internal_detach(newblob, BLOB_SNAPSHOT);
+		break;
+	}
+	if (xattr != NULL) {
+		blob_xattr_internal_attach(origblob, xattr);
+	} else if (origblob->parent_id != SPDK_BLOBID_INVALID) {
+		SPDK_ERRLOG("snapshot 0x%" PRIx64 " has no parent xattr to give back to blob 0x%"
+			    PRIx64 "\n", newblob->id, origblob->id);
+		assert(false);
+	}
+
+	if (!(newblob->invalid_flags & SPDK_BLOB_THIN_PROV)) {
+		origblob->invalid_flags &= ~SPDK_BLOB_THIN_PROV;
+	}
+
+	/* I/O to origblob is frozen, so nothing read through the snapshot: it has
+	 * no esnap channels to destroy. */
+	snapshot_dev = origblob->back_bs_dev;
+	origblob->back_bs_dev = newblob->back_bs_dev;
+	newblob->back_bs_dev = NULL;
+	origblob->state = SPDK_BLOB_STATE_DIRTY;
+	snapshot_dev->destroy(snapshot_dev);
+}
+
 static void
 bs_snapshot_origblob_sync_cpl(void *cb_arg, int bserrno)
 {
 	struct spdk_clone_snapshot_ctx *ctx = (struct spdk_clone_snapshot_ctx *)cb_arg;
-	struct spdk_blob *origblob = ctx->original.blob;
 	struct spdk_blob *newblob = ctx->new.blob;
 
 	if (bserrno != 0) {
-		bs_snapshot_swap_cluster_maps(newblob, origblob);
-		if (blob_is_esnap_clone(newblob)) {
-			bs_snapshot_copy_xattr(origblob, newblob, BLOB_EXTERNAL_SNAPSHOT_ID);
-			origblob->invalid_flags |= SPDK_BLOB_EXTERNAL_SNAPSHOT;
-		}
+		bs_snapshot_origblob_revert(ctx);
 		bs_clone_snapshot_origblob_cleanup(ctx, bserrno);
 		return;
 	}
@@ -6904,47 +7023,76 @@ bs_snapshot_origblob_sync_cpl(void *cb_arg, int bserrno)
 	spdk_blob_sync_md(newblob, bs_clone_snapshot_origblob_cleanup, ctx);
 }
 
+/*
+ * The new snapshot's md sync failed, or a step after it that comes before
+ * origblob is switched to the snapshot: the snapshot fails. Give origblob back
+ * its cluster map. Newblob needs to be reverted to thin_provisioned state at
+ * creation to properly close; its close writes it, still SNAPSHOT_IN_PROGRESS,
+ * and a load removes it. bs_snapshot_freeze_cpl() made newblob share
+ * origblob's back_bs_dev: take it out of newblob, or newblob's cleanup close
+ * would destroy it (blob_free()) while origblob still reads through it.
+ */
+static void
+bs_snapshot_newblob_failed(struct spdk_clone_snapshot_ctx *ctx, int bserrno)
+{
+	struct spdk_blob *origblob = ctx->original.blob;
+	struct spdk_blob *newblob = ctx->new.blob;
+
+	/* return cluster map back to original */
+	bs_snapshot_swap_cluster_maps(newblob, origblob);
+
+	/* Valid clusters are only present in origblob. Since I/O is frozen on
+	 * origblob, no changes to the zeroed out cluster map should have occurred. */
+	blob_set_thin_provision(newblob);
+	assert(spdk_mem_all_zero(newblob->active.clusters,
+				 newblob->active.num_clusters * sizeof(*newblob->active.clusters)));
+	assert(spdk_mem_all_zero(newblob->active.extent_pages,
+				 newblob->active.num_extent_pages * sizeof(*newblob->active.extent_pages)));
+
+	assert(origblob->back_bs_dev == newblob->back_bs_dev);
+	newblob->back_bs_dev = NULL;
+
+	bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
+}
+
 static void
 bs_snapshot_newblob_sync_cpl(void *cb_arg, int bserrno)
 {
 	struct spdk_clone_snapshot_ctx *ctx = (struct spdk_clone_snapshot_ctx *)cb_arg;
 	struct spdk_blob *origblob = ctx->original.blob;
 	struct spdk_blob *newblob = ctx->new.blob;
+	struct spdk_xattr *xattr;
 
 	if (bserrno != 0) {
-		/* return cluster map back to original */
-		bs_snapshot_swap_cluster_maps(newblob, origblob);
-
-		/* Newblob md sync failed. Valid clusters are only present in origblob.
-		 * Since I/O is frozen on origblob, not changes to zeroed out cluster map should have occurred.
-		 * Newblob needs to be reverted to thin_provisioned state at creation to properly close. */
-		blob_set_thin_provision(newblob);
-		assert(spdk_mem_all_zero(newblob->active.clusters,
-					 newblob->active.num_clusters * sizeof(*newblob->active.clusters)));
-		assert(spdk_mem_all_zero(newblob->active.extent_pages,
-					 newblob->active.num_extent_pages * sizeof(*newblob->active.extent_pages)));
-
-		bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
+		bs_snapshot_newblob_failed(ctx, bserrno);
 		return;
 	}
 
 	/* Set internal xattr for snapshot id */
 	bserrno = blob_set_xattr(origblob, BLOB_SNAPSHOT, &newblob->id, sizeof(spdk_blob_id), true);
 	if (bserrno != 0) {
-		/* return cluster map back to original */
-		bs_snapshot_swap_cluster_maps(newblob, origblob);
-		blob_set_thin_provision(newblob);
-		bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
+		bs_snapshot_newblob_failed(ctx, bserrno);
 		return;
 	}
 
 	/* Create new back_bs_dev for snapshot */
 	origblob->back_bs_dev = bs_create_blob_bs_dev(newblob);
 	if (origblob->back_bs_dev == NULL) {
-		/* return cluster map back to original */
-		bs_snapshot_swap_cluster_maps(newblob, origblob);
-		blob_set_thin_provision(newblob);
-		bs_clone_snapshot_newblob_cleanup(ctx, -EINVAL);
+		/* Give origblob back its back_bs_dev, which newblob shares, and its
+		 * BLOB_SNAPSHOT xattr from before the set above: none, or its
+		 * parent's id, which newblob has too (moved back: nothing allocates). */
+		origblob->back_bs_dev = newblob->back_bs_dev;
+		blob_remove_xattr(origblob, BLOB_SNAPSHOT, true);
+		if (origblob->parent_id != SPDK_BLOBID_INVALID &&
+		    origblob->parent_id != SPDK_BLOBID_EXTERNAL_SNAPSHOT) {
+			xattr = blob_xattr_internal_detach(newblob, BLOB_SNAPSHOT);
+			assert(xattr != NULL);
+			if (xattr != NULL) {
+				blob_xattr_internal_attach(origblob, xattr);
+			}
+			newblob->parent_id = SPDK_BLOBID_INVALID;
+		}
+		bs_snapshot_newblob_failed(ctx, -EINVAL);
 		return;
 	}
 
@@ -7013,6 +7161,8 @@ bs_snapshot_freeze_cpl(void *cb_arg, int rc)
 	case SPDK_BLOBID_EXTERNAL_SNAPSHOT:
 		bserrno = bs_snapshot_copy_xattr(newblob, origblob, BLOB_EXTERNAL_SNAPSHOT_ID);
 		if (bserrno != 0) {
+			/* origblob's: see bs_snapshot_newblob_failed() */
+			newblob->back_bs_dev = NULL;
 			bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
 			return;
 		}
@@ -7024,6 +7174,8 @@ bs_snapshot_freeze_cpl(void *cb_arg, int rc)
 		bserrno = blob_set_xattr(newblob, BLOB_SNAPSHOT,
 					 &origblob->parent_id, sizeof(spdk_blob_id), true);
 		if (bserrno != 0) {
+			/* origblob's: see bs_snapshot_newblob_failed() */
+			newblob->back_bs_dev = NULL;
 			bs_clone_snapshot_newblob_cleanup(ctx, bserrno);
 			return;
 		}
@@ -8304,6 +8456,13 @@ struct delete_snapshot_ctx {
 	bool snapshot_md_ro;
 	struct spdk_blob *clone;
 	bool clone_md_ro;
+	/* I/O to the clone is frozen by this delete. */
+	bool clone_frozen;
+	/* The clone's back_bs_dev (reading through the snapshot) and BLOB_SNAPSHOT
+	 * xattr from before its parent was switched, kept until the clone's md is
+	 * synced so that a failure can put them back: delete_snapshot_revert_clone(). */
+	struct spdk_bs_dev *clone_back_bs_dev;
+	struct spdk_xattr *clone_snapshot_xattr;
 	spdk_blob_op_with_handle_complete cb_fn;
 	void *cb_arg;
 	int bserrno;
@@ -8325,6 +8484,10 @@ delete_blob_cleanup_finish(void *cb_arg, int bserrno)
 		ctx->bserrno = bserrno;
 	}
 
+	assert(ctx->clone_back_bs_dev == NULL);
+	if (ctx->clone_snapshot_xattr != NULL) {
+		xattr_free(ctx->clone_snapshot_xattr);
+	}
 	ctx->cb_fn(ctx->cb_arg, ctx->snapshot, ctx->bserrno);
 	spdk_free(ctx->page);
 	free(ctx);
@@ -8353,14 +8516,33 @@ delete_snapshot_cleanup_snapshot(void *cb_arg, int bserrno)
 }
 
 static void
-delete_snapshot_cleanup_clone(void *cb_arg, int bserrno)
+delete_snapshot_cleanup_clone_unfrozen(void *cb_arg, int bserrno)
 {
 	struct delete_snapshot_ctx *ctx = cb_arg;
+
+	if (bserrno != 0) {
+		SPDK_ERRLOG("Failed to unfreeze I/O on clone 0x%" PRIx64 ": %d\n", ctx->clone->id, bserrno);
+	}
 
 	ctx->clone->locked_operation_in_progress = false;
 	ctx->clone->md_ro = ctx->clone_md_ro;
 
 	spdk_blob_close(ctx->clone, delete_snapshot_cleanup_snapshot, ctx);
+}
+
+static void
+delete_snapshot_cleanup_clone(void *cb_arg, int bserrno)
+{
+	struct delete_snapshot_ctx *ctx = cb_arg;
+
+	if (ctx->clone_frozen) {
+		/* The delete failed: let the I/O held by the freeze go on. */
+		ctx->clone_frozen = false;
+		blob_unfreeze_io(ctx->clone, delete_snapshot_cleanup_clone_unfrozen, ctx);
+		return;
+	}
+
+	delete_snapshot_cleanup_clone_unfrozen(ctx, 0);
 }
 
 static void
@@ -8388,10 +8570,22 @@ delete_snapshot_sync_snapshot_cpl(void *cb_arg, int bserrno)
 	struct spdk_blob_list *snapshot_clone_entry = NULL;
 
 	if (bserrno) {
-		SPDK_ERRLOG("Failed to sync MD on blob\n");
-		ctx->bserrno = bserrno;
-		delete_snapshot_cleanup_clone(ctx, 0);
-		return;
+		/*
+		 * The clone's md, with its new parent, is on disk, and so is the
+		 * snapshot's SNAPSHOT_PENDING_REMOVAL. Whether or not this sync
+		 * reached the disk, a load deletes the snapshot, its cluster map
+		 * cleared (bs_examine_clone(), bs_delete_corrupted_blob()), so the
+		 * delete goes on: the clone lists must follow the clone's parent,
+		 * and the delete of the snapshot (bs_delete_blob_finish()) decides
+		 * the result. If that fails too, the snapshot is gone from memory, as
+		 * after any failed delete, but its root page may stay on disk with its
+		 * old map, which names clusters and extent pages the clone now owns.
+		 * A dirty load removes it only while the clone exists: if the clone
+		 * is deleted first, that load fails with -EILSEQ (extent table) or
+		 * may keep the snapshot.
+		 */
+		SPDK_ERRLOG("Failed to sync MD on snapshot 0x%" PRIx64 " being deleted: %d, "
+			    "deleting it anyway\n", ctx->snapshot->id, bserrno);
 	}
 
 	/* Get snapshot entry for the snapshot we want to remove */
@@ -8432,7 +8626,114 @@ delete_snapshot_sync_snapshot_cpl(void *cb_arg, int bserrno)
 	ctx->clone->md_ro = ctx->clone_md_ro;
 	ctx->snapshot->md_ro = ctx->snapshot_md_ro;
 
+	ctx->clone_frozen = false;
 	blob_unfreeze_io(ctx->clone, delete_snapshot_unfreeze_cpl, ctx);
+}
+
+/*
+ * Undo what deleting the snapshot changed in the clone: the snapshot's clusters
+ * and extent pages copied into the clone's map, and the switch of the clone's
+ * parent to the snapshot's parent. Whatever is in memory reaches the disk at
+ * the clone's next md write; with the snapshot kept, that must not be a clone
+ * that maps the snapshot's clusters without having it as its parent. Once the
+ * parent was switched, putting the parent xattr back
+ * (blob_xattr_internal_attach(), or blob_remove_xattr() of the esnap xattr)
+ * marks the clone dirty, so the sync in delete_snapshot_clone_failed() writes
+ * the reverted clone. Nothing here allocates.
+ *
+ * Not undone: an extent page that both blobs had, which
+ * delete_snapshot_update_extent_pages() rewrote in place with the clusters of
+ * both, keeps the snapshot's clusters on disk.
+ */
+static void
+delete_snapshot_revert_clone(struct delete_snapshot_ctx *ctx)
+{
+	struct spdk_blob *clone = ctx->clone;
+	struct spdk_blob *snapshot = ctx->snapshot;
+	uint64_t i;
+
+	for (i = 0; i < snapshot->active.num_clusters && i < clone->active.num_clusters; i++) {
+		if (clone->active.clusters[i] != 0 &&
+		    clone->active.clusters[i] == snapshot->active.clusters[i]) {
+			clone->active.clusters[i] = 0;
+			assert(clone->active.num_allocated_clusters > 0);
+			clone->active.num_allocated_clusters--;
+		}
+	}
+	for (i = 0; i < snapshot->active.num_extent_pages && i < clone->active.num_extent_pages; i++) {
+		if (clone->active.extent_pages[i] != 0 &&
+		    clone->active.extent_pages[i] == snapshot->active.extent_pages[i]) {
+			clone->active.extent_pages[i] = 0;
+		}
+	}
+
+	/* The bs_dev of the snapshot's parent: the snapshot keeps it. */
+	if (clone->back_bs_dev != NULL) {
+		switch (clone->parent_id) {
+		case SPDK_BLOBID_EXTERNAL_SNAPSHOT:
+			snapshot->back_bs_dev = clone->back_bs_dev;
+			clone->invalid_flags &= ~SPDK_BLOB_EXTERNAL_SNAPSHOT;
+			blob_remove_xattr(clone, BLOB_EXTERNAL_SNAPSHOT_ID, true);
+			break;
+		case SPDK_BLOBID_INVALID:
+			/* The zeroes device */
+			clone->back_bs_dev->destroy(clone->back_bs_dev);
+			break;
+		default:
+			/* Shared with the snapshot */
+			break;
+		}
+	}
+
+	assert(ctx->clone_back_bs_dev != NULL);
+	clone->back_bs_dev = ctx->clone_back_bs_dev;
+	ctx->clone_back_bs_dev = NULL;
+	clone->parent_id = snapshot->id;
+	if (ctx->clone_snapshot_xattr != NULL) {
+		blob_xattr_internal_attach(clone, ctx->clone_snapshot_xattr);
+		ctx->clone_snapshot_xattr = NULL;
+	}
+}
+
+static void
+delete_snapshot_clone_reverted(void *cb_arg, int bserrno)
+{
+	struct delete_snapshot_ctx *ctx = cb_arg;
+
+	if (bserrno != 0) {
+		/* The clone on disk may have either parent. The snapshot keeps
+		 * SNAPSHOT_PENDING_REMOVAL, so the next load keeps or removes it to
+		 * match (bs_examine_clone()). */
+		SPDK_ERRLOG("Failed to sync MD on clone 0x%" PRIx64 " after a failed delete of "
+			    "snapshot 0x%" PRIx64 ": %d\n", ctx->clone->id, ctx->snapshot->id, bserrno);
+		delete_snapshot_cleanup_clone(ctx, 0);
+		return;
+	}
+
+	/* Restore snapshot to previous state */
+	ctx->snapshot->md_ro = false;
+	bserrno = blob_remove_xattr(ctx->snapshot, SNAPSHOT_PENDING_REMOVAL, true);
+	if (bserrno != 0) {
+		delete_snapshot_cleanup_clone(ctx, bserrno);
+		return;
+	}
+
+	spdk_blob_sync_md(ctx->snapshot, delete_snapshot_cleanup_clone, ctx);
+}
+
+/*
+ * The clone could not be given the snapshot's parent, or its md sync failed:
+ * the delete fails and the snapshot stays. Put the clone back, and write it
+ * before the snapshot loses SNAPSHOT_PENDING_REMOVAL: a failed sync may still
+ * have reached the disk, and without the mark a crash would leave a clone that
+ * maps the snapshot's clusters next to the snapshot.
+ */
+static void
+delete_snapshot_clone_failed(struct delete_snapshot_ctx *ctx, int bserrno)
+{
+	ctx->bserrno = bserrno;
+	delete_snapshot_revert_clone(ctx);
+	spdk_blob_sync_md(ctx->clone, delete_snapshot_clone_reverted, ctx);
 }
 
 static void
@@ -8445,17 +8746,17 @@ delete_snapshot_sync_clone_cpl(void *cb_arg, int bserrno)
 
 	if (bserrno) {
 		SPDK_ERRLOG("Failed to sync MD on clone\n");
-		ctx->bserrno = bserrno;
-
-		/* Restore snapshot to previous state */
-		bserrno = blob_remove_xattr(ctx->snapshot, SNAPSHOT_PENDING_REMOVAL, true);
-		if (bserrno != 0) {
-			delete_snapshot_cleanup_clone(ctx, bserrno);
-			return;
-		}
-
-		spdk_blob_sync_md(ctx->snapshot, delete_snapshot_cleanup_clone, ctx);
+		delete_snapshot_clone_failed(ctx, bserrno);
 		return;
+	}
+
+	/* The clone's md no longer points at the snapshot: drop the bs_dev that
+	 * read through it, with its reference to the snapshot. */
+	ctx->clone_back_bs_dev->destroy(ctx->clone_back_bs_dev);
+	ctx->clone_back_bs_dev = NULL;
+	if (ctx->clone_snapshot_xattr != NULL) {
+		xattr_free(ctx->clone_snapshot_xattr);
+		ctx->clone_snapshot_xattr = NULL;
 	}
 
 	/* Clear cluster map entries for snapshot */
@@ -8489,24 +8790,19 @@ delete_snapshot_update_extent_pages_cpl(struct delete_snapshot_ctx *ctx)
 {
 	int bserrno;
 
-	/* Delete old backing bs_dev from clone (related to snapshot that will be removed) */
-	blob_back_bs_destroy(ctx->clone);
+	/* Keep the clone's backing bs_dev (the snapshot that will be removed) and
+	 * its BLOB_SNAPSHOT xattr until its md is synced: if that fails, they are
+	 * put back. Its parent is the snapshot, so it has no esnap channels. */
+	assert(!blob_is_esnap_clone(ctx->clone));
+	ctx->clone_back_bs_dev = ctx->clone->back_bs_dev;
+	ctx->clone->back_bs_dev = NULL;
 
 	/* Set/remove snapshot xattr and switch parent ID and backing bs_dev on clone... */
 	if (ctx->snapshot->parent_id == SPDK_BLOBID_EXTERNAL_SNAPSHOT) {
 		bserrno = bs_snapshot_copy_xattr(ctx->clone, ctx->snapshot,
 						 BLOB_EXTERNAL_SNAPSHOT_ID);
 		if (bserrno != 0) {
-			ctx->bserrno = bserrno;
-
-			/* Restore snapshot to previous state */
-			bserrno = blob_remove_xattr(ctx->snapshot, SNAPSHOT_PENDING_REMOVAL, true);
-			if (bserrno != 0) {
-				delete_snapshot_cleanup_clone(ctx, bserrno);
-				return;
-			}
-
-			spdk_blob_sync_md(ctx->snapshot, delete_snapshot_cleanup_clone, ctx);
+			delete_snapshot_clone_failed(ctx, bserrno);
 			return;
 		}
 		ctx->clone->parent_id = SPDK_BLOBID_EXTERNAL_SNAPSHOT;
@@ -8516,16 +8812,21 @@ delete_snapshot_update_extent_pages_cpl(struct delete_snapshot_ctx *ctx)
 		ctx->clone->invalid_flags |= SPDK_BLOB_EXTERNAL_SNAPSHOT;
 	} else if (ctx->parent_snapshot_entry != NULL) {
 		/* ...to parent snapshot */
+		ctx->clone_snapshot_xattr = blob_xattr_internal_detach(ctx->clone, BLOB_SNAPSHOT);
+		bserrno = blob_set_xattr(ctx->clone, BLOB_SNAPSHOT, &ctx->parent_snapshot_entry->id,
+					 sizeof(spdk_blob_id), true);
+		if (bserrno != 0) {
+			delete_snapshot_clone_failed(ctx, bserrno);
+			return;
+		}
 		ctx->clone->parent_id = ctx->parent_snapshot_entry->id;
 		ctx->clone->back_bs_dev = ctx->snapshot->back_bs_dev;
-		blob_set_xattr(ctx->clone, BLOB_SNAPSHOT, &ctx->parent_snapshot_entry->id,
-			       sizeof(spdk_blob_id),
-			       true);
 	} else {
 		/* ...to blobid invalid and zeroes dev */
 		ctx->clone->parent_id = SPDK_BLOBID_INVALID;
 		ctx->clone->back_bs_dev = bs_create_zeroes_dev();
-		blob_remove_xattr(ctx->clone, BLOB_SNAPSHOT, true);
+		ctx->clone_snapshot_xattr = blob_xattr_internal_detach(ctx->clone, BLOB_SNAPSHOT);
+		ctx->clone->state = SPDK_BLOB_STATE_DIRTY;
 	}
 
 	spdk_blob_sync_md(ctx->clone, delete_snapshot_sync_clone_cpl, ctx);
@@ -8618,6 +8919,7 @@ delete_snapshot_freeze_io_cb(void *cb_arg, int bserrno)
 		delete_snapshot_cleanup_clone(ctx, 0);
 		return;
 	}
+	ctx->clone_frozen = true;
 
 	/* Temporarily override md_ro flag for snapshot for MD modification */
 	ctx->snapshot_md_ro = ctx->snapshot->md_ro;
