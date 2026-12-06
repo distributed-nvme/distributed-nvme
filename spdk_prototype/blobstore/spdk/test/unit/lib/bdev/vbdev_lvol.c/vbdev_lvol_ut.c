@@ -38,6 +38,9 @@ bool g_examine_done = false;
 bool g_bdev_alias_already_exists = false;
 bool g_lvs_with_name_already_exists = false;
 bool g_ext_api_called;
+/* Status that the blob IO stubs used by the lvol bdev's IO path (readv_ext, writev_ext, unmap,
+ * write_zeroes) complete with. */
+int g_blob_io_rc;
 bool g_bdev_is_missing = false;
 /* zero_on_alloc of the last spdk_lvs_init() and spdk_lvs_load_ext() */
 bool g_lvs_init_zero_on_alloc;
@@ -697,6 +700,15 @@ spdk_bdev_io_complete(struct spdk_bdev_io *bdev_io, enum spdk_bdev_io_status sta
 	bdev_io->internal.status = status;
 }
 
+void
+spdk_bdev_io_complete_nvme_status(struct spdk_bdev_io *bdev_io, uint32_t cdw0, int sct, int sc)
+{
+	bdev_io->internal.status = SPDK_BDEV_IO_STATUS_NVME_ERROR;
+	bdev_io->internal.error.nvme.cdw0 = cdw0;
+	bdev_io->internal.error.nvme.sct = sct;
+	bdev_io->internal.error.nvme.sc = sc;
+}
+
 struct spdk_io_channel *spdk_lvol_get_io_channel(struct spdk_lvol *lvol)
 {
 	CU_ASSERT(lvol == g_lvol);
@@ -741,7 +753,7 @@ spdk_blob_io_unmap(struct spdk_blob *blob, struct spdk_io_channel *channel,
 	CU_ASSERT(channel == g_ch);
 	CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
 	CU_ASSERT(length == g_io->u.bdev.num_blocks);
-	cb_fn(cb_arg, 0);
+	cb_fn(cb_arg, g_blob_io_rc);
 }
 
 void
@@ -752,7 +764,7 @@ spdk_blob_io_write_zeroes(struct spdk_blob *blob, struct spdk_io_channel *channe
 	CU_ASSERT(channel == g_ch);
 	CU_ASSERT(offset == g_io->u.bdev.offset_blocks);
 	CU_ASSERT(length == g_io->u.bdev.num_blocks);
-	cb_fn(cb_arg, 0);
+	cb_fn(cb_arg, g_blob_io_rc);
 }
 
 void
@@ -781,7 +793,7 @@ spdk_blob_io_writev_ext(struct spdk_blob *blob, struct spdk_io_channel *channel,
 	CU_ASSERT(length == g_io->u.bdev.num_blocks);
 	CU_ASSERT(io_opts == &lvol_io->ext_io_opts);
 	g_ext_api_called = true;
-	cb_fn(cb_arg, 0);
+	cb_fn(cb_arg, g_blob_io_rc);
 }
 
 void
@@ -810,7 +822,7 @@ spdk_blob_io_readv_ext(struct spdk_blob *blob, struct spdk_io_channel *channel,
 	CU_ASSERT(length == g_io->u.bdev.num_blocks);
 	CU_ASSERT(io_opts == &lvol_io->ext_io_opts);
 	g_ext_api_called = true;
-	cb_fn(cb_arg, 0);
+	cb_fn(cb_arg, g_blob_io_rc);
 }
 
 void
@@ -1789,6 +1801,103 @@ ut_lvol_read_write(void)
 	free(g_lvol);
 }
 
+/* Submit one IO of the given type to the lvol bdev's IO path, with the blob IO completing with
+ * rc, and return the status the bdev_io was completed with. */
+static enum spdk_bdev_io_status
+ut_lvol_io_status(enum spdk_bdev_io_type type, int rc)
+{
+	g_io->type = type;
+	g_io->internal.status = SPDK_BDEV_IO_STATUS_PENDING;
+	memset(&g_io->internal.error, 0xff, sizeof(g_io->internal.error));
+	g_blob_io_rc = rc;
+
+	switch (type) {
+	case SPDK_BDEV_IO_TYPE_READ:
+		lvol_read(g_ch, g_io);
+		break;
+	case SPDK_BDEV_IO_TYPE_WRITE:
+		lvol_write(g_lvol, g_ch, g_io);
+		break;
+	case SPDK_BDEV_IO_TYPE_WRITE_ZEROES:
+		lvol_write_zeroes(g_lvol, g_ch, g_io);
+		break;
+	case SPDK_BDEV_IO_TYPE_UNMAP:
+		lvol_unmap(g_lvol, g_ch, g_io);
+		break;
+	default:
+		CU_ASSERT(false);
+	}
+
+	g_blob_io_rc = 0;
+	return g_io->internal.status;
+}
+
+/*
+ * The blobstore fails a write or Write Zeroes that needs a cluster or an md page it does not have
+ * with -ENOSPC. The lvol bdev completes it with the NVMe status Capacity Exceeded (generic status
+ * code type), which the NVMe-oF target passes to the host, so that a full store is not reported as
+ * a device error. Other errors keep their status: -ENOMEM is NOMEM (the bdev layer retries it),
+ * anything else FAILED. Reads never get -ENOSPC and complete as before. Unmaps complete as before,
+ * and get -ENOSPC only on a blob without an extent table (from an SPDK older than v20.01), whose
+ * cluster free can need a new md page: the mapping has no IO type check, so such an unmap also
+ * completes as Capacity Exceeded.
+ */
+static void
+ut_lvol_io_enospc(void)
+{
+	static const enum spdk_bdev_io_type alloc_types[] = {
+		SPDK_BDEV_IO_TYPE_WRITE, SPDK_BDEV_IO_TYPE_WRITE_ZEROES,
+	};
+	static const enum spdk_bdev_io_type other_types[] = {
+		SPDK_BDEV_IO_TYPE_READ, SPDK_BDEV_IO_TYPE_UNMAP,
+	};
+	enum spdk_bdev_io_type type;
+	size_t i;
+
+	g_io = calloc(1, sizeof(struct spdk_bdev_io) + vbdev_lvs_get_ctx_size());
+	SPDK_CU_ASSERT_FATAL(g_io != NULL);
+	g_lvol = calloc(1, sizeof(struct spdk_lvol));
+	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
+
+	g_io->bdev = &g_bdev;
+	g_io->bdev->ctxt = g_lvol;
+	g_io->u.bdev.offset_blocks = 20;
+	g_io->u.bdev.num_blocks = 20;
+
+	for (i = 0; i < SPDK_COUNTOF(alloc_types); i++) {
+		type = alloc_types[i];
+
+		CU_ASSERT(ut_lvol_io_status(type, -ENOSPC) == SPDK_BDEV_IO_STATUS_NVME_ERROR);
+		CU_ASSERT(g_io->internal.error.nvme.cdw0 == 0);
+		CU_ASSERT(g_io->internal.error.nvme.sct == SPDK_NVME_SCT_GENERIC);
+		CU_ASSERT(g_io->internal.error.nvme.sc == SPDK_NVME_SC_CAPACITY_EXCEEDED);
+
+		CU_ASSERT(ut_lvol_io_status(type, -EIO) == SPDK_BDEV_IO_STATUS_FAILED);
+		CU_ASSERT(ut_lvol_io_status(type, -EINVAL) == SPDK_BDEV_IO_STATUS_FAILED);
+		CU_ASSERT(ut_lvol_io_status(type, -ENOMEM) == SPDK_BDEV_IO_STATUS_NOMEM);
+		CU_ASSERT(ut_lvol_io_status(type, 0) == SPDK_BDEV_IO_STATUS_SUCCESS);
+	}
+
+	for (i = 0; i < SPDK_COUNTOF(other_types); i++) {
+		type = other_types[i];
+
+		CU_ASSERT(ut_lvol_io_status(type, -EIO) == SPDK_BDEV_IO_STATUS_FAILED);
+		CU_ASSERT(ut_lvol_io_status(type, -ENOMEM) == SPDK_BDEV_IO_STATUS_NOMEM);
+		CU_ASSERT(ut_lvol_io_status(type, 0) == SPDK_BDEV_IO_STATUS_SUCCESS);
+	}
+
+	CU_ASSERT(ut_lvol_io_status(SPDK_BDEV_IO_TYPE_UNMAP, -ENOSPC) ==
+		  SPDK_BDEV_IO_STATUS_NVME_ERROR);
+	CU_ASSERT(g_io->internal.error.nvme.cdw0 == 0);
+	CU_ASSERT(g_io->internal.error.nvme.sct == SPDK_NVME_SCT_GENERIC);
+	CU_ASSERT(g_io->internal.error.nvme.sc == SPDK_NVME_SC_CAPACITY_EXCEEDED);
+
+	free(g_io);
+	g_io = NULL;
+	free(g_lvol);
+	g_lvol = NULL;
+}
+
 static void
 ut_vbdev_lvol_submit_request(void)
 {
@@ -2284,6 +2393,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, ut_vbdev_lvol_get_io_channel);
 	CU_ADD_TEST(suite, ut_vbdev_lvol_io_type_supported);
 	CU_ADD_TEST(suite, ut_lvol_read_write);
+	CU_ADD_TEST(suite, ut_lvol_io_enospc);
 	CU_ADD_TEST(suite, ut_vbdev_lvol_submit_request);
 	CU_ADD_TEST(suite, ut_lvol_examine_config);
 	CU_ADD_TEST(suite, ut_lvol_examine_disk);

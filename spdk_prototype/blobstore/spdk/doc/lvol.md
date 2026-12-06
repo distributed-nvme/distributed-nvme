@@ -84,6 +84,35 @@ lvolstore is created or loaded: before `framework_start_init` (start the applica
 with EBUSY while an lvolstore exists or is being created or loaded. `save_config` writes the setting,
 and a saved configuration applies it at startup, before any bdev is examined.
 
+### A full lvolstore {#lvol_full}
+
+The first write to a cluster of a thin provisioned lvol, or of a clone, allocates a cluster from the
+lvolstore. The allocation fails when no cluster is free, or when no metadata page is free for the
+metadata that maps the new cluster (an extent page for each range of 512 clusters of the lvol, and
+at times one more page of the lvol's own metadata). The write, or the Write Zeroes, then completes
+with the NVMe status Capacity Exceeded (status code type 0h, status code 81h) instead of a generic
+failure. Writes to allocated clusters and reads are not affected. Unmaps are not affected either,
+except on a thin provisioned lvol whose blob has no extent table (one created by an SPDK older than
+v20.01): freeing a cluster there can need one more metadata page, and when none is free the unmap
+also completes with Capacity Exceeded.
+
+* An NVMe-oF host gets Capacity Exceeded. A bdev cannot set the Do Not Retry bit, so a Linux host
+  retries the command (`nvme_core.max_retries` times, 5 by default) and then fails it with ENOSPC
+  ("No space left on device"). An SPDK host that uses the NVMe bdev module retries it too
+  (`bdev_retry_count` times, 3 by default, as it retried the generic failure before) and then
+  completes the I/O with the NVMe status; the SPDK NVMe driver alone does not retry it.
+* SCSI users of the lvol bdev (iSCSI, vhost-scsi) get CHECK CONDITION with the sense key MEDIUM
+  ERROR for such a command. Before, it completed as a generic failure, which they see as ABORTED
+  COMMAND.
+* The status does not tell a lack of clusters, which growing the lvolstore cures
+  (`bdev_lvol_grow_lvstore` after the base bdev grew), from a lack of metadata pages, which it does
+  not cure. The `free_clusters` count of `bdev_lvol_get_lvstores` tells whether clusters are left.
+* With zero on allocate, a Write Zeroes to a never-written cluster of a thin provisioned lvol that
+  reads zeros (no snapshot below it holds data there) normally completes without allocating, so it
+  succeeds in a full lvolstore too. It does allocate, and can fail, when a snapshot holds data for
+  the cluster. And when it is issued while another allocation is in flight on the same channel, it
+  waits behind that allocation, and fails with Capacity Exceeded if that allocation fails.
+
 ### Snapshots and clone {#lvol_snapshots}
 
 Logical volumes support snapshots and clones functionality. User may at any given time create snapshot of existing

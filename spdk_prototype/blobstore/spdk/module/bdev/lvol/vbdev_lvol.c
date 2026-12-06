@@ -925,6 +925,19 @@ lvol_op_comp(void *cb_arg, int bserrno)
 	struct spdk_bdev_io *bdev_io = cb_arg;
 	enum spdk_bdev_io_status status = SPDK_BDEV_IO_STATUS_SUCCESS;
 
+	if (bserrno == -ENOSPC) {
+		/* The lvol store is full: no free cluster, or no free md page for
+		 * the metadata that maps a new cluster. With an extent table (lib/lvol
+		 * creates every blob with one) only an allocation, by a write or a
+		 * Write Zeroes to an unallocated cluster, fails this way; without one
+		 * (a blob from an SPDK older than v20.01) an unmap that frees a
+		 * cluster can too, and it gets the same status. Tell the host that
+		 * the store is full, not that the device failed. */
+		spdk_bdev_io_complete_nvme_status(bdev_io, 0, SPDK_NVME_SCT_GENERIC,
+						  SPDK_NVME_SC_CAPACITY_EXCEEDED);
+		return;
+	}
+
 	if (bserrno != 0) {
 		if (bserrno == -ENOMEM) {
 			status = SPDK_BDEV_IO_STATUS_NOMEM;

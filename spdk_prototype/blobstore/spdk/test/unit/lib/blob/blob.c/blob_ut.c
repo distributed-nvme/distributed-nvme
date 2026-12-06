@@ -8073,6 +8073,158 @@ blob_write_zeroes_unallocated_noop(void)
 	ut_write_zeroes_unallocated(false);
 }
 
+/*
+ * The lvol bdev completes a write or a Write Zeroes that fails with -ENOSPC as
+ * NVMe Capacity Exceeded. The calls it makes, spdk_blob_io_writev_ext() and
+ * spdk_blob_io_write_zeroes(), must give the blobstore's -ENOSPC to their
+ * callback unchanged, also when the blobstore splits the op at a cluster
+ * boundary: when no cluster is free, and (extent table) when no md page is free
+ * for the extent page of a new 512-cluster range. Reads and unmaps of a full
+ * store still succeed. (-ENOSPC for the md page of a growing md chain, and for
+ * the extent page an insert claims on the md thread, take the insert's
+ * completion path, blob_insert_cluster_cpl(): blob_persist_md_exhausted_fails_write
+ * and blob_insert_cluster_after_snapshot_enospc cover them.)
+ */
+static void
+blob_thin_write_enospc(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_blob_opts opts;
+	struct spdk_blob_ext_io_opts io_opts = { .size = sizeof(io_opts) };
+	struct spdk_io_channel *channel;
+	struct spdk_blob *blob, *filler;
+	uint64_t cluster_io, range1, free_before, md_before;
+	uint32_t *filled, nfilled = 0, cap, i;
+	uint8_t payload[BLOCKLEN], rbuf[BLOCKLEN];
+	struct iovec iov;
+
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	cluster_io = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
+	range1 = SPDK_EXTENTS_PER_EP;
+	memset(payload, 0xA5, sizeof(payload));
+
+	/* A thin blob of two 512-cluster ranges; nothing allocated. */
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 2 * SPDK_EXTENTS_PER_EP;
+	blob = ut_blob_create_and_open(bs, &opts);
+
+	/* A thick blob takes every free cluster but one. */
+	ut_spdk_blob_opts_init(&opts);
+	opts.num_clusters = spdk_bs_free_cluster_count(bs) - 1;
+	filler = ut_blob_create_and_open(bs, &opts);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == 1);
+
+	/* A Write Zeroes over the end of cluster 0 and the start of cluster 1,
+	 * split by the blobstore: cluster 0 gets the last free cluster, cluster 1
+	 * fails. */
+	g_bserrno = 1;
+	spdk_blob_io_write_zeroes(blob, channel, cluster_io - 1, 2, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -ENOSPC);
+	CU_ASSERT(blob->active.clusters[0] != 0);
+	CU_ASSERT(blob->active.clusters[1] == 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == 0);
+	md_before = ut_md_pages_used(bs);
+
+	/* A write (writev_ext, as the lvol bdev sends it) to cluster 2. */
+	iov.iov_base = payload;
+	iov.iov_len = sizeof(payload);
+	g_bserrno = 1;
+	spdk_blob_io_writev_ext(blob, channel, &iov, 1, 2 * cluster_io, 1, blob_op_complete, NULL,
+				&io_opts);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -ENOSPC);
+	CU_ASSERT(blob->active.clusters[2] == 0);
+
+	/* A Write Zeroes within cluster 3. */
+	g_bserrno = 1;
+	spdk_blob_io_write_zeroes(blob, channel, 3 * cluster_io + 1, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -ENOSPC);
+	CU_ASSERT(blob->active.clusters[3] == 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == 0);
+	CU_ASSERT(ut_md_pages_used(bs) == md_before);
+	ut_check_cluster_map(blob);
+
+	/* Reads and unmaps of the full store succeed: an unallocated cluster reads
+	 * zeros, its unmap has nothing to do, and the unmap of an allocated cluster
+	 * frees it. */
+	memset(rbuf, 0x5C, sizeof(rbuf));
+	iov.iov_base = rbuf;
+	g_bserrno = 1;
+	spdk_blob_io_readv_ext(blob, channel, &iov, 1, 2 * cluster_io, 1, blob_op_complete, NULL,
+			       &io_opts);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(rbuf[0] == 0 && rbuf[sizeof(rbuf) - 1] == 0);
+	g_bserrno = 1;
+	spdk_blob_io_unmap(blob, channel, 3 * cluster_io, cluster_io, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bserrno = 1;
+	spdk_blob_io_unmap(blob, channel, 0, cluster_io, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(blob->active.clusters[0] == 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == 1);
+	ut_check_cluster_map(blob);
+
+	ut_blob_close_and_delete(bs, filler);
+
+	if (blob->use_extent_table) {
+		/* Clusters are free, md pages are not: the first write to range 1
+		 * needs a new extent page. */
+		cap = spdk_bit_array_capacity(bs->used_md_pages);
+		filled = calloc(cap, sizeof(*filled));
+		SPDK_CU_ASSERT_FATAL(filled != NULL);
+		for (i = spdk_bit_array_find_first_clear(bs->used_md_pages, 0); i < cap;
+		     i = spdk_bit_array_find_first_clear(bs->used_md_pages, i + 1)) {
+			spdk_bit_array_set(bs->used_md_pages, i);
+			filled[nfilled++] = i;
+		}
+		CU_ASSERT(blob->active.extent_pages[1] == 0);
+		free_before = spdk_bs_free_cluster_count(bs);
+		CU_ASSERT(free_before > 0);
+
+		iov.iov_base = payload;
+		g_bserrno = 1;
+		spdk_blob_io_writev_ext(blob, channel, &iov, 1, range1 * cluster_io, 1,
+					blob_op_complete, NULL, &io_opts);
+		poll_threads();
+		CU_ASSERT(g_bserrno == -ENOSPC);
+		g_bserrno = 1;
+		spdk_blob_io_write_zeroes(blob, channel, (range1 + 1) * cluster_io, 1,
+					  blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == -ENOSPC);
+		CU_ASSERT(blob->active.clusters[range1] == 0);
+		CU_ASSERT(blob->active.clusters[range1 + 1] == 0);
+		CU_ASSERT(blob->active.extent_pages[1] == 0);
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+
+		for (i = 0; i < nfilled; i++) {
+			spdk_bit_array_clear(bs->used_md_pages, filled[i]);
+		}
+		free(filled);
+	}
+
+	/* With space again, the same write succeeds. */
+	iov.iov_base = payload;
+	g_bserrno = 1;
+	spdk_blob_io_writev_ext(blob, channel, &iov, 1, range1 * cluster_io, 1, blob_op_complete,
+				NULL, &io_opts);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(blob->active.clusters[range1] != 0);
+	ut_check_cluster_map(blob);
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+}
+
 /* The parent of `blob` is `parent_id`: its parent_id, its BLOB_SNAPSHOT xattr
  * and the blob list agree. */
 static void
@@ -15296,6 +15448,7 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite, blob_zero_on_alloc_write_zeroes_fails_releases);
 		CU_ADD_TEST(suite, blob_zero_on_alloc_two_threads);
 		CU_ADD_TEST(suite, blob_write_zeroes_unallocated_noop);
+		CU_ADD_TEST(suite_bs, blob_thin_write_enospc);
 		CU_ADD_TEST(suite_bs, blob_thin_prov_rw);
 		CU_ADD_TEST(suite, blob_thin_prov_write_count_io);
 		CU_ADD_TEST(suite, blob_thin_prov_unmap_cluster);
