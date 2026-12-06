@@ -440,10 +440,16 @@ spdk_bs_opts_init(struct spdk_bs_opts *opts, size_t opts_size)
 
 DEFINE_STUB(spdk_bs_get_cluster_size, uint64_t, (struct spdk_blob_store *bs), BS_CLUSTER_SIZE);
 
+/*
+ * As the blobstore does, the close drops the blob's reference on every error except -ENOMEM,
+ * which leaves the blob open (and a retry legal).
+ */
 void
 spdk_blob_close(struct spdk_blob *b, spdk_blob_op_complete cb_fn, void *cb_arg)
 {
-	b->ref--;
+	if (b->close_status != -ENOMEM) {
+		b->ref--;
+	}
 
 	cb_fn(cb_arg, b->close_status);
 }
@@ -1369,6 +1375,7 @@ lvol_close(void)
 	struct spdk_lvol *lvol;
 	struct spdk_lvol_store *lvs;
 	struct spdk_lvs_opts opts;
+	struct spdk_blob *blob;
 	struct ut_cb_res cb_res;
 
 	int rc = 0;
@@ -1404,20 +1411,138 @@ lvol_close(void)
 	CU_ASSERT(lvol->action_in_progress == false);
 	lvol->ref_count = 1;
 
-	/* Fail - blob close fails */
-	lvol->blob->close_status = -1;
+	/*
+	 * Blob close fails (not with -ENOMEM): the blobstore closed the blob anyway, so the lvol
+	 * is closed too, and the error is reported. The lvol no longer points at the blob.
+	 */
+	blob = lvol->blob;
+	SPDK_CU_ASSERT_FATAL(blob != NULL);
+	blob->close_status = -1;
 	spdk_lvol_close(lvol, op_complete, ut_cb_res_clear(&cb_res));
 	CU_ASSERT(cb_res.err == -1);
 	CU_ASSERT(lvol->action_in_progress == false);
-	lvol->blob->close_status = 0;
+	CU_ASSERT(lvol->ref_count == 0);
+	CU_ASSERT(lvol->blob == NULL);
+	blob->close_status = 0;
 
-	/* Success */
+	/* A second close finds the lvol closed */
 	spdk_lvol_close(lvol, op_complete, ut_cb_res_clear(&cb_res));
-	CU_ASSERT(cb_res.err == 0);
+	CU_ASSERT(cb_res.err == -EINVAL);
+	CU_ASSERT(lvol->action_in_progress == false);
 
 	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
 	CU_ASSERT(rc == 0);
 	CU_ASSERT(cb_res.err == 0);
+
+	free_dev(&dev);
+}
+
+/*
+ * A blob close that fails with -ENOMEM leaves the blob open in the blobstore: the lvol stays
+ * open, keeps its blob, and a retry closes it.
+ */
+static void
+lvol_close_enomem(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvol *lvol;
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvs_opts opts;
+	struct spdk_blob *blob;
+	struct ut_cb_res cb_res;
+	int rc;
+
+	init_dev(&dev);
+	spdk_lvs_opts_init(&opts);
+	snprintf(opts.name, sizeof(opts.name), "lvs");
+	rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete,
+			   ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0);
+	SPDK_CU_ASSERT_FATAL(cb_res.data != NULL);
+	lvs = cb_res.data;
+
+	spdk_lvol_create(lvs, "lvol", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			 lvol_op_with_handle_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(cb_res.err == 0);
+	SPDK_CU_ASSERT_FATAL(cb_res.data != NULL);
+	lvol = cb_res.data;
+	blob = lvol->blob;
+	SPDK_CU_ASSERT_FATAL(blob != NULL);
+	CU_ASSERT(blob->ref == 1);
+
+	blob->close_status = -ENOMEM;
+	spdk_lvol_close(lvol, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(cb_res.err == -ENOMEM);
+	CU_ASSERT(lvol->action_in_progress == false);
+	CU_ASSERT(lvol->ref_count == 1);
+	CU_ASSERT(lvol->blob == blob);
+	CU_ASSERT(blob->ref == 1);
+
+	/* Still open: the store refuses to unload */
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == -EBUSY);
+	CU_ASSERT(cb_res.err == -EBUSY);
+
+	/* The retry closes it */
+	blob->close_status = 0;
+	spdk_lvol_close(lvol, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(cb_res.err == 0);
+	CU_ASSERT(lvol->ref_count == 0);
+	CU_ASSERT(lvol->blob == NULL);
+	CU_ASSERT(blob->ref == 0);
+
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0);
+
+	free_dev(&dev);
+}
+
+/*
+ * A store with one lvol whose close fails with -EIO (a failing base: the md save of a dirty
+ * blob failed) still unloads: the failed close closed the lvol.
+ */
+static void
+lvol_close_error_then_unload(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvol *lvol;
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvs_opts opts;
+	struct ut_cb_res cb_res;
+	int rc;
+
+	init_dev(&dev);
+	spdk_lvs_opts_init(&opts);
+	snprintf(opts.name, sizeof(opts.name), "lvs");
+	rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete,
+			   ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0);
+	SPDK_CU_ASSERT_FATAL(cb_res.data != NULL);
+	lvs = cb_res.data;
+
+	spdk_lvol_create(lvs, "lvol", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			 lvol_op_with_handle_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(cb_res.err == 0);
+	SPDK_CU_ASSERT_FATAL(cb_res.data != NULL);
+	lvol = cb_res.data;
+	SPDK_CU_ASSERT_FATAL(lvol->blob != NULL);
+
+	lvol->blob->close_status = -EIO;
+	spdk_lvol_close(lvol, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(cb_res.err == -EIO);
+	CU_ASSERT(lvol->ref_count == 0);
+	CU_ASSERT(lvol->blob == NULL);
+	CU_ASSERT(lvol->action_in_progress == false);
+
+	g_bs_unload_count = 0;
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0);
+	CU_ASSERT(g_bs_unload_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
 
 	free_dev(&dev);
 }
@@ -4163,6 +4288,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, lvol_create_fail);
 	CU_ADD_TEST(suite, lvol_destroy_fail);
 	CU_ADD_TEST(suite, lvol_close);
+	CU_ADD_TEST(suite, lvol_close_enomem);
+	CU_ADD_TEST(suite, lvol_close_error_then_unload);
 	CU_ADD_TEST(suite, lvol_resize);
 	CU_ADD_TEST(suite, lvol_set_read_only);
 	CU_ADD_TEST(suite, test_lvs_load);

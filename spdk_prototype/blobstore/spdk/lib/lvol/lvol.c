@@ -1060,9 +1060,21 @@ lvol_close_blob_cb(void *cb_arg, int lvolerrno)
 	struct spdk_lvol_req *req = cb_arg;
 	struct spdk_lvol *lvol = req->lvol;
 
-	if (lvolerrno < 0) {
-		SPDK_ERRLOG("Could not close blob on lvol\n");
+	if (lvolerrno == -ENOMEM) {
+		/* Nothing was attempted: the blob is still open, so a retry is legal */
+		SPDK_ERRLOG("lvol %s: blob close failed with -ENOMEM; still open\n",
+			    lvol->unique_id);
 		goto end;
+	}
+	if (lvolerrno != 0) {
+		/*
+		 * spdk_blob_close() closes the blob on every error but -ENOMEM (for example when
+		 * the md save of a dirty blob fails on a failing base), so the lvol is closed too.
+		 * Keeping it open would leave lvol->blob pointing at a freed blob, and the store
+		 * could never unload. The error still goes to the caller.
+		 */
+		SPDK_ERRLOG("lvol %s: blob close failed (%d); the lvol is closed anyway\n",
+			    lvol->unique_id, lvolerrno);
 	}
 
 	lvol->ref_count--;

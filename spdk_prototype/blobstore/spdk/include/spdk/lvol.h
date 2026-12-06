@@ -318,6 +318,11 @@ void spdk_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void
 /**
  * Close lvol, but information is kept on lvolstore.
  *
+ * A close that fails still closes the lvol (it is no longer open, and its blob handle is gone),
+ * except when it fails with -ENOMEM: the lvol then stays open, and the close may be retried.
+ * The error goes to cb_fn either way. The blobstore follows the same rule for the blob close,
+ * for example when the metadata of a dirty blob cannot be written to a failing device.
+ *
  * \param lvol Handle to lvol.
  * \param cb_fn Completion callback.
  * \param cb_arg Completion callback custom arguments.
