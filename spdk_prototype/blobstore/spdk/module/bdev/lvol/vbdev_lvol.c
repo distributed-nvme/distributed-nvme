@@ -20,11 +20,26 @@ struct vbdev_lvol_io {
 static TAILQ_HEAD(, lvol_store_bdev) g_spdk_lvol_pairs = TAILQ_HEAD_INITIALIZER(
 			g_spdk_lvol_pairs);
 
+/*
+ * Set by bdev_lvol_set_options, which may run before framework init. vbdev_lvs_init() runs at
+ * framework init, after the startup RPCs, so it must not reset this.
+ */
+static struct vbdev_lvol_opts g_vbdev_lvol_opts = {
+	.zero_on_allocate = false,
+};
+
+/*
+ * lvol store creates and loads in progress: started, and not yet in g_spdk_lvol_pairs or
+ * failed. Each one has taken the module options already, so they may not change meanwhile.
+ */
+static uint32_t g_lvs_inflight;
+
 static int vbdev_lvs_init(void);
 static void vbdev_lvs_fini_start(void);
 static int vbdev_lvs_get_ctx_size(void);
 static void vbdev_lvs_examine_config(struct spdk_bdev *bdev);
 static void vbdev_lvs_examine_disk(struct spdk_bdev *bdev);
+static int vbdev_lvol_config_json(struct spdk_json_write_ctx *w);
 static bool g_shutdown_started = false;
 
 static struct spdk_bdev_module g_lvol_if = {
@@ -32,6 +47,7 @@ static struct spdk_bdev_module g_lvol_if = {
 	.module_init = vbdev_lvs_init,
 	.fini_start = vbdev_lvs_fini_start,
 	.async_fini_start = true,
+	.config_json = vbdev_lvol_config_json,
 	.examine_config = vbdev_lvs_examine_config,
 	.examine_disk = vbdev_lvs_examine_disk,
 	.get_ctx_size = vbdev_lvs_get_ctx_size,
@@ -41,6 +57,43 @@ static struct spdk_bdev_module g_lvol_if = {
 SPDK_BDEV_MODULE_REGISTER(lvol, &g_lvol_if)
 
 static void _vbdev_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb_arg);
+
+void
+vbdev_lvol_get_opts(struct vbdev_lvol_opts *opts)
+{
+	*opts = g_vbdev_lvol_opts;
+}
+
+int
+vbdev_lvol_set_opts(const struct vbdev_lvol_opts *opts)
+{
+	if (opts->zero_on_allocate != g_vbdev_lvol_opts.zero_on_allocate &&
+	    (!TAILQ_EMPTY(&g_spdk_lvol_pairs) || g_lvs_inflight != 0)) {
+		SPDK_ERRLOG("Cannot change zero_on_allocate while an lvol store exists or is being "
+			    "created or loaded\n");
+		return -EBUSY;
+	}
+
+	g_vbdev_lvol_opts = *opts;
+
+	return 0;
+}
+
+static int
+vbdev_lvol_config_json(struct spdk_json_write_ctx *w)
+{
+	spdk_json_write_object_begin(w);
+
+	spdk_json_write_named_string(w, "method", "bdev_lvol_set_options");
+
+	spdk_json_write_named_object_begin(w, "params");
+	spdk_json_write_named_bool(w, "zero_on_allocate", g_vbdev_lvol_opts.zero_on_allocate);
+	spdk_json_write_object_end(w);
+
+	spdk_json_write_object_end(w);
+
+	return 0;
+}
 
 struct lvol_store_bdev *
 vbdev_get_lvs_bdev_by_lvs(struct spdk_lvol_store *lvs_orig)
@@ -203,6 +256,9 @@ _vbdev_lvs_create_cb(void *cb_arg, struct spdk_lvol_store *lvs, int lvserrno)
 	SPDK_INFOLOG(vbdev_lvol, "Lvol store bdev inserted\n");
 
 end:
+	/* The create is over: the store is in g_spdk_lvol_pairs, or it failed. */
+	assert(g_lvs_inflight > 0);
+	g_lvs_inflight--;
 	req->cb_fn(req->cb_arg, lvs, lvserrno);
 	free(req);
 
@@ -282,13 +338,17 @@ vbdev_lvs_create_ext(const char *base_bdev_name, const char *name, uint32_t clus
 	}
 
 	opts.md_page_size = md_page_size;
+	opts.zero_on_alloc = g_vbdev_lvol_opts.zero_on_allocate;
 	lvs_req->bs_dev = bs_dev;
 	lvs_req->base_bdev = bs_dev->get_base_bdev(bs_dev);
 	lvs_req->cb_fn = cb_fn;
 	lvs_req->cb_arg = cb_arg;
 
+	/* Until _vbdev_lvs_create_cb(), or a failure here that does not call it. */
+	g_lvs_inflight++;
 	rc = spdk_lvs_init(bs_dev, &opts, _vbdev_lvs_create_cb, lvs_req);
 	if (rc < 0) {
+		g_lvs_inflight--;
 		free(lvs_req);
 		bs_dev->destroy(bs_dev);
 		return rc;
@@ -1722,6 +1782,12 @@ _vbdev_lvs_examine_cb(void *arg, struct spdk_lvol_store *lvol_store, int lvserrn
 	}
 
 end:
+	/*
+	 * The load is over: the store is in g_spdk_lvol_pairs, or the load failed. A store that
+	 * loaded but could not be claimed or tracked is being unloaded, and serves no IO.
+	 */
+	assert(g_lvs_inflight > 0);
+	g_lvs_inflight--;
 	free(req);
 }
 
@@ -1752,6 +1818,8 @@ _vbdev_lvs_examine(struct spdk_bdev *bdev, struct spdk_lvs_req *ori_req,
 	req->base_bdev = bdev;
 	req->cb_arg = ori_req;
 
+	/* Until _vbdev_lvs_examine_cb(), which every load calls. */
+	g_lvs_inflight++;
 	action(bs_dev, _vbdev_lvs_examine_cb, req);
 }
 
@@ -1771,6 +1839,7 @@ vbdev_lvs_load(struct spdk_bs_dev *bs_dev, spdk_lvs_op_with_handle_complete cb_f
 
 	spdk_lvs_opts_init(&lvs_opts);
 	lvs_opts.esnap_bs_dev_create = vbdev_lvol_esnap_dev_create;
+	lvs_opts.zero_on_alloc = g_vbdev_lvol_opts.zero_on_allocate;
 	spdk_lvs_load_ext(bs_dev, &lvs_opts, cb_fn, cb_arg);
 }
 

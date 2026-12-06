@@ -5,10 +5,22 @@
 #  Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 
+import argparse
+
 from spdk.rpc.cmd_parser import print_dict, print_json
 
 
 def add_parser(subparsers):
+
+    def bdev_lvol_set_options(args):
+        args.client.bdev_lvol_set_options(zero_on_allocate=args.zero_on_allocate)
+
+    p = subparsers.add_parser('bdev_lvol_set_options',
+                              help='Set options of the lvol bdev module (refused with EBUSY to change '
+                              'while an lvol store exists or is being created or loaded)')
+    p.add_argument('--zero-on-allocate', dest='zero_on_allocate', action=argparse.BooleanOptionalAction,
+                   help='Zero a new cluster of a thin provisioned logical volume before mapping it')
+    p.set_defaults(func=bdev_lvol_set_options)
 
     def bdev_lvol_create_lvstore(args):
         # The default unmap clear method may take over 60.0 sec.

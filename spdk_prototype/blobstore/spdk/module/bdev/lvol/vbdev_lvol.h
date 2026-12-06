@@ -28,6 +28,25 @@ struct lvol_bdev {
 	struct lvol_store_bdev	*lvs_bdev;
 };
 
+/* Options of the lvol bdev module (RPC bdev_lvol_set_options). */
+struct vbdev_lvol_opts {
+	/*
+	 * Every lvol store the module creates or loads zeroes a new cluster of a thin lvol before
+	 * mapping it, and completes a Write Zeroes to never-written space of a thin lvol without
+	 * allocating (spdk_lvs_opts.zero_on_alloc). Thick lvols are not zeroed. Default: false.
+	 */
+	bool zero_on_allocate;
+};
+
+void vbdev_lvol_get_opts(struct vbdev_lvol_opts *opts);
+
+/*
+ * Set the module options. They apply to the lvol stores created or loaded afterwards, so that
+ * all the stores of the process agree: a change is refused with -EBUSY while an lvol store
+ * exists or is being created or loaded. Setting the current values always succeeds.
+ */
+int vbdev_lvol_set_opts(const struct vbdev_lvol_opts *opts);
+
 int vbdev_lvs_create(const char *base_bdev_name, const char *name, uint32_t cluster_sz,
 		     enum lvs_clear_method clear_method, uint32_t num_md_pages_per_cluster_ratio,
 		     spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg);

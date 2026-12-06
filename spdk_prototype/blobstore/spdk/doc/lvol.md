@@ -52,6 +52,38 @@ Sample read operations and the structure of thin provisioned blob are shown on t
 
 ![Reading clusters from thin provisioned blob](lvol_thin_provisioning.svg)
 
+### Zero on allocate {#lvol_zero_on_allocate}
+
+A cluster that a thin provisioned lvol allocates comes from the free clusters of the lvolstore. By
+default nothing clears it first, so the rest of the cluster reads whatever was stored there before,
+for example by an lvol that was deleted with clear method "none", or in an lvolstore created with
+clear method "none". With zero on allocate, a new cluster of a thin provisioned lvol is zeroed with
+one Write Zeroes to the base bdev before the lvol maps it, unless data is copied into it from a
+snapshot (the copy writes the whole cluster). Clusters allocated by inflating a thin provisioned
+lvol are zeroed the same way.
+
+* Thick provisioned lvols are not zeroed: their clusters are allocated without IO when the lvol is
+  created or resized. They can show old data unless the lvolstore and the deleted lvols cleared it.
+* Cost: one Write Zeroes of a whole cluster for every new cluster. It is serialized with the
+  allocation: the first write to a cluster waits for the zeroing, then for the metadata write, and
+  first writes on one thread are allocated one at a time.
+* The base bdev should support Write Zeroes natively. If it does not, the bdev layer emulates it
+  with writes of zero buffers (1 MiB at a time), which costs a full cluster of data writes; on a base
+  bdev that supports neither Write Zeroes nor writes, the allocation fails.
+* A Write Zeroes to a range of a thin provisioned lvol that has no cluster allocated and reads zeros
+  (no snapshot data there) completes without allocating, since the range reads zeros already. A
+  clone whose snapshot has data in the cluster allocates and copies as before. The range stays
+  unallocated, as after an unmap: if the lvol gets a new parent later (`bdev_lvol_set_parent`,
+  `bdev_lvol_set_parent_bdev`), the range reads the new parent's data, not zeros.
+
+Zero on allocate is off by default. It is a setting of the lvol bdev module, not of an lvolstore:
+`bdev_lvol_set_options --zero-on-allocate` turns it on for every lvolstore the module creates or
+loads afterwards. It is not stored on disk, so it must be set again in every process, before any
+lvolstore is created or loaded: before `framework_start_init` (start the application with
+`--wait-for-rpc`), or before the first lvolstore when automatic examine is off. A change is refused
+with EBUSY while an lvolstore exists or is being created or loaded. `save_config` writes the setting,
+and a saved configuration applies it at startup, before any bdev is examined.
+
 ### Snapshots and clone {#lvol_snapshots}
 
 Logical volumes support snapshots and clones functionality. User may at any given time create snapshot of existing
@@ -110,6 +142,14 @@ logical volumes is kept on block devices.
 RPC regarding lvolstore:
 
 ```bash
+bdev_lvol_set_options [-h] [--zero-on-allocate | --no-zero-on-allocate]
+    Set options of the lvol bdev module. They apply to the lvolstores created
+    or loaded afterwards; a change is refused while an lvolstore exists or is
+    being created or loaded.
+    optional arguments:
+    -h, --help  show help
+    --zero-on-allocate, --no-zero-on-allocate  zero a new cluster of a thin
+    provisioned lvol before mapping it (default: off)
 bdev_lvol_create_lvstore [-h] [-c CLUSTER_SZ] bdev_name lvs_name
     Constructs lvolstore on specified bdev with specified name. During
     construction bdev is unmapped at initialization and all data is

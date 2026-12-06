@@ -7626,6 +7626,34 @@ The alias of the logical volume takes the format _lvs_name/lvol_name_ where:
 * _lvs_name_ is the name of the logical volume store.
 * _lvol_name_ is specified on creation and can be renamed.
 
+### bdev_lvol_set_options {#rpc_bdev_lvol_set_options}
+
+{{ bdev_lvol_set_options_description }}
+
+#### Parameters
+
+{{ bdev_lvol_set_options_params }}
+
+#### Response
+
+{{ bdev_lvol_set_options_response }}
+
+#### Example
+
+Example request:
+
+{{ example_request("bdev_lvol_set_options", "--zero-on-allocate") }}
+
+Example response:
+
+~~~json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": true
+}
+~~~
+
 ### bdev_lvol_create_lvstore {#rpc_bdev_lvol_create_lvstore}
 
 {{ bdev_lvol_create_lvstore_description }}

@@ -62,6 +62,40 @@ vbdev_get_lvol_store_by_uuid_xor_name(const char *uuid, const char *lvs_name,
 
 
 static void
+rpc_bdev_lvol_set_options(struct spdk_jsonrpc_request *request,
+			  const struct spdk_json_val *params)
+{
+	struct rpc_bdev_lvol_set_options_ctx req = {};
+	struct vbdev_lvol_opts opts;
+	int rc;
+
+	/* A parameter that is not given keeps its current value. */
+	vbdev_lvol_get_opts(&opts);
+	req.zero_on_allocate = opts.zero_on_allocate;
+	if (params != NULL &&
+	    spdk_json_decode_object(params, rpc_bdev_lvol_set_options_decoders,
+				    SPDK_COUNTOF(rpc_bdev_lvol_set_options_decoders), &req)) {
+		SPDK_INFOLOG(lvol_rpc, "spdk_json_decode_object failed\n");
+		spdk_jsonrpc_send_error_response(request, -EINVAL, spdk_strerror(EINVAL));
+		goto cleanup;
+	}
+	opts.zero_on_allocate = req.zero_on_allocate;
+
+	rc = vbdev_lvol_set_opts(&opts);
+	if (rc != 0) {
+		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
+		goto cleanup;
+	}
+
+	spdk_jsonrpc_send_bool_response(request, true);
+
+cleanup:
+	free_rpc_bdev_lvol_set_options(&req);
+}
+SPDK_RPC_REGISTER("bdev_lvol_set_options", rpc_bdev_lvol_set_options,
+		  SPDK_RPC_STARTUP | SPDK_RPC_RUNTIME)
+
+static void
 rpc_lvol_store_construct_cb(void *cb_arg, struct spdk_lvol_store *lvol_store, int lvserrno)
 {
 	struct spdk_json_write_ctx *w;

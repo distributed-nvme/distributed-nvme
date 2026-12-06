@@ -39,6 +39,15 @@ bool g_bdev_alias_already_exists = false;
 bool g_lvs_with_name_already_exists = false;
 bool g_ext_api_called;
 bool g_bdev_is_missing = false;
+/* zero_on_alloc of the last spdk_lvs_init() and spdk_lvs_load_ext() */
+bool g_lvs_init_zero_on_alloc;
+bool g_lvs_load_zero_on_alloc;
+/* When set, spdk_lvs_init() and spdk_lvs_load_ext() keep their completion for the test to
+ * call, so that the create or load stays in flight. */
+bool g_lvs_op_defer;
+spdk_lvs_op_with_handle_complete g_lvs_op_deferred_cb;
+void *g_lvs_op_deferred_arg;
+struct spdk_lvol_store *g_lvs_op_deferred_lvs;
 
 DEFINE_STUB_V(spdk_bdev_module_fini_start_done, (void));
 DEFINE_STUB_V(spdk_bdev_update_bs_blockcnt, (struct spdk_bs_dev *bs_dev));
@@ -373,6 +382,7 @@ lvs_load(struct spdk_bs_dev *dev, const struct spdk_lvs_opts *lvs_opts,
 		return;
 	}
 
+	g_lvs_load_zero_on_alloc = lvs_opts->zero_on_alloc;
 	lvs = calloc(1, sizeof(*lvs));
 	SPDK_CU_ASSERT_FATAL(lvs != NULL);
 	lvs->blobstore = calloc(1, sizeof(*lvs->blobstore));
@@ -386,6 +396,13 @@ lvs_load(struct spdk_bs_dev *dev, const struct spdk_lvs_opts *lvs_opts,
 	for (i = 0; i < g_num_lvols; i++) {
 		_lvol_create(lvs);
 		lvs->lvol_count++;
+	}
+
+	if (g_lvs_op_defer) {
+		g_lvs_op_deferred_cb = cb_fn;
+		g_lvs_op_deferred_arg = cb_arg;
+		g_lvs_op_deferred_lvs = lvs;
+		return;
 	}
 
 	cb_fn(cb_arg, lvs, lvserrno);
@@ -465,6 +482,7 @@ spdk_lvs_opts_init(struct spdk_lvs_opts *opts)
 	opts->clear_method = LVS_CLEAR_WITH_UNMAP;
 	opts->num_md_pages_per_cluster_ratio = 100;
 	memset(opts->name, 0, sizeof(opts->name));
+	opts->zero_on_alloc = false;
 }
 
 int
@@ -477,6 +495,8 @@ spdk_lvs_init(struct spdk_bs_dev *bs_dev, struct spdk_lvs_opts *o,
 	if (lvol_store_initialize_fail) {
 		return -1;
 	}
+
+	g_lvs_init_zero_on_alloc = o->zero_on_alloc;
 
 	if (lvol_store_initialize_cb_fail) {
 		bs_dev->destroy(bs_dev);
@@ -491,6 +511,12 @@ spdk_lvs_init(struct spdk_bs_dev *bs_dev, struct spdk_lvs_opts *o,
 		snprintf(lvs->name, sizeof(lvs->name), "%s", o->name);
 		lvs->bs_dev = bs_dev;
 		error = 0;
+	}
+	if (g_lvs_op_defer) {
+		g_lvs_op_deferred_cb = cb_fn;
+		g_lvs_op_deferred_arg = cb_arg;
+		g_lvs_op_deferred_lvs = lvs;
+		return 0;
 	}
 	cb_fn(cb_arg, lvs, error);
 
@@ -2074,6 +2100,168 @@ ut_lvol_set_external_parent(void)
 	CU_ASSERT(g_lvolerrno == 0);
 }
 
+/* Complete the create or load that g_lvs_op_defer kept in flight. */
+static void
+ut_lvs_op_complete_deferred(int lvserrno)
+{
+	spdk_lvs_op_with_handle_complete cb_fn = g_lvs_op_deferred_cb;
+
+	SPDK_CU_ASSERT_FATAL(cb_fn != NULL);
+	g_lvs_op_defer = false;
+	g_lvs_op_deferred_cb = NULL;
+	cb_fn(g_lvs_op_deferred_arg, g_lvs_op_deferred_lvs, lvserrno);
+}
+
+static void
+ut_lvs_destruct_first(void)
+{
+	struct lvol_store_bdev *lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	g_lvserrno = -1;
+	vbdev_lvs_destruct(lvs_bdev->lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	g_lvol_store = NULL;
+}
+
+static void
+ut_set_zero_on_allocate(bool value, int want_rc)
+{
+	struct vbdev_lvol_opts opts, cur;
+	bool before;
+
+	vbdev_lvol_get_opts(&cur);
+	before = cur.zero_on_allocate;
+	opts.zero_on_allocate = value;
+	CU_ASSERT(vbdev_lvol_set_opts(&opts) == want_rc);
+	vbdev_lvol_get_opts(&cur);
+	CU_ASSERT(cur.zero_on_allocate == (want_rc == 0 ? value : before));
+}
+
+/*
+ * zero_on_allocate applies to every store the module creates or loads, so a change is refused
+ * with -EBUSY while a store exists, or a create or a load is in flight; setting the current
+ * value is always accepted. Create and load (examine) pass the value to lib/lvol, and every
+ * exit of a create or a load ends its "in flight" state.
+ */
+static void
+ut_lvol_set_opts(void)
+{
+	struct vbdev_lvol_opts cur;
+	int rc;
+
+	vbdev_lvol_get_opts(&cur);
+	CU_ASSERT(cur.zero_on_allocate == false);
+	SPDK_CU_ASSERT_FATAL(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 0);
+	g_num_lvols = 0;
+
+	/* No store: changes are accepted. */
+	ut_set_zero_on_allocate(true, 0);
+	ut_set_zero_on_allocate(false, 0);
+	ut_set_zero_on_allocate(true, 0);
+
+	/* Create passes the value; with the store present only the same value is accepted. */
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	g_lvs_init_zero_on_alloc = false;
+	g_lvol_store = NULL;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	CU_ASSERT(g_lvs_init_zero_on_alloc == true);
+	CU_ASSERT(g_lvs_inflight == 0);
+	ut_set_zero_on_allocate(false, -EBUSY);
+	ut_set_zero_on_allocate(true, 0);
+	ut_lvs_destruct_first();
+	ut_set_zero_on_allocate(false, 0);
+
+	/* A create in flight. */
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	g_lvs_op_defer = true;
+	g_lvs_init_zero_on_alloc = true;
+	g_lvol_store = NULL;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvol_store == NULL);
+	CU_ASSERT(g_lvs_init_zero_on_alloc == false);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 1);
+	ut_set_zero_on_allocate(true, -EBUSY);
+	ut_set_zero_on_allocate(false, 0);
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	CU_ASSERT(!TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 0);
+	ut_set_zero_on_allocate(true, -EBUSY);
+	ut_lvs_destruct_first();
+
+	/* Creates that fail, before and in their completion, leave nothing in flight. */
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	lvol_store_initialize_fail = true;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc != 0);
+	lvol_store_initialize_fail = false;
+	CU_ASSERT(g_lvs_inflight == 0);
+	lvol_store_initialize_cb_fail = true;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno != 0);
+	lvol_store_initialize_cb_fail = false;
+	CU_ASSERT(g_lvs_inflight == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	ut_set_zero_on_allocate(true, 0);
+
+	/* A load (examine) in flight; the load passes the value. */
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	g_lvs_op_defer = true;
+	g_lvs_load_zero_on_alloc = false;
+	g_lvserrno = 0;
+	g_examine_done = false;
+	vbdev_lvs_examine_disk(&g_bdev);
+	CU_ASSERT(g_lvs_load_zero_on_alloc == true);
+	CU_ASSERT(g_examine_done == false);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 1);
+	ut_set_zero_on_allocate(false, -EBUSY);
+	ut_set_zero_on_allocate(true, 0);
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_examine_done == true);
+	g_examine_done = false;
+	CU_ASSERT(!TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 0);
+	ut_set_zero_on_allocate(false, -EBUSY);
+	ut_lvs_destruct_first();
+
+	/* Loads that fail, in lib/lvol or on the claim, leave nothing in flight. */
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	g_lvserrno = -1;
+	vbdev_lvs_examine_disk(&g_bdev);
+	CU_ASSERT(g_examine_done == true);
+	g_examine_done = false;
+	CU_ASSERT(g_lvs_inflight == 0);
+	g_lvserrno = 0;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	CU_ASSERT(g_lvs_inflight == 1);
+	lvol_already_opened = true;
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_examine_done == true);
+	g_examine_done = false;
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 0);
+	lvol_already_opened = false;
+
+	ut_set_zero_on_allocate(false, 0);
+	g_lvol_store = NULL;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2107,6 +2295,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, ut_lvol_esnap_clone_bad_args);
 	CU_ADD_TEST(suite, ut_lvol_shallow_copy);
 	CU_ADD_TEST(suite, ut_lvol_set_external_parent);
+	CU_ADD_TEST(suite, ut_lvol_set_opts);
 
 	allocate_threads(1);
 	set_thread(0);

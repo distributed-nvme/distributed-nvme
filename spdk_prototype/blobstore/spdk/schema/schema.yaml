@@ -4421,6 +4421,30 @@ methods:
         type: string
         required: true
         description: Name of the vhost controller
+  - name: bdev_lvol_set_options
+    description: |
+      Set options of the lvol bdev module. A parameter that is not given keeps its current value.
+
+      The options apply to every logical volume store the module creates or loads afterwards
+      (bdev_lvol_create_lvstore, and examine of a bdev that holds a store). So that all the stores of
+      the process agree, a change is refused with -EBUSY while a logical volume store exists or is
+      being created or loaded; setting the current value always succeeds. The method can be called
+      before framework_start_init, so stores found by examine at startup already use the options, and
+      save_config includes it.
+
+      With `zero_on_allocate`, a cluster newly allocated to a thin provisioned logical volume is zeroed
+      with one Write Zeroes before it is mapped, unless data is copied into it from a snapshot, so a new
+      volume never shows the old contents of a reused cluster. A Write Zeroes to a range of a thin
+      provisioned logical volume that has no cluster allocated and reads zeros (no snapshot data there)
+      then completes without allocating. Thick provisioned logical volumes are not zeroed. The option is
+      not stored on disk.
+    result:
+      type: boolean
+      description: true on success
+    params:
+      - name: zero_on_allocate
+        type: boolean
+        description: Zero a new cluster of a thin provisioned logical volume before mapping it
   - name: bdev_lvol_create_lvstore
     description: Construct a logical volume store.
     result:
