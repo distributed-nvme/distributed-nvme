@@ -3368,6 +3368,380 @@ bs_test_grow(void)
 	g_bs = NULL;
 }
 
+/* N_max(G): the clusters a used-cluster mask of `pages` md pages can track. */
+static uint64_t
+ut_mask_max_clusters(uint64_t pages, uint64_t page_size)
+{
+	return (pages * page_size - sizeof(struct spdk_bs_md_mask)) * 8;
+}
+
+/*
+ * Grow the device to `clusters` clusters (only dev->blockcnt: nothing is written beyond the
+ * fake device's buffer) and the blobstore with it, live. Returns the grow's status.
+ */
+static int
+ut_bs_grow_live_to(struct spdk_blob_store *bs, uint64_t clusters)
+{
+	bs->dev->blockcnt = clusters * spdk_bs_get_cluster_size(bs) / bs->dev->blocklen;
+	g_bserrno = -1;
+	spdk_bs_grow_live(bs, bs_op_complete, NULL);
+	poll_threads();
+
+	return g_bserrno;
+}
+
+/* Load the blobstore from a device of `blockcnt` blocks. */
+static struct spdk_blob_store *
+ut_bs_load_blockcnt(uint64_t blockcnt)
+{
+	struct spdk_bs_dev *dev;
+
+	dev = init_dev();
+	dev->blockcnt = blockcnt;
+	g_bs = NULL;
+	g_bserrno = -1;
+	spdk_bs_load(dev, NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+
+	return g_bs;
+}
+
+static void
+ut_bs_unload_clear(struct spdk_blob_store *bs)
+{
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+	memset(g_dev_buffer, 0, DEV_BUFFER_SIZE);
+}
+
+/*
+ * The growth limit is the number of clusters the region reserved for the used-cluster mask
+ * ("the gap", fixed by spdk_bs_init as the larger of the md-page-based and the cluster-based
+ * mask sizes) can track. With few md pages and many clusters (an md ratio below 100) the gap is
+ * the cluster-based one. spdk_bs_get_max_growable_size() must report that limit, the one the
+ * grow paths enforce, after init, an offline grow, a dirty load and a clean load; a live grow up
+ * to it succeeds and one cluster more fails with -ENOSPC.
+ */
+static void
+bs_max_growable_size_small_md(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_bs_dev *dev;
+	struct spdk_bs_super_block super_block;
+	struct spdk_bs_opts opts;
+	uint64_t page_size, cluster_sz, c0, n_max, max_size, blocks_per_cluster;
+
+	dev = init_dev();
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	page_size = spdk_max(dev->phys_blocklen, SPDK_BS_PAGE_SIZE);
+	cluster_sz = opts.cluster_sz;
+	blocks_per_cluster = cluster_sz / dev->blocklen;
+	/* One cluster more than a 1-page mask tracks, so the cluster-based mask needs 2 pages;
+	 * 64 md pages need a 1-page mask. */
+	c0 = ut_mask_max_clusters(1, page_size) + 1;
+	n_max = ut_mask_max_clusters(2, page_size);
+	max_size = n_max * cluster_sz;
+	opts.num_md_pages = 64;
+	opts.clear_method = BS_CLEAR_WITH_NONE;
+	dev->blockcnt = c0 * blocks_per_cluster;
+	g_bs = NULL;
+	spdk_bs_init(dev, &opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	CU_ASSERT(spdk_bs_get_page_size(bs) == page_size);
+	CU_ASSERT(bs->total_clusters == c0);
+	memcpy(&super_block, g_dev_buffer, sizeof(super_block));
+	CU_ASSERT(super_block.used_cluster_mask_len == 2);
+	CU_ASSERT(super_block.used_blobid_mask_start - super_block.used_cluster_mask_start == 2);
+	/* Not N_max(G(md_len)) = N_max(1), which is below the store's own size. */
+	CU_ASSERT(spdk_bs_get_max_growable_size(bs) == max_size);
+
+	/* Offline grow by 64 clusters */
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+	dev = init_dev();
+	dev->blockcnt = (c0 + 64) * blocks_per_cluster;
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	opts.clear_method = BS_CLEAR_WITH_NONE;
+	g_bserrno = -1;
+	spdk_bs_grow(dev, &opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	CU_ASSERT(bs->total_clusters == c0 + 64);
+	CU_ASSERT(spdk_bs_get_max_growable_size(bs) == max_size);
+
+	/* Live grow to the limit, then one cluster past it */
+	CU_ASSERT(ut_bs_grow_live_to(bs, n_max) == 0);
+	CU_ASSERT(bs->total_clusters == n_max);
+	CU_ASSERT(spdk_bs_get_max_growable_size(bs) == max_size);
+	CU_ASSERT(ut_bs_grow_live_to(bs, n_max + 1) == -ENOSPC);
+	CU_ASSERT(bs->total_clusters == n_max);
+	memcpy(&super_block, g_dev_buffer, sizeof(super_block));
+	CU_ASSERT(super_block.size == max_size);
+	CU_ASSERT(super_block.clean == 0);
+
+	/* The live grow left the super block dirty: this load recovers. */
+	bs_free(bs);
+	bs = ut_bs_load_blockcnt(n_max * blocks_per_cluster);
+	CU_ASSERT(bs->total_clusters == n_max);
+	CU_ASSERT(spdk_bs_get_max_growable_size(bs) == max_size);
+
+	/* Clean load */
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	bs = ut_bs_load_blockcnt(n_max * blocks_per_cluster);
+	CU_ASSERT(bs->total_clusters == n_max);
+	CU_ASSERT(spdk_bs_get_max_growable_size(bs) == max_size);
+	CU_ASSERT(ut_bs_grow_live_to(bs, n_max + 1) == -ENOSPC);
+
+	ut_bs_unload_clear(bs);
+}
+
+/*
+ * A version 2 super block has no used-blobid mask (used_blobid_mask_start and _len are 0), and
+ * nothing was reserved after its used-cluster mask: the limit is what used_cluster_mask_len
+ * pages track. Computing the room as used_blobid_mask_start - used_cluster_mask_start wraps
+ * there, which let a grow make the mask longer than its region.
+ */
+static void
+bs_max_growable_size_v2(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_bs_dev *dev;
+	struct spdk_bs_super_block *super;
+	struct spdk_bs_opts opts;
+	uint64_t page_size, cluster_sz, n_max, blocks_per_cluster;
+	uint32_t mask_len;
+
+	dev = init_dev();
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	opts.clear_method = BS_CLEAR_WITH_NONE;
+	g_bs = NULL;
+	spdk_bs_init(dev, &opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	page_size = spdk_bs_get_page_size(bs);
+	cluster_sz = spdk_bs_get_cluster_size(bs);
+	blocks_per_cluster = cluster_sz / dev->blocklen;
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+
+	/* Turn it into a version 2 blobstore, as bs_version does. */
+	super = (struct spdk_bs_super_block *)g_dev_buffer;
+	memset(&g_dev_buffer[super->used_blobid_mask_start * page_size], 0,
+	       super->used_blobid_mask_len * page_size);
+	super->version = 2;
+	super->used_blobid_mask_start = 0;
+	super->used_blobid_mask_len = 0;
+	super->crc = blob_md_page_calc_crc(super);
+	mask_len = super->used_cluster_mask_len;
+	n_max = ut_mask_max_clusters(mask_len, page_size);
+
+	/* The device only grows in this test, so that a failure here does not also fail the
+	 * unload (a store larger than its device) and leave the blobstore behind. */
+	bs = ut_bs_load_blockcnt(DEV_BUFFER_BLOCKCNT);
+	CU_ASSERT(spdk_bs_get_max_growable_size(bs) == n_max * cluster_sz);
+	CU_ASSERT(ut_bs_grow_live_to(bs, n_max) == 0);
+	CU_ASSERT(bs->total_clusters == n_max);
+	CU_ASSERT(ut_bs_grow_live_to(bs, n_max + 1) == -ENOSPC);
+	CU_ASSERT(bs->total_clusters == n_max);
+	CU_ASSERT(super->used_cluster_mask_len == mask_len);
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+	CU_ASSERT(super->version == 2);
+	CU_ASSERT(super->size == n_max * cluster_sz);
+	CU_ASSERT(super->used_cluster_mask_len == mask_len);
+
+	/* An offline grow refuses a version 2 blobstore, and must not grow it before that. */
+	dev = init_dev();
+	dev->blockcnt = (n_max + 2) * blocks_per_cluster;
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	opts.clear_method = BS_CLEAR_WITH_NONE;
+	g_bserrno = 0;
+	spdk_bs_grow(dev, &opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+	CU_ASSERT(super->size == n_max * cluster_sz);
+	CU_ASSERT(super->used_cluster_mask_len == mask_len);
+	g_bs = NULL;
+	memset(g_dev_buffer, 0, DEV_BUFFER_SIZE);
+}
+
+/*
+ * An offline grow of a blobstore that was not unloaded cleanly fails with -EIO, after it has
+ * written the grown used-cluster mask (bs_load_grow_continue() checks the clean flag last). That
+ * failure used to free the mask buffer a second time. The store stays loadable.
+ */
+static void
+bs_test_grow_unclean(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_bs_dev *dev;
+	struct spdk_bs_opts opts;
+	struct spdk_blob_opts blob_opts;
+
+	dev = init_dev();
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	g_bs = NULL;
+	spdk_bs_init(dev, &opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	/* A clean unload writes the masks; the blob makes the loaded store dirty again. */
+	ut_bs_reload(&bs, NULL);
+	ut_spdk_blob_opts_init(&blob_opts);
+	spdk_bs_create_blob_ext(bs, &blob_opts, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	bs_free(bs);
+	g_bs = NULL;
+	CU_ASSERT(((struct spdk_bs_super_block *)g_dev_buffer)->clean == 0);
+
+	dev = init_dev();
+	dev->blockcnt = DEV_BUFFER_BLOCKCNT * 2;
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	opts.clear_method = BS_CLEAR_WITH_NONE;
+	g_bserrno = 0;
+	spdk_bs_grow(dev, &opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+	CU_ASSERT(g_bs == NULL);
+
+	bs = ut_bs_load_blockcnt(DEV_BUFFER_BLOCKCNT * 2);
+	ut_bs_unload_clear(bs);
+}
+
+static bool g_ut_read_past_buffer;
+
+static void
+ut_dev_read_past_buffer_cpl(void *arg)
+{
+	struct spdk_bs_dev_cb_args *cb_args = arg;
+
+	cb_args->cb_fn(cb_args->channel, cb_args->cb_arg, -EIO);
+}
+
+/*
+ * dev_read(), except that a read past the fake device's buffer is recorded and fails with -EIO,
+ * so that a test of a grow that must not happen fails instead of aborting with the blobstore
+ * still loaded (CUnit then hangs at exit).
+ */
+static void
+ut_dev_read_in_buffer(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, void *payload,
+		      uint64_t lba, uint32_t lba_count, struct spdk_bs_dev_cb_args *cb_args)
+{
+	if ((lba + lba_count) * dev->blocklen > DEV_BUFFER_SIZE) {
+		g_ut_read_past_buffer = true;
+		spdk_thread_send_msg(spdk_get_thread(), ut_dev_read_past_buffer_cpl, cb_args);
+		return;
+	}
+	dev_read(dev, channel, payload, lba, lba_count, cb_args);
+}
+
+/*
+ * The used-cluster bit pool and the mask's length on disk count clusters in 32 bits. A room for
+ * the used-cluster mask that can track more than UINT32_MAX clusters (from a gigantic md_len,
+ * cluster count or reserve at creation: G(UINT32_MAX) pages track a little more) must not be
+ * reported beyond UINT32_MAX clusters, and must not let a grow past them through: the live grow
+ * fails with -ENOSPC, and the offline grow does not grow. The room is faked in the super block on
+ * disk (used_blobid_mask_start), and nothing is written past the fake device's buffer.
+ */
+static void
+bs_grow_limit_32bit(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_bs_dev *dev;
+	struct spdk_bs_super_block *super, saved;
+	struct spdk_bs_opts opts;
+	uint64_t page_size, cluster_sz, blocks_per_cluster, blockcnt, clusters, room;
+	uint32_t mask_len;
+
+	dev = init_dev();
+	blockcnt = dev->blockcnt;
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	opts.clear_method = BS_CLEAR_WITH_NONE;
+	g_bs = NULL;
+	spdk_bs_init(dev, &opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	page_size = spdk_bs_get_page_size(bs);
+	cluster_sz = spdk_bs_get_cluster_size(bs);
+	blocks_per_cluster = cluster_sz / dev->blocklen;
+	clusters = bs->total_clusters;
+
+	/* The smallest room that tracks more than UINT32_MAX clusters (131,073 4 KiB pages) */
+	room = spdk_divide_round_up(sizeof(struct spdk_bs_md_mask) +
+				    spdk_divide_round_up((uint64_t)UINT32_MAX + 1, 8), page_size);
+	CU_ASSERT(ut_mask_max_clusters(room, page_size) > UINT32_MAX);
+
+	/* The getter stops at UINT32_MAX clusters */
+	mask_len = bs->max_used_cluster_mask_len;
+	bs->max_used_cluster_mask_len = room;
+	CU_ASSERT(spdk_bs_get_max_growable_size(bs) == (uint64_t)UINT32_MAX * cluster_sz);
+	bs->max_used_cluster_mask_len = mask_len;
+
+	/* A live grow to UINT32_MAX + 1 clusters fails before it writes anything */
+	super = (struct spdk_bs_super_block *)g_dev_buffer;
+	memcpy(&saved, super, sizeof(saved));
+	super->used_blobid_mask_start = super->used_cluster_mask_start + room;
+	super->crc = blob_md_page_calc_crc(super);
+	CU_ASSERT(ut_bs_grow_live_to(bs, (uint64_t)UINT32_MAX + 1) == -ENOSPC);
+	CU_ASSERT(bs->total_clusters == clusters);
+	CU_ASSERT(super->size == saved.size);
+	CU_ASSERT(super->used_cluster_mask_len == saved.used_cluster_mask_len);
+	/* The real layout and device size back for the unload */
+	memcpy(super, &saved, sizeof(saved));
+	bs->dev->blockcnt = blockcnt;
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+
+	/* An offline grow to UINT32_MAX + 1 clusters does not grow. The store is marked unclean
+	 * so that bs_load_grow_continue() refuses it (-EIO) before it reads the faked layout. */
+	memcpy(&saved, super, sizeof(saved));
+	super->used_blobid_mask_start = super->used_cluster_mask_start + room;
+	super->clean = 0;
+	super->crc = blob_md_page_calc_crc(super);
+	dev = init_dev();
+	dev->blockcnt = ((uint64_t)UINT32_MAX + 1) * blocks_per_cluster;
+	/* A grow would first read the whole faked mask region, past the buffer. */
+	dev->read = ut_dev_read_in_buffer;
+	g_ut_read_past_buffer = false;
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	opts.clear_method = BS_CLEAR_WITH_NONE;
+	g_bserrno = 0;
+	spdk_bs_grow(dev, &opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+	CU_ASSERT(g_bs == NULL);
+	CU_ASSERT(!g_ut_read_past_buffer);
+	CU_ASSERT(super->size == saved.size);
+	CU_ASSERT(super->used_cluster_mask_len == saved.used_cluster_mask_len);
+	g_bs = NULL;
+	memset(g_dev_buffer, 0, DEV_BUFFER_SIZE);
+}
+
 /*
  * Create a blobstore and then unload it.
  */
@@ -15400,6 +15774,10 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite, bs_grow_live);
 		CU_ADD_TEST(suite, bs_grow_live_no_space);
 		CU_ADD_TEST(suite, bs_test_grow);
+		CU_ADD_TEST(suite, bs_max_growable_size_small_md);
+		CU_ADD_TEST(suite, bs_max_growable_size_v2);
+		CU_ADD_TEST(suite, bs_grow_limit_32bit);
+		CU_ADD_TEST(suite, bs_test_grow_unclean);
 		CU_ADD_TEST(suite, blob_serialize_test);
 		CU_ADD_TEST(suite_bs, blob_crc);
 		CU_ADD_TEST(suite, super_block_crc);

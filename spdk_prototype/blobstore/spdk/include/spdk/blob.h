@@ -467,6 +467,10 @@ uint64_t spdk_bs_get_page_size(struct spdk_blob_store *bs);
 /**
  * Get the maximum growable size of blobstore, in bytes.
  *
+ * This is the size spdk_bs_grow_live() and spdk_bs_grow() can grow the blobstore to: the
+ * number of clusters the md pages reserved for the used-cluster mask at creation can track
+ * (at most UINT32_MAX), times the cluster size. It does not change when the blobstore grows.
+ *
  * \param bs blobstore to query.
  *
  * \return the maximum growable size in bytes

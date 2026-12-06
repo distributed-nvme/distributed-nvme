@@ -1973,6 +1973,21 @@ bs_super_set_defaults_if_unset(struct spdk_bs_super_block *super)
 	}
 }
 
+/*
+ * The md pages reserved for the used-cluster mask: from its start up to the used-blobid mask,
+ * a region fixed at creation. A version 2 super block has no used-blobid mask (its start and
+ * length are 0), and nothing was reserved there beyond the mask itself.
+ */
+static uint32_t
+bs_super_max_used_cluster_mask_len(const struct spdk_bs_super_block *super)
+{
+	if (super->used_blobid_mask_len == 0) {
+		return super->used_cluster_mask_len;
+	}
+
+	return super->used_blobid_mask_start - super->used_cluster_mask_start;
+}
+
 static int
 bs_super_validate(struct spdk_bs_super_block *super, struct spdk_blob_store *bs)
 {
@@ -4922,8 +4937,8 @@ bs_load_used_clusters_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	/* The type must be correct */
 	assert(ctx->mask->type == SPDK_MD_MASK_TYPE_USED_CLUSTERS);
 	/* The length of the mask (in bits) must not be greater than the length of the buffer (converted to bits) */
-	assert(ctx->mask->length <= (ctx->super->used_cluster_mask_len * sizeof(
-					     struct spdk_blob_md_page) * 8));
+	assert(ctx->mask->length <= ((uint64_t)ctx->super->used_cluster_mask_len *
+				     ctx->super->md_page_size * 8));
 	/*
 	 * The length of the mask must be equal to or larger than the total number of clusters. It may be
 	 * larger than the total number of clusters due to a failure spdk_bs_grow.
@@ -5502,6 +5517,7 @@ bs_parse_super(struct spdk_bs_load_ctx *ctx)
 	}
 	ctx->bs->md_start = ctx->super->md_start;
 	ctx->bs->md_len = ctx->super->md_len;
+	ctx->bs->max_used_cluster_mask_len = bs_super_max_used_cluster_mask_len(ctx->super);
 	rc = spdk_bit_array_resize(&ctx->bs->open_blobids, ctx->bs->md_len);
 	if (rc < 0) {
 		return -ENOMEM;
@@ -6197,6 +6213,7 @@ spdk_bs_init(struct spdk_bs_dev *dev, struct spdk_bs_opts *o,
 	max_used_cluster_mask_len = spdk_max(max_used_cluster_mask_len,
 					     ctx->super->used_cluster_mask_len);
 	num_md_pages += max_used_cluster_mask_len;
+	bs->max_used_cluster_mask_len = max_used_cluster_mask_len;
 
 	/* The used_blobids mask requires 1 bit per metadata page, rounded
 	 * up to the nearest page, plus a header.
@@ -6656,17 +6673,18 @@ spdk_bs_get_page_size(struct spdk_blob_store *bs)
 uint64_t
 spdk_bs_get_max_growable_size(struct spdk_blob_store *bs)
 {
-	uint64_t max_used_cluster_mask, max_number_of_clusters;
+	uint64_t max_number_of_clusters;
 
-	/* Calculate maximum number of pages reserved for used_cluster_mask,
-	 * This is immutable.
-	 */
-	max_used_cluster_mask = spdk_divide_round_up(sizeof(struct spdk_bs_md_mask) +
-				spdk_divide_round_up(bs->md_len, 8),
-				spdk_bs_get_page_size(bs));
+	/* The pages reserved for used_cluster_mask at creation, the limit both grow paths check.
+	 * This is immutable. */
+	if (bs->max_used_cluster_mask_len == 0) {
+		return 0;
+	}
 	/* In used_cluster_mask, It takes 1 bit to track a cluster. */
-	max_number_of_clusters = ((max_used_cluster_mask * spdk_bs_get_page_size(bs))
-				  - sizeof(struct spdk_bs_md_mask)) * 8;
+	max_number_of_clusters = (((uint64_t)bs->max_used_cluster_mask_len *
+				   spdk_bs_get_page_size(bs)) - sizeof(struct spdk_bs_md_mask)) * 8;
+	/* The bit pool counts clusters in 32 bits; both grow paths stop there too. */
+	max_number_of_clusters = spdk_min(max_number_of_clusters, UINT32_MAX);
 
 	return max_number_of_clusters * bs->cluster_sz;
 }
@@ -10791,6 +10809,7 @@ bs_load_grow_continue(struct spdk_bs_load_ctx *ctx)
 	}
 	ctx->bs->md_start = ctx->super->md_start;
 	ctx->bs->md_len = ctx->super->md_len;
+	ctx->bs->max_used_cluster_mask_len = bs_super_max_used_cluster_mask_len(ctx->super);
 	rc = spdk_bit_array_resize(&ctx->bs->open_blobids, ctx->bs->md_len);
 	if (rc < 0) {
 		bs_load_ctx_fail(ctx, -ENOMEM);
@@ -10834,6 +10853,8 @@ bs_load_grow_used_clusters_write_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int 
 	}
 
 	spdk_free(ctx->mask);
+	/* bs_load_grow_continue() may still fail the load, which frees ctx->mask. */
+	ctx->mask = NULL;
 
 	bs_sequence_write_dev(ctx->seq, ctx->super, bs_page_to_lba(ctx->bs, 0),
 			      bs_byte_to_lba(ctx->bs, sizeof(*ctx->super)),
@@ -10856,8 +10877,8 @@ bs_load_grow_used_clusters_read_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int b
 	/* The type must be correct */
 	assert(ctx->mask->type == SPDK_MD_MASK_TYPE_USED_CLUSTERS);
 	/* The length of the mask (in bits) must not be greater than the length of the buffer (converted to bits) */
-	assert(ctx->mask->length <= (ctx->super->used_cluster_mask_len * sizeof(
-					     struct spdk_blob_md_page) * 8));
+	assert(ctx->mask->length <= ((uint64_t)ctx->super->used_cluster_mask_len *
+				     ctx->super->md_page_size * 8));
 	dev_size = ctx->bs->dev->blockcnt * ctx->bs->dev->blocklen;
 	total_clusters = dev_size / ctx->super->cluster_size;
 	ctx->mask->length = total_clusters;
@@ -10879,9 +10900,10 @@ bs_load_try_to_grow(struct spdk_bs_load_ctx *ctx)
 	used_cluster_mask_len = spdk_divide_round_up(sizeof(struct spdk_bs_md_mask) +
 				spdk_divide_round_up(total_clusters, 8),
 				ctx->super->md_page_size);
-	max_used_cluster_mask = ctx->super->used_blobid_mask_start - ctx->super->used_cluster_mask_start;
-	/* No necessary to grow or no space to grow */
-	if (ctx->super->size >= dev_size || used_cluster_mask_len > max_used_cluster_mask) {
+	max_used_cluster_mask = bs_super_max_used_cluster_mask_len(ctx->super);
+	/* No necessary to grow or no space to grow (the bit pool counts clusters in 32 bits) */
+	if (ctx->super->size >= dev_size || used_cluster_mask_len > max_used_cluster_mask ||
+	    total_clusters > UINT32_MAX) {
 		SPDK_DEBUGLOG(blob, "No grow\n");
 		bs_load_grow_continue(ctx);
 		return;
@@ -11019,7 +11041,7 @@ bs_grow_live_load_super_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	used_cluster_mask_len = spdk_divide_round_up(sizeof(struct spdk_bs_md_mask) +
 				spdk_divide_round_up(total_clusters, 8),
 				ctx->super->md_page_size);
-	max_used_cluster_mask = ctx->super->used_blobid_mask_start - ctx->super->used_cluster_mask_start;
+	max_used_cluster_mask = bs_super_max_used_cluster_mask_len(ctx->super);
 	/* Only checking dev_size. Since it can change, but total_clusters remain the same. */
 	if (dev_size == ctx->super->size) {
 		SPDK_DEBUGLOG(blob, "No need to grow blobstore\n");
@@ -11031,10 +11053,12 @@ bs_grow_live_load_super_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	 * - new size of the device is smaller than size in super_block
 	 * - new total number of clusters is smaller than used_clusters bit_pool
 	 * - there is enough space in metadata for used_cluster_mask to be written out
+	 * - the new total number of clusters fits the bit pool, which counts in 32 bits
 	 */
 	if (dev_size < ctx->super->size ||
 	    total_clusters < spdk_bit_pool_capacity(ctx->bs->used_clusters) ||
-	    used_cluster_mask_len > max_used_cluster_mask) {
+	    used_cluster_mask_len > max_used_cluster_mask ||
+	    total_clusters > UINT32_MAX) {
 		SPDK_DEBUGLOG(blob, "No space to grow blobstore\n");
 		bs_grow_live_done(ctx, -ENOSPC);
 		return;

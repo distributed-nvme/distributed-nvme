@@ -164,6 +164,9 @@ struct spdk_blob_store {
 	uint64_t			md_start; /* Offset from beginning of disk, in pages */
 	uint32_t			md_len; /* Count, in pages */
 	uint32_t                        md_page_size; /* Metadata page size */
+	/* Md pages reserved for the used-cluster mask at creation (the room up to the
+	 * used-blobid mask). Growth stops when the mask no longer fits in them. Count, in pages */
+	uint32_t			max_used_cluster_mask_len;
 
 	struct spdk_io_channel		*md_channel;
 	uint32_t			max_channel_ops;
