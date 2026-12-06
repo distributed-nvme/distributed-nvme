@@ -10,8 +10,12 @@
 #include "spdk/string.h"
 #include "spdk/uuid.h"
 #include "spdk/blob.h"
+#include "spdk/thread.h"
 
 #include "vbdev_lvol.h"
+
+/* Retry interval of a refused lvol store unload and of a failed (-ENOMEM) lvol close */
+#define VBDEV_LVOL_RETRY_US	(10 * 1000)
 
 struct vbdev_lvol_io {
 	struct spdk_blob_ext_io_opts ext_io_opts;
@@ -57,6 +61,105 @@ static struct spdk_bdev_module g_lvol_if = {
 SPDK_BDEV_MODULE_REGISTER(lvol, &g_lvol_if)
 
 static void _vbdev_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb_arg);
+static void vbdev_lvs_hotremove_unload_cb(void *cb_arg, int lvserrno);
+
+/* spdk_lvs_unload() refused (-EBUSY or -ENOMEM): the store is still loaded */
+static inline bool
+vbdev_lvs_unload_refused(int lvserrno)
+{
+	return lvserrno == -EBUSY || lvserrno == -ENOMEM;
+}
+
+struct vbdev_lvs_unload_retry {
+	struct spdk_lvol_store	*lvs;
+	spdk_lvs_op_complete	cb_fn;
+	void			*cb_arg;
+	struct spdk_poller	*poller;
+};
+
+static int
+vbdev_lvs_unload_retry_poll(void *arg)
+{
+	struct vbdev_lvs_unload_retry *retry = arg;
+
+	spdk_poller_unregister(&retry->poller);
+	spdk_lvs_unload(retry->lvs, retry->cb_fn, retry->cb_arg);
+	free(retry);
+
+	return SPDK_POLLER_BUSY;
+}
+
+/*
+ * Call spdk_lvs_unload(lvs, cb_fn, cb_arg) again in VBDEV_LVOL_RETRY_US, after a refusal. For
+ * callers that keep the store away from everyone else meanwhile (it is marked as being removed,
+ * or it is not in g_spdk_lvol_pairs at all).
+ */
+static void
+vbdev_lvs_unload_retry_later(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
+			     void *cb_arg)
+{
+	struct vbdev_lvs_unload_retry *retry;
+
+	SPDK_INFOLOG(vbdev_lvol, "lvol store %s: unload refused, retrying in %d ms\n", lvs->name,
+		     VBDEV_LVOL_RETRY_US / 1000);
+	retry = calloc(1, sizeof(*retry));
+	if (retry != NULL) {
+		retry->lvs = lvs;
+		retry->cb_fn = cb_fn;
+		retry->cb_arg = cb_arg;
+		retry->poller = SPDK_POLLER_REGISTER(vbdev_lvs_unload_retry_poll, retry,
+						     VBDEV_LVOL_RETRY_US);
+	}
+	if (retry == NULL || retry->poller == NULL) {
+		/* Out of memory twice in a row: the store stays loaded, and the caller waits. */
+		SPDK_ERRLOG("lvol store %s: cannot schedule the retry of its unload\n", lvs->name);
+		free(retry);
+	}
+}
+
+/* The store is gone: forget it, and any retry still pending for it */
+static void
+vbdev_lvs_bdev_free(struct lvol_store_bdev *lvs_bdev)
+{
+	TAILQ_REMOVE(&g_spdk_lvol_pairs, lvs_bdev, lvol_stores);
+	spdk_poller_unregister(&lvs_bdev->close_retry_poller);
+	spdk_poller_unregister(&lvs_bdev->unload_retry_poller);
+	free(lvs_bdev);
+}
+
+static int
+vbdev_lvs_hotremove_retry(void *arg)
+{
+	struct lvol_store_bdev *lvs_bdev = arg;
+
+	spdk_poller_unregister(&lvs_bdev->unload_retry_poller);
+	/* A removal that started meanwhile retries by itself if it is refused too. */
+	if (!lvs_bdev->removal_in_progress) {
+		SPDK_INFOLOG(vbdev_lvol, "bdev %s being removed: retrying the unload of lvstore "
+			     "%s\n", spdk_bdev_get_name(lvs_bdev->bdev), lvs_bdev->lvs->name);
+		vbdev_lvs_unload(lvs_bdev->lvs, vbdev_lvs_hotremove_unload_cb, NULL);
+	}
+
+	return SPDK_POLLER_BUSY;
+}
+
+/*
+ * A removal of the store was refused (or could not start), and the store is still loaded. If
+ * its base bdev is going away, the base must be released: unload again in a while.
+ */
+static void
+vbdev_lvs_removal_refused(struct lvol_store_bdev *lvs_bdev)
+{
+	if (!lvs_bdev->base_removed || lvs_bdev->unload_retry_poller != NULL) {
+		return;
+	}
+	lvs_bdev->unload_retry_poller = SPDK_POLLER_REGISTER(vbdev_lvs_hotremove_retry, lvs_bdev,
+					VBDEV_LVOL_RETRY_US);
+	if (lvs_bdev->unload_retry_poller == NULL) {
+		SPDK_ERRLOG("lvol store %s: cannot schedule the retry of its unload\n",
+			    lvs_bdev->lvs->name);
+	}
+}
 
 void
 vbdev_lvol_get_opts(struct vbdev_lvol_opts *opts)
@@ -170,27 +273,16 @@ _vbdev_lvol_change_bdev_alias(struct spdk_lvol *lvol, const char *new_lvol_name)
 	return 0;
 }
 
-static struct lvol_store_bdev *
-vbdev_get_lvs_bdev_by_bdev(struct spdk_bdev *bdev_orig)
+static void
+vbdev_lvs_hotremove_unload_cb(void *cb_arg, int lvserrno)
 {
-	struct lvol_store_bdev *lvs_bdev = vbdev_lvol_store_first();
-
-	while (lvs_bdev != NULL) {
-		if (lvs_bdev->bdev == bdev_orig) {
-			if (lvs_bdev->removal_in_progress) {
-				/* We do not allow access to lvs that are being unloaded or
-				 * destroyed */
-				SPDK_DEBUGLOG(vbdev_lvol, "lvs %s: removal in progress\n",
-					      lvs_bdev->lvs->name);
-				return NULL;
-			} else {
-				return lvs_bdev;
-			}
-		}
-		lvs_bdev = vbdev_lvol_store_next(lvs_bdev);
+	if (vbdev_lvs_unload_refused(lvserrno)) {
+		/* vbdev_lvs_removal_refused() retries: the store has base_removed set. */
+		SPDK_INFOLOG(vbdev_lvol, "unload after a hot-remove refused (%d), will retry\n",
+			     lvserrno);
+	} else if (lvserrno != 0) {
+		SPDK_NOTICELOG("lvol store of a removed bdev unloaded with error %d\n", lvserrno);
 	}
-
-	return NULL;
 }
 
 static void
@@ -198,12 +290,30 @@ vbdev_lvs_hotremove_cb(struct spdk_bdev *bdev)
 {
 	struct lvol_store_bdev *lvs_bdev;
 
-	lvs_bdev = vbdev_get_lvs_bdev_by_bdev(bdev);
-	if (lvs_bdev != NULL) {
-		SPDK_NOTICELOG("bdev %s being removed: closing lvstore %s\n",
-			       spdk_bdev_get_name(bdev), lvs_bdev->lvs->name);
-		vbdev_lvs_unload(lvs_bdev->lvs, NULL, NULL);
+	/* Stores being removed too: their removal, if refused, must then be retried. */
+	TAILQ_FOREACH(lvs_bdev, &g_spdk_lvol_pairs, lvol_stores) {
+		if (lvs_bdev->bdev == bdev) {
+			break;
+		}
 	}
+	if (lvs_bdev == NULL) {
+		return;
+	}
+
+	/*
+	 * The base is going away and must be released: from now on, a refused unload of the
+	 * store (-EBUSY or -ENOMEM) is retried until the store is gone.
+	 */
+	lvs_bdev->base_removed = true;
+	if (lvs_bdev->removal_in_progress) {
+		SPDK_NOTICELOG("bdev %s being removed: its lvstore is being removed already\n",
+			       spdk_bdev_get_name(bdev));
+		return;
+	}
+
+	SPDK_NOTICELOG("bdev %s being removed: closing lvstore %s\n",
+		       spdk_bdev_get_name(bdev), lvs_bdev->lvs->name);
+	vbdev_lvs_unload(lvs_bdev->lvs, vbdev_lvs_hotremove_unload_cb, NULL);
 }
 
 static void
@@ -220,6 +330,24 @@ vbdev_lvs_base_bdev_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *b
 	}
 }
 
+/* The unload of a store whose create failed after spdk_lvs_init() succeeded */
+static void
+_vbdev_lvs_create_unload_cb(void *cb_arg, int lvserrno)
+{
+	struct spdk_lvs_with_handle_req *req = cb_arg;
+
+	if (vbdev_lvs_unload_refused(lvserrno)) {
+		vbdev_lvs_unload_retry_later(req->lvol_store, _vbdev_lvs_create_unload_cb, req);
+		return;
+	}
+	if (lvserrno != 0) {
+		SPDK_ERRLOG("Lvol store of a failed create unloaded with error %d\n", lvserrno);
+	}
+
+	req->cb_fn(req->cb_arg, NULL, req->lvserrno);
+	free(req);
+}
+
 static void
 _vbdev_lvs_create_cb(void *cb_arg, struct spdk_lvol_store *lvs, int lvserrno)
 {
@@ -234,19 +362,18 @@ _vbdev_lvs_create_cb(void *cb_arg, struct spdk_lvol_store *lvs, int lvserrno)
 		goto end;
 	}
 
+	assert(lvs != NULL);
+
 	lvserrno = spdk_bs_bdev_claim(bs_dev, &g_lvol_if);
 	if (lvserrno != 0) {
 		SPDK_INFOLOG(vbdev_lvol, "Lvol store base bdev already claimed by another bdev\n");
-		req->bs_dev->destroy(req->bs_dev);
-		goto end;
+		goto unload;
 	}
-
-	assert(lvs != NULL);
 
 	lvs_bdev = calloc(1, sizeof(*lvs_bdev));
 	if (!lvs_bdev) {
 		lvserrno = -ENOMEM;
-		goto end;
+		goto unload;
 	}
 	lvs_bdev->lvs = lvs;
 	lvs_bdev->bdev = bdev;
@@ -263,6 +390,20 @@ end:
 	free(req);
 
 	return;
+
+unload:
+	/*
+	 * The store exists and is loaded, but cannot be used: unload it, a normal unload (this
+	 * process created it). Its blobstore destroys bs_dev, which closes the base's descriptor;
+	 * destroying bs_dev here, under the live blobstore, would be a use after free. The create
+	 * fails with the original error once the unload is over. As for a failed examine, the
+	 * store no longer counts as in flight: it serves no IO.
+	 */
+	assert(g_lvs_inflight > 0);
+	g_lvs_inflight--;
+	req->lvserrno = lvserrno;
+	req->lvol_store = lvs;
+	spdk_lvs_unload(lvs, _vbdev_lvs_create_unload_cb, req);
 }
 
 int
@@ -382,6 +523,13 @@ _vbdev_lvs_rename_cb(void *cb_arg, int lvserrno)
 		SPDK_INFOLOG(vbdev_lvol, "Lvol store rename failed\n");
 	} else {
 		TAILQ_FOREACH(tmp, &req->lvol_store->lvols, link) {
+			/*
+			 * An lvol without a bdev has no alias to change: a degraded lvol, or one
+			 * closed by a removal of the store that was refused afterwards.
+			 */
+			if (tmp->bdev == NULL) {
+				continue;
+			}
 			/* We have to pass current lvol name, since only lvs name changed */
 			_vbdev_lvol_change_bdev_alias(tmp, tmp->name);
 		}
@@ -419,18 +567,40 @@ vbdev_lvs_rename(struct spdk_lvol_store *lvs, const char *new_lvs_name,
 	spdk_lvs_rename(lvs, new_lvs_name, _vbdev_lvs_rename_cb, req);
 }
 
+/*
+ * The removal of the store was refused before lib/lvol touched the store: it is still loaded
+ * (its lvol bdevs may be unregistered already, so it serves nothing). Keep it, visible again,
+ * and report the refusal. If its base is going away, the unload is retried.
+ */
 static void
-_vbdev_lvs_remove_cb(void *cb_arg, int lvserrno)
+_vbdev_lvs_remove_refused(struct lvol_store_bdev *lvs_bdev, int lvserrno)
 {
-	struct lvol_store_bdev *lvs_bdev = cb_arg;
+	struct spdk_lvs_req *req = lvs_bdev->req;
+
+	SPDK_NOTICELOG("lvol store %s: removal refused (%d); the store is still loaded\n",
+		       lvs_bdev->lvs->name, lvserrno);
+	/* The removal is over: it looks at the lvols no more. */
+	spdk_poller_unregister(&lvs_bdev->close_retry_poller);
+	lvs_bdev->removal_in_progress = false;
+	lvs_bdev->req = NULL;
+	vbdev_lvs_removal_refused(lvs_bdev);
+	if (req->cb_fn != NULL) {
+		req->cb_fn(req->cb_arg, lvserrno);
+	}
+	free(req);
+}
+
+/* The store is gone: unloaded or destroyed, possibly with an error */
+static void
+_vbdev_lvs_remove_done(struct lvol_store_bdev *lvs_bdev, int lvserrno)
+{
 	struct spdk_lvs_req *req = lvs_bdev->req;
 
 	if (lvserrno != 0) {
 		SPDK_INFOLOG(vbdev_lvol, "Lvol store removed with error: %d.\n", lvserrno);
 	}
 
-	TAILQ_REMOVE(&g_spdk_lvol_pairs, lvs_bdev, lvol_stores);
-	free(lvs_bdev);
+	vbdev_lvs_bdev_free(lvs_bdev);
 
 	if (req->cb_fn != NULL) {
 		req->cb_fn(req->cb_arg, lvserrno);
@@ -438,29 +608,109 @@ _vbdev_lvs_remove_cb(void *cb_arg, int lvserrno)
 	free(req);
 }
 
+/*
+ * Completion of spdk_lvs_unload() and spdk_lvs_destroy(): -EBUSY and -ENOMEM are refusals made
+ * before lib/lvol touched the store, which is still loaded. Any other result is final: the
+ * store is gone and its base released (-EIO: not cleanly, or not destroyed on the device).
+ */
+static void
+_vbdev_lvs_remove_cb(void *cb_arg, int lvserrno)
+{
+	struct lvol_store_bdev *lvs_bdev = cb_arg;
+
+	if (vbdev_lvs_unload_refused(lvserrno)) {
+		_vbdev_lvs_remove_refused(lvs_bdev, lvserrno);
+		return;
+	}
+
+	_vbdev_lvs_remove_done(lvs_bdev, lvserrno);
+}
+
+/*
+ * The removal unloads or destroys the store. lib/lvol may free lvs from the call on (refusals
+ * aside), so the removal must not look at the lvols again: its close retry, if pending, goes.
+ * Like spdk_lvs_unload(), spdk_lvs_destroy() refuses (-EBUSY, the store untouched) while an lvol
+ * is open or has an operation in progress, and reports every exit through its callback.
+ */
+static void
+_vbdev_lvs_remove_store(struct lvol_store_bdev *lvs_bdev, bool destroy)
+{
+	spdk_poller_unregister(&lvs_bdev->close_retry_poller);
+	if (destroy) {
+		spdk_lvs_destroy(lvs_bdev->lvs, _vbdev_lvs_remove_cb, lvs_bdev);
+	} else {
+		spdk_lvs_unload(lvs_bdev->lvs, _vbdev_lvs_remove_cb, lvs_bdev);
+	}
+}
+
+static struct spdk_lvol *
+_vbdev_lvs_get_lvol_by_blob_id(struct spdk_lvol_store *lvs, spdk_blob_id blob_id)
+{
+	struct spdk_lvol *lvol;
+
+	TAILQ_FOREACH(lvol, &lvs->lvols, link) {
+		if (lvol->blob_id == blob_id) {
+			return lvol;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * The store destroy deletes the lvols one by one, then destroys the store. lvolerrno is the
+ * result of the delete of the lvol whose blob id is lvs_bdev->destroy_blob_id (none at the
+ * start).
+ */
 static void
 _vbdev_lvs_remove_lvol_cb(void *cb_arg, int lvolerrno)
 {
 	struct lvol_store_bdev *lvs_bdev = cb_arg;
 	struct spdk_lvol_store *lvs = lvs_bdev->lvs;
 	struct spdk_lvol *lvol;
+	bool busy = false;
 
 	if (lvolerrno != 0) {
 		SPDK_DEBUGLOG(vbdev_lvol, "Lvol removed with errno %d\n", lvolerrno);
+		if (_vbdev_lvs_get_lvol_by_blob_id(lvs, lvs_bdev->destroy_blob_id) != NULL) {
+			/*
+			 * Its delete failed and left it in the store: its bdev is being
+			 * unregistered already, by a bdev_lvol_delete that has not reached its
+			 * destruct yet (spdk_bdev_unregister() answers -EBUSY at once), or no
+			 * memory. The next pick would be the same lvol, failing the same way
+			 * without end. The store is still loaded. (A delete that fails in lib/lvol
+			 * removes the lvol anyway, forced: then the destroy goes on with the next
+			 * one.)
+			 */
+			_vbdev_lvs_remove_refused(lvs_bdev, lvolerrno);
+			return;
+		}
 	}
 
 	if (TAILQ_EMPTY(&lvs->lvols)) {
-		spdk_lvs_destroy(lvs, _vbdev_lvs_remove_cb, lvs_bdev);
+		_vbdev_lvs_remove_store(lvs_bdev, true);
 		return;
 	}
 
 	lvol = TAILQ_FIRST(&lvs->lvols);
 	while (lvol != NULL) {
-		if (spdk_lvol_deletable(lvol)) {
+		if (lvol->action_in_progress) {
+			/*
+			 * A close or delete of it is in flight (a bdev_lvol_delete started before
+			 * this destroy): _vbdev_lvol_destroy() would refuse it.
+			 */
+			busy = true;
+		} else if (spdk_lvol_deletable(lvol)) {
+			lvs_bdev->destroy_blob_id = lvol->blob_id;
 			_vbdev_lvol_destroy(lvol, _vbdev_lvs_remove_lvol_cb, lvs_bdev);
 			return;
 		}
 		lvol = TAILQ_NEXT(lvol, link);
+	}
+
+	if (busy) {
+		/* Only lvols with an operation in flight are left: the store is still loaded */
+		_vbdev_lvs_remove_refused(lvs_bdev, -EBUSY);
+		return;
 	}
 
 	/* If no lvol is deletable, that means there is circular dependency. */
@@ -481,6 +731,8 @@ _vbdev_lvs_are_lvols_closed(struct spdk_lvol_store *lvs)
 	return true;
 }
 
+static int vbdev_lvs_close_retry(void *arg);
+
 static void
 _vbdev_lvs_remove_bdev_unregistered_cb(void *cb_arg, int bdeverrno)
 {
@@ -491,10 +743,88 @@ _vbdev_lvs_remove_bdev_unregistered_cb(void *cb_arg, int bdeverrno)
 		SPDK_DEBUGLOG(vbdev_lvol, "Lvol unregistered with errno %d\n", bdeverrno);
 	}
 
+	if (lvs_bdev->closing_lvols) {
+		/* _vbdev_lvs_close_lvols() checks once it has gone through every lvol. */
+		return;
+	}
+
 	/* Lvol store can be unloaded once all lvols are closed. */
 	if (_vbdev_lvs_are_lvols_closed(lvs)) {
-		spdk_lvs_unload(lvs, _vbdev_lvs_remove_cb, lvs_bdev);
+		_vbdev_lvs_remove_store(lvs_bdev, false);
+		return;
 	}
+
+	/*
+	 * Look again in a while, until every lvol is closed. Not every close ends in a call of
+	 * this function: an lvol whose close failed with -ENOMEM stays open, without a bdev, and
+	 * nothing closes it again; the end of a close, or of a bdev unregister, that the removal
+	 * did not start (a bdev_lvol_delete's: spdk_bdev_unregister() answers the removal's own
+	 * call with -EBUSY at once) is reported to that delete only.
+	 */
+	if (lvs_bdev->close_retry_poller == NULL) {
+		lvs_bdev->close_retry_poller = SPDK_POLLER_REGISTER(vbdev_lvs_close_retry, lvs_bdev,
+					       VBDEV_LVOL_RETRY_US);
+		if (lvs_bdev->close_retry_poller == NULL) {
+			SPDK_ERRLOG("lvol store %s: cannot schedule the retry of an lvol close\n",
+				    lvs->name);
+		}
+	}
+}
+
+/*
+ * Close the store's open lvols for its removal: unregister the bdev of those that have one (its
+ * destruct closes the lvol), close the others. With retry, close only the lvols that a close
+ * failing with -ENOMEM left open without a bdev (a bdev still there is being unregistered,
+ * by the removal or by someone else). Either way, an lvol without a bdev whose close (or
+ * delete) is in flight already is left to it: a second spdk_lvol_close() would close its blob
+ * twice. Then unload the store if every lvol is closed, or look again in a while.
+ */
+static void
+_vbdev_lvs_close_lvols(struct lvol_store_bdev *lvs_bdev, bool retry)
+{
+	struct spdk_lvol *lvol, *tmp;
+
+	/*
+	 * A close or unregister that completes before it returns calls
+	 * _vbdev_lvs_remove_bdev_unregistered_cb(), which must not unload the store (and free the
+	 * lvols) under this loop.
+	 */
+	lvs_bdev->closing_lvols = true;
+	TAILQ_FOREACH_SAFE(lvol, &lvs_bdev->lvs->lvols, link, tmp) {
+		if (lvol->ref_count == 0) {
+			/* Closed already; its bdev, if it had one, is gone. */
+			continue;
+		}
+		if (lvol->bdev == NULL) {
+			if (lvol->action_in_progress) {
+				continue;
+			}
+			spdk_lvol_close(lvol, _vbdev_lvs_remove_bdev_unregistered_cb, lvs_bdev);
+			continue;
+		}
+		if (!retry) {
+			spdk_bdev_unregister(lvol->bdev, _vbdev_lvs_remove_bdev_unregistered_cb,
+					     lvs_bdev);
+		}
+	}
+	lvs_bdev->closing_lvols = false;
+
+	_vbdev_lvs_remove_bdev_unregistered_cb(lvs_bdev, 0);
+}
+
+static int
+vbdev_lvs_close_retry(void *arg)
+{
+	struct lvol_store_bdev *lvs_bdev = arg;
+
+	/* The removal cancels it when it unloads the store or is refused */
+	assert(lvs_bdev->removal_in_progress && lvs_bdev->req != NULL);
+	spdk_poller_unregister(&lvs_bdev->close_retry_poller);
+	SPDK_INFOLOG(vbdev_lvol, "lvol store %s: looking again at the lvols still open\n",
+		     lvs_bdev->lvs->name);
+	_vbdev_lvs_close_lvols(lvs_bdev, true);
+
+	return SPDK_POLLER_BUSY;
 }
 
 static void
@@ -503,7 +833,6 @@ _vbdev_lvs_remove(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void 
 {
 	struct spdk_lvs_req *req;
 	struct lvol_store_bdev *lvs_bdev;
-	struct spdk_lvol *lvol, *tmp;
 
 	lvs_bdev = vbdev_get_lvs_bdev_by_lvs(lvs);
 	if (!lvs_bdev) {
@@ -517,6 +846,7 @@ _vbdev_lvs_remove(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void 
 	req = calloc(1, sizeof(*req));
 	if (!req) {
 		SPDK_ERRLOG("Cannot alloc memory for vbdev lvol store request pointer\n");
+		vbdev_lvs_removal_refused(lvs_bdev);
 		if (cb_fn != NULL) {
 			cb_fn(cb_arg, -ENOMEM);
 		}
@@ -530,24 +860,15 @@ _vbdev_lvs_remove(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void 
 	lvs_bdev->req = req;
 
 	if (_vbdev_lvs_are_lvols_closed(lvs)) {
-		if (destroy) {
-			spdk_lvs_destroy(lvs, _vbdev_lvs_remove_cb, lvs_bdev);
-			return;
-		}
-		spdk_lvs_unload(lvs, _vbdev_lvs_remove_cb, lvs_bdev);
+		_vbdev_lvs_remove_store(lvs_bdev, destroy);
 		return;
 	}
 	if (destroy) {
+		lvs_bdev->destroy_blob_id = SPDK_BLOBID_INVALID;
 		_vbdev_lvs_remove_lvol_cb(lvs_bdev, 0);
 		return;
 	}
-	TAILQ_FOREACH_SAFE(lvol, &lvs->lvols, link, tmp) {
-		if (lvol->bdev == NULL) {
-			spdk_lvol_close(lvol, _vbdev_lvs_remove_bdev_unregistered_cb, lvs_bdev);
-			continue;
-		}
-		spdk_bdev_unregister(lvol->bdev, _vbdev_lvs_remove_bdev_unregistered_cb, lvs_bdev);
-	}
+	_vbdev_lvs_close_lvols(lvs_bdev, false);
 }
 
 void
@@ -581,12 +902,26 @@ vbdev_lvs_destruct(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void
 	_vbdev_lvs_remove(lvs, cb_fn, cb_arg, true);
 }
 
+/*
+ * lvs_bdev, or the first store after it, that is not being removed. lib/lvol frees the lvs of a
+ * store being unloaded before the blobstore unload completes (and that can take a while: a
+ * refused blobstore unload is retried), so a store being removed must not be looked at.
+ */
+static struct lvol_store_bdev *
+vbdev_lvs_skip_removals(struct lvol_store_bdev *lvs_bdev)
+{
+	while (lvs_bdev != NULL && lvs_bdev->removal_in_progress) {
+		lvs_bdev = TAILQ_NEXT(lvs_bdev, lvol_stores);
+	}
+	return lvs_bdev;
+}
+
 struct lvol_store_bdev *
 vbdev_lvol_store_first(void)
 {
 	struct lvol_store_bdev *lvs_bdev;
 
-	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	lvs_bdev = vbdev_lvs_skip_removals(TAILQ_FIRST(&g_spdk_lvol_pairs));
 	if (lvs_bdev) {
 		SPDK_INFOLOG(vbdev_lvol, "Starting lvolstore iteration at %p\n", lvs_bdev->lvs);
 	}
@@ -604,7 +939,7 @@ vbdev_lvol_store_next(struct lvol_store_bdev *prev)
 		return NULL;
 	}
 
-	lvs_bdev = TAILQ_NEXT(prev, lvol_stores);
+	lvs_bdev = vbdev_lvs_skip_removals(TAILQ_NEXT(prev, lvol_stores));
 	if (lvs_bdev) {
 		SPDK_INFOLOG(vbdev_lvol, "Continuing lvolstore iteration at %p\n", lvs_bdev->lvs);
 	}
@@ -668,12 +1003,18 @@ _vbdev_lvol_unregister_unload_lvs(void *cb_arg, int lvserrno)
 	struct lvol_bdev *lvol_bdev = cb_arg;
 	struct lvol_store_bdev *lvs_bdev = lvol_bdev->lvs_bdev;
 
+	if (vbdev_lvs_unload_refused(lvserrno)) {
+		/* Still loaded, and still marked as being removed: try again in a while. */
+		vbdev_lvs_unload_retry_later(lvs_bdev->lvs, _vbdev_lvol_unregister_unload_lvs,
+					     lvol_bdev);
+		return;
+	}
+
 	if (lvserrno != 0) {
 		SPDK_INFOLOG(vbdev_lvol, "Lvol store removed with error: %d.\n", lvserrno);
 	}
 
-	TAILQ_REMOVE(&g_spdk_lvol_pairs, lvs_bdev, lvol_stores);
-	free(lvs_bdev);
+	vbdev_lvs_bdev_free(lvs_bdev);
 
 	spdk_bdev_destruct_done(&lvol_bdev->bdev, lvserrno);
 	free(lvol_bdev);
@@ -685,7 +1026,20 @@ _vbdev_lvol_unregister_cb(void *ctx, int lvolerrno)
 	struct lvol_bdev *lvol_bdev = ctx;
 	struct lvol_store_bdev *lvs_bdev = lvol_bdev->lvs_bdev;
 
-	if (g_shutdown_started && _vbdev_lvs_are_lvols_closed(lvs_bdev->lvs)) {
+	/*
+	 * The bdev is freed below whatever the result of the close, and nothing else clears this
+	 * pointer. A close that failed (not with -ENOMEM) closed the lvol anyway; after -ENOMEM
+	 * the lvol is still open, without a bdev now (a store removal retries its close).
+	 */
+	lvol_bdev->lvol->bdev = NULL;
+
+	/*
+	 * During shutdown, the close of the last lvol unloads its store, unless a removal of the
+	 * store is in progress already: that removal unloads it.
+	 */
+	if (g_shutdown_started && !lvs_bdev->removal_in_progress &&
+	    _vbdev_lvs_are_lvols_closed(lvs_bdev->lvs)) {
+		lvs_bdev->removal_in_progress = true;
 		spdk_lvs_unload(lvs_bdev->lvs, _vbdev_lvol_unregister_unload_lvs, lvol_bdev);
 		return;
 	}
@@ -718,11 +1072,23 @@ _vbdev_lvol_destroy_cb(void *cb_arg, int bdeverrno)
 	struct spdk_lvol *lvol = ctx->lvol;
 
 	if (bdeverrno < 0) {
-		SPDK_INFOLOG(vbdev_lvol, "Could not unregister bdev during lvol (%s) destroy\n",
-			     lvol->unique_id);
-		ctx->cb_fn(ctx->cb_arg, bdeverrno);
-		free(ctx);
-		return;
+		if (lvol->ref_count != 0 || lvol->action_in_progress) {
+			SPDK_INFOLOG(vbdev_lvol,
+				     "Could not unregister bdev during lvol (%s) destroy\n",
+				     lvol->unique_id);
+			ctx->cb_fn(ctx->cb_arg, bdeverrno);
+			free(ctx);
+			return;
+		}
+		/*
+		 * The close failed, but it closed the lvol (lib/lvol closes it on every error but
+		 * -ENOMEM), and its bdev is gone: delete it. On a failing base its blob delete
+		 * fails too, and lib/lvol then removes the lvol anyway (forced removal). Not when
+		 * an operation on the lvol is in progress (another delete of it, say): that one
+		 * owns it.
+		 */
+		SPDK_ERRLOG("lvol %s: close failed (%d) during destroy; deleting it anyway\n",
+			    lvol->unique_id, bdeverrno);
 	}
 
 	spdk_lvol_destroy(lvol, ctx->cb_fn, ctx->cb_arg);
@@ -741,6 +1107,19 @@ _vbdev_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *c
 	/* Callers other than _vbdev_lvs_remove() must ensure the lvstore is not being removed. */
 	assert(cb_fn == _vbdev_lvs_remove_lvol_cb ||
 	       vbdev_get_lvs_bdev_by_lvs(lvol->lvol_store) != NULL);
+
+	/*
+	 * A close or a delete of the lvol is in flight already: a retried bdev_lvol_delete whose
+	 * first call is still running. The first call's bdev is gone and its lvol closed, so a
+	 * second destroy would get as far as spdk_lvol_destroy() and delete the blob twice; a
+	 * second close of an lvol whose close is in flight would close its blob twice.
+	 */
+	if (lvol->action_in_progress) {
+		SPDK_INFOLOG(vbdev_lvol, "lvol %s: an operation is in progress, cannot delete it\n",
+			     lvol->unique_id);
+		cb_fn(cb_arg, -EBUSY);
+		return;
+	}
 
 	/* Check if it is possible to delete lvol */
 	spdk_blob_get_clones(lvol->lvol_store->blobstore, lvol->blob_id, NULL, &count);
@@ -761,7 +1140,12 @@ _vbdev_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *c
 	ctx->cb_fn = cb_fn;
 	ctx->cb_arg = cb_arg;
 
-	if (spdk_lvol_is_degraded(lvol)) {
+	/*
+	 * No bdev: a degraded lvol, or one whose bdev went away when its close failed (with
+	 * -ENOMEM it is still open; otherwise this close finds it closed and fails, and the
+	 * destroy goes on).
+	 */
+	if (spdk_lvol_is_degraded(lvol) || lvol->bdev == NULL) {
 		spdk_lvol_close(lvol, _vbdev_lvol_destroy_cb, ctx);
 		return;
 	}
@@ -1613,14 +1997,21 @@ static void
 vbdev_lvs_fini_start_unload_cb(void *cb_arg, int lvserrno)
 {
 	struct lvol_store_bdev *lvs_bdev = cb_arg;
-	struct lvol_store_bdev *next_lvs_bdev = vbdev_lvol_store_next(lvs_bdev);
+	struct lvol_store_bdev *next_lvs_bdev;
+
+	if (vbdev_lvs_unload_refused(lvserrno)) {
+		/* Still loaded, and still marked as being removed: try again in a while. */
+		vbdev_lvs_unload_retry_later(lvs_bdev->lvs, vbdev_lvs_fini_start_unload_cb,
+					     lvs_bdev);
+		return;
+	}
 
 	if (lvserrno != 0) {
 		SPDK_INFOLOG(vbdev_lvol, "Lvol store removed with error: %d.\n", lvserrno);
 	}
 
-	TAILQ_REMOVE(&g_spdk_lvol_pairs, lvs_bdev, lvol_stores);
-	free(lvs_bdev);
+	next_lvs_bdev = vbdev_lvol_store_next(lvs_bdev);
+	vbdev_lvs_bdev_free(lvs_bdev);
 
 	vbdev_lvs_fini_start_iter(next_lvs_bdev);
 }
@@ -1630,10 +2021,12 @@ vbdev_lvs_fini_start_iter(struct lvol_store_bdev *lvs_bdev)
 {
 	struct spdk_lvol_store *lvs;
 
+	/* Stores being removed are skipped: their removal releases them. */
 	while (lvs_bdev != NULL) {
 		lvs = lvs_bdev->lvs;
 
 		if (_vbdev_lvs_are_lvols_closed(lvs)) {
+			lvs_bdev->removal_in_progress = true;
 			spdk_lvs_unload(lvs, vbdev_lvs_fini_start_unload_cb, lvs_bdev);
 			return;
 		}
@@ -1667,6 +2060,14 @@ _vbdev_lvs_examine_failed(void *cb_arg, int lvserrno)
 {
 	struct spdk_lvs_req *req = cb_arg;
 
+	if (vbdev_lvs_unload_refused(lvserrno)) {
+		/* Still loaded: try again in a while. The examine ends with the unload. */
+		vbdev_lvs_unload_retry_later(req->lvol_store, _vbdev_lvs_examine_failed, req);
+		return;
+	}
+
+	/* The store is gone */
+	req->lvol_store = NULL;
 	_vbdev_lvs_examine_done(req, req->lvserrno);
 }
 
@@ -1788,6 +2189,7 @@ _vbdev_lvs_examine_cb(void *arg, struct spdk_lvol_store *lvol_store, int lvserrn
 	if (lvserrno != 0) {
 		SPDK_INFOLOG(vbdev_lvol, "Lvol store base bdev already claimed by another bdev\n");
 		ori_req->lvserrno = lvserrno;
+		ori_req->lvol_store = lvol_store;
 		spdk_lvs_set_abandoned(lvol_store);
 		spdk_lvs_unload(lvol_store, _vbdev_lvs_examine_failed, ori_req);
 		goto end;
@@ -1797,6 +2199,7 @@ _vbdev_lvs_examine_cb(void *arg, struct spdk_lvol_store *lvol_store, int lvserrn
 	if (!lvs_bdev) {
 		SPDK_ERRLOG("Cannot alloc memory for lvs_bdev\n");
 		ori_req->lvserrno = -ENOMEM;
+		ori_req->lvol_store = lvol_store;
 		spdk_lvs_set_abandoned(lvol_store);
 		spdk_lvs_unload(lvol_store, _vbdev_lvs_examine_failed, ori_req);
 		goto end;

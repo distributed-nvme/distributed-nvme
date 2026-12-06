@@ -123,6 +123,10 @@ struct spdk_lvol {
 	TAILQ_ENTRY(spdk_lvol)		degraded_link;
 };
 
+/*
+ * Iterate the lvol stores of the lvol bdev module. Stores whose removal is in progress are
+ * skipped: lib/lvol may already have freed them.
+ */
 struct lvol_store_bdev *vbdev_lvol_store_first(void);
 struct lvol_store_bdev *vbdev_lvol_store_next(struct lvol_store_bdev *prev);
 

@@ -54,7 +54,15 @@ spdk_lvs_op_with_handle_complete g_lvs_op_deferred_cb;
 void *g_lvs_op_deferred_arg;
 struct spdk_lvol_store *g_lvs_op_deferred_lvs;
 
-DEFINE_STUB_V(spdk_bdev_module_fini_start_done, (void));
+/* spdk_bdev_module_fini_start_done() calls */
+int g_fini_start_done_count;
+
+void
+spdk_bdev_module_fini_start_done(void)
+{
+	g_fini_start_done_count++;
+}
+
 DEFINE_STUB_V(spdk_bdev_update_bs_blockcnt, (struct spdk_bs_dev *bs_dev));
 DEFINE_STUB_V(spdk_lvs_grow_live, (struct spdk_lvol_store *lvs,
 				   spdk_lvs_op_complete cb_fn, void *cb_arg));
@@ -157,10 +165,20 @@ spdk_bdev_alias_del_all(struct spdk_bdev *bdev)
 	}
 }
 
+/* The error of the last spdk_bdev_destruct_done(): a failed lvol close passes it on */
+int g_destruct_done_rc;
+/*
+ * The next g_lvol_close_fail_count spdk_lvol_close() calls fail with g_lvol_close_rc. A
+ * destruct error is expected only when such a close failure is injected.
+ */
+int g_lvol_close_rc;
+int g_lvol_close_fail_count;
+
 void
 spdk_bdev_destruct_done(struct spdk_bdev *bdev, int bdeverrno)
 {
-	CU_ASSERT(bdeverrno == 0);
+	CU_ASSERT(bdeverrno == 0 || g_lvol_close_rc != 0);
+	g_destruct_done_rc = bdeverrno;
 	SPDK_CU_ASSERT_FATAL(bdev->internal.unregister_cb != NULL);
 	bdev->internal.unregister_cb(bdev->internal.unregister_ctx, bdeverrno);
 }
@@ -170,11 +188,15 @@ struct ut_bs_dev {
 	struct spdk_bdev *bdev;
 };
 
+/* bs_dev->destroy() calls */
+int g_bs_dev_destroy_count;
+
 static void
 ut_bs_dev_destroy(struct spdk_bs_dev *bs_dev)
 {
 	struct ut_bs_dev *ut_bs_dev = SPDK_CONTAINEROF(bs_dev, struct ut_bs_dev, bs_dev);
 
+	g_bs_dev_destroy_count++;
 	free(ut_bs_dev);
 }
 
@@ -427,9 +449,16 @@ spdk_lvs_load_ext(struct spdk_bs_dev *bs_dev, const struct spdk_lvs_opts *lvs_op
 	lvs_load(bs_dev, lvs_opts, cb_fn, cb_arg);
 }
 
+/* When not 0, spdk_bs_bdev_claim() fails with it (another module claimed the base) */
+int g_bs_bdev_claim_rc;
+
 int
 spdk_bs_bdev_claim(struct spdk_bs_dev *bs_dev, struct spdk_bdev_module *module)
 {
+	if (g_bs_bdev_claim_rc != 0) {
+		return g_bs_bdev_claim_rc;
+	}
+
 	if (lvol_already_opened == true) {
 		return -EPERM;
 	}
@@ -445,15 +474,60 @@ _spdk_bdev_unregister_cb(void *cb_arg, int rc)
 	CU_ASSERT(rc == 0);
 }
 
+/*
+ * When set, spdk_bdev_unregister() answers -EBUSY at once for a bdev that is being unregistered
+ * already, as lib/bdev does (g_bdev_unregister_busy_count counts those answers).
+ */
+bool g_bdev_unregister_model_busy;
+int g_bdev_unregister_busy_count;
+/*
+ * When set, spdk_bdev_unregister() keeps the bdev's destruct for ut_bdev_unregister_resume(),
+ * as lib/bdev waits for the bdev's descriptors (an NVMe-oF namespace, say) to close first.
+ */
+bool g_bdev_unregister_defer;
+struct spdk_bdev *g_bdev_unregister_deferred;
+
 void
 spdk_bdev_unregister(struct spdk_bdev *vbdev, spdk_bdev_unregister_cb cb_fn, void *cb_arg)
 {
 	int rc;
 
 	SPDK_CU_ASSERT_FATAL(vbdev != NULL);
+	if (g_bdev_unregister_model_busy) {
+		if (vbdev->internal.status == SPDK_BDEV_STATUS_UNREGISTERING) {
+			g_bdev_unregister_busy_count++;
+			/* Bounded, so that a loop on it fails instead of overflowing the stack */
+			SPDK_CU_ASSERT_FATAL(g_bdev_unregister_busy_count < 1000);
+			if (cb_fn != NULL) {
+				cb_fn(cb_arg, -EBUSY);
+			}
+			return;
+		}
+		vbdev->internal.status = SPDK_BDEV_STATUS_UNREGISTERING;
+	}
 	vbdev->internal.unregister_cb = cb_fn;
 	vbdev->internal.unregister_ctx = cb_arg;
 
+	if (g_bdev_unregister_defer) {
+		SPDK_CU_ASSERT_FATAL(g_bdev_unregister_deferred == NULL);
+		g_bdev_unregister_deferred = vbdev;
+		return;
+	}
+
+	spdk_bdev_alias_del_all(vbdev);
+	rc = vbdev->fn_table->destruct(vbdev->ctxt);
+	CU_ASSERT(rc == 1);
+}
+
+/* The destruct of the bdev whose unregister was deferred */
+static void
+ut_bdev_unregister_resume(void)
+{
+	struct spdk_bdev *vbdev = g_bdev_unregister_deferred;
+	int rc;
+
+	SPDK_CU_ASSERT_FATAL(vbdev != NULL);
+	g_bdev_unregister_deferred = NULL;
 	spdk_bdev_alias_del_all(vbdev);
 	rc = vbdev->fn_table->destruct(vbdev->ctxt);
 	CU_ASSERT(rc == 1);
@@ -546,10 +620,52 @@ spdk_lvs_set_abandoned(struct spdk_lvol_store *lvs)
 	g_lvs_abandoned = lvs;
 }
 
+/* spdk_lvs_unload() calls, and g_bs_dev_destroy_count when the last one started */
+int g_lvs_unload_count;
+int g_lvs_unload_bs_dev_destroys;
+/*
+ * The next g_lvs_unload_refuse_count spdk_lvs_unload() calls are refused with
+ * g_lvs_unload_refuse_rc (-EBUSY or -ENOMEM), as lib/lvol refuses: the store stays loaded.
+ */
+int g_lvs_unload_refuse_rc;
+int g_lvs_unload_refuse_count;
+/* When set, spdk_lvs_unload() refuses with -EBUSY while an lvol is open or busy, as lib/lvol */
+bool g_lvs_unload_precheck;
+/*
+ * When set, spdk_lvs_unload() frees the lvols and the lvs, as lib/lvol does before the
+ * blobstore unload, and keeps the rest (the blobstore unload and the callback) for
+ * ut_lvs_unload_complete(): the blobstore unload is in flight.
+ */
+bool g_lvs_unload_defer;
+struct spdk_bs_dev *g_lvs_unload_deferred_bs_dev;
+struct spdk_blob_store *g_lvs_unload_deferred_bs;
+spdk_lvs_op_complete g_lvs_unload_deferred_cb;
+void *g_lvs_unload_deferred_arg;
+
 int
 spdk_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg)
 {
 	struct spdk_lvol *lvol, *tmp;
+
+	g_lvs_unload_count++;
+	g_lvs_unload_bs_dev_destroys = g_bs_dev_destroy_count;
+	if (g_lvs_unload_refuse_count > 0) {
+		g_lvs_unload_refuse_count--;
+		SPDK_CU_ASSERT_FATAL(cb_fn != NULL);
+		cb_fn(cb_arg, g_lvs_unload_refuse_rc);
+		return g_lvs_unload_refuse_rc;
+	}
+
+	if (g_lvs_unload_precheck) {
+		/* As lib/lvol does: refused, and nothing touched */
+		TAILQ_FOREACH(lvol, &lvs->lvols, link) {
+			if (lvol->action_in_progress || lvol->ref_count != 0) {
+				SPDK_CU_ASSERT_FATAL(cb_fn != NULL);
+				cb_fn(cb_arg, -EBUSY);
+				return -EBUSY;
+			}
+		}
+	}
 
 	g_lvs_unload_abandoned = (lvs == g_lvs_abandoned);
 	if (lvs == g_lvs_abandoned) {
@@ -562,6 +678,16 @@ spdk_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *c
 	}
 	g_lvol_store = NULL;
 
+	if (g_lvs_unload_defer) {
+		SPDK_CU_ASSERT_FATAL(g_lvs_unload_deferred_cb == NULL);
+		g_lvs_unload_deferred_bs_dev = lvs->bs_dev;
+		g_lvs_unload_deferred_bs = lvs->blobstore;
+		g_lvs_unload_deferred_cb = cb_fn;
+		g_lvs_unload_deferred_arg = cb_arg;
+		free(lvs);
+		return 0;
+	}
+
 	lvs->bs_dev->destroy(lvs->bs_dev);
 	free(lvs->blobstore);
 	free(lvs);
@@ -573,12 +699,54 @@ spdk_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *c
 	return 0;
 }
 
+/* The deferred blobstore unload completes: the base is released */
+static void
+ut_lvs_unload_complete(void)
+{
+	spdk_lvs_op_complete cb_fn = g_lvs_unload_deferred_cb;
+
+	SPDK_CU_ASSERT_FATAL(cb_fn != NULL);
+	g_lvs_unload_deferred_cb = NULL;
+	g_lvs_unload_deferred_bs_dev->destroy(g_lvs_unload_deferred_bs_dev);
+	free(g_lvs_unload_deferred_bs);
+	cb_fn(g_lvs_unload_deferred_arg, 0);
+}
+
+/* spdk_lvs_destroy() calls */
+int g_lvs_destroy_count;
+/*
+ * When not 0, the result spdk_lvs_destroy() reports once it has freed the store: lib/lvol
+ * reports -EIO when the blobstore destroy failed (it unloads the blobstore then, releasing the
+ * base).
+ */
+int g_lvs_destroy_rc;
+/* The next g_lvs_destroy_refuse_count calls refuse with -ENOMEM, as lib/lvol does: untouched */
+int g_lvs_destroy_refuse_count;
+
 int
 spdk_lvs_destroy(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
 		 void *cb_arg)
 {
 	struct spdk_lvol *lvol, *tmp;
 	char *alias;
+
+	g_lvs_destroy_count++;
+
+	if (g_lvs_destroy_refuse_count > 0) {
+		g_lvs_destroy_refuse_count--;
+		SPDK_CU_ASSERT_FATAL(cb_fn != NULL);
+		cb_fn(cb_arg, -ENOMEM);
+		return -ENOMEM;
+	}
+
+	/* As lib/lvol does: refused, and nothing touched */
+	TAILQ_FOREACH(lvol, &lvs->lvols, link) {
+		if (lvol->action_in_progress || lvol->ref_count != 0) {
+			SPDK_CU_ASSERT_FATAL(cb_fn != NULL);
+			cb_fn(cb_arg, -EBUSY);
+			return -EBUSY;
+		}
+	}
 
 	TAILQ_FOREACH_SAFE(lvol, &lvs->lvols, link, tmp) {
 		TAILQ_REMOVE(&lvs->lvols, lvol, link);
@@ -588,7 +756,10 @@ spdk_lvs_destroy(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
 			SPDK_ERRLOG("Cannot alloc memory for alias\n");
 			return -1;
 		}
-		spdk_bdev_alias_del(lvol->bdev, alias);
+		/* A closed lvol has no bdev anymore */
+		if (lvol->bdev != NULL) {
+			spdk_bdev_alias_del(lvol->bdev, alias);
+		}
 
 		free(alias);
 		free(lvol);
@@ -597,6 +768,16 @@ spdk_lvs_destroy(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
 
 	lvs->bs_dev->destroy(lvs->bs_dev);
 	free(lvs->blobstore);
+
+	if (g_lvs_destroy_rc != 0) {
+		/* lib/lvol frees the lvs once spdk_bs_destroy() has called back with the error */
+		if (cb_fn != NULL) {
+			cb_fn(cb_arg, g_lvs_destroy_rc);
+		}
+		free(lvs);
+		return 0;
+	}
+
 	free(lvs);
 
 	if (cb_fn != NULL) {
@@ -688,15 +869,78 @@ spdk_bdev_desc_get_bdev(struct spdk_bdev_desc *desc)
 	return desc->bdev;
 }
 
+struct ut_lvol_op {
+	struct spdk_lvol	*lvol;
+	spdk_lvol_op_complete	cb_fn;
+	void			*cb_arg;
+};
+
+/*
+ * When set, spdk_lvol_close() of an open lvol keeps its completion for ut_lvol_close_complete()
+ * (the blob close is in flight), with action_in_progress set, as lib/lvol sets it.
+ */
+bool g_lvol_close_defer;
+#define UT_LVOL_CLOSES_MAX 4
+struct ut_lvol_op g_lvol_closes_deferred[UT_LVOL_CLOSES_MAX];
+int g_lvol_closes_deferred_count;
+
 void
 spdk_lvol_close(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb_arg)
 {
-	g_lvol_close_count++;
-	g_lvol_close_abandoned = (lvol->lvol_store == g_lvs_abandoned);
-	lvol->ref_count--;
+	int rc = 0;
 
 	SPDK_CU_ASSERT_FATAL(cb_fn != NULL);
-	cb_fn(cb_arg, 0);
+	g_lvol_close_count++;
+	g_lvol_close_abandoned = (lvol->lvol_store == g_lvs_abandoned);
+
+	/* As lib/lvol does */
+	if (lvol->ref_count == 0) {
+		cb_fn(cb_arg, -EINVAL);
+		return;
+	}
+	if (g_lvol_close_defer) {
+		SPDK_CU_ASSERT_FATAL(g_lvol_closes_deferred_count < UT_LVOL_CLOSES_MAX);
+		lvol->action_in_progress = true;
+		g_lvol_closes_deferred[g_lvol_closes_deferred_count].lvol = lvol;
+		g_lvol_closes_deferred[g_lvol_closes_deferred_count].cb_fn = cb_fn;
+		g_lvol_closes_deferred[g_lvol_closes_deferred_count].cb_arg = cb_arg;
+		g_lvol_closes_deferred_count++;
+		return;
+	}
+	if (g_lvol_close_fail_count > 0) {
+		g_lvol_close_fail_count--;
+		rc = g_lvol_close_rc;
+	}
+	/* A failed close closes the lvol anyway, except on -ENOMEM */
+	if (rc != -ENOMEM) {
+		lvol->ref_count--;
+	}
+
+	cb_fn(cb_arg, rc);
+}
+
+/* The deferred close of lvol completes with rc, as lib/lvol's lvol_close_blob_cb() does */
+static void
+ut_lvol_close_complete(struct spdk_lvol *lvol, int rc)
+{
+	struct ut_lvol_op op;
+	int i;
+
+	for (i = 0; i < g_lvol_closes_deferred_count; i++) {
+		if (g_lvol_closes_deferred[i].lvol == lvol) {
+			break;
+		}
+	}
+	SPDK_CU_ASSERT_FATAL(i < g_lvol_closes_deferred_count);
+	op = g_lvol_closes_deferred[i];
+	g_lvol_closes_deferred_count--;
+	memmove(&g_lvol_closes_deferred[i], &g_lvol_closes_deferred[i + 1],
+		(g_lvol_closes_deferred_count - i) * sizeof(g_lvol_closes_deferred[0]));
+	if (rc != -ENOMEM) {
+		lvol->ref_count--;
+	}
+	lvol->action_in_progress = false;
+	op.cb_fn(op.cb_arg, rc);
 }
 
 bool
@@ -705,6 +949,18 @@ spdk_lvol_deletable(struct spdk_lvol *lvol)
 	return true;
 }
 
+/*
+ * When set, spdk_lvol_destroy() keeps its completion for ut_lvol_destroy_complete() (the blob
+ * delete is in flight), with action_in_progress set, as lib/lvol sets it.
+ */
+bool g_lvol_destroy_defer;
+struct ut_lvol_op g_lvol_destroy_deferred;
+/*
+ * The result spdk_lvol_destroy() reports. Not 0: the blob delete failed, and lib/lvol removed
+ * the lvol anyway (forced removal).
+ */
+int g_lvol_destroy_rc;
+
 void
 spdk_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb_arg)
 {
@@ -712,13 +968,35 @@ spdk_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb_
 		cb_fn(cb_arg, -ENODEV);
 	}
 
+	if (g_lvol_destroy_defer) {
+		SPDK_CU_ASSERT_FATAL(g_lvol_destroy_deferred.lvol == NULL);
+		lvol->action_in_progress = true;
+		g_lvol_destroy_deferred.lvol = lvol;
+		g_lvol_destroy_deferred.cb_fn = cb_fn;
+		g_lvol_destroy_deferred.cb_arg = cb_arg;
+		return;
+	}
+
 	TAILQ_REMOVE(&lvol->lvol_store->lvols, lvol, link);
 
 	SPDK_CU_ASSERT_FATAL(cb_fn != NULL);
-	cb_fn(cb_arg, 0);
+	cb_fn(cb_arg, g_lvol_destroy_rc);
 
 	g_lvol = NULL;
 	free(lvol);
+}
+
+/* The deferred destroy completes: the lvol is removed and freed */
+static void
+ut_lvol_destroy_complete(void)
+{
+	struct ut_lvol_op op = g_lvol_destroy_deferred;
+
+	SPDK_CU_ASSERT_FATAL(op.lvol != NULL);
+	memset(&g_lvol_destroy_deferred, 0, sizeof(g_lvol_destroy_deferred));
+	TAILQ_REMOVE(&op.lvol->lvol_store->lvols, op.lvol, link);
+	free(op.lvol);
+	op.cb_fn(op.cb_arg, 0);
 }
 
 void
@@ -891,6 +1169,9 @@ spdk_bdev_module_examine_done(struct spdk_bdev_module *module)
 	g_examine_done = true;
 }
 
+/* Blob ids of the lvols, unique as the blobstore's are */
+static spdk_blob_id g_lvol_blob_id = 1;
+
 static struct spdk_lvol *
 _lvol_create(struct spdk_lvol_store *lvs)
 {
@@ -899,6 +1180,7 @@ _lvol_create(struct spdk_lvol_store *lvs)
 	SPDK_CU_ASSERT_FATAL(lvol != NULL);
 
 	lvol->lvol_store = lvs;
+	lvol->blob_id = g_lvol_blob_id++;
 	lvol->ref_count++;
 	snprintf(lvol->unique_id, sizeof(lvol->unique_id), "%s", "UNIT_TEST_UUID");
 
@@ -2570,6 +2852,1164 @@ ut_lvol_examine_failure_abandons(void)
 	g_num_lvols = num_lvols;
 }
 
+static void
+ut_reset_unload_faults(void)
+{
+	g_lvol_close_rc = 0;
+	g_lvol_close_fail_count = 0;
+	g_lvs_unload_refuse_rc = 0;
+	g_lvs_unload_refuse_count = 0;
+	g_bs_bdev_claim_rc = 0;
+	g_lvs_destroy_rc = 0;
+	g_lvs_destroy_refuse_count = 0;
+	g_bdev_unregister_model_busy = false;
+	g_bdev_unregister_busy_count = 0;
+	g_bdev_unregister_defer = false;
+	CU_ASSERT(g_bdev_unregister_deferred == NULL);
+	g_lvs_unload_precheck = false;
+	g_lvs_unload_defer = false;
+	CU_ASSERT(g_lvs_unload_deferred_cb == NULL);
+	g_lvol_close_defer = false;
+	CU_ASSERT(g_lvol_closes_deferred_count == 0);
+	g_lvol_destroy_defer = false;
+	CU_ASSERT(g_lvol_destroy_deferred.lvol == NULL);
+	g_lvol_destroy_rc = 0;
+}
+
+/*
+ * The hot-remove of a store's base tears the store down even when the close of its lvol fails
+ * (a dirty blob whose md save fails on the failing base): the failed close closed the lvol.
+ */
+static void
+ut_lvol_hotremove_close_fails(void)
+{
+	struct spdk_lvol *lvol;
+
+	ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	SPDK_CU_ASSERT_FATAL(lvol->bdev != NULL);
+	g_lvol_close_rc = -EIO;
+	g_lvol_close_fail_count = 1;
+	g_destruct_done_rc = 0;
+	g_lvs_unload_count = 0;
+
+	vbdev_lvs_hotremove_cb(&g_bdev);
+	CU_ASSERT(g_destruct_done_rc == -EIO);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	ut_reset_unload_faults();
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
+/*
+ * An unload that lib/lvol refuses (-EBUSY or -ENOMEM: the store is still loaded) is reported
+ * to the caller, and the store stays: its lvs_bdev is kept, no longer marked as being removed,
+ * found by the lookups again, and a later unload goes through. Its lvol bdev is gone by then,
+ * so a rename of the store changes the alias of the lvols that have a bdev only.
+ */
+static void
+ut_lvs_unload_refused(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol, *lvol2;
+	struct lvol_store_bdev *lvs_bdev;
+	char uuid_str[SPDK_UUID_STRING_LEN];
+	const int refusals[] = { -EBUSY, -ENOMEM };
+	size_t i;
+	int rc;
+
+	for (i = 0; i < SPDK_COUNTOF(refusals); i++) {
+		lvs = ut_lvs_create_with_lvol();
+		lvol = g_lvol;
+		spdk_uuid_fmt_lower(uuid_str, sizeof(uuid_str), &lvs->uuid);
+		g_lvs_unload_refuse_rc = refusals[i];
+		g_lvs_unload_refuse_count = 1;
+		g_lvs_unload_count = 0;
+		g_lvserrno = -1;
+
+		vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+		CU_ASSERT(g_lvserrno == refusals[i]);
+		CU_ASSERT(g_lvs_unload_count == 1);
+		lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+		SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+		CU_ASSERT(lvs_bdev->lvs == lvs);
+		CU_ASSERT(!lvs_bdev->removal_in_progress);
+		CU_ASSERT(lvs_bdev->req == NULL);
+		CU_ASSERT(vbdev_get_lvs_bdev_by_lvs(lvs) == lvs_bdev);
+		CU_ASSERT(vbdev_lvol_store_first() == lvs_bdev);
+		CU_ASSERT(vbdev_get_lvol_store_by_name("lvs") == lvs);
+		CU_ASSERT(vbdev_get_lvol_store_by_uuid(uuid_str) == lvs);
+		CU_ASSERT(TAILQ_FIRST(&lvs->lvols) == lvol);
+		CU_ASSERT(lvol->ref_count == 0);
+		CU_ASSERT(lvol->bdev == NULL);
+
+		/* A new lvol, with a bdev, next to the closed one; then a rename of the store */
+		g_lvolerrno = -1;
+		rc = vbdev_lvol_create(lvs, "lvol2", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+				       vbdev_lvol_create_complete, NULL);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_lvolerrno == 0);
+		SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
+		lvol2 = g_lvol;
+		SPDK_CU_ASSERT_FATAL(lvol2->bdev != NULL);
+		g_lvserrno = -1;
+		vbdev_lvs_rename(lvs, "lvs_renamed", lvol_store_op_complete, NULL);
+		CU_ASSERT(g_lvserrno == 0);
+		CU_ASSERT_STRING_EQUAL(lvs->name, "lvs_renamed");
+		CU_ASSERT_STRING_EQUAL(TAILQ_FIRST(&lvol2->bdev->aliases)->alias.name,
+				       "lvs_renamed/lvol2");
+		CU_ASSERT(lvol->bdev == NULL);
+
+		g_lvserrno = -1;
+		vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+		CU_ASSERT(g_lvserrno == 0);
+		CU_ASSERT(g_lvs_unload_count == 2);
+		CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	}
+
+	ut_reset_unload_faults();
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
+/*
+ * A create whose claim of the base fails, or whose lvs_bdev cannot be allocated, unloads the
+ * store it just created (a normal unload: this process created it), then fails with the
+ * original error and no store. The blobstore's device is destroyed by that unload, not before
+ * it under the live store. A refused unload is retried after 10 ms.
+ */
+static void
+ut_lvs_create_claim_fails(void)
+{
+	int rc;
+
+	/* The claim fails; the unload is refused once */
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	g_bs_bdev_claim_rc = -EPERM;
+	g_lvs_unload_refuse_rc = -EBUSY;
+	g_lvs_unload_refuse_count = 1;
+	g_bs_dev_destroy_count = 0;
+	g_lvs_unload_count = 0;
+	g_lvs_unload_bs_dev_destroys = -1;
+	g_lvserrno = -1;
+	g_lvol_store = NULL;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvs_unload_bs_dev_destroys == 0);
+	CU_ASSERT(g_bs_dev_destroy_count == 0);
+	/* Not over before the store is unloaded */
+	CU_ASSERT(g_lvserrno == -1);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 2);
+	CU_ASSERT(g_lvs_unload_bs_dev_destroys == 0);
+	CU_ASSERT(g_bs_dev_destroy_count == 1);
+	CU_ASSERT(g_lvserrno == -EPERM);
+	CU_ASSERT(g_lvol_store == NULL);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 0);
+	ut_reset_unload_faults();
+
+	/* The allocation of the lvs_bdev fails, after the claim */
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	g_bs_dev_destroy_count = 0;
+	g_lvs_unload_count = 0;
+	g_lvs_unload_bs_dev_destroys = -1;
+	g_lvserrno = -1;
+	g_lvs_op_defer = true;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	MOCK_SET(calloc, NULL);
+	ut_lvs_op_complete_deferred(0);
+	MOCK_CLEAR(calloc);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvs_unload_bs_dev_destroys == 0);
+	CU_ASSERT(g_bs_dev_destroy_count == 1);
+	CU_ASSERT(g_lvserrno == -ENOMEM);
+	CU_ASSERT(g_lvol_store == NULL);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 0);
+
+	lvol_already_opened = false;
+}
+
+/*
+ * An lvol close that fails with -ENOMEM during an unload leaves the lvol open (lib/lvol keeps
+ * it open, and a retry is legal) and its bdev gone: the module retries the close every 10 ms
+ * until it succeeds, then unloads the store and calls back.
+ */
+static void
+ut_lvs_unload_close_enomem_retry(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol, *lvol2;
+	struct lvol_store_bdev *lvs_bdev;
+	int rc;
+
+	lvs = ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	g_lvol_close_rc = -ENOMEM;
+	g_lvol_close_fail_count = 2;
+	g_lvol_close_count = 0;
+	g_lvs_unload_count = 0;
+	g_lvserrno = -1;
+
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == -1);
+	CU_ASSERT(g_lvol_close_count == 1);
+	CU_ASSERT(lvol->ref_count == 1);
+	CU_ASSERT(lvol->bdev == NULL);
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	CU_ASSERT(lvs_bdev->removal_in_progress);
+
+	/* Nothing before the retry is due */
+	poll_threads();
+	CU_ASSERT(g_lvol_close_count == 1);
+
+	/* The first retry fails with -ENOMEM again */
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvol_close_count == 2);
+	CU_ASSERT(lvol->ref_count == 1);
+	CU_ASSERT(g_lvs_unload_count == 0);
+	CU_ASSERT(g_lvserrno == -1);
+
+	/* The second closes the lvol, and the store unloads */
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvol_close_count == 3);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	/* Nothing left pending */
+	spdk_delay_us(100 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvol_close_count == 3);
+
+	/* Two lvols whose closes fail: one pending retry for the store closes both */
+	lvs = ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	rc = vbdev_lvol_create(lvs, "lvol2", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			       vbdev_lvol_create_complete, NULL);
+	CU_ASSERT(rc == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
+	lvol2 = g_lvol;
+	g_lvol_close_rc = -ENOMEM;
+	g_lvol_close_fail_count = 2;
+	g_lvol_close_count = 0;
+	g_lvs_unload_count = 0;
+	g_lvserrno = -1;
+
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvol_close_count == 2);
+	CU_ASSERT(lvol->ref_count == 1 && lvol->bdev == NULL);
+	CU_ASSERT(lvol2->ref_count == 1 && lvol2->bdev == NULL);
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	CU_ASSERT(lvs_bdev->close_retry_poller != NULL);
+	CU_ASSERT(g_lvserrno == -1);
+
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvol_close_count == 4);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	spdk_delay_us(100 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvol_close_count == 4);
+
+	ut_reset_unload_faults();
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
+/*
+ * A store whose removal is in progress may already be freed by lib/lvol (spdk_lvs_unload()
+ * frees it before its blobstore unload ends): the store iteration (bdev_lvol_get_lvstores and
+ * bdev_lvol_get_lvols list through it) and the lookups by name and uuid skip it.
+ */
+static void
+ut_lvs_removal_hidden(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol_store gone_lvs = {};
+	struct lvol_store_bdev gone = {};
+	struct lvol_store_bdev *lvs_bdev;
+	char uuid_str[SPDK_UUID_STRING_LEN];
+	char gone_uuid_str[SPDK_UUID_STRING_LEN];
+
+	lvs = ut_lvs_create_with_lvol();
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	spdk_uuid_fmt_lower(uuid_str, sizeof(uuid_str), &lvs->uuid);
+
+	/* An entry being removed, ahead of the live store, then behind it */
+	snprintf(gone_lvs.name, sizeof(gone_lvs.name), "gone");
+	spdk_uuid_generate(&gone_lvs.uuid);
+	spdk_uuid_fmt_lower(gone_uuid_str, sizeof(gone_uuid_str), &gone_lvs.uuid);
+	gone.lvs = &gone_lvs;
+	gone.removal_in_progress = true;
+	TAILQ_INSERT_HEAD(&g_spdk_lvol_pairs, &gone, lvol_stores);
+	CU_ASSERT(vbdev_lvol_store_first() == lvs_bdev);
+	CU_ASSERT(vbdev_lvol_store_next(lvs_bdev) == NULL);
+	CU_ASSERT(vbdev_get_lvol_store_by_name("gone") == NULL);
+	CU_ASSERT(vbdev_get_lvol_store_by_uuid(gone_uuid_str) == NULL);
+	CU_ASSERT(vbdev_get_lvol_store_by_name("lvs") == lvs);
+	CU_ASSERT(vbdev_get_lvol_store_by_uuid(uuid_str) == lvs);
+	TAILQ_REMOVE(&g_spdk_lvol_pairs, &gone, lvol_stores);
+	TAILQ_INSERT_TAIL(&g_spdk_lvol_pairs, &gone, lvol_stores);
+	CU_ASSERT(vbdev_lvol_store_first() == lvs_bdev);
+	CU_ASSERT(vbdev_lvol_store_next(lvs_bdev) == NULL);
+	CU_ASSERT(vbdev_get_lvol_store_by_name("gone") == NULL);
+	TAILQ_REMOVE(&g_spdk_lvol_pairs, &gone, lvol_stores);
+
+	/* The live store, while its unload waits for the retry of a close */
+	g_lvol_close_rc = -ENOMEM;
+	g_lvol_close_fail_count = 1;
+	g_lvserrno = -1;
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(lvs_bdev->removal_in_progress);
+	CU_ASSERT(vbdev_lvol_store_first() == NULL);
+	CU_ASSERT(vbdev_get_lvol_store_by_name("lvs") == NULL);
+	CU_ASSERT(vbdev_get_lvol_store_by_uuid(uuid_str) == NULL);
+	CU_ASSERT(vbdev_get_lvs_bdev_by_lvs(lvs) == NULL);
+
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	ut_reset_unload_faults();
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
+/*
+ * A hot-remove of the base retries a refused unload every 10 ms until the store is gone: the
+ * base is going away and must be released. That holds also when the refused removal is not
+ * the hot-remove's own: here an unload that was in progress when the base went away.
+ */
+static void
+ut_lvol_hotremove_refused_retry(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct lvol_store_bdev *lvs_bdev;
+
+	/* The hot-remove's own unload is refused twice */
+	ut_lvs_create_with_lvol();
+	g_lvs_unload_refuse_rc = -EBUSY;
+	g_lvs_unload_refuse_count = 2;
+	g_lvs_unload_count = 0;
+	vbdev_lvs_hotremove_cb(&g_bdev);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	CU_ASSERT(!lvs_bdev->removal_in_progress);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 1);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 2);
+	CU_ASSERT(TAILQ_FIRST(&g_spdk_lvol_pairs) == lvs_bdev);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 3);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	/* Nothing left pending */
+	spdk_delay_us(100 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 3);
+
+	/* The base goes away during an unload, which is then refused */
+	lvs = ut_lvs_create_with_lvol();
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	g_lvol_close_rc = -ENOMEM;
+	g_lvol_close_fail_count = 1;
+	g_lvs_unload_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(lvs_bdev->removal_in_progress);
+	vbdev_lvs_hotremove_cb(&g_bdev);
+	CU_ASSERT(g_lvs_unload_count == 0);
+	g_lvs_unload_refuse_rc = -ENOMEM;
+	g_lvs_unload_refuse_count = 1;
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	/* The close retry closed the lvol; the unload was refused, and reported to its caller */
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvserrno == -ENOMEM);
+	CU_ASSERT(TAILQ_FIRST(&g_spdk_lvol_pairs) == lvs_bdev);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 2);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	/*
+	 * The store is unloaded by another path while the hot-remove's retry is pending: the
+	 * retry is cancelled with the store (ASAN reports a use after free otherwise).
+	 */
+	lvs = ut_lvs_create_with_lvol();
+	g_lvs_unload_refuse_rc = -EBUSY;
+	g_lvs_unload_refuse_count = 1;
+	g_lvs_unload_count = 0;
+	vbdev_lvs_hotremove_cb(&g_bdev);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	CU_ASSERT(lvs_bdev->unload_retry_poller != NULL);
+	g_lvserrno = -1;
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_lvs_unload_count == 2);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	spdk_delay_us(100 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 2);
+
+	/*
+	 * Out of memory at the hot-remove: neither the removal nor its retry can be allocated.
+	 * The store stays loaded and listed, marked as losing its base, and can be unloaded later.
+	 */
+	lvs = ut_lvs_create_with_lvol();
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	g_lvs_unload_count = 0;
+	MOCK_SET(calloc, NULL);
+	vbdev_lvs_hotremove_cb(&g_bdev);
+	MOCK_CLEAR(calloc);
+	CU_ASSERT(g_lvs_unload_count == 0);
+	CU_ASSERT(TAILQ_FIRST(&g_spdk_lvol_pairs) == lvs_bdev);
+	CU_ASSERT(lvs_bdev->base_removed);
+	CU_ASSERT(!lvs_bdev->removal_in_progress);
+	CU_ASSERT(lvs_bdev->req == NULL);
+	CU_ASSERT(lvs_bdev->unload_retry_poller == NULL);
+	CU_ASSERT(vbdev_get_lvol_store_by_name("lvs") == lvs);
+	g_lvserrno = -1;
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	ut_reset_unload_faults();
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
+/*
+ * bdev_lvol_delete of an lvol whose close fails (not with -ENOMEM) still deletes it: the
+ * close closed the lvol and its bdev is gone, so the module goes on with spdk_lvol_destroy()
+ * (on a failing base, lib/lvol removes the lvol even when its blob delete fails). A close that
+ * fails with -ENOMEM keeps the lvol open, and the delete fails; a retried delete then closes
+ * the lvol, which has no bdev anymore, directly.
+ */
+static void
+ut_lvol_destroy_close_fails(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol;
+	int rc;
+
+	lvs = ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	g_lvol_close_rc = -EIO;
+	g_lvol_close_fail_count = 1;
+	g_lvolerrno = -1;
+	vbdev_lvol_destroy(lvol, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&lvs->lvols));
+
+	g_lvolerrno = -1;
+	rc = vbdev_lvol_create(lvs, "lvol2", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			       vbdev_lvol_create_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvolerrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
+	lvol = g_lvol;
+	g_lvol_close_rc = -ENOMEM;
+	g_lvol_close_fail_count = 1;
+	g_lvolerrno = -1;
+	vbdev_lvol_destroy(lvol, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == -ENOMEM);
+	CU_ASSERT(lvol->ref_count == 1);
+	CU_ASSERT(lvol->bdev == NULL);
+	CU_ASSERT(TAILQ_FIRST(&lvs->lvols) == lvol);
+
+	g_lvol_close_count = 0;
+	g_lvolerrno = -1;
+	vbdev_lvol_destroy(lvol, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvol_close_count == 1);
+	CU_ASSERT(g_lvolerrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&lvs->lvols));
+
+	ut_lvs_destruct_first();
+	ut_reset_unload_faults();
+	g_lvol = NULL;
+}
+
+/*
+ * A store removal skips the lvols that are closed already, such as one whose bdev was
+ * unregistered and whose close failed: it is closed, and its bdev is gone.
+ */
+static void
+ut_lvs_remove_skips_closed_lvol(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol1, *lvol2;
+	int rc;
+
+	lvs = ut_lvs_create_with_lvol();
+	lvol1 = g_lvol;
+	rc = vbdev_lvol_create(lvs, "lvol2", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			       vbdev_lvol_create_complete, NULL);
+	CU_ASSERT(rc == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
+	lvol2 = g_lvol;
+
+	/* lvol1's bdev goes away, and its close fails */
+	g_lvol_close_rc = -EIO;
+	g_lvol_close_fail_count = 1;
+	g_lvolerrno = -1;
+	spdk_bdev_unregister(lvol1->bdev, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == -EIO);
+	CU_ASSERT(lvol1->ref_count == 0);
+	CU_ASSERT(lvol1->bdev == NULL);
+	CU_ASSERT(lvol2->ref_count == 1);
+
+	g_lvol_close_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	/* lvol2 only */
+	CU_ASSERT(g_lvol_close_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	ut_reset_unload_faults();
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
+/*
+ * During shutdown, a refused unload (-EBUSY or -ENOMEM) is retried every 10 ms instead of
+ * dropping the store: by the module's fini (stores without open lvols), and by the unregister
+ * of the last lvol bdev of a store.
+ */
+static void
+ut_bdev_finish_unload_refused(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol;
+	struct lvol_store_bdev *lvs_bdev;
+	int rc;
+
+	/* fini, a store without lvols */
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	g_lvol_store = NULL;
+	g_lvs_unload_refuse_rc = -EBUSY;
+	g_lvs_unload_refuse_count = 1;
+	g_lvs_unload_count = 0;
+	g_fini_start_done_count = 0;
+	vbdev_lvs_fini_start();
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_fini_start_done_count == 0);
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	/* Still being removed: nothing else may start its removal meanwhile */
+	CU_ASSERT(lvs_bdev->removal_in_progress);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 2);
+	CU_ASSERT(g_fini_start_done_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	g_shutdown_started = false;
+
+	/* The unregister of the last lvol bdev of a store during shutdown */
+	ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	g_fini_start_done_count = 0;
+	vbdev_lvs_fini_start();
+	/* Skipped: its lvol is open */
+	CU_ASSERT(g_fini_start_done_count == 1);
+	g_lvs_unload_refuse_rc = -ENOMEM;
+	g_lvs_unload_refuse_count = 1;
+	g_lvs_unload_count = 0;
+	g_lvolerrno = -1;
+	spdk_bdev_unregister(lvol->bdev, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvolerrno == -1);
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	/* Still being removed: nothing else may start its removal meanwhile */
+	CU_ASSERT(lvs_bdev->removal_in_progress);
+	CU_ASSERT(vbdev_lvol_store_first() == NULL);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 2);
+	CU_ASSERT(g_lvolerrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	/*
+	 * During shutdown, the close of the last lvol of a store that is being unloaded already
+	 * leaves the unload to that removal: one unload, not two.
+	 */
+	lvs = ut_lvs_create_with_lvol();
+	g_lvs_unload_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	g_shutdown_started = false;
+	ut_reset_unload_faults();
+	g_lvol = NULL;
+}
+
+/*
+ * The unload after a failed examine (here the claim of the base fails) retries a refusal every
+ * 10 ms; the examine is over only once the store is unloaded.
+ */
+static void
+ut_lvol_examine_failure_unload_refused(void)
+{
+	int num_lvols = g_num_lvols;
+
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	g_num_lvols = 1;
+	g_lvolerrno = 0;
+	g_lvserrno = 0;
+	g_lvol_open_enomem = -1;
+	g_examine_done = false;
+	g_bs_bdev_claim_rc = -EPERM;
+	g_lvs_unload_refuse_rc = -ENOMEM;
+	g_lvs_unload_refuse_count = 1;
+	g_lvs_unload_count = 0;
+
+	vbdev_lvs_examine_disk(&g_bdev);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_examine_done == false);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 2);
+	CU_ASSERT(g_examine_done == true);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 0);
+
+	g_examine_done = false;
+	g_num_lvols = num_lvols;
+	ut_reset_unload_faults();
+	g_lvol_store = NULL;
+}
+
+/*
+ * An lvol whose close or delete is in flight already (a retried bdev_lvol_delete whose first
+ * call is still running) cannot be deleted again: -EBUSY, with no second close and no second
+ * spdk_lvol_destroy() (which would delete its blob twice).
+ */
+static void
+ut_lvol_destroy_in_progress(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol, *lvol2;
+	int rc;
+
+	lvs = ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	rc = vbdev_lvol_create(lvs, "lvol2", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			       vbdev_lvol_create_complete, NULL);
+	CU_ASSERT(rc == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
+	lvol2 = g_lvol;
+
+	/* lvol: its bdev is gone and it is closed, and its blob delete is in flight */
+	g_lvolerrno = -1;
+	spdk_bdev_unregister(lvol->bdev, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == 0);
+	CU_ASSERT(lvol->ref_count == 0 && lvol->bdev == NULL);
+	lvol->action_in_progress = true;
+
+	g_lvol_close_count = 0;
+	g_lvolerrno = -1;
+	vbdev_lvol_destroy(lvol, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == -EBUSY);
+	/* Not deleted again: still in the store (the stub of spdk_lvol_destroy() frees it) */
+	SPDK_CU_ASSERT_FATAL(TAILQ_FIRST(&lvs->lvols) == lvol);
+	CU_ASSERT(g_lvol_close_count == 0);
+
+	/* lvol2: its close failed with -ENOMEM, and a close of it is in flight now */
+	g_lvol_close_rc = -ENOMEM;
+	g_lvol_close_fail_count = 1;
+	g_lvolerrno = -1;
+	spdk_bdev_unregister(lvol2->bdev, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == -ENOMEM);
+	CU_ASSERT(lvol2->ref_count == 1 && lvol2->bdev == NULL);
+	lvol2->action_in_progress = true;
+
+	g_lvol_close_count = 0;
+	g_lvolerrno = -1;
+	vbdev_lvol_destroy(lvol2, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == -EBUSY);
+	CU_ASSERT(g_lvol_close_count == 0);
+	CU_ASSERT(lvol2->ref_count == 1);
+	SPDK_CU_ASSERT_FATAL(TAILQ_NEXT(lvol, link) == lvol2);
+
+	/* Once those operations are over, both can be deleted */
+	lvol->action_in_progress = false;
+	lvol2->action_in_progress = false;
+	g_lvolerrno = -1;
+	vbdev_lvol_destroy(lvol, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == 0);
+	g_lvolerrno = -1;
+	vbdev_lvol_destroy(lvol2, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&lvs->lvols));
+
+	ut_lvs_destruct_first();
+	ut_reset_unload_faults();
+	g_lvol = NULL;
+}
+
+/*
+ * vbdev_lvs_destruct() reports as an unload does, spdk_lvs_destroy() having the same contract:
+ * -EIO (the blobstore destroy failed after lib/lvol freed the store; the base is released) is
+ * final and the store forgotten; a refusal (-ENOMEM, or -EBUSY while an lvol has an operation
+ * in flight, a bdev_lvol_delete) keeps the store, loaded and listed again. The destroy's loop
+ * over the lvols leaves an lvol with an operation in flight alone.
+ */
+static void
+ut_lvs_destroy_refused_or_final(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol, *lvol2;
+	struct lvol_store_bdev *lvs_bdev;
+	int rc;
+
+	/* -EIO from lib/lvol, after it freed the store, is final */
+	lvs = ut_lvs_create_with_lvol();
+	g_lvs_destroy_rc = -EIO;
+	g_lvs_destroy_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_destruct(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvs_destroy_count == 1);
+	CU_ASSERT(g_lvserrno == -EIO);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	g_lvs_destroy_rc = 0;
+
+	/* -ENOMEM from lib/lvol: refused, the store kept (its lvol was deleted on the way) */
+	lvs = ut_lvs_create_with_lvol();
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	g_lvs_destroy_refuse_count = 1;
+	g_lvs_destroy_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_destruct(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == -ENOMEM);
+	CU_ASSERT(g_lvs_destroy_count == 1);
+	SPDK_CU_ASSERT_FATAL(TAILQ_FIRST(&g_spdk_lvol_pairs) == lvs_bdev);
+	CU_ASSERT(!lvs_bdev->removal_in_progress);
+	CU_ASSERT(lvs_bdev->req == NULL);
+	CU_ASSERT(vbdev_get_lvol_store_by_name("lvs") == lvs);
+	CU_ASSERT(TAILQ_EMPTY(&lvs->lvols));
+	g_lvserrno = -1;
+	vbdev_lvs_destruct(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_lvs_destroy_count == 2);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	/* Every lvol is closed, but one has a delete in flight: refused, nothing touched */
+	lvs = ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	g_lvolerrno = -1;
+	spdk_bdev_unregister(lvol->bdev, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == 0);
+	lvol->action_in_progress = true;
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	g_lvs_destroy_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_destruct(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == -EBUSY);
+	/* lib/lvol's own pre-check refused */
+	CU_ASSERT(g_lvs_destroy_count == 1);
+	SPDK_CU_ASSERT_FATAL(TAILQ_FIRST(&g_spdk_lvol_pairs) == lvs_bdev);
+	CU_ASSERT(!lvs_bdev->removal_in_progress);
+	CU_ASSERT(lvs_bdev->req == NULL);
+	CU_ASSERT(vbdev_get_lvol_store_by_name("lvs") == lvs);
+	CU_ASSERT(TAILQ_FIRST(&lvs->lvols) == lvol);
+
+	/* The delete is over: the destroy goes through */
+	TAILQ_REMOVE(&lvs->lvols, lvol, link);
+	free(lvol);
+	g_lvserrno = -1;
+	vbdev_lvs_destruct(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_lvs_destroy_count == 2);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	/*
+	 * An open lvol and a closed one with a delete in flight: the loop deletes the open one,
+	 * skips the other, and refuses.
+	 */
+	lvs = ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	rc = vbdev_lvol_create(lvs, "lvol2", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			       vbdev_lvol_create_complete, NULL);
+	CU_ASSERT(rc == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
+	lvol2 = g_lvol;
+	g_lvolerrno = -1;
+	spdk_bdev_unregister(lvol2->bdev, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == 0);
+	lvol2->action_in_progress = true;
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	g_lvol_close_count = 0;
+	g_lvs_destroy_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_destruct(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == -EBUSY);
+	CU_ASSERT(g_lvs_destroy_count == 0);
+	/* lvol only */
+	CU_ASSERT(g_lvol_close_count == 1);
+	SPDK_CU_ASSERT_FATAL(TAILQ_FIRST(&g_spdk_lvol_pairs) == lvs_bdev);
+	CU_ASSERT(!lvs_bdev->removal_in_progress);
+	CU_ASSERT(TAILQ_FIRST(&lvs->lvols) == lvol2);
+	CU_ASSERT(TAILQ_NEXT(lvol2, link) == NULL);
+
+	/* The delete of lvol2 is over without removing it (it failed): the destroy goes through */
+	lvol2->action_in_progress = false;
+	g_lvserrno = -1;
+	vbdev_lvs_destruct(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	ut_reset_unload_faults();
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
+/*
+ * A store unload leaves an lvol without a bdev whose close is in flight already (a retried
+ * bdev_lvol_delete's) to that close, instead of closing its blob a second time, and looks again
+ * every 10 ms until that close is over.
+ */
+static void
+ut_lvs_unload_close_in_flight(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol;
+	struct lvol_store_bdev *lvs_bdev;
+
+	lvs = ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	g_lvol_close_rc = -ENOMEM;
+	g_lvol_close_fail_count = 1;
+	g_lvolerrno = -1;
+	spdk_bdev_unregister(lvol->bdev, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvolerrno == -ENOMEM);
+	CU_ASSERT(lvol->ref_count == 1 && lvol->bdev == NULL);
+	/* A close of it is in flight */
+	lvol->action_in_progress = true;
+
+	g_lvol_close_count = 0;
+	g_lvs_unload_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvol_close_count == 0);
+	CU_ASSERT(g_lvs_unload_count == 0);
+	CU_ASSERT(g_lvserrno == -1);
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	CU_ASSERT(lvs_bdev->removal_in_progress);
+
+	/* Still in flight at the next look */
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvol_close_count == 0);
+	CU_ASSERT(g_lvs_unload_count == 0);
+	CU_ASSERT(g_lvserrno == -1);
+
+	/* That close is over: the next look unloads the store */
+	lvol->ref_count = 0;
+	lvol->action_in_progress = false;
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvol_close_count == 0);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	ut_reset_unload_faults();
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
+/*
+ * The close retry of an unload is cancelled once the removal stops looking at the lvols: when
+ * it calls spdk_lvs_unload() (lib/lvol frees the lvs then, before the blobstore unload
+ * completes), and when that unload is refused (the removal is over).
+ */
+static void
+ut_lvs_unload_close_retry_cancelled(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol, *lvol2;
+	struct lvol_store_bdev *lvs_bdev;
+	int destroys, rc;
+
+	/*
+	 * lvol is open without a bdev (its close failed with -ENOMEM); the unload's close of it
+	 * is in flight when the look is scheduled, and completes before the look is due.
+	 */
+	lvs = ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	g_lvol_close_rc = -ENOMEM;
+	g_lvol_close_fail_count = 1;
+	spdk_bdev_unregister(lvol->bdev, vbdev_lvol_op_complete, NULL);
+	SPDK_CU_ASSERT_FATAL(lvol->ref_count == 1 && lvol->bdev == NULL);
+
+	g_lvol_close_defer = true;
+	g_lvs_unload_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvol_closes_deferred_count == 1);
+	CU_ASSERT(lvs_bdev->close_retry_poller != NULL);
+
+	/* The close completes: spdk_lvs_unload() frees the lvs, the blobstore unload is slow */
+	g_lvs_unload_defer = true;
+	destroys = g_bs_dev_destroy_count;
+	ut_lvol_close_complete(lvol, 0);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(lvs_bdev->close_retry_poller == NULL);
+	CU_ASSERT(g_lvserrno == -1);
+	/* Nothing looks at the freed lvs (ASAN would tell) */
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvserrno == -1);
+	ut_lvs_unload_complete();
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_bs_dev_destroy_count == destroys + 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	ut_reset_unload_faults();
+
+	/*
+	 * lvol2 is open without a bdev, and a bdev_lvol_delete of it is closing it. The unload
+	 * unregisters lvol's bdev, whose close is in flight, and schedules a look. The delete's
+	 * close completes, its blob delete is in flight; then lvol's close completes, every lvol
+	 * is closed, and lib/lvol refuses the unload (lvol2 is busy): the look goes too.
+	 */
+	lvs = ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	rc = vbdev_lvol_create(lvs, "lvol2", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			       vbdev_lvol_create_complete, NULL);
+	CU_ASSERT(rc == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
+	lvol2 = g_lvol;
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	g_lvol_close_rc = -ENOMEM;
+	g_lvol_close_fail_count = 1;
+	spdk_bdev_unregister(lvol2->bdev, vbdev_lvol_op_complete, NULL);
+	SPDK_CU_ASSERT_FATAL(lvol2->ref_count == 1 && lvol2->bdev == NULL);
+
+	g_lvol_close_defer = true;
+	g_lvolerrno = -1;
+	vbdev_lvol_destroy(lvol2, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_lvol_closes_deferred_count == 1);
+
+	g_lvs_unload_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvol_closes_deferred_count == 2);
+	CU_ASSERT(lvs_bdev->removal_in_progress);
+	CU_ASSERT(lvs_bdev->close_retry_poller != NULL);
+
+	g_lvol_destroy_defer = true;
+	ut_lvol_close_complete(lvol2, 0);
+	CU_ASSERT(g_lvol_destroy_deferred.lvol == lvol2);
+
+	g_lvs_unload_precheck = true;
+	ut_lvol_close_complete(lvol, 0);
+	CU_ASSERT(g_lvserrno == -EBUSY);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(!lvs_bdev->removal_in_progress);
+	CU_ASSERT(lvs_bdev->req == NULL);
+	CU_ASSERT(lvs_bdev->close_retry_poller == NULL);
+	/* The removal is over: nothing happens 10 ms later */
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 1);
+
+	/* The delete is over: a new unload goes through */
+	ut_lvol_destroy_complete();
+	CU_ASSERT(g_lvolerrno == 0);
+	g_lvserrno = -1;
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	ut_reset_unload_faults();
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
+/*
+ * An unload or a hot-remove while a bdev_lvol_delete is unregistering an lvol's bdev (lib/bdev
+ * waits for the bdev's descriptors to close before its destruct, and answers the removal's own
+ * spdk_bdev_unregister() with -EBUSY at once): the removal looks again every 10 ms, and unloads
+ * the store once that delete is over, releasing the base.
+ */
+static void
+ut_lvs_unload_lvol_delete_in_flight(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol;
+	struct lvol_store_bdev *lvs_bdev;
+	int hotremove, destroys;
+
+	for (hotremove = 0; hotremove <= 1; hotremove++) {
+		lvs = ut_lvs_create_with_lvol();
+		lvol = g_lvol;
+		lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+		SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+
+		g_bdev_unregister_model_busy = true;
+		g_bdev_unregister_defer = true;
+		g_lvolerrno = -1;
+		vbdev_lvol_destroy(lvol, vbdev_lvol_op_complete, NULL);
+		CU_ASSERT(g_bdev_unregister_deferred == lvol->bdev);
+		g_bdev_unregister_defer = false;
+
+		destroys = g_bs_dev_destroy_count;
+		g_lvs_unload_count = 0;
+		g_lvserrno = -1;
+		if (hotremove) {
+			vbdev_lvs_hotremove_cb(&g_bdev);
+			CU_ASSERT(lvs_bdev->base_removed);
+		} else {
+			vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+		}
+		CU_ASSERT(g_bdev_unregister_busy_count == 1);
+		CU_ASSERT(lvs_bdev->removal_in_progress);
+		CU_ASSERT(lvs_bdev->close_retry_poller != NULL);
+
+		/* Still unregistering at the next look */
+		spdk_delay_us(10 * 1000);
+		poll_threads();
+		CU_ASSERT(g_lvs_unload_count == 0);
+		CU_ASSERT(lvs_bdev->close_retry_poller != NULL);
+
+		/* The delete goes on: destruct, close, delete */
+		ut_bdev_unregister_resume();
+		CU_ASSERT(g_lvolerrno == 0);
+		CU_ASSERT(TAILQ_EMPTY(&lvs->lvols));
+		CU_ASSERT(g_lvs_unload_count == 0);
+
+		spdk_delay_us(10 * 1000);
+		poll_threads();
+		CU_ASSERT(g_lvs_unload_count == 1);
+		CU_ASSERT(g_bs_dev_destroy_count == destroys + 1);
+		CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+		if (!hotremove) {
+			CU_ASSERT(g_lvserrno == 0);
+		}
+
+		ut_reset_unload_faults();
+	}
+
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
+/*
+ * A store destroy while a bdev_lvol_delete is unregistering an lvol's bdev: the delete of that
+ * lvol fails at once (-EBUSY from spdk_bdev_unregister()) and leaves it in the store, so the
+ * destroy is refused with -EBUSY, the store kept, instead of picking that lvol again without
+ * end. Once that delete is over, the destroy goes through. An lvol delete that fails but
+ * removes the lvol (lib/lvol's forced removal) does not stop the destroy.
+ */
+static void
+ut_lvs_destroy_lvol_delete_in_flight(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol, *lvol2;
+	struct lvol_store_bdev *lvs_bdev;
+	int rc;
+
+	lvs = ut_lvs_create_with_lvol();
+	lvol = g_lvol;
+	rc = vbdev_lvol_create(lvs, "lvol2", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			       vbdev_lvol_create_complete, NULL);
+	CU_ASSERT(rc == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
+	lvol2 = g_lvol;
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+
+	g_bdev_unregister_model_busy = true;
+	g_bdev_unregister_defer = true;
+	g_lvolerrno = -1;
+	vbdev_lvol_destroy(lvol, vbdev_lvol_op_complete, NULL);
+	CU_ASSERT(g_bdev_unregister_deferred == lvol->bdev);
+	g_bdev_unregister_defer = false;
+
+	g_lvs_destroy_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_destruct(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == -EBUSY);
+	CU_ASSERT(g_bdev_unregister_busy_count == 1);
+	CU_ASSERT(g_lvs_destroy_count == 0);
+	SPDK_CU_ASSERT_FATAL(TAILQ_FIRST(&g_spdk_lvol_pairs) == lvs_bdev);
+	CU_ASSERT(!lvs_bdev->removal_in_progress);
+	CU_ASSERT(lvs_bdev->req == NULL);
+	CU_ASSERT(vbdev_get_lvol_store_by_name("lvs") == lvs);
+	CU_ASSERT(TAILQ_FIRST(&lvs->lvols) == lvol);
+	CU_ASSERT(TAILQ_NEXT(lvol, link) == lvol2);
+
+	/* The delete goes on and removes lvol; then the destroy goes through */
+	ut_bdev_unregister_resume();
+	CU_ASSERT(g_lvolerrno == 0);
+	CU_ASSERT(TAILQ_FIRST(&lvs->lvols) == lvol2);
+	g_lvserrno = -1;
+	vbdev_lvs_destruct(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_lvs_destroy_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	ut_reset_unload_faults();
+
+	/* Every lvol delete fails, but lib/lvol removes the lvol anyway: the destroy goes on */
+	lvs = ut_lvs_create_with_lvol();
+	rc = vbdev_lvol_create(lvs, "lvol2", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			       vbdev_lvol_create_complete, NULL);
+	CU_ASSERT(rc == 0);
+	g_lvol_destroy_rc = -EIO;
+	g_lvs_destroy_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_destruct(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_lvs_destroy_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	ut_reset_unload_faults();
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
 /* vbdev_lvs_create_ext() passes max_growable_size to spdk_lvs_init(); vbdev_lvs_create() 0. */
 static void
 ut_lvs_create_max_growable_size(void)
@@ -2636,6 +4076,22 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, ut_lvs_create_max_growable_size);
 	CU_ADD_TEST(suite, ut_lvs_unload_abandon);
 	CU_ADD_TEST(suite, ut_lvol_examine_failure_abandons);
+	CU_ADD_TEST(suite, ut_lvol_hotremove_close_fails);
+	CU_ADD_TEST(suite, ut_lvs_unload_refused);
+	CU_ADD_TEST(suite, ut_lvs_create_claim_fails);
+	CU_ADD_TEST(suite, ut_lvs_unload_close_enomem_retry);
+	CU_ADD_TEST(suite, ut_lvs_removal_hidden);
+	CU_ADD_TEST(suite, ut_lvol_hotremove_refused_retry);
+	CU_ADD_TEST(suite, ut_lvol_destroy_close_fails);
+	CU_ADD_TEST(suite, ut_lvs_remove_skips_closed_lvol);
+	CU_ADD_TEST(suite, ut_bdev_finish_unload_refused);
+	CU_ADD_TEST(suite, ut_lvol_examine_failure_unload_refused);
+	CU_ADD_TEST(suite, ut_lvol_destroy_in_progress);
+	CU_ADD_TEST(suite, ut_lvs_destroy_refused_or_final);
+	CU_ADD_TEST(suite, ut_lvs_unload_close_in_flight);
+	CU_ADD_TEST(suite, ut_lvs_unload_close_retry_cancelled);
+	CU_ADD_TEST(suite, ut_lvs_unload_lvol_delete_in_flight);
+	CU_ADD_TEST(suite, ut_lvs_destroy_lvol_delete_in_flight);
 
 	allocate_threads(1);
 	set_thread(0);

@@ -17,7 +17,25 @@ struct lvol_store_bdev {
 	struct spdk_lvol_store	*lvs;
 	struct spdk_bdev	*bdev;
 	struct spdk_lvs_req	*req;
+	/*
+	 * An unload or destroy of the store is in progress: lib/lvol may free lvs at any time
+	 * from then on. A refused unload or destroy clears it (the store is still loaded).
+	 */
 	bool			removal_in_progress;
+	/* The base bdev is being removed: a refused unload is retried until the store is gone */
+	bool			base_removed;
+	/* The removal goes through the lvols: their closes must not unload the store under it */
+	bool			closing_lvols;
+	/*
+	 * Pending look, during an unload, at the lvols still open: it retries the closes that
+	 * failed with -ENOMEM, and notices the end of the closes and bdev unregisters that the
+	 * removal did not start. Cancelled when the removal unloads the store or is refused.
+	 */
+	struct spdk_poller	*close_retry_poller;
+	/* During a destroy, the blob id of the lvol being deleted */
+	spdk_blob_id		destroy_blob_id;
+	/* Pending retry of an unload refused after the base went away */
+	struct spdk_poller	*unload_retry_poller;
 
 	TAILQ_ENTRY(lvol_store_bdev)	lvol_stores;
 };
@@ -67,6 +85,22 @@ void vbdev_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, v
  * the clean flag. A store that is not loaded, or that is already being removed (a normal
  * unload or a hot-remove in progress), gets -ENODEV and is not abandoned.
  * vbdev_lvs_unload() is vbdev_lvs_unload_ext() without abandon.
+ *
+ * cb_fn gets the result of spdk_lvs_unload(): 0 or -EIO once the store is unloaded and its base
+ * released; -EBUSY or -ENOMEM when the unload was refused and the store is still loaded (its
+ * lvol bdevs may be unregistered already), listed again, and may be unloaded later. Until
+ * every lvol is closed, the unload looks again every 10 ms: an lvol close that fails with
+ * -ENOMEM on the way is retried, and an lvol whose close or bdev unregister was started by
+ * someone else (a bdev_lvol_delete in flight) is waited for (if the look cannot be scheduled,
+ * for lack of memory, the error is logged and cb_fn waits).
+ *
+ * vbdev_lvs_destruct() reports the same way (spdk_lvs_destroy() has the same contract; -EIO:
+ * the store is gone and its base released, but it was not destroyed on the device). It also
+ * refuses, and keeps the store (loaded and listed again, some of its lvols possibly deleted
+ * already), while an lvol of the store has an operation in progress, such as a
+ * bdev_lvol_delete in flight (-EBUSY), and when the delete of one of its lvols fails and
+ * leaves the lvol in the store (that delete's error, such as -EBUSY when a bdev_lvol_delete
+ * is unregistering the lvol's bdev already).
  */
 void vbdev_lvs_unload_ext(struct spdk_lvol_store *lvs, bool abandon, spdk_lvs_op_complete cb_fn,
 			  void *cb_arg);
@@ -109,6 +143,11 @@ void vbdev_lvol_rename(struct spdk_lvol *lvol, const char *new_lvol_name,
 
 /**
  * Destroy a logical volume
+ *
+ * Fails with -EBUSY while a close or a destroy of the lvol is in progress (a delete in flight).
+ * When its close fails other than with -ENOMEM, the lvol is closed anyway and the destroy goes
+ * on (on a failing base, lib/lvol then removes the lvol even if its blob delete fails).
+ *
  * \param lvol Handle to lvol
  * \param cb_fn Completion callback
  * \param cb_arg Completion callback custom arguments
