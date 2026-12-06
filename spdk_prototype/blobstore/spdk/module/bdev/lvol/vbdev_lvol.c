@@ -38,6 +38,76 @@ static struct vbdev_lvol_opts g_vbdev_lvol_opts = {
  */
 static uint32_t g_lvs_inflight;
 
+/*
+ * Completion of a load: the store (NULL on error), the number of lvols lib/lvol found in it, the
+ * number opened (with a bdev, or deferred for a degraded esnap clone), and the result.
+ */
+typedef void (*vbdev_lvs_load_cb)(void *cb_arg, struct spdk_lvol_store *lvs, int lvols_found,
+				  int lvols_opened, int lvserrno);
+
+/*
+ * A load of an lvol store in progress (examine): from _vbdev_lvs_examine() until
+ * _vbdev_lvs_examine_done(), on every path, the opens of its lvols included.
+ */
+struct vbdev_lvs_load {
+	struct spdk_bdev		*bdev;
+	/* The store, once lib/lvol has loaded it */
+	struct spdk_lvol_store		*lvs;
+	/* lvs is in g_spdk_lvol_pairs and its lvols are opening: it cannot be removed */
+	bool				opening;
+	/*
+	 * The base bdev was hot-removed during the load: the store is unloaded, abandoned, once
+	 * lib/lvol has loaded it and every lvol open is over, and the load fails with -ENODEV.
+	 */
+	bool				remove_pending;
+	/* The lvols lib/lvol found, before their opens */
+	int				lvols_found;
+	/* Opens of its lvols started (or about to be) and not completed yet */
+	int				opens_in_flight;
+	/*
+	 * Opens again an lvol whose open failed with -ENOMEM while no other open was in flight
+	 * (otherwise the next completion opens it again).
+	 */
+	struct spdk_poller		*open_retry_poller;
+	/* The error to report once a store that cannot be used is unloaded */
+	int				lvserrno;
+	vbdev_lvs_load_cb		cb_fn;
+	void				*cb_arg;
+	TAILQ_ENTRY(vbdev_lvs_load)	link;
+};
+
+static TAILQ_HEAD(, vbdev_lvs_load) g_lvs_loads = TAILQ_HEAD_INITIALIZER(g_lvs_loads);
+
+/* Module fini waits for the loads in progress to end (see vbdev_lvs_fini_start()) */
+static bool g_lvs_fini_start_pending;
+
+static struct vbdev_lvs_load *
+vbdev_lvs_load_find(const struct spdk_bdev *bdev)
+{
+	struct vbdev_lvs_load *load;
+
+	TAILQ_FOREACH(load, &g_lvs_loads, link) {
+		if (load->bdev == bdev) {
+			return load;
+		}
+	}
+	return NULL;
+}
+
+/* The store is in g_spdk_lvol_pairs, but its load is still opening its lvols */
+static bool
+vbdev_lvs_lvols_opening(const struct spdk_lvol_store *lvs)
+{
+	struct vbdev_lvs_load *load;
+
+	TAILQ_FOREACH(load, &g_lvs_loads, link) {
+		if (load->lvs == lvs && load->opening) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static int vbdev_lvs_init(void);
 static void vbdev_lvs_fini_start(void);
 static int vbdev_lvs_get_ctx_size(void);
@@ -289,6 +359,26 @@ static void
 vbdev_lvs_hotremove_cb(struct spdk_bdev *bdev)
 {
 	struct lvol_store_bdev *lvs_bdev;
+	struct vbdev_lvs_load *load;
+
+	/*
+	 * A load in progress first, even if its store is in g_spdk_lvol_pairs already (its lvols
+	 * are opening): unloading the store now would free lvols under their opens, or, before
+	 * lib/lvol has loaded it, find nothing to unload, and the load would then keep the base for
+	 * ever. The load unloads the store itself once it is over.
+	 *
+	 * No other store of this module is on the bdev meanwhile. The load's descriptor of the base
+	 * is open for writing from its start until its end, so the read-many-write-one claim of a
+	 * store created on the bdev would fail, and the load could not open a bdev that a store had
+	 * claimed.
+	 */
+	load = vbdev_lvs_load_find(bdev);
+	if (load != NULL) {
+		SPDK_NOTICELOG("bdev %s being removed: its lvstore is still loading, and is unloaded "
+			       "(abandoned) once the load is over\n", spdk_bdev_get_name(bdev));
+		load->remove_pending = true;
+		return;
+	}
 
 	/* Stores being removed too: their removal, if refused, must then be retried. */
 	TAILQ_FOREACH(lvs_bdev, &g_spdk_lvol_pairs, lvol_stores) {
@@ -829,7 +919,7 @@ vbdev_lvs_close_retry(void *arg)
 
 static void
 _vbdev_lvs_remove(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg,
-		  bool destroy)
+		  bool destroy, bool abandon)
 {
 	struct spdk_lvs_req *req;
 	struct lvol_store_bdev *lvs_bdev;
@@ -839,6 +929,29 @@ _vbdev_lvs_remove(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void 
 		SPDK_ERRLOG("No such lvol store found\n");
 		if (cb_fn != NULL) {
 			cb_fn(cb_arg, -ENODEV);
+		}
+		return;
+	}
+
+	/*
+	 * Abandon first, before anything can refuse the unload: from now on nothing more is written
+	 * to the base, while the lvol bdevs are unregistered and the lvols closed, and also if the
+	 * unload is refused below or by lib/lvol (the store then stays loaded, abandoned). A node
+	 * that is losing the store must stop writing to it whatever happens to its unload.
+	 */
+	if (abandon) {
+		spdk_lvs_set_abandoned(lvs);
+	}
+
+	if (vbdev_lvs_lvols_opening(lvs)) {
+		/*
+		 * An lvol still opening is not open yet (ref_count 0, no action in progress), so
+		 * lib/lvol would unload or destroy the store and free that lvol under its open.
+		 */
+		SPDK_ERRLOG("lvol store %s: its lvols are still opening (load in progress); try "
+			    "again once the load is over\n", lvs->name);
+		if (cb_fn != NULL) {
+			cb_fn(cb_arg, -EBUSY);
 		}
 		return;
 	}
@@ -876,18 +989,14 @@ vbdev_lvs_unload_ext(struct spdk_lvol_store *lvs, bool abandon, spdk_lvs_op_comp
 		     void *cb_arg)
 {
 	/*
-	 * Abandon first, so that nothing more is written to the base while the lvol bdevs are
-	 * unregistered and the lvols closed. Only a store of this module that is not already
-	 * being removed (vbdev_get_lvs_bdev_by_lvs() returns NULL for both): for any other,
-	 * _vbdev_lvs_remove() answers -ENODEV without touching it. A store being removed may
-	 * already be freed, so an abandon that comes during a normal unload or a hot-remove of
-	 * the same store is refused with -ENODEV, and that unload still writes its clean state.
+	 * _vbdev_lvs_remove() abandons the store first, even if the unload is then refused (-EBUSY
+	 * while its lvols are opening, -ENOMEM, or a refusal of lib/lvol): only a store of this
+	 * module that is not already being removed (vbdev_get_lvs_bdev_by_lvs() returns NULL for
+	 * both; for any other it answers -ENODEV without touching it). A store being removed may
+	 * already be freed, so an abandon that comes during a normal unload or a hot-remove of the
+	 * same store is refused with -ENODEV, and that unload still writes its clean state.
 	 */
-	if (abandon && vbdev_get_lvs_bdev_by_lvs(lvs) != NULL) {
-		spdk_lvs_set_abandoned(lvs);
-	}
-
-	_vbdev_lvs_remove(lvs, cb_fn, cb_arg, false);
+	_vbdev_lvs_remove(lvs, cb_fn, cb_arg, false, abandon);
 }
 
 void
@@ -899,7 +1008,7 @@ vbdev_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *
 void
 vbdev_lvs_destruct(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg)
 {
-	_vbdev_lvs_remove(lvs, cb_fn, cb_arg, true);
+	_vbdev_lvs_remove(lvs, cb_fn, cb_arg, true, false);
 }
 
 /*
@@ -1035,9 +1144,13 @@ _vbdev_lvol_unregister_cb(void *ctx, int lvolerrno)
 
 	/*
 	 * During shutdown, the close of the last lvol unloads its store, unless a removal of the
-	 * store is in progress already: that removal unloads it.
+	 * store is in progress already: that removal unloads it. Not while a load (one that started
+	 * after module fini) still opens lvols of the store: they are not open yet, and the unload
+	 * would free them under their opens. The close of the last lvol bdev after the load, or the
+	 * removal of the base, unloads the store then.
 	 */
 	if (g_shutdown_started && !lvs_bdev->removal_in_progress &&
+	    !vbdev_lvs_lvols_opening(lvs_bdev->lvs) &&
 	    _vbdev_lvs_are_lvols_closed(lvs_bdev->lvs)) {
 		lvs_bdev->removal_in_progress = true;
 		spdk_lvs_unload(lvs_bdev->lvs, _vbdev_lvol_unregister_unload_lvs, lvol_bdev);
@@ -1167,6 +1280,19 @@ vbdev_lvol_destroy(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb
 		SPDK_DEBUGLOG(vbdev_lvol, "lvol %s: lvolstore is being removed\n",
 			      lvol->unique_id);
 		cb_fn(cb_arg, -ENODEV);
+		return;
+	}
+
+	/*
+	 * The load of the store is still opening its lvols. An lvol still opening has no bdev and
+	 * ref_count 0 (a bdev_lvol_delete finds it by its UUID or lvs/lvol name): its close would
+	 * fail, the destroy would go on and free the lvol under its open. Refuse every delete in
+	 * the store until the load is over.
+	 */
+	if (vbdev_lvs_lvols_opening(lvol->lvol_store)) {
+		SPDK_ERRLOG("lvol %s: the lvols of its store are still opening (load in progress); "
+			    "try again once the load is over\n", lvol->unique_id);
+		cb_fn(cb_arg, -EBUSY);
 		return;
 	}
 
@@ -2021,11 +2147,15 @@ vbdev_lvs_fini_start_iter(struct lvol_store_bdev *lvs_bdev)
 {
 	struct spdk_lvol_store *lvs;
 
-	/* Stores being removed are skipped: their removal releases them. */
+	/*
+	 * Stores being removed are skipped: their removal releases them. So are stores whose
+	 * lvols are still opening (a load that started after fini began): the closes of their lvol
+	 * bdevs, or the removal of their base, unload them once the load is over.
+	 */
 	while (lvs_bdev != NULL) {
 		lvs = lvs_bdev->lvs;
 
-		if (_vbdev_lvs_are_lvols_closed(lvs)) {
+		if (!vbdev_lvs_lvols_opening(lvs) && _vbdev_lvs_are_lvols_closed(lvs)) {
 			lvs_bdev->removal_in_progress = true;
 			spdk_lvs_unload(lvs, vbdev_lvs_fini_start_unload_cb, lvs_bdev);
 			return;
@@ -2036,11 +2166,30 @@ vbdev_lvs_fini_start_iter(struct lvol_store_bdev *lvs_bdev)
 	spdk_bdev_module_fini_start_done();
 }
 
+/*
+ * A load in progress may be opening the lvols of its store: they are not open yet (ref_count 0),
+ * and the unload of the store would free them under their opens. So module fini waits for every
+ * load to end; _vbdev_lvs_examine_done() calls this again once the last one is over.
+ */
+static void
+vbdev_lvs_fini_start_continue(void *ctx)
+{
+	if (!TAILQ_EMPTY(&g_lvs_loads)) {
+		g_lvs_fini_start_pending = true;
+		return;
+	}
+
+	vbdev_lvs_fini_start_iter(vbdev_lvol_store_first());
+}
+
 static void
 vbdev_lvs_fini_start(void)
 {
 	g_shutdown_started = true;
-	vbdev_lvs_fini_start_iter(vbdev_lvol_store_first());
+	if (!TAILQ_EMPTY(&g_lvs_loads)) {
+		SPDK_NOTICELOG("waiting for the lvol store loads in progress to end\n");
+	}
+	vbdev_lvs_fini_start_continue(NULL);
 }
 
 static int
@@ -2049,43 +2198,187 @@ vbdev_lvs_get_ctx_size(void)
 	return sizeof(struct vbdev_lvol_io);
 }
 
+/* The load is over, on every path: report it, and forget it */
 static void
-_vbdev_lvs_examine_done(struct spdk_lvs_req *req, int lvserrno)
+_vbdev_lvs_examine_done(struct vbdev_lvs_load *load, int lvserrno)
 {
-	req->cb_fn(req->cb_arg, lvserrno);
+	vbdev_lvs_load_cb cb_fn = load->cb_fn;
+	void *cb_arg = load->cb_arg;
+	struct spdk_lvol_store *lvs = NULL;
+	int lvols_found = 0, lvols_opened = 0;
+
+	if (lvserrno == 0) {
+		lvs = load->lvs;
+		lvols_found = load->lvols_found;
+		lvols_opened = lvs->lvols_opened;
+	}
+
+	TAILQ_REMOVE(&g_lvs_loads, load, link);
+	spdk_poller_unregister(&load->open_retry_poller);
+	free(load);
+
+	cb_fn(cb_arg, lvs, lvols_found, lvols_opened, lvserrno);
+
+	if (g_lvs_fini_start_pending && TAILQ_EMPTY(&g_lvs_loads)) {
+		/*
+		 * Module fini waited for this load: go on, once lib/lvol is off the stack.
+		 * (spdk_thread_send_msg() aborts rather than fail.)
+		 */
+		g_lvs_fini_start_pending = false;
+		spdk_thread_send_msg(spdk_get_thread(), vbdev_lvs_fini_start_continue, NULL);
+	}
 }
 
+/* Completion of the unload of a store that lib/lvol loaded but that cannot be used */
 static void
 _vbdev_lvs_examine_failed(void *cb_arg, int lvserrno)
 {
-	struct spdk_lvs_req *req = cb_arg;
+	struct vbdev_lvs_load *load = cb_arg;
 
 	if (vbdev_lvs_unload_refused(lvserrno)) {
-		/* Still loaded: try again in a while. The examine ends with the unload. */
-		vbdev_lvs_unload_retry_later(req->lvol_store, _vbdev_lvs_examine_failed, req);
+		/* Still loaded: try again in a while. The load ends with the unload. */
+		vbdev_lvs_unload_retry_later(load->lvs, _vbdev_lvs_examine_failed, load);
 		return;
 	}
 
 	/* The store is gone */
-	req->lvol_store = NULL;
-	_vbdev_lvs_examine_done(req, req->lvserrno);
+	load->lvs = NULL;
+	_vbdev_lvs_examine_done(load, load->lvserrno);
+}
+
+/*
+ * Completion of the abandon unload of a store whose base was removed while its lvols opened. A
+ * refused unload is retried until the store is gone (its lvs_bdev has base_removed set); the
+ * load fails either way. The store, and maybe the base bdev, may be freed by now: no names.
+ */
+static void
+_vbdev_lvs_examine_removed_cb(void *cb_arg, int lvserrno)
+{
+	struct vbdev_lvs_load *load = cb_arg;
+
+	if (vbdev_lvs_unload_refused(lvserrno)) {
+		SPDK_NOTICELOG("unload of an lvstore whose base was removed during its load refused "
+			       "(%d); retried until the store is gone\n", lvserrno);
+	} else if (lvserrno != 0) {
+		SPDK_NOTICELOG("lvstore whose base was removed during its load unloaded with error "
+			       "%d\n", lvserrno);
+	}
+
+	load->lvs = NULL;
+	_vbdev_lvs_examine_done(load, -ENODEV);
+}
+
+/* Every lvol open of the load is over */
+static void
+_vbdev_lvs_examine_opened(struct vbdev_lvs_load *load)
+{
+	struct lvol_store_bdev *lvs_bdev;
+
+	load->opening = false;
+
+	if (load->remove_pending) {
+		/*
+		 * The base went away during the load: unload the whole store, abandoned (this load
+		 * served nothing yet, and the base may be failing), and fail the load. The lvs_bdev
+		 * exists, and is not being removed: no removal could start while the lvols opened.
+		 */
+		SPDK_NOTICELOG("bdev %s was removed during the load of lvstore %s: unloading the "
+			       "store (abandoned)\n", spdk_bdev_get_name(load->bdev), load->lvs->name);
+		lvs_bdev = vbdev_get_lvs_bdev_by_lvs(load->lvs);
+		assert(lvs_bdev != NULL);
+		if (lvs_bdev != NULL) {
+			lvs_bdev->base_removed = true;
+		}
+		/*
+		 * Abandoned before anything can refuse the unload: if it is refused, its retries
+		 * (the hot-remove's, normal unloads) write nothing either.
+		 */
+		vbdev_lvs_unload_ext(load->lvs, true, _vbdev_lvs_examine_removed_cb, load);
+		return;
+	}
+
+	SPDK_INFOLOG(vbdev_lvol, "Opening lvols finished\n");
+	_vbdev_lvs_examine_done(load, 0);
+}
+
+static void _vbdev_lvs_examine_finish(void *cb_arg, struct spdk_lvol *lvol, int lvolerrno);
+
+/* Open again the first lvol whose open failed with -ENOMEM */
+static void
+_vbdev_lvs_examine_reopen(struct vbdev_lvs_load *load)
+{
+	struct spdk_lvol_store *lvs = load->lvs;
+	struct spdk_lvol *lvol;
+
+	lvol = TAILQ_FIRST(&lvs->retry_open_lvols);
+	TAILQ_REMOVE(&lvs->retry_open_lvols, lvol, link);
+	TAILQ_INSERT_HEAD(&lvs->lvols, lvol, link);
+	load->opens_in_flight++;
+	spdk_lvol_open(lvol, _vbdev_lvs_examine_finish, load);
+}
+
+static int
+_vbdev_lvs_examine_reopen_poll(void *arg)
+{
+	struct vbdev_lvs_load *load = arg;
+
+	spdk_poller_unregister(&load->open_retry_poller);
+	if (!TAILQ_EMPTY(&load->lvs->retry_open_lvols)) {
+		_vbdev_lvs_examine_reopen(load);
+	}
+
+	return SPDK_POLLER_BUSY;
+}
+
+/*
+ * An open failed with -ENOMEM and no other open is in flight: no completion will open it again,
+ * so the load would never end (nor would a removal of the base that waits for it). Open it again
+ * in a while.
+ */
+static void
+_vbdev_lvs_examine_reopen_later(struct vbdev_lvs_load *load)
+{
+	if (load->open_retry_poller != NULL) {
+		return;
+	}
+	load->open_retry_poller = SPDK_POLLER_REGISTER(_vbdev_lvs_examine_reopen_poll, load,
+				  VBDEV_LVOL_RETRY_US);
+	if (load->open_retry_poller == NULL) {
+		SPDK_ERRLOG("lvol store %s: cannot schedule the retry of an lvol open\n",
+			    load->lvs->name);
+	}
 }
 
 static void
 _vbdev_lvs_examine_finish(void *cb_arg, struct spdk_lvol *lvol, int lvolerrno)
 {
-	struct spdk_lvs_req *req = cb_arg;
-	struct spdk_lvol_store *lvs = req->lvol_store;
+	struct vbdev_lvs_load *load = cb_arg;
+	struct spdk_lvol_store *lvs = load->lvs;
+
+	assert(load->opens_in_flight > 0);
+	load->opens_in_flight--;
 
 	if (lvolerrno != 0) {
 		TAILQ_REMOVE(&lvs->lvols, lvol, link);
 		if (lvolerrno == -ENOMEM) {
 			TAILQ_INSERT_TAIL(&lvs->retry_open_lvols, lvol, link);
+			/* The completion of another open in flight opens it again. */
+			if (load->opens_in_flight == 0) {
+				_vbdev_lvs_examine_reopen_later(load);
+			}
 			return;
 		}
 		SPDK_ERRLOG("Error opening lvol %s\n", lvol->unique_id);
 		lvs->lvol_count--;
 		free(lvol);
+		goto end;
+	}
+
+	if (load->remove_pending) {
+		/* The store is unloaded once the opens are over: no bdev for it */
+		SPDK_INFOLOG(vbdev_lvol, "lvol %s opened, base bdev removed: no bdev\n",
+			     lvol->unique_id);
+		lvs->lvols_opened++;
 		goto end;
 	}
 
@@ -2100,15 +2393,11 @@ _vbdev_lvs_examine_finish(void *cb_arg, struct spdk_lvol *lvol, int lvolerrno)
 
 end:
 	if (!TAILQ_EMPTY(&lvs->retry_open_lvols)) {
-		lvol = TAILQ_FIRST(&lvs->retry_open_lvols);
-		TAILQ_REMOVE(&lvs->retry_open_lvols, lvol, link);
-		TAILQ_INSERT_HEAD(&lvs->lvols, lvol, link);
-		spdk_lvol_open(lvol, _vbdev_lvs_examine_finish, req);
+		_vbdev_lvs_examine_reopen(load);
 		return;
 	}
 	if (lvs->lvols_opened >= lvs->lvol_count) {
-		SPDK_INFOLOG(vbdev_lvol, "Opening lvols finished\n");
-		_vbdev_lvs_examine_done(req, 0);
+		_vbdev_lvs_examine_opened(load);
 	}
 }
 
@@ -2164,44 +2453,53 @@ _vbdev_lvs_examine_cb(void *arg, struct spdk_lvol_store *lvol_store, int lvserrn
 	struct lvol_store_bdev *lvs_bdev;
 	struct spdk_lvs_with_handle_req *req = (struct spdk_lvs_with_handle_req *)arg;
 	struct spdk_lvol *lvol, *tmp;
-	struct spdk_lvs_req *ori_req = req->cb_arg;
+	struct vbdev_lvs_load *load = req->cb_arg;
 
 	if (lvserrno == -EEXIST) {
 		SPDK_INFOLOG(vbdev_lvol,
 			     "Name for lvolstore on device %s conflicts with name for already loaded lvs\n",
 			     req->base_bdev->name);
 		/* On error blobstore destroys bs_dev itself */
-		_vbdev_lvs_examine_done(ori_req, lvserrno);
+		_vbdev_lvs_examine_done(load, lvserrno);
 		goto end;
 	} else if (lvserrno != 0) {
 		SPDK_INFOLOG(vbdev_lvol, "Lvol store not found on %s\n", req->base_bdev->name);
 		/* On error blobstore destroys bs_dev itself */
-		_vbdev_lvs_examine_done(ori_req, lvserrno);
+		_vbdev_lvs_examine_done(load, lvserrno);
 		goto end;
 	}
 
+	load->lvs = lvol_store;
+
 	/*
-	 * On the two failures below, this process never used the store, and another module may
-	 * hold its base: abandon it before the unload, which then writes nothing to the base (no
-	 * used masks, no clean flag on a store that may be dirty).
+	 * On the failures below, this process never used the store, and the base may be gone or
+	 * held by another module: abandon it before the unload, which then writes nothing to the
+	 * base (no used masks, no clean flag on a store that may be dirty).
 	 */
+	if (load->remove_pending) {
+		SPDK_NOTICELOG("bdev %s was removed during the load of lvstore %s: unloading the "
+			       "store (abandoned)\n", req->base_bdev->name, lvol_store->name);
+		load->lvserrno = -ENODEV;
+		spdk_lvs_set_abandoned(lvol_store);
+		spdk_lvs_unload(lvol_store, _vbdev_lvs_examine_failed, load);
+		goto end;
+	}
+
 	lvserrno = spdk_bs_bdev_claim(lvol_store->bs_dev, &g_lvol_if);
 	if (lvserrno != 0) {
 		SPDK_INFOLOG(vbdev_lvol, "Lvol store base bdev already claimed by another bdev\n");
-		ori_req->lvserrno = lvserrno;
-		ori_req->lvol_store = lvol_store;
+		load->lvserrno = lvserrno;
 		spdk_lvs_set_abandoned(lvol_store);
-		spdk_lvs_unload(lvol_store, _vbdev_lvs_examine_failed, ori_req);
+		spdk_lvs_unload(lvol_store, _vbdev_lvs_examine_failed, load);
 		goto end;
 	}
 
 	lvs_bdev = calloc(1, sizeof(*lvs_bdev));
 	if (!lvs_bdev) {
 		SPDK_ERRLOG("Cannot alloc memory for lvs_bdev\n");
-		ori_req->lvserrno = -ENOMEM;
-		ori_req->lvol_store = lvol_store;
+		load->lvserrno = -ENOMEM;
 		spdk_lvs_set_abandoned(lvol_store);
-		spdk_lvs_unload(lvol_store, _vbdev_lvs_examine_failed, ori_req);
+		spdk_lvs_unload(lvol_store, _vbdev_lvs_examine_failed, load);
 		goto end;
 	}
 
@@ -2214,16 +2512,23 @@ _vbdev_lvs_examine_cb(void *arg, struct spdk_lvol_store *lvol_store, int lvserrn
 		     req->base_bdev->name);
 
 	lvol_store->lvols_opened = 0;
-
-	ori_req->lvol_store = lvol_store;
+	load->lvols_found = lvol_store->lvol_count;
 
 	if (TAILQ_EMPTY(&lvol_store->lvols)) {
 		SPDK_INFOLOG(vbdev_lvol, "Lvol store examination done\n");
-		_vbdev_lvs_examine_done(ori_req, 0);
+		_vbdev_lvs_examine_done(load, 0);
 	} else {
-		/* Open all lvols */
+		/*
+		 * Open all lvols. Until the last open is over, the store cannot be removed. Every
+		 * open counts as in flight from the start: one that fails at once with -ENOMEM is
+		 * opened again by a later completion.
+		 */
+		load->opening = true;
+		TAILQ_FOREACH(lvol, &lvol_store->lvols, link) {
+			load->opens_in_flight++;
+		}
 		TAILQ_FOREACH_SAFE(lvol, &lvol_store->lvols, link, tmp) {
-			spdk_lvol_open(lvol, _vbdev_lvs_examine_finish, ori_req);
+			spdk_lvol_open(lvol, _vbdev_lvs_examine_finish, load);
 		}
 	}
 
@@ -2237,18 +2542,35 @@ end:
 	free(req);
 }
 
+/*
+ * Load the store on bdev with action, and report the result to cb_fn. The load is tracked in
+ * g_lvs_loads until it is over, its lvol opens included.
+ */
 static void
-_vbdev_lvs_examine(struct spdk_bdev *bdev, struct spdk_lvs_req *ori_req,
-		   void (*action)(struct spdk_bs_dev *bs_dev, spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg))
+_vbdev_lvs_examine(struct spdk_bdev *bdev,
+		   void (*action)(struct spdk_bs_dev *bs_dev, spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg),
+		   vbdev_lvs_load_cb cb_fn, void *cb_arg)
 {
 	struct spdk_bs_dev *bs_dev;
 	struct spdk_lvs_with_handle_req *req;
+	struct vbdev_lvs_load *load;
 	int rc;
+
+	load = calloc(1, sizeof(*load));
+	if (load == NULL) {
+		SPDK_ERRLOG("Cannot alloc memory for vbdev lvol store load\n");
+		cb_fn(cb_arg, NULL, 0, 0, -ENOMEM);
+		return;
+	}
+	load->bdev = bdev;
+	load->cb_fn = cb_fn;
+	load->cb_arg = cb_arg;
+	TAILQ_INSERT_TAIL(&g_lvs_loads, load, link);
 
 	req = calloc(1, sizeof(*req));
 	if (req == NULL) {
 		SPDK_ERRLOG("Cannot alloc memory for vbdev lvol store request pointer\n");
-		_vbdev_lvs_examine_done(ori_req, -ENOMEM);
+		_vbdev_lvs_examine_done(load, -ENOMEM);
 		return;
 	}
 
@@ -2256,13 +2578,13 @@ _vbdev_lvs_examine(struct spdk_bdev *bdev, struct spdk_lvs_req *ori_req,
 					 NULL, &bs_dev);
 	if (rc < 0) {
 		SPDK_INFOLOG(vbdev_lvol, "Cannot create bs dev on %s\n", bdev->name);
-		_vbdev_lvs_examine_done(ori_req, rc);
 		free(req);
+		_vbdev_lvs_examine_done(load, rc);
 		return;
 	}
 
 	req->base_bdev = bdev;
-	req->cb_arg = ori_req;
+	req->cb_arg = load;
 
 	/* Until _vbdev_lvs_examine_cb(), which every load calls. */
 	g_lvs_inflight++;
@@ -2270,12 +2592,10 @@ _vbdev_lvs_examine(struct spdk_bdev *bdev, struct spdk_lvs_req *ori_req,
 }
 
 static void
-vbdev_lvs_examine_done(void *arg, int lvserrno)
+vbdev_lvs_examine_done(void *cb_arg, struct spdk_lvol_store *lvs, int lvols_found,
+		       int lvols_opened, int lvserrno)
 {
-	struct spdk_lvs_req *req = arg;
-
 	spdk_bdev_module_examine_done(&g_lvol_if);
-	free(req);
 }
 
 static void
@@ -2292,8 +2612,6 @@ vbdev_lvs_load(struct spdk_bs_dev *bs_dev, spdk_lvs_op_with_handle_complete cb_f
 static void
 vbdev_lvs_examine_disk(struct spdk_bdev *bdev)
 {
-	struct spdk_lvs_req *req;
-
 	if (spdk_bdev_get_md_size(bdev) != 0) {
 		SPDK_INFOLOG(vbdev_lvol, "Cannot create bs dev on %s\n which is formatted with metadata",
 			     bdev->name);
@@ -2301,17 +2619,18 @@ vbdev_lvs_examine_disk(struct spdk_bdev *bdev)
 		return;
 	}
 
-	req = calloc(1, sizeof(*req));
-	if (req == NULL) {
-		SPDK_ERRLOG("Cannot alloc memory for vbdev lvol store request pointer\n");
+	/*
+	 * Two loads of one store would both write to it (recovery, unfinished snapshots) before
+	 * either claims its base.
+	 */
+	if (vbdev_lvs_load_find(bdev) != NULL) {
+		SPDK_INFOLOG(vbdev_lvol, "bdev %s: an lvstore load is in progress already\n",
+			     bdev->name);
 		spdk_bdev_module_examine_done(&g_lvol_if);
 		return;
 	}
 
-	req->cb_fn = vbdev_lvs_examine_done;
-	req->cb_arg = req;
-
-	_vbdev_lvs_examine(bdev, req, vbdev_lvs_load);
+	_vbdev_lvs_examine(bdev, vbdev_lvs_load, vbdev_lvs_examine_done, NULL);
 }
 
 struct spdk_lvol *

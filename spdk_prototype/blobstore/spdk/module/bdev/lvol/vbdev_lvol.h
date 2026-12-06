@@ -82,9 +82,12 @@ void vbdev_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, v
  * Unload the lvol store: unregister its lvol bdevs, close its lvols, unload it. With abandon,
  * spdk_lvs_set_abandoned() first: from then on nothing more is written to the base, host
  * writes to its lvol bdevs fail with -EIO, and the unload writes neither the used masks nor
- * the clean flag. A store that is not loaded, or that is already being removed (a normal
- * unload or a hot-remove in progress), gets -ENODEV and is not abandoned.
- * vbdev_lvs_unload() is vbdev_lvs_unload_ext() without abandon.
+ * the clean flag. The store is abandoned before anything can refuse the unload, so a refused
+ * unload with abandon (-EBUSY, -ENOMEM) leaves it loaded but abandoned, and the caller retries
+ * until the unload goes through. A store that is not loaded, or that is already being removed
+ * (a normal unload or a hot-remove in progress), gets -ENODEV and is not abandoned. A store
+ * whose load is still opening its lvols gets -EBUSY (vbdev_lvs_destruct() refuses it with
+ * -EBUSY too). vbdev_lvs_unload() is vbdev_lvs_unload_ext() without abandon.
  *
  * cb_fn gets the result of spdk_lvs_unload(): 0 or -EIO once the store is unloaded and its base
  * released; -EBUSY or -ENOMEM when the unload was refused and the store is still loaded (its
@@ -144,7 +147,8 @@ void vbdev_lvol_rename(struct spdk_lvol *lvol, const char *new_lvol_name,
 /**
  * Destroy a logical volume
  *
- * Fails with -EBUSY while a close or a destroy of the lvol is in progress (a delete in flight).
+ * Fails with -EBUSY while a close or a destroy of the lvol is in progress (a delete in flight),
+ * and while the load of its store is still opening the store's lvols.
  * When its close fails other than with -ENOMEM, the lvol is closed anyway and the destroy goes
  * on (on a failing base, lib/lvol then removes the lvol even if its blob delete fails).
  *
