@@ -1908,16 +1908,34 @@ blob_load(spdk_bs_sequence_t *seq, struct spdk_blob *blob,
 			     blob_load_cpl, ctx);
 }
 
+/* How far a persist got in replacing the blob's md pages (all but the root
+ * page, whose place is fixed by the blob id). A persist that fails uses it to
+ * leave the pages consistent for the next one: blob_persist_failed(). */
+enum blob_persist_md_step {
+	/* No md page claimed. */
+	BLOB_PERSIST_MD_NONE,
+	/* blob_persist_generate_new_md() claimed the new pages (active.pages). */
+	BLOB_PERSIST_MD_CLAIMED,
+	/* The root page write was submitted: the root page on disk may point at
+	 * the old pages (clean.pages) or at the new ones. */
+	BLOB_PERSIST_MD_ROOT_SUBMITTED,
+	/* The root page points at the new pages; the old ones were released. */
+	BLOB_PERSIST_MD_OLD_RELEASED,
+};
+
 struct spdk_blob_persist_ctx {
 	struct spdk_blob		*blob;
 
 	struct spdk_blob_md_page	*pages;
 	uint32_t			next_extent_page;
 	struct spdk_blob_md_page	*extent_page;
+	enum blob_persist_md_step	md_step;
 
 	spdk_bs_sequence_t		*seq;
 	spdk_bs_sequence_cpl		cb_fn;
 	void				*cb_arg;
+	/* The result of the persist this ctx waited for. */
+	int				bserrno;
 	TAILQ_ENTRY(spdk_blob_persist_ctx) link;
 };
 
@@ -2005,7 +2023,7 @@ blob_persist_complete_cb(void *arg)
 	struct spdk_blob_persist_ctx *ctx = arg;
 
 	/* Call user callback */
-	ctx->cb_fn(ctx->seq, ctx->cb_arg, 0);
+	ctx->cb_fn(ctx->seq, ctx->cb_arg, ctx->bserrno);
 
 	/* Free the memory */
 	spdk_free(ctx->pages);
@@ -2013,6 +2031,74 @@ blob_persist_complete_cb(void *arg)
 }
 
 static void blob_persist_start(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno);
+
+/*
+ * A persist failed. The blob stays DIRTY (blob_persist_generate_new_md() marked
+ * it CLEAN before writing), so a later sync or close writes it again instead of
+ * returning success with the change still not on disk. Its md pages are left so
+ * that this retry neither leaks pages nor releases one twice:
+ * - before the root page write was submitted, nothing on disk points at the
+ *   new pages: release them;
+ * - once it was submitted, the root page on disk may point at the old pages or
+ *   at the new ones: keep both in clean.pages, which the next persist zeroes
+ *   and releases once it has written its own root page;
+ * - once the old pages were released, only the new ones are left.
+ */
+static void
+blob_persist_failed(struct spdk_blob_persist_ctx *ctx)
+{
+	struct spdk_blob	*blob = ctx->blob;
+	struct spdk_blob_store	*bs = blob->bs;
+	uint32_t		*pages, base, num_new, i;
+
+	blob->state = SPDK_BLOB_STATE_DIRTY;
+	/* Until a persist succeeds: a later failure that stops before its own
+	 * root write leaves this root page on disk. */
+	if (ctx->md_step >= BLOB_PERSIST_MD_ROOT_SUBMITTED) {
+		blob->md_root_may_be_new = true;
+	}
+
+	switch (ctx->md_step) {
+	case BLOB_PERSIST_MD_NONE:
+		return;
+	case BLOB_PERSIST_MD_CLAIMED:
+		spdk_spin_lock(&bs->used_lock);
+		for (i = 1; i < blob->active.num_pages; i++) {
+			bs_release_md_page(bs, blob->active.pages[i]);
+		}
+		spdk_spin_unlock(&bs->used_lock);
+		return;
+	case BLOB_PERSIST_MD_OLD_RELEASED:
+		blob->clean.num_pages = spdk_min(blob->clean.num_pages, 1);
+	/* fallthrough */
+	case BLOB_PERSIST_MD_ROOT_SUBMITTED:
+		if (blob->active.num_pages <= 1) {
+			return;
+		}
+		/* Entry 0 is the root page, which is never released by a persist. */
+		base = spdk_max(blob->clean.num_pages, 1);
+		num_new = blob->active.num_pages - 1;
+		pages = realloc(blob->clean.pages, (base + num_new) * sizeof(*pages));
+		if (pages == NULL) {
+			SPDK_ERRLOG("blob 0x%" PRIx64 ": %" PRIu32 " md pages stay in use until a dirty "
+				    "load rebuilds the md page mask\n", blob->id, num_new);
+			return;
+		}
+		pages[0] = bs_blobid_to_page(blob->id);
+		memcpy(&pages[base], &blob->active.pages[1], num_new * sizeof(*pages));
+		blob->clean.pages = pages;
+		blob->clean.num_pages = base + num_new;
+		return;
+	}
+}
+
+static void
+blob_persist_start_next(void *arg)
+{
+	struct spdk_blob_persist_ctx *ctx = arg;
+
+	bs_mark_dirty(ctx->seq, ctx->blob->bs, blob_persist_start, ctx);
+}
 
 static void
 blob_persist_complete(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ctx *ctx, int bserrno)
@@ -2022,13 +2108,19 @@ blob_persist_complete(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ctx *ctx
 
 	if (bserrno == 0) {
 		blob_mark_clean(blob);
+		blob->md_root_may_be_new = false;
+	} else {
+		blob_persist_failed(ctx);
 	}
 
 	assert(ctx == TAILQ_FIRST(&blob->persists_to_complete));
 
-	/* Complete all persists that were pending when the current persist started */
+	/* Complete all persists that were pending when the current persist started.
+	 * Each gets the result: only the first one's sequence carried the I/O, and
+	 * an error without I/O (e.g. no free md page) reaches no sequence. */
 	TAILQ_FOREACH_SAFE(next_persist, &blob->persists_to_complete, link, tmp) {
 		TAILQ_REMOVE(&blob->persists_to_complete, next_persist, link);
+		next_persist->bserrno = bserrno;
 		spdk_thread_send_msg(spdk_get_thread(), blob_persist_complete_cb, next_persist);
 	}
 
@@ -2041,7 +2133,17 @@ blob_persist_complete(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ctx *ctx
 	next_persist = TAILQ_FIRST(&blob->persists_to_complete);
 
 	blob->state = SPDK_BLOB_STATE_DIRTY;
-	bs_mark_dirty(seq, blob->bs, blob_persist_start, next_persist);
+	if (bserrno != 0) {
+		/* After the completions queued above: a waiter undoes the in-memory
+		 * change of its failed persist in its completion (a failed insert
+		 * clears its extent table entry, blob_insert_cluster_undo()), and the
+		 * next persist must not write that change. */
+		spdk_thread_send_msg(spdk_get_thread(), blob_persist_start_next, next_persist);
+		return;
+	}
+	/* On the next persist's own sequence: seq is finished by the completion
+	 * queued above, and may be reused while this persist still does I/O. */
+	bs_mark_dirty(next_persist->seq, blob->bs, blob_persist_start, next_persist);
 }
 
 static void
@@ -2266,6 +2368,10 @@ blob_persist_zero_pages_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 
 	spdk_spin_unlock(&bs->used_lock);
 
+	if (ctx->md_step == BLOB_PERSIST_MD_ROOT_SUBMITTED) {
+		ctx->md_step = BLOB_PERSIST_MD_OLD_RELEASED;
+	}
+
 	/* Move on to clearing clusters */
 	blob_persist_clear_clusters(seq, ctx);
 }
@@ -2341,6 +2447,7 @@ blob_persist_write_page_root(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	/* The first page in the metadata goes where the blobid indicates */
 	lba = bs_md_page_to_lba(bs, bs_blobid_to_page(blob->id));
 
+	ctx->md_step = BLOB_PERSIST_MD_ROOT_SUBMITTED;
 	bs_sequence_write_dev(seq, page, lba, lba_count,
 			      blob_persist_zero_pages, ctx);
 }
@@ -2511,26 +2618,30 @@ blob_persist_generate_new_md(struct spdk_blob_persist_ctx *ctx)
 	struct spdk_blob *blob = ctx->blob;
 	struct spdk_blob_store *bs = blob->bs;
 	uint64_t i;
-	uint32_t page_num;
+	uint32_t page_num, num_pages;
 	void *tmp;
 	int rc;
 
-	/* Generate the new metadata */
-	rc = blob_serialize(blob, &ctx->pages, &blob->active.num_pages);
+	/* Generate the new metadata. Into a local count: blob_serialize() sets it
+	 * to 0 before its first allocation, and a failure must not leave
+	 * active.num_pages at 0, which means that the blob is being deleted (the
+	 * next persist would delete it). */
+	rc = blob_serialize(blob, &ctx->pages, &num_pages);
 	if (rc < 0) {
 		blob_persist_complete(seq, ctx, rc);
 		return;
 	}
 
-	assert(blob->active.num_pages >= 1);
+	assert(num_pages >= 1);
 
 	/* Resize the cache of page indices */
-	tmp = realloc(blob->active.pages, blob->active.num_pages * sizeof(*blob->active.pages));
+	tmp = realloc(blob->active.pages, num_pages * sizeof(*blob->active.pages));
 	if (!tmp) {
 		blob_persist_complete(seq, ctx, -ENOMEM);
 		return;
 	}
 	blob->active.pages = tmp;
+	blob->active.num_pages = num_pages;
 
 	/* Assign this metadata to pages. This requires two passes - one to verify that there are
 	 * enough pages and a second to actually claim them. The used_lock is held across
@@ -2543,7 +2654,9 @@ blob_persist_generate_new_md(struct spdk_blob_persist_ctx *ctx)
 		page_num = spdk_bit_array_find_first_clear(bs->used_md_pages, page_num);
 		if (page_num == UINT32_MAX) {
 			spdk_spin_unlock(&bs->used_lock);
-			blob_persist_complete(seq, ctx, -ENOMEM);
+			/* Out of md pages: the metadata region is full. Not -ENOMEM,
+			 * which the bdev layer retries without end. */
+			blob_persist_complete(seq, ctx, -ENOSPC);
 			return;
 		}
 		page_num++;
@@ -2563,6 +2676,7 @@ blob_persist_generate_new_md(struct spdk_blob_persist_ctx *ctx)
 		page_num++;
 	}
 	spdk_spin_unlock(&bs->used_lock);
+	ctx->md_step = BLOB_PERSIST_MD_CLAIMED;
 	ctx->pages[i - 1].crc = blob_md_page_calc_crc(&ctx->pages[i - 1]);
 	/* Start writing the metadata from last page to first */
 	blob->state = SPDK_BLOB_STATE_CLEAN;
@@ -6550,6 +6664,28 @@ spdk_blob_get_next_unallocated_io_unit(struct spdk_blob *blob, uint64_t offset)
 
 /* START spdk_bs_create_blob */
 
+/* Release the clusters and extent pages that blob_resize() claimed for a thick
+ * blob being created. */
+static void
+bs_create_blob_release_clusters(struct spdk_blob *blob)
+{
+	struct spdk_blob_store *bs = blob->bs;
+	uint64_t i;
+
+	assert(spdk_spin_held(&bs->used_lock));
+
+	for (i = 0; i < blob->active.num_clusters; i++) {
+		if (blob->active.clusters[i] != 0) {
+			bs_release_cluster(bs, bs_lba_to_cluster(bs, blob->active.clusters[i]));
+		}
+	}
+	for (i = 0; i < blob->active.num_extent_pages; i++) {
+		if (blob->active.extent_pages[i] != 0) {
+			bs_release_md_page(bs, blob->active.extent_pages[i]);
+		}
+	}
+}
+
 static void
 bs_create_blob_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 {
@@ -6560,6 +6696,15 @@ bs_create_blob_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 		spdk_spin_lock(&blob->bs->used_lock);
 		spdk_bit_array_clear(blob->bs->used_blobids, page_idx);
 		bs_release_md_page(blob->bs, page_idx);
+		/* If the root page may be on disk, so may be the blob, and with it the
+		 * clusters it maps: keep them in use until a dirty load rebuilds the
+		 * masks from what is on disk. A leak is safe, a double use is not. */
+		if (!blob->md_root_may_be_new) {
+			bs_create_blob_release_clusters(blob);
+		} else if (blob->active.num_allocated_clusters != 0) {
+			SPDK_NOTICELOG("blob 0x%" PRIx64 ": the clusters of a failed create stay in use "
+				       "until a dirty load\n", blob->id);
+		}
 		spdk_spin_unlock(&blob->bs->used_lock);
 	}
 
@@ -6732,13 +6877,17 @@ bs_create_blob(struct spdk_blob_store *bs,
 error:
 	SPDK_ERRLOG("Failed to create blob: %s, size in clusters/size: %lu (clusters)\n",
 		    spdk_strerror(rc), opts_local.num_clusters);
-	if (blob != NULL) {
-		blob_free(blob);
-	}
 	spdk_spin_lock(&bs->used_lock);
+	if (blob != NULL) {
+		/* Nothing was written: release what blob_resize() claimed. */
+		bs_create_blob_release_clusters(blob);
+	}
 	spdk_bit_array_clear(bs->used_blobids, page_idx);
 	bs_release_md_page(bs, page_idx);
 	spdk_spin_unlock(&bs->used_lock);
+	if (blob != NULL) {
+		blob_free(blob);
+	}
 	cb_fn(cb_arg, 0, rc);
 }
 
@@ -9586,14 +9735,37 @@ struct spdk_blob_write_extent_page_ctx {
 	struct spdk_blob_md_page	*page;
 };
 
+/* The extent page that frees the cluster is written (bserrno == 0), or not. */
 static void
 blob_free_cluster_msg_cb(void *arg, int bserrno)
 {
 	struct spdk_blob_cluster_op_ctx *ctx = arg;
+	struct spdk_blob *blob = ctx->blob;
 
-	spdk_spin_lock(&ctx->blob->bs->used_lock);
-	bs_release_cluster(ctx->blob->bs, ctx->cluster);
-	spdk_spin_unlock(&ctx->blob->bs->used_lock);
+	if (bserrno == 0) {
+		spdk_spin_lock(&blob->bs->used_lock);
+		bs_release_cluster(blob->bs, ctx->cluster);
+		spdk_spin_unlock(&blob->bs->used_lock);
+	} else {
+		/* The extent page on disk may still map the cluster, or not: a
+		 * failed write may still have reached the disk. Keep the cluster in
+		 * use: released while the disk maps it, it could be given to another
+		 * blob. It leaks until a dirty load rebuilds the masks. Leave the
+		 * slot unmapped, as blob_free_cluster_msg() left it: mapped again, a
+		 * later write would go to a cluster that the extent page on disk may
+		 * no longer map, with nothing to rewrite that page (the blob is not
+		 * dirty), and the acknowledged data would be gone after a reload.
+		 * Unmapped, the next write to the slot allocates a new cluster.
+		 * Disk and memory agree again once the extent page is next written
+		 * from memory (an insert or a free in its range, such as that
+		 * write). Until then, if the failed write did not land, the extent
+		 * page on disk still maps the cluster: a retried unmap of the slot
+		 * completes without I/O, and a reload maps the cluster again, with
+		 * whatever the device's unmap left in it. The unmap fails. */
+		SPDK_NOTICELOG("blob 0x%" PRIx64 ": freeing cluster %" PRIu32 " (cluster %" PRIu32
+			       " of the blob) failed: %d; it stays in use until a dirty load\n",
+			       blob->id, ctx->cluster, ctx->cluster_num, bserrno);
+	}
 
 	if (ctx->blob->use_extent_table) {
 		blob_op_cluster_rm_and_trigger(ctx);
@@ -9884,7 +10056,16 @@ blob_close_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 {
 	struct spdk_blob *blob = cb_arg;
 
-	if (bserrno == 0) {
+	/*
+	 * On any error except -ENOMEM the metadata could not be written and will
+	 * not be retried by close; the blob is closed anyway so that teardown on a
+	 * failing base completes. -ENOMEM means an allocation failed, normally
+	 * before the blob's md pages were written (the super block or extent
+	 * pages may have been; a bs_dev may also complete an I/O with -ENOMEM);
+	 * the blob stays open and dirty, and a retry is safe at any step
+	 * (blob_persist_failed()).
+	 */
+	if (bserrno != -ENOMEM) {
 		blob->open_ref--;
 		if (blob->open_ref == 0) {
 			/*
@@ -9912,6 +10093,20 @@ blob_close_esnap_done(void *cb_arg, struct spdk_blob *blob, int bserrno)
 	if (bserrno != 0) {
 		SPDK_DEBUGLOG(blob_esnap, "blob 0x%" PRIx64 ": close failed with error %d\n",
 			      blob->id, bserrno);
+		/*
+		 * The blob stays open: its esnap channels were not destroyed. Keep
+		 * the rule of blob_close_cpl() that a close leaves a blob open only
+		 * with -ENOMEM. The only other error, -ENODEV from
+		 * spdk_for_each_channel() (io_device gone or being unregistered),
+		 * cannot happen while a blob is open, as spdk_bs_unload() refuses
+		 * to unload then. In both cases nothing of the close was attempted
+		 * yet.
+		 */
+		if (bserrno != -ENOMEM) {
+			SPDK_ERRLOG("blob 0x%" PRIx64 ": destroying esnap channels failed: %d\n",
+				    blob->id, bserrno);
+			bserrno = -ENOMEM;
+		}
 		bs_sequence_finish(seq, bserrno);
 		return;
 	}

@@ -148,6 +148,11 @@ struct spdk_blob {
 	TAILQ_HEAD(, spdk_blob_persist_ctx) pending_persists;
 	TAILQ_HEAD(, spdk_blob_persist_ctx) persists_to_complete;
 
+	/* A persist of this blob failed after it submitted the write of its
+	 * root md page, and none has succeeded since: the root page on disk may
+	 * hold md that was never reported as written. */
+	bool		md_root_may_be_new;
+
 	TAILQ_HEAD(, spdk_blob_cluster_op_ctx) cluster_op_queue;
 
 	/* Number of data clusters retrieved from extent table,
