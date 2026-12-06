@@ -439,10 +439,12 @@ spdk_blob_resize(struct spdk_blob *blob, uint64_t sz, spdk_blob_op_complete cb_f
 
 DEFINE_STUB(spdk_blob_set_read_only, int, (struct spdk_blob *blob), 0);
 
+static int g_blob_sync_md_rc;
+
 void
 spdk_blob_sync_md(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg)
 {
-	cb_fn(cb_arg, 0);
+	cb_fn(cb_arg, g_blob_sync_md_rc);
 }
 
 void
@@ -2024,6 +2026,15 @@ lvol_rename(void)
 	CU_ASSERT(g_lvserrno == -EEXIST);
 	CU_ASSERT_STRING_NOT_EQUAL(lvol2->name, "lvol_new");
 
+	/* The md sync fails: the blob gets its old name back, which a later
+	 * md write of the (still dirty) blob writes. */
+	g_blob_sync_md_rc = -EIO;
+	spdk_lvol_rename(lvol, "lvol_failed", op_complete, NULL);
+	CU_ASSERT(g_lvserrno == -EIO);
+	CU_ASSERT_STRING_EQUAL(lvol->name, "lvol_new");
+	CU_ASSERT_STRING_EQUAL(lvol->blob->name, "lvol_new");
+	g_blob_sync_md_rc = 0;
+
 	spdk_lvol_close(lvol, op_complete, NULL);
 	spdk_lvol_destroy(lvol, op_complete, NULL);
 
@@ -2093,6 +2104,17 @@ lvs_rename(void)
 	/* reverting lvs2 new name to proper value */
 	snprintf(lvs2->new_name, sizeof(lvs2->new_name), "unimportant_lvs_name");
 	CU_ASSERT_STRING_EQUAL(lvs2->new_name, "unimportant_lvs_name");
+
+	/* The md sync fails: the super blob gets its old name back before its
+	 * close, which writes it (the blob is still dirty). */
+	g_blob_sync_md_rc = -EIO;
+	spdk_lvs_rename(lvs, "failed_lvs_name", op_complete, NULL);
+	CU_ASSERT(g_lvserrno == -EIO);
+	CU_ASSERT_STRING_EQUAL(lvs->name, "new_lvs_name");
+	CU_ASSERT_STRING_EQUAL(lvs->new_name, "new_lvs_name");
+	SPDK_CU_ASSERT_FATAL(lvs->super_blob != NULL);
+	CU_ASSERT_STRING_EQUAL(lvs->super_blob->name, "new_lvs_name");
+	g_blob_sync_md_rc = 0;
 
 	/* Simulate error while lvs rename */
 	g_lvs_rename_blob_open_error = true;

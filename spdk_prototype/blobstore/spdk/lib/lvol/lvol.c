@@ -783,9 +783,18 @@ lvs_rename_sync_cb(void *cb_arg, int lvolerrno)
 {
 	struct spdk_lvs_req *req = cb_arg;
 	struct spdk_blob *blob = req->lvol_store->super_blob;
+	int rc;
 
 	if (lvolerrno < 0) {
 		req->lvserrno = lvolerrno;
+		/* A blob whose md sync failed stays dirty, so the close below would
+		 * still write the new name, while the store keeps the old one. */
+		rc = spdk_blob_set_xattr(blob, "name", req->lvol_store->name,
+					 strlen(req->lvol_store->name) + 1);
+		if (rc != 0) {
+			SPDK_ERRLOG("Cannot restore the name of lvol store %s: %d\n",
+				    req->lvol_store->name, rc);
+		}
 	}
 
 	spdk_blob_close(blob, lvs_rename_cb, req);
@@ -1486,9 +1495,17 @@ static void
 lvol_rename_cb(void *cb_arg, int lvolerrno)
 {
 	struct spdk_lvol_req *req = cb_arg;
+	int rc;
 
 	if (lvolerrno != 0) {
 		SPDK_ERRLOG("Lvol rename operation failed\n");
+		/* A blob whose md sync failed stays dirty, so its next md write
+		 * would still write the new name, while the lvol keeps the old one. */
+		rc = spdk_blob_set_xattr(req->lvol->blob, "name", req->lvol->name,
+					 strlen(req->lvol->name) + 1);
+		if (rc != 0) {
+			SPDK_ERRLOG("Cannot restore the name of lvol %s: %d\n", req->lvol->name, rc);
+		}
 	} else {
 		snprintf(req->lvol->name, sizeof(req->lvol->name), "%s", req->name);
 	}
