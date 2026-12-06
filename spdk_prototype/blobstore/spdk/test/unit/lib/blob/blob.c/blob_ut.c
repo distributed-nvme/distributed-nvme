@@ -4891,6 +4891,7 @@ blob_write_extent_page_refuses_md0(void)
  * bs_dev_common completes I/O in submission order, so a race with an I/O in
  * flight needs one held. A read may come as read, readv or readv_ext (a blob's
  * back device reads with readv), or as the source of a copy (copy offload).
+ * ut_hold_unmap() holds an unmap the same way.
  */
 enum held_io_kind {
 	HELD_WRITE,
@@ -4898,6 +4899,7 @@ enum held_io_kind {
 	HELD_READV,
 	HELD_READV_EXT,
 	HELD_COPY,
+	HELD_UNMAP,
 };
 
 static struct {
@@ -4912,6 +4914,7 @@ static struct {
 	int iovcnt;
 	struct spdk_blob_ext_io_opts *ext_io_opts;
 	uint64_t dst_lba, copy_count;
+	uint64_t unmap_count;
 	struct spdk_bs_dev_cb_args *cb_args;
 } g_held_io;
 static struct spdk_bs_dev g_held_io_dev_fns;
@@ -4994,6 +4997,27 @@ held_copy(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, uint64_t dst
 }
 
 static void
+held_unmap(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, uint64_t lba,
+	   uint64_t lba_count, struct spdk_bs_dev_cb_args *cb_args)
+{
+	if (held_io_take(HELD_UNMAP, dev, channel, lba, 0, cb_args)) {
+		g_held_io.unmap_count = lba_count;
+		return;
+	}
+	g_held_io_dev_fns.unmap(dev, channel, lba, lba_count, cb_args);
+}
+
+static void
+ut_hold_unmap(struct spdk_blob_store *bs, uint64_t lba)
+{
+	memset(&g_held_io, 0, sizeof(g_held_io));
+	g_held_io.armed = true;
+	g_held_io.lba = lba;
+	g_held_io_dev_fns = *bs->dev;
+	bs->dev->unmap = held_unmap;
+}
+
+static void
 ut_hold_io(struct spdk_blob_store *bs, bool is_read, uint64_t lba)
 {
 	memset(&g_held_io, 0, sizeof(g_held_io));
@@ -5029,6 +5053,7 @@ ut_release_held_io(struct spdk_blob_store *bs, bool fail)
 	bs->dev->readv_ext = g_held_io_dev_fns.readv_ext;
 	bs->dev->write = g_held_io_dev_fns.write;
 	bs->dev->copy = g_held_io_dev_fns.copy;
+	bs->dev->unmap = g_held_io_dev_fns.unmap;
 	g_held_io.held = false;
 	if (fail) {
 		spdk_thread_send_msg(spdk_get_thread(), held_io_fail, g_held_io.cb_args);
@@ -5055,6 +5080,10 @@ ut_release_held_io(struct spdk_blob_store *bs, bool fail)
 	case HELD_COPY:
 		g_held_io_dev_fns.copy(g_held_io.dev, g_held_io.channel, g_held_io.dst_lba,
 				       g_held_io.lba, g_held_io.copy_count, g_held_io.cb_args);
+		break;
+	case HELD_UNMAP:
+		g_held_io_dev_fns.unmap(g_held_io.dev, g_held_io.channel, g_held_io.lba,
+					g_held_io.unmap_count, g_held_io.cb_args);
 		break;
 	}
 }
@@ -5923,6 +5952,311 @@ blob_alloc_md_sync_fails(void)
 	SPDK_CU_ASSERT_FATAL(channel != NULL);
 	ut_read_unit_is(blob, channel, 1, 0xA9);
 	ut_check_cluster_map(blob);
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+}
+
+struct ut_op_result {
+	bool done;
+	int rc;
+	spdk_blob_id id;
+};
+
+static void
+ut_op_result_cpl(void *cb_arg, int bserrno)
+{
+	struct ut_op_result *r = cb_arg;
+
+	r->done = true;
+	r->rc = bserrno;
+}
+
+static void
+ut_op_result_id_cpl(void *cb_arg, spdk_blob_id blobid, int bserrno)
+{
+	struct ut_op_result *r = cb_arg;
+
+	r->id = blobid;
+	ut_op_result_cpl(cb_arg, bserrno);
+}
+
+/*
+ * After blob_snapshot_waits_for_cluster_free: the clone holds a new cluster 0
+ * with the write, and nothing else. If the unmap freed cluster 0 (freed), it
+ * did so before the snapshot swapped the cluster maps, so the snapshot holds
+ * cluster 1 only; if the unmap failed, the snapshot holds both clusters, and
+ * the clone's cluster 0 is a copy of the snapshot's.
+ */
+static void
+ut_check_snapshot_of_free(struct spdk_blob_store *bs, spdk_blob_id clone_id,
+			  spdk_blob_id snap_id, bool freed)
+{
+	struct spdk_io_channel *channel = spdk_bs_alloc_io_channel(bs);
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
+	struct spdk_blob *clone, *snapshot;
+
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	spdk_bs_open_blob(bs, clone_id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	clone = g_blob;
+	spdk_bs_open_blob(bs, snap_id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	snapshot = g_blob;
+	ut_check_cluster_map(clone);
+	ut_check_cluster_map(snapshot);
+	CU_ASSERT(clone->active.clusters[0] != 0);
+	CU_ASSERT(clone->active.clusters[1] == 0);
+	CU_ASSERT((snapshot->active.clusters[0] == 0) == freed);
+	CU_ASSERT(snapshot->active.clusters[1] != 0);
+	ut_read_unit_is(clone, channel, 1, 0x5A);
+	ut_read_unit_is(clone, channel, cluster_io, 0xC3);
+	if (!freed) {
+		ut_read_unit_is(clone, channel, 0, 0xC3);
+	}
+	ut_read_unit_is(snapshot, channel, 0, freed ? 0x00 : 0xC3);
+	ut_read_unit_is(snapshot, channel, cluster_io, 0xC3);
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	spdk_blob_close(snapshot, blob_op_complete, NULL);
+	poll_threads();
+	spdk_blob_close(clone, blob_op_complete, NULL);
+	poll_threads();
+}
+
+enum ut_free_in_flight {
+	/* the device unmap is held */
+	UT_FREE_UNMAP_HELD,
+	/* the free waits behind another blob's free, whose md write is held */
+	UT_FREE_QUEUED,
+	/* the device unmap is held, then fails */
+	UT_FREE_UNMAP_FAILS,
+};
+
+/*
+ * A snapshot requested while a cluster free of the blob is in flight waits for
+ * it. A whole-cluster unmap of a thin blob backed by zeroes frees the cluster:
+ * the device unmap, then, one free at a time per channel, the cluster map and
+ * extent page update on the md thread, which reads the blob's map and extent
+ * table as they are when it runs. Here the device unmap of cluster 0 is held
+ * (UT_FREE_UNMAP_HELD), or the free waits on its channel behind the free of
+ * another blob's cluster, whose metadata write is held (UT_FREE_QUEUED). The
+ * snapshot must not complete until the free has, and a write to cluster 0
+ * issued meanwhile is frozen; then the snapshot holds cluster 1 only, and the
+ * write lands in a new cluster of the clone. If the unmap fails
+ * (UT_FREE_UNMAP_FAILS), the snapshot completes once it has, and holds both
+ * clusters. The same after a reload.
+ *
+ * Before the freeze waited for frees, the snapshot completed first: it swapped
+ * the cluster maps, the write allocated cluster 0 in the clone (copy-on-write,
+ * with a new extent page), and the free, run on the clone, released the
+ * clone's new cluster. With an extent table the debug build asserts in
+ * blob_free_cluster_msg() (the extent page differs from the one the free
+ * captured at submission); without one, the clone silently loses the cluster
+ * and the acknowledged write.
+ */
+static void
+blob_snapshot_waits_for_cluster_free(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_io_channel *channel;
+	struct spdk_bs_channel *bs_channel;
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
+	struct spdk_blob_free_cluster_ctx *head;
+	struct ut_op_result unmap, other_unmap, snap, write;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob, *other = NULL;
+	spdk_blob_id id, snap_id;
+	uint8_t x[BLOCKLEN], y[BLOCKLEN];
+	uint64_t free_before, lba, free_after;
+	int mode;
+	bool queued, fails;
+
+	memset(x, 0xC3, sizeof(x));
+	memset(y, 0x5A, sizeof(y));
+	for (mode = UT_FREE_UNMAP_HELD; mode <= UT_FREE_UNMAP_FAILS; mode++) {
+		queued = mode == UT_FREE_QUEUED;
+		fails = mode == UT_FREE_UNMAP_FAILS;
+		channel = spdk_bs_alloc_io_channel(bs);
+		SPDK_CU_ASSERT_FATAL(channel != NULL);
+		bs_channel = spdk_io_channel_get_ctx(channel);
+		ut_spdk_blob_opts_init(&opts);
+		opts.thin_provision = true;
+		opts.num_clusters = 2;
+		blob = ut_blob_create_and_open(bs, &opts);
+		id = spdk_blob_get_id(blob);
+		spdk_blob_io_write(blob, channel, x, 0, 1, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		spdk_blob_io_write(blob, channel, x, cluster_io, 1, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		if (queued) {
+			opts.num_clusters = 1;
+			other = ut_blob_create_and_open(bs, &opts);
+			spdk_blob_io_write(other, channel, x, 0, 1, blob_op_complete, NULL);
+			poll_threads();
+			CU_ASSERT(g_bserrno == 0);
+		}
+		free_before = spdk_bs_free_cluster_count(bs);
+		memset(&unmap, 0, sizeof(unmap));
+		memset(&other_unmap, 0, sizeof(other_unmap));
+		memset(&snap, 0, sizeof(snap));
+		memset(&write, 0, sizeof(write));
+
+		if (queued) {
+			/* The other blob's free writes its extent page, or without an
+			 * extent table its md: hold that write. */
+			lba = g_use_extent_table ?
+			      bs_md_page_to_lba(bs, other->active.extent_pages[0]) :
+			      bs_md_page_to_lba(bs, bs_blobid_to_page(spdk_blob_get_id(other)));
+			ut_hold_io(bs, false, lba);
+			spdk_blob_io_unmap(other, channel, 0, cluster_io, ut_op_result_cpl,
+					   &other_unmap);
+		} else {
+			ut_hold_unmap(bs, blob->active.clusters[0]);
+		}
+		spdk_blob_io_unmap(blob, channel, 0, cluster_io, ut_op_result_cpl, &unmap);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_held_io.held);
+		CU_ASSERT(!unmap.done && !other_unmap.done);
+		/* The free has not run: cluster 0 is still mapped. */
+		CU_ASSERT(blob->active.clusters[0] != 0);
+		head = TAILQ_FIRST(&bs_channel->pending_free_cluster);
+		if (queued) {
+			SPDK_CU_ASSERT_FATAL(head != NULL && TAILQ_NEXT(head, link) != NULL);
+			CU_ASSERT(head->blob == other);
+			CU_ASSERT(TAILQ_NEXT(head, link)->blob == blob);
+		} else {
+			CU_ASSERT(head == NULL);
+		}
+
+		snap.id = SPDK_BLOBID_INVALID;
+		spdk_bs_create_snapshot(bs, id, NULL, ut_op_result_id_cpl, &snap);
+		poll_threads();
+		CU_ASSERT(!snap.done);
+		spdk_blob_io_write(blob, channel, y, 1, 1, ut_op_result_cpl, &write);
+		poll_threads();
+		CU_ASSERT(!write.done);
+
+		ut_release_held_io(bs, fails);
+		poll_threads();
+		CU_ASSERT(unmap.done && (fails ? unmap.rc != 0 : unmap.rc == 0));
+		CU_ASSERT(!queued || (other_unmap.done && other_unmap.rc == 0));
+		CU_ASSERT(snap.done && snap.rc == 0);
+		snap_id = snap.id;
+		SPDK_CU_ASSERT_FATAL(snap_id != SPDK_BLOBID_INVALID);
+		CU_ASSERT(write.done && write.rc == 0);
+		/* The clone took a cluster for the write. Cluster 0 went back unless
+		 * the unmap failed, and the other blob's cluster went back. */
+		free_after = free_before - 1 + (fails ? 0 : 1) + (queued ? 1 : 0);
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_after);
+
+		spdk_blob_close(blob, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		if (queued) {
+			ut_blob_close_and_delete(bs, other);
+		}
+		spdk_bs_free_io_channel(channel);
+		poll_threads();
+		ut_check_snapshot_of_free(bs, id, snap_id, !fails);
+		ut_bs_reload(&bs, NULL);
+		ut_check_snapshot_of_free(bs, id, snap_id, !fails);
+
+		spdk_bs_delete_blob(bs, id, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+		spdk_bs_delete_blob(bs, snap_id, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+	}
+}
+
+/*
+ * The other users of the freeze wait for a cluster free in flight too. A
+ * resize that shrinks a thin blob is requested while the free of cluster 1,
+ * whose device unmap is held, is in flight: the resize must not complete until
+ * the free has. Then the blob holds cluster 0 only, and the same after a
+ * reload. Before the freeze waited for frees, the resize completed first, the
+ * md sync after it released cluster 1 and shrank the cluster map, and the free
+ * then read the map past its end (a heap overflow, which ASAN reports).
+ */
+static void
+blob_resize_waits_for_cluster_free(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_io_channel *channel;
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
+	struct ut_op_result unmap = {}, resize = {};
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	uint8_t x[BLOCKLEN];
+	uint64_t free_before;
+	spdk_blob_id id;
+
+	memset(x, 0xC3, sizeof(x));
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 2;
+	blob = ut_blob_create_and_open(bs, &opts);
+	id = spdk_blob_get_id(blob);
+	spdk_blob_io_write(blob, channel, x, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_blob_io_write(blob, channel, x, cluster_io, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	free_before = spdk_bs_free_cluster_count(bs);
+
+	ut_hold_unmap(bs, blob->active.clusters[1]);
+	spdk_blob_io_unmap(blob, channel, cluster_io, cluster_io, ut_op_result_cpl, &unmap);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_held_io.held);
+	CU_ASSERT(!unmap.done);
+
+	spdk_blob_resize(blob, 1, ut_op_result_cpl, &resize);
+	poll_threads();
+	CU_ASSERT(!resize.done);
+	/* A sync meanwhile persists whatever the resize has done so far. */
+	spdk_blob_sync_md(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+
+	ut_release_held_io(bs, false);
+	poll_threads();
+	CU_ASSERT(unmap.done && unmap.rc == 0);
+	CU_ASSERT(resize.done && resize.rc == 0);
+	spdk_blob_sync_md(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(blob->active.num_clusters == 1);
+	CU_ASSERT(blob->active.clusters[0] != 0);
+	ut_check_cluster_map(blob);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before + 1);
+	ut_read_unit_is(blob, channel, 0, 0xC3);
+
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_bs_reload(&bs, NULL);
+	spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	blob = g_blob;
+	CU_ASSERT(spdk_blob_get_num_clusters(blob) == 1);
+	CU_ASSERT(blob->active.clusters[0] != 0);
+	ut_check_cluster_map(blob);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before + 1);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_read_unit_is(blob, channel, 0, 0xC3);
 	spdk_bs_free_io_channel(channel);
 	poll_threads();
 	ut_blob_close_and_delete(bs, blob);
@@ -11983,6 +12317,8 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite_bs, blob_alloc_failure_fails_queued_ops);
 		CU_ADD_TEST(suite_bs, blob_alloc_window_other_channel);
 		CU_ADD_TEST(suite_bs, blob_alloc_md_sync_fails);
+		CU_ADD_TEST(suite_bs, blob_snapshot_waits_for_cluster_free);
+		CU_ADD_TEST(suite_bs, blob_resize_waits_for_cluster_free);
 		CU_ADD_TEST(suite_bs, blob_thin_prov_rw);
 		CU_ADD_TEST(suite, blob_thin_prov_write_count_io);
 		CU_ADD_TEST(suite, blob_thin_prov_unmap_cluster);

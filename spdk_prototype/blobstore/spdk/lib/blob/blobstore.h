@@ -208,7 +208,7 @@ struct spdk_blob_store {
 };
 
 /* A freeze of `blob` (blob_freeze_io) waiting on a channel for the channel's
- * cluster allocation of the blob to complete (blob_io_sync). */
+ * cluster allocation and cluster frees of the blob to complete (blob_io_sync). */
 struct spdk_bs_freeze_wait {
 	struct spdk_io_channel_iter	*iter;
 	struct spdk_blob		*blob;
@@ -230,7 +230,8 @@ struct spdk_bs_channel {
 	TAILQ_HEAD(, spdk_bs_request_set) need_cluster_alloc;
 	TAILQ_HEAD(, spdk_bs_request_set) queued_io;
 
-	/* Freezes waiting for this channel's cluster allocation of their blob. */
+	/* Freezes waiting for this channel's cluster allocation or cluster frees
+	 * of their blob. */
 	TAILQ_HEAD(, spdk_bs_freeze_wait) freeze_waits;
 	/* The cluster whose allocation is in flight on this channel, if any.
 	 * Its allocating op is the head of need_cluster_alloc. */
@@ -241,6 +242,9 @@ struct spdk_bs_channel {
 	struct spdk_blob_md_page        *release_cluster_page;
 
 	TAILQ_HEAD(, spdk_blob_free_cluster_ctx) pending_free_cluster;
+	/* Every cluster free submitted on this channel and not complete: those
+	 * whose device unmap is in flight, then those in pending_free_cluster. */
+	TAILQ_HEAD(, spdk_blob_free_cluster_ctx) frees_in_flight;
 
 	RB_HEAD(blob_esnap_channel_tree, blob_esnap_channel) esnap_channels;
 };

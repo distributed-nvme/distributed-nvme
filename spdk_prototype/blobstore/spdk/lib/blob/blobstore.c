@@ -48,6 +48,7 @@ static void blob_write_extent_page_with(struct spdk_blob *blob, uint32_t extent,
 static void blob_write_extent_page(struct spdk_blob *blob, uint32_t extent, uint64_t cluster_num,
 				   struct spdk_blob_md_page *page, spdk_blob_op_complete cb_fn, void *cb_arg);
 static void blob_freeze_io(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg);
+static bool bs_channel_freeing(struct spdk_bs_channel *ch, struct spdk_blob *blob);
 
 static void bs_shallow_copy_cluster_find_next(void *cb_arg);
 
@@ -500,16 +501,27 @@ bs_channel_allocating(struct spdk_bs_channel *ch, struct spdk_blob *blob)
 	return op != NULL && op->u.user_op.blob == blob;
 }
 
+/* Whether a freeze of the blob must wait on this channel. */
+static bool
+bs_channel_changing_map(struct spdk_bs_channel *ch, struct spdk_blob *blob)
+{
+	return bs_channel_allocating(ch, blob) || bs_channel_freeing(ch, blob);
+}
+
 /*
- * A freeze completes only when no cluster allocation of the blob is in flight.
- * The operations that freeze a blob change what an allocation's insert works
- * on: bs_snapshot_swap_cluster_maps() hands the blob the new snapshot's empty
- * cluster map and extent table, and an insert still in flight then wrote its
+ * A freeze completes only when no cluster allocation and no cluster free of
+ * the blob is in flight. The operations that freeze a blob change what an
+ * allocation's insert or a free works on: bs_snapshot_swap_cluster_maps()
+ * hands the blob the new snapshot's empty cluster map and extent table, and
+ * spdk_blob_resize() shrinks the map. An insert still in flight then wrote its
  * extent page to md page 0 (#3113), or, when its extent page write failed,
  * undid the mapping on the wrong map and released a cluster the snapshot still
- * mapped. New allocations of a frozen blob do not start: its ops are queued on
- * submission (queued_io), including those re-executed when an allocation
- * completes.
+ * mapped. A free still in flight, which captured the extent page at submission
+ * and reads the cluster map only when it runs, released a cluster that a write
+ * after the snapshot had allocated in the clone, or read a shrunk map past its
+ * end. New allocations and frees of a frozen blob do not start: its ops are
+ * queued on submission (queued_io), including those re-executed when an
+ * allocation completes.
  */
 static void
 blob_io_sync(struct spdk_io_channel_iter *i)
@@ -517,7 +529,7 @@ blob_io_sync(struct spdk_io_channel_iter *i)
 	struct freeze_io_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
 	struct spdk_bs_channel *ch = spdk_io_channel_get_ctx(spdk_io_channel_iter_get_channel(i));
 
-	if (bs_channel_allocating(ch, ctx->blob)) {
+	if (bs_channel_changing_map(ch, ctx->blob)) {
 		ctx->wait.iter = i;
 		ctx->wait.blob = ctx->blob;
 		TAILQ_INSERT_TAIL(&ch->freeze_waits, &ctx->wait, link);
@@ -526,15 +538,15 @@ blob_io_sync(struct spdk_io_channel_iter *i)
 	spdk_for_each_channel_continue(i, 0);
 }
 
-/* A cluster allocation on ch completed: resume the freezes of blobs that ch is
- * no longer allocating for. */
+/* A cluster allocation or a cluster free on ch completed: resume the freezes
+ * of blobs that ch is no longer allocating or freeing for. */
 static void
 bs_channel_continue_freezes(struct spdk_bs_channel *ch)
 {
 	struct spdk_bs_freeze_wait *wait, *tmp;
 
 	TAILQ_FOREACH_SAFE(wait, &ch->freeze_waits, link, tmp) {
-		if (!bs_channel_allocating(ch, wait->blob)) {
+		if (!bs_channel_changing_map(ch, wait->blob)) {
 			TAILQ_REMOVE(&ch->freeze_waits, wait, link);
 			spdk_for_each_channel_continue(wait->iter, 0);
 		}
@@ -2737,7 +2749,33 @@ struct spdk_blob_free_cluster_ctx {
 	spdk_bs_sequence_t *seq;
 	TAILQ_ENTRY(spdk_blob_free_cluster_ctx) link;
 	struct spdk_bs_channel *bs_channel;
+	/* in bs_channel->frees_in_flight */
+	TAILQ_ENTRY(spdk_blob_free_cluster_ctx) in_flight_link;
 };
+
+/* A free is in flight from its submission (the device unmap) until it completes
+ * (blob_free_cluster_cpl), wherever it waits meanwhile: for the unmap, behind
+ * another free on the channel (pending_free_cluster), or behind another
+ * cluster op on the same extent page (cluster_op_queue). */
+static bool
+bs_channel_freeing(struct spdk_bs_channel *ch, struct spdk_blob *blob)
+{
+	struct spdk_blob_free_cluster_ctx *ctx;
+
+	TAILQ_FOREACH(ctx, &ch->frees_in_flight, in_flight_link) {
+		if (ctx->blob == blob) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The free is over: a freeze of its blob may no longer have to wait. */
+static void
+bs_channel_free_done(struct spdk_blob_free_cluster_ctx *ctx)
+{
+	TAILQ_REMOVE(&ctx->bs_channel->frees_in_flight, ctx, in_flight_link);
+}
 
 static void
 blob_allocate_and_copy_cluster_cpl(void *cb_arg, int bserrno)
@@ -2784,6 +2822,7 @@ blob_free_cluster_cpl(void *cb_arg, int bserrno)
 	assert(TAILQ_FIRST(&bs_channel->pending_free_cluster) == ctx);
 	TAILQ_REMOVE(&bs_channel->pending_free_cluster, ctx, link);
 	next = TAILQ_FIRST(&bs_channel->pending_free_cluster);
+	bs_channel_free_done(ctx);
 
 	bs_sequence_finish(ctx->seq, bserrno);
 	free(ctx);
@@ -2793,6 +2832,8 @@ blob_free_cluster_cpl(void *cb_arg, int bserrno)
 					       next->extent_page, next->md_page,
 					       blob_free_cluster_cpl, next);
 	}
+
+	bs_channel_continue_freezes(bs_channel);
 }
 
 static void
@@ -3285,10 +3326,13 @@ static void
 spdk_free_cluster_unmap_complete(void *cb_arg, int bserrno)
 {
 	struct spdk_blob_free_cluster_ctx *ctx = cb_arg;
+	struct spdk_bs_channel *bs_channel = ctx->bs_channel;
 
 	if (bserrno) {
+		bs_channel_free_done(ctx);
 		bs_sequence_finish(ctx->seq, bserrno);
 		free(ctx);
+		bs_channel_continue_freezes(bs_channel);
 		return;
 	}
 
@@ -3467,6 +3511,11 @@ blob_request_submit_op_single(struct spdk_io_channel *_ch, struct spdk_blob *blo
 			}
 			free(ctx);
 			return;
+		}
+
+		if (ctx != NULL) {
+			/* A freeze of the blob now waits for this free (blob_io_sync). */
+			TAILQ_INSERT_TAIL(&ctx->bs_channel->frees_in_flight, ctx, in_flight_link);
 		}
 
 		if (is_allocated) {
@@ -3849,6 +3898,7 @@ bs_channel_create(void *io_device, void *ctx_buf)
 	channel->alloc_blob = NULL;
 	TAILQ_INIT(&channel->queued_io);
 	TAILQ_INIT(&channel->pending_free_cluster);
+	TAILQ_INIT(&channel->frees_in_flight);
 
 	RB_INIT(&channel->esnap_channels);
 
@@ -3875,7 +3925,10 @@ bs_channel_destroy(void *io_device, void *ctx_buf)
 
 	blob_esnap_destroy_bs_channel(channel);
 
-	/* need_cluster_alloc is empty: no freeze has anything left to wait for. */
+	/* need_cluster_alloc is empty, and no cluster free is in flight (a channel
+	 * is not destroyed with I/O outstanding): no freeze has anything left to
+	 * wait for. */
+	assert(TAILQ_EMPTY(&channel->frees_in_flight));
 	bs_channel_continue_freezes(channel);
 	assert(TAILQ_EMPTY(&channel->freeze_waits));
 
