@@ -4535,6 +4535,53 @@ methods:
         description: |-
           Recover the logical volume store (scan its metadata to rebuild the used masks) even if it
           was unloaded cleanly
+  - name: bdev_lvol_unload_lvstore
+    description: |
+      Unload a logical volume store without destroying it: unregister the bdevs of its logical
+      volumes, close them, and unload the store, which releases its bdev. The store stays on the
+      bdev and can be loaded again (bdev_lvol_load_lvstore, or examine). Hosts that use the logical
+      volumes through NVMe-oF lose their namespaces: the subsystems remove them when their bdevs are
+      unregistered.
+
+      The answer `true` comes once the store is unloaded, the bdev's descriptor closed and its
+      claim released, so the bdev can be deleted or loaded again at once. Errors use the negative
+      errno as the code. With -ENODEV, no store of that uuid or name is listed (also what a second
+      unload gets), and nothing is abandoned. That does not prove the bdev free, nor the store
+      fenced, in two cases. A store whose removal is in progress (an unload that has not answered
+      yet, bdev_lvol_delete_lvstore, the removal of its bdev, or the shutdown) is no longer
+      listed, but it holds its bdev until that removal ends, and an earlier normal unload still
+      writes its clean state. A store that a load in progress has not read from the bdev yet
+      (bdev_lvol_load_lvstore before it answers, or the load that bdev_examine starts, which
+      answers before the load ends) is not listed yet, and it is loaded, writable, once the load
+      ends. So wait for the answer of the earlier unload, or of the load (load with
+      bdev_lvol_load_lvstore rather than bdev_examine to get one), before taking -ENODEV as
+      "nothing to unload or fence".
+      With -EBUSY or -ENOMEM, the unload was refused and the store is still loaded and listed
+      (the bdevs of its logical volumes may be unregistered already): an operation is in progress
+      on the store or one of its logical volumes, its load is still opening its logical volumes,
+      or memory ran out; retry later. With -EIO, the store is unloaded and its bdev released, but
+      its clean state could not be written (the bdev failed): the next load recovers the store if
+      it was modified since it was loaded (its metadata changed), and finds it clean otherwise.
+
+      With `abandon`, nothing more is written to the bdev from the start of the unload: writes
+      to the logical volumes fail, closing them saves no metadata, and the unload writes neither
+      the used masks nor the clean flag, so the next load recovers the store. For a node that is
+      losing the store to another node. The store is abandoned even if the unload is then refused
+      (-EBUSY, -ENOMEM): it stays loaded but writes nothing more; retry with `abandon` until the
+      answer is true or -EIO.
+    result:
+      type: boolean
+      description: true once the store is unloaded and its bdev released
+    params:
+      - name: uuid
+        type: string
+        description: UUID of the logical volume store to unload
+      - name: lvs_name
+        type: string
+        description: Name of the logical volume store to unload
+      - name: abandon
+        type: boolean
+        description: Write nothing more to the bdev (no metadata, no clean flag)
   - name: bdev_lvol_delete_lvstore
     description: Destroy a logical volume store.
     result:

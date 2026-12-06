@@ -254,6 +254,55 @@ cleanup:
 SPDK_RPC_REGISTER("bdev_lvol_rename_lvstore", rpc_bdev_lvol_rename_lvstore, SPDK_RPC_RUNTIME)
 
 static void
+rpc_bdev_lvol_unload_lvstore_cb(void *cb_arg, int lvserrno)
+{
+	struct spdk_jsonrpc_request *request = cb_arg;
+
+	/*
+	 * 0: unloaded, its base's descriptor closed and its claim released. -EIO: the same, but its
+	 * clean state was not written. -EBUSY, -ENOMEM: refused, the store is still loaded (with
+	 * abandon, abandoned already). -ENODEV: no such store (or its removal is in progress
+	 * already). The handler's lookup answers -ENODEV too for a store being removed, or not yet
+	 * listed by its load: neither proves the base free.
+	 */
+	if (lvserrno != 0) {
+		spdk_jsonrpc_send_error_response(request, lvserrno, spdk_strerror(-lvserrno));
+		return;
+	}
+
+	spdk_jsonrpc_send_bool_response(request, true);
+}
+
+static void
+rpc_bdev_lvol_unload_lvstore(struct spdk_jsonrpc_request *request,
+			     const struct spdk_json_val *params)
+{
+	struct rpc_bdev_lvol_unload_lvstore_ctx req = {};
+	struct spdk_lvol_store *lvs = NULL;
+	int rc;
+
+	if (spdk_json_decode_object(params, rpc_bdev_lvol_unload_lvstore_decoders,
+				    SPDK_COUNTOF(rpc_bdev_lvol_unload_lvstore_decoders), &req)) {
+		SPDK_INFOLOG(lvol_rpc, "spdk_json_decode_object failed\n");
+		spdk_jsonrpc_send_error_response(request, -EINVAL, spdk_strerror(EINVAL));
+		goto cleanup;
+	}
+
+	rc = vbdev_get_lvol_store_by_uuid_xor_name(req.uuid, req.lvs_name, &lvs);
+	if (rc != 0) {
+		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
+		goto cleanup;
+	}
+
+	/* The answer comes from the callback. */
+	vbdev_lvs_unload_ext(lvs, req.abandon, rpc_bdev_lvol_unload_lvstore_cb, request);
+
+cleanup:
+	free_rpc_bdev_lvol_unload_lvstore(&req);
+}
+SPDK_RPC_REGISTER("bdev_lvol_unload_lvstore", rpc_bdev_lvol_unload_lvstore, SPDK_RPC_RUNTIME)
+
+static void
 rpc_lvol_store_destroy_cb(void *cb_arg, int lvserrno)
 {
 	struct spdk_jsonrpc_request *request = cb_arg;

@@ -7752,6 +7752,36 @@ Example response:
 }
 ~~~
 
+### bdev_lvol_unload_lvstore {#rpc_bdev_lvol_unload_lvstore}
+
+{{ bdev_lvol_unload_lvstore_description }}
+
+#### Parameters
+
+Either uuid or lvs_name must be specified, but not both.
+
+{{ bdev_lvol_unload_lvstore_params }}
+
+#### Response
+
+{{ bdev_lvol_unload_lvstore_response }}
+
+#### Example
+
+Example request:
+
+{{ example_request("bdev_lvol_unload_lvstore", "-l", "LVS0", "--abandon") }}
+
+Example response:
+
+~~~json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": true
+}
+~~~
+
 ### bdev_lvol_delete_lvstore {#rpc_bdev_lvol_delete_lvstore}
 
 {{ bdev_lvol_delete_lvstore_description }}

@@ -5053,6 +5053,100 @@ ut_lvs_load_bdev_hotremove(void)
 	g_lvol_store = NULL;
 }
 
+/* The completion of an unload as bdev_lvol_unload_lvstore sees it */
+int g_unload_cb_count;
+int g_unload_rc;
+/* g_bs_dev_destroy_count when the unload called back: the base was released before */
+int g_unload_cb_bs_dev_destroys;
+
+static void
+ut_unload_cb(void *cb_arg, int lvserrno)
+{
+	g_unload_cb_count++;
+	g_unload_rc = lvserrno;
+	g_unload_cb_bs_dev_destroys = g_bs_dev_destroy_count;
+}
+
+/*
+ * What bdev_lvol_unload_lvstore does: find the store by UUID or by name, then
+ * vbdev_lvs_unload_ext(lvs, abandon). It answers from the completion only, once the base's
+ * bs_dev is destroyed (its descriptor closed, its claim released), and a store that is gone is
+ * not found any more (a second unload gets -ENODEV). With abandon, the store is abandoned before
+ * its lvol is closed. A refused unload (-EBUSY or -ENOMEM) answers its error and leaves the store
+ * loaded and listed: found again, and a later unload goes through. A refused unload with abandon
+ * has abandoned the store all the same (it writes nothing more while the agent retries).
+ */
+static void
+ut_lvs_unload_rpc_path(void)
+{
+	struct spdk_lvol_store *lvs;
+	char uuid_str[SPDK_UUID_STRING_LEN];
+	int abandon, destroys;
+
+	for (abandon = 0; abandon < 2; abandon++) {
+		lvs = ut_lvs_create_with_lvol();
+		ut_reset_load_state();
+		spdk_uuid_fmt_lower(uuid_str, sizeof(uuid_str), &lvs->uuid);
+		CU_ASSERT(vbdev_get_lvol_store_by_uuid(uuid_str) == lvs);
+		SPDK_CU_ASSERT_FATAL(vbdev_get_lvol_store_by_name("lvs") == lvs);
+
+		g_unload_cb_count = 0;
+		destroys = g_bs_dev_destroy_count;
+		vbdev_lvs_unload_ext(lvs, abandon, ut_unload_cb, NULL);
+		CU_ASSERT(g_unload_cb_count == 1);
+		CU_ASSERT(g_unload_rc == 0);
+		CU_ASSERT(g_unload_cb_bs_dev_destroys == destroys + 1);
+		CU_ASSERT(g_lvs_set_abandoned_count == abandon);
+		CU_ASSERT(g_lvol_close_count == 1);
+		CU_ASSERT(g_lvol_close_abandoned == (abandon == 1));
+		CU_ASSERT(g_lvs_unload_abandoned == (abandon == 1));
+		CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+		/* A second unload finds nothing (-ENODEV) */
+		CU_ASSERT(vbdev_get_lvol_store_by_uuid(uuid_str) == NULL);
+		CU_ASSERT(vbdev_get_lvol_store_by_name("lvs") == NULL);
+	}
+
+	/* Refused by lib/lvol: the error, and the store stays listed */
+	lvs = ut_lvs_create_with_lvol();
+	ut_reset_load_state();
+	g_lvs_unload_refuse_rc = -EBUSY;
+	g_lvs_unload_refuse_count = 1;
+	g_unload_cb_count = 0;
+	destroys = g_bs_dev_destroy_count;
+	vbdev_lvs_unload_ext(lvs, false, ut_unload_cb, NULL);
+	CU_ASSERT(g_unload_cb_count == 1);
+	CU_ASSERT(g_unload_rc == -EBUSY);
+	CU_ASSERT(g_bs_dev_destroy_count == destroys);
+	CU_ASSERT(vbdev_get_lvol_store_by_name("lvs") == lvs);
+	CU_ASSERT(!TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	/* Refused for lack of memory for the request, with abandon: abandoned, still listed */
+	g_unload_cb_count = 0;
+	MOCK_SET(calloc, NULL);
+	vbdev_lvs_unload_ext(lvs, true, ut_unload_cb, NULL);
+	MOCK_CLEAR(calloc);
+	CU_ASSERT(g_unload_cb_count == 1);
+	CU_ASSERT(g_unload_rc == -ENOMEM);
+	CU_ASSERT(g_lvs_set_abandoned_count == 1);
+	CU_ASSERT(g_lvs_abandoned == lvs);
+	CU_ASSERT(g_bs_dev_destroy_count == destroys);
+	CU_ASSERT(vbdev_get_lvol_store_by_name("lvs") == lvs);
+
+	/* The retry goes through, with the store abandoned */
+	g_unload_cb_count = 0;
+	vbdev_lvs_unload_ext(lvs, true, ut_unload_cb, NULL);
+	CU_ASSERT(g_unload_cb_count == 1);
+	CU_ASSERT(g_unload_rc == 0);
+	CU_ASSERT(g_lvs_set_abandoned_count == 2);
+	CU_ASSERT(g_lvs_unload_abandoned);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	ut_reset_unload_faults();
+	ut_reset_load_state();
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -5118,6 +5212,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, ut_lvs_load_bdev);
 	CU_ADD_TEST(suite, ut_lvs_load_bdev_refused);
 	CU_ADD_TEST(suite, ut_lvs_load_bdev_hotremove);
+	CU_ADD_TEST(suite, ut_lvs_unload_rpc_path);
 
 	allocate_threads(1);
 	set_thread(0);

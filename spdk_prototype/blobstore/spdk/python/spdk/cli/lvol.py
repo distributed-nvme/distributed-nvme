@@ -225,6 +225,22 @@ def add_parser(subparsers):
     p.add_argument('parent_name', help='UUID or name of the external snapshot to become parent of lvol')
     p.set_defaults(func=bdev_lvol_set_parent_bdev)
 
+    def bdev_lvol_unload_lvstore(args):
+        print_json(args.client.bdev_lvol_unload_lvstore(
+                                                     uuid=args.uuid,
+                                                     lvs_name=args.lvs_name,
+                                                     abandon=args.abandon))
+
+    p = subparsers.add_parser('bdev_lvol_unload_lvstore',
+                              help='Unload a logical volume store without destroying it; answers once its '
+                              'bdev is released')
+    p.add_argument('-u', '--uuid', help='UUID of the logical volume store to unload')
+    p.add_argument('-l', '--lvs-name', help='Name of the logical volume store to unload')
+    p.add_argument('--abandon', dest='abandon', action=argparse.BooleanOptionalAction,
+                   help='Write nothing more to the bdev (no metadata, no clean flag): the next load '
+                   'recovers the store')
+    p.set_defaults(func=bdev_lvol_unload_lvstore)
+
     def bdev_lvol_delete_lvstore(args):
         args.client.bdev_lvol_delete_lvstore(
                                           uuid=args.uuid,

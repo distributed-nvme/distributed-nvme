@@ -234,6 +234,24 @@ bdev_lvol_load_lvstore [-h] [--force-recover | --no-force-recover] bdev_name
     optional arguments:
     -h, --help  show help
     --force-recover  recover the lvolstore even if it was unloaded cleanly
+bdev_lvol_unload_lvstore [-h] [-u UUID] [-l LVS_NAME] [--abandon | --no-abandon]
+    Unload an lvolstore without destroying it: its lvol bdevs are
+    unregistered (NVMe-oF hosts lose those namespaces), and its base bdev is
+    released before the answer, so it can be deleted or loaded again at once.
+    Refusals (-EBUSY, -ENOMEM) leave the lvolstore loaded (with --abandon,
+    already abandoned: retry until true or -EIO); -ENODEV: no such
+    lvolstore listed, nothing abandoned (an lvolstore still being removed,
+    or not yet read by a load in progress, is not listed either: wait until
+    that removal or load is over; a load that succeeds leaves the
+    lvolstore listed and loaded, to be unloaded then); -EIO: unloaded and
+    released, but not marked clean.
+    optional arguments:
+    -h, --help  show help
+    -u UUID, --uuid UUID  UUID of the lvolstore
+    -l LVS_NAME, --lvs-name LVS_NAME  name of the lvolstore
+    --abandon  write nothing more to the base bdev (no metadata, no clean
+    flag), for a node that loses the lvolstore to another; the next load
+    recovers it
 bdev_lvol_delete_lvstore [-h] [-u UUID] [-l LVS_NAME]
     Destroy lvolstore on specified bdev. Removes lvolstore along with lvols on
     it. User can identify lvol store by UUID or its name. Note that destroying
