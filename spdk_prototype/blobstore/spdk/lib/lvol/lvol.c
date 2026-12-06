@@ -660,7 +660,7 @@ lvs_opts_copy(const struct spdk_lvs_opts *src, struct spdk_lvs_opts *dst)
 }
 
 static void
-setup_lvs_opts(struct spdk_bs_opts *bs_opts, struct spdk_lvs_opts *o, uint32_t total_clusters,
+setup_lvs_opts(struct spdk_bs_opts *bs_opts, const struct spdk_lvs_opts *o, uint32_t total_clusters,
 	       void *esnap_ctx)
 {
 	assert(o != NULL);
@@ -714,7 +714,8 @@ spdk_lvs_init(struct spdk_bs_dev *bs_dev, struct spdk_lvs_opts *o,
 		return -ENOMEM;
 	}
 
-	setup_lvs_opts(&opts, o, total_clusters, lvs);
+	/* Use the validated copy: fields beyond the caller's opts_size must not be read from o. */
+	setup_lvs_opts(&opts, &lvs_opts, total_clusters, lvs);
 
 	len = strnlen(lvs_opts.name, SPDK_LVS_NAME_MAX);
 	if (len == 0 || len == SPDK_LVS_NAME_MAX) {

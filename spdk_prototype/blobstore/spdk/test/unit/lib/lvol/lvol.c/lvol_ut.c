@@ -780,6 +780,64 @@ lvs_init_opts_success(void)
 	free_dev(&dev);
 }
 
+/*
+ * A caller built against an older struct spdk_lvs_opts passes a smaller opts_size. The fields
+ * beyond it are not the caller's, so spdk_lvs_init must take their defaults, not whatever bytes
+ * follow the caller's struct.
+ */
+static void
+lvs_init_short_opts(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvs_opts defaults;
+	struct spdk_lvs_opts *opts;
+	uint8_t buf[sizeof(struct spdk_lvs_opts) + 64];
+	const size_t fields_end[] = {
+		offsetof(struct spdk_lvs_opts, md_page_size),
+		offsetof(struct spdk_lvs_opts, esnap_bs_dev_create),
+	};
+	size_t i;
+	int rc;
+
+	spdk_lvs_opts_init(&defaults);
+
+	for (i = 0; i < SPDK_COUNTOF(fields_end); i++) {
+		init_dev(&dev);
+
+		memset(buf, 0xFF, sizeof(buf));
+		opts = (struct spdk_lvs_opts *)buf;
+		spdk_lvs_opts_init(opts);
+		snprintf(opts->name, sizeof(opts->name), "lvs");
+		opts->cluster_sz = 8192;
+		opts->opts_size = fields_end[i];
+		/* Everything from the first field the caller doesn't know about on is garbage. */
+		memset(buf + fields_end[i], 0xA5, sizeof(buf) - fields_end[i]);
+
+		g_lvserrno = -1;
+		g_lvol_store = NULL;
+		rc = spdk_lvs_init(&dev.bs_dev, opts, lvol_store_op_with_handle_complete, NULL);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_lvserrno == 0);
+		SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+		SPDK_CU_ASSERT_FATAL(dev.bs != NULL);
+
+		/* The fields within opts_size are honored... */
+		CU_ASSERT(dev.bs->bs_opts.cluster_sz == 8192);
+		/* ...and the ones beyond it get their defaults, not the garbage. */
+		CU_ASSERT(dev.bs->bs_opts.md_page_size == defaults.md_page_size);
+		CU_ASSERT(dev.bs->bs_opts.esnap_bs_dev_create == NULL);
+		CU_ASSERT(dev.bs->esnap_bs_dev_create == NULL);
+
+		g_lvserrno = -1;
+		rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_lvserrno == 0);
+		g_lvol_store = NULL;
+
+		free_dev(&dev);
+	}
+}
+
 static void
 lvs_unload_lvs_is_null_fail(void)
 {
@@ -3589,6 +3647,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, lvs_init_unload_success);
 	CU_ADD_TEST(suite, lvs_init_destroy_success);
 	CU_ADD_TEST(suite, lvs_init_opts_success);
+	CU_ADD_TEST(suite, lvs_init_short_opts);
 	CU_ADD_TEST(suite, lvs_unload_lvs_is_null_fail);
 	CU_ADD_TEST(suite, lvs_names);
 	CU_ADD_TEST(suite, lvol_create_destroy_success);
