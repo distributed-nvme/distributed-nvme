@@ -219,6 +219,18 @@ bdev_lvol_create_lvstore [-h] [-c CLUSTER_SZ] bdev_name lvs_name
     erased. Then original bdev is claimed by
     SPDK, but no additional spdk bdevs are created.
     Returns uuid of created lvolstore.
+    On a bdev whose lvolstore a load is still reading (examine or
+    bdev_lvol_load_lvstore, before the load claims the bdev; with automatic
+    examine on, also right after the bdev is registered, even if empty),
+    it waits until the load is over, then runs: it fails (-EPERM) if the
+    load left an lvolstore holding the bdev, and goes ahead otherwise,
+    also over an lvolstore the load read but could not use (name taken,
+    I/O error, damaged metadata). -ENODEV: the bdev was removed meanwhile;
+    -ESHUTDOWN: the application is shutting down; -EBUSY: another create
+    on the bdev is in progress (retry once it has answered). Errors of a
+    create that waited or started come with the code -32602 and the
+    errno's text; -EBUSY, and errors found before the create starts, come
+    as the errno.
     Optional parameters:
     -h  show help
     -c  CLUSTER_SZ Specifies the size of cluster. By default its 4MiB.

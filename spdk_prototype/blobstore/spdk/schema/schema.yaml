@@ -4465,7 +4465,24 @@ methods:
         type: boolean
         description: Zero a new cluster of a thin provisioned logical volume before mapping it
   - name: bdev_lvol_create_lvstore
-    description: Construct a logical volume store.
+    description: |
+      Construct a logical volume store.
+
+      If a load is still reading the store on the bdev (examine or bdev_lvol_load_lvstore, before
+      the load claims the bdev; with auto examine on, also the short examine of a bdev just
+      registered, even an empty one), the create waits until that load is over, and until any
+      other load of the bdev started before the create does, and then runs as if sent then. It
+      fails with -EPERM if the load left a store holding the bdev. Otherwise it goes ahead, also
+      over a store that the load read but could not use (its name taken by a loaded store, an I/O
+      or memory error, damaged metadata), as a create sent after the load would. It fails with
+      -ENODEV if the bdev is removed while the create waits or runs (or with the create's own error
+      if it failed meanwhile), and with -ESHUTDOWN if the application is shutting down when the
+      load is over. Once the load has claimed the bdev (while it opens the logical volumes), a
+      create fails at once, as before. Errors of a create that waited or started are answered as
+      invalid params (-32602) with the errno's text, as before; so a create that waited and fails
+      with -EPERM gets -32602, where one sent after the load gets -EPERM (-1) as the code. A create
+      on a bdev on which another create is in progress (also one waiting for a load) is refused
+      with the code -EBUSY (-16): retry once that create has answered.
     result:
       type: string
       description: UUID of the created logical volume store is returned.
@@ -4509,13 +4526,16 @@ methods:
       errno as the code: -EPERM (auto examine on, checked first), -ENODEV (no such bdev), -EINVAL
       (the bdev has metadata), -EEXIST (the bdev holds a listed store: loaded, still opening its
       logical volumes, or being unloaded or destroyed), -EBUSY (a load of the bdev that has not
-      listed a store yet is in progress); errors of the load itself, for example -EILSEQ when
-      recovery finds damaged metadata, or -EEXIST when the store's name is taken by another loaded
-      store; and -ENODEV when the bdev is removed during the load. The store is then abandoned and
-      unloaded before the answer; only if the bdev was removed while the logical volumes opened and
-      that unload is refused (an operation in progress, or no memory), the answer comes at once and
-      the abandoned store is unloaded by retries after it, until it is gone. A store that this
-      process could not use is never marked clean.
+      listed a store yet, or the creation of a store on it, is in progress; a creation that waits
+      for a load does not count, it waits for this load too); errors of the load
+      itself, for example -EILSEQ when recovery finds damaged metadata, or -EEXIST when the
+      store's name is taken by another loaded store; and -ENODEV when the bdev is removed during
+      the load. The store is then abandoned and unloaded before the answer; only if the bdev was
+      removed while the logical volumes opened and that unload is refused (an operation in
+      progress, or no memory), the answer comes at once and the abandoned store is unloaded by
+      retries after it, until it is gone. A store that this process could not use is never marked
+      clean. A bdev_lvol_create_lvstore on the bdev sent before the load has read the store waits
+      until the load is over, then runs (and fails with -EPERM if the load left the store loaded).
 
       Until the store has been read from the bdev, it is not listed: bdev_lvol_unload_lvstore does
       not find it (-ENODEV), and neither stops nor abandons the load; while the logical volumes

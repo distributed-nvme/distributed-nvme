@@ -71,6 +71,23 @@ int vbdev_lvs_create(const char *base_bdev_name, const char *name, uint32_t clus
 /*
  * max_growable_size: the size in bytes the lvol store must be able to grow to
  * (spdk_lvs_opts.max_growable_size); 0 for the default.
+ *
+ * vbdev_lvs_create() and vbdev_lvs_create_ext() refuse with -EBUSY, before opening the bdev, a
+ * bdev on which another create is in progress (the new store would be written over the one
+ * being created). On a bdev whose store a load is still reading (examine, with auto examine on
+ * also the short examine of a bdev just registered, or vbdev_lvs_load_bdev(); before the load
+ * claims the bdev), the create returns 0 and waits, with nothing opened, until the load is over
+ * (and any other load of the bdev that starts before the create does). It then starts as if
+ * called then: cb_fn gets -EPERM if the load left a store holding the bdev, -ENODEV if the bdev
+ * is being removed or is gone (even if another bdev has its name by then), and -ESHUTDOWN if
+ * module fini has started; otherwise the create goes ahead, also over a store that the load read
+ * but could not use, as a create called after the load would. Once the load has claimed the
+ * bdev, a create fails at once, as before (the open: -EPERM).
+ *
+ * If the bdev is hot-removed while spdk_lvs_init() runs, the new store is unloaded instead of
+ * listed, and cb_fn gets -ENODEV once the bdev is released; or, if spdk_lvs_init() itself
+ * failed, its own error (lib/lvol then destroys the blobstore after calling back, so the bdev
+ * may still be open, and stays open if that destroy fails).
  */
 int vbdev_lvs_create_ext(const char *base_bdev_name, const char *name, uint32_t cluster_sz,
 			 enum lvs_clear_method clear_method, uint32_t num_md_pages_per_cluster_ratio,
@@ -140,7 +157,8 @@ typedef void (*vbdev_lvs_load_cb)(void *cb_arg, struct spdk_lvol_store *lvs, int
  * -EPERM: auto examine is on (examine loads the stores itself; VBDEV_LVS_LOAD_AUTO_EXAMINE_MSG);
  * -ENODEV: no such bdev; -EINVAL: the bdev has metadata; -EEXIST: the bdev holds a listed store
  * (loaded, still opening its lvols, or being removed); -EBUSY: a load of the bdev that has not
- * listed a store (still reading it, or unloading one it could not use) is in progress.
+ * listed a store (still reading it, or unloading one it could not use), or a create of a store
+ * on it, is in progress (a create waiting for a load does not count: it waits for this load too).
  */
 int vbdev_lvs_load_bdev(const char *base_bdev_name, bool force_recover, vbdev_lvs_load_cb cb_fn,
 			void *cb_arg);

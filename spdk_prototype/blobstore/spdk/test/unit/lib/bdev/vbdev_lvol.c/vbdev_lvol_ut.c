@@ -192,6 +192,12 @@ struct ut_bs_dev {
 	struct spdk_bdev *bdev;
 };
 
+/* spdk_bdev_create_bs_dev() calls (opens of a base), failed ones included */
+int g_create_bs_dev_count;
+
+/* g_bdev is being removed: lib/bdev refuses to open it (-ENODEV), but still finds it by name */
+bool g_bdev_removing;
+
 /* bs_dev->destroy() calls */
 int g_bs_dev_destroy_count;
 
@@ -220,8 +226,9 @@ spdk_bdev_create_bs_dev(const char *bdev_name, bool write,
 	struct spdk_bdev *bdev;
 	struct ut_bs_dev *ut_bs_dev;
 
+	g_create_bs_dev_count++;
 	bdev = spdk_bdev_get_by_name(bdev_name);
-	if (bdev == NULL) {
+	if (bdev == NULL || (bdev == &g_bdev && g_bdev_removing)) {
 		return -ENODEV;
 	}
 
@@ -626,6 +633,9 @@ spdk_bdev_get_opts(struct spdk_bdev_opts *opts, size_t opts_size)
 	opts->bdev_auto_examine = g_bdev_auto_examine;
 }
 
+/* spdk_lvs_init() calls */
+int g_lvs_init_count;
+
 int
 spdk_lvs_init(struct spdk_bs_dev *bs_dev, struct spdk_lvs_opts *o,
 	      spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg)
@@ -633,6 +643,7 @@ spdk_lvs_init(struct spdk_bs_dev *bs_dev, struct spdk_lvs_opts *o,
 	struct spdk_lvol_store *lvs;
 	int error = 0;
 
+	g_lvs_init_count++;
 	if (lvol_store_initialize_fail) {
 		return -1;
 	}
@@ -874,11 +885,25 @@ spdk_bs_get_cluster_size(struct spdk_blob_store *bs)
 	return g_cluster_size;
 }
 
+/*
+ * g_bdev is unregistered (its name is free), and maybe another bdev registered under that name
+ * since (g_bdev_takeover)
+ */
+bool g_bdev_unregistered;
+struct spdk_bdev *g_bdev_takeover;
+
 struct spdk_bdev *
 spdk_bdev_get_by_name(const char *bdev_name)
 {
 	struct spdk_uuid uuid;
 	int rc;
+
+	if (g_bdev_takeover != NULL && !strcmp(g_bdev_takeover->name, bdev_name)) {
+		return g_bdev_takeover;
+	}
+	if (g_bdev_unregistered) {
+		return NULL;
+	}
 
 	if (g_bdev.name != NULL && !strcmp(g_bdev.name, bdev_name)) {
 		return &g_bdev;
@@ -4116,6 +4141,9 @@ ut_reset_load_state(void)
 	g_lvolerrno = 0;
 	g_lvol_open_enomem = -1;
 	lvol_already_opened = false;
+	g_bdev_removing = false;
+	g_bdev_unregistered = false;
+	g_bdev_takeover = NULL;
 }
 
 /*
@@ -4668,6 +4696,558 @@ ut_lvol_examine_open_enomem_retry(void)
 }
 
 /*
+ * The load that g_lvs_op_defer kept in flight fails with lvserrno, as lib/lvol and the blobstore
+ * fail it (an empty bdev: -EILSEQ): no store, and bs_dev destroyed after the callback.
+ */
+static void
+ut_lvs_load_fail_deferred(int lvserrno)
+{
+	spdk_lvs_op_with_handle_complete cb_fn = g_lvs_op_deferred_cb;
+	struct spdk_lvol_store *lvs = g_lvs_op_deferred_lvs;
+	struct spdk_bs_dev *bs_dev;
+	struct spdk_lvol *lvol, *tmp;
+
+	SPDK_CU_ASSERT_FATAL(cb_fn != NULL && lvs != NULL);
+	g_lvs_op_defer = false;
+	g_lvs_op_deferred_cb = NULL;
+	bs_dev = lvs->bs_dev;
+	TAILQ_FOREACH_SAFE(lvol, &lvs->lvols, link, tmp) {
+		TAILQ_REMOVE(&lvs->lvols, lvol, link);
+		free(lvol);
+	}
+	free(lvs->blobstore);
+	free(lvs);
+	cb_fn(g_lvs_op_deferred_arg, NULL, lvserrno);
+	bs_dev->destroy(bs_dev);
+}
+
+/*
+ * A create on a bdev whose store is being loaded used to go ahead at once: spdk_lvs_init() wrote
+ * a new store over the one being loaded before either claim could fail. A refusal (-EBUSY) would
+ * break stock clients: with auto examine on, every bdev just registered is being loaded until
+ * its first read completes, even an empty one, and a create sent right after the registration
+ * (a JSON-RPC batch, a slow base) went through in stock. Now a create sent while lib/lvol reads
+ * the store returns 0 and waits, with nothing opened, until the load is over, then starts from a
+ * message, as if it had been sent then:
+ * - an empty bdev (the load fails, -EILSEQ): the store is created, as in stock; another create
+ *   meanwhile is refused (-EBUSY) before opening anything; zero_on_allocate cannot change while
+ *   it waits; a load of the bdev that starts before the message runs is not held off, and the
+ *   create waits for it too; one that ends at once resumes nothing more;
+ * - a store the load read but could not use (its name taken, -EEXIST): the create goes ahead,
+ *   as a create sent after the load would;
+ * - a bdev with a store (waiting through the lvol opens too): the store holds the bdev, and the
+ *   create fails at the open, as a create sent after the load does, without writing;
+ * - a create sent once lib/lvol has loaded the store (the lvols opening, or the store being
+ *   unloaded after a removal) fails at once at the open, as in stock, without waiting;
+ * - the base removed during the load (before or after the create was sent): the load unloads
+ *   its store, and lib/bdev refuses the create's open (-ENODEV); also when the removal comes
+ *   after the load listed its store but before the create started (the event unloads that
+ *   store); the waiting create itself is not marked;
+ * - the base unregistered and its name taken by another bdev before the message: -ENODEV,
+ *   without opening the other bdev, whose load goes on;
+ * - module fini started meanwhile: fini waits for the load; the create then fails with
+ *   -ESHUTDOWN without opening the bdev, and fini goes on.
+ * Then a create on a bdev with another create in flight is refused with -EBUSY, an examine during
+ * a create is skipped, and a create whose claim failed is in progress until the store it made is
+ * unloaded. (In lib/bdev the read-many-write-one claim of a second store fails while the first
+ * has the bdev open for writing, and a load cannot open a claimed bdev for writing, so two
+ * stores of this module never share a base; the stubs here do not model descriptors.)
+ */
+static void
+ut_lvs_create_during_load(void)
+{
+	struct spdk_bdev bdev2;
+	int num_lvols = g_num_lvols;
+	int rc, opens, i;
+
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	ut_reset_load_state();
+	g_lvs_init_count = 0;
+	g_create_bs_dev_count = 0;
+
+	/* An empty bdev: the create waits for examine's load, which finds no store */
+	g_num_lvols = 0;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	CU_ASSERT(g_lvs_load_count == 1);
+	CU_ASSERT(g_create_bs_dev_count == 1);
+	g_lvserrno = 1;
+	g_lvol_store = NULL;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	/* Waiting: nothing opened, no spdk_lvs_init(), in flight */
+	CU_ASSERT(g_create_bs_dev_count == 1);
+	CU_ASSERT(g_lvs_init_count == 0);
+	SPDK_CU_ASSERT_FATAL(!TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(TAILQ_FIRST(&g_lvs_creates)->waiting);
+	CU_ASSERT(g_lvs_inflight == 2);
+	CU_ASSERT(g_lvserrno == 1);
+	ut_set_zero_on_allocate(true, -EBUSY);
+	/* Another create (by UUID): refused before opening anything */
+	rc = vbdev_lvs_create(DEFAULT_BDEV_UUID, "lvs2", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == -EBUSY);
+	CU_ASSERT(g_create_bs_dev_count == 1);
+	ut_lvs_load_fail_deferred(-EILSEQ);
+	CU_ASSERT(g_examine_done == true);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_loads));
+	/*
+	 * It starts from a message: before it runs, a load of the bdev starts, and is waited for.
+	 * (g_lvserrno is also lvs_load()'s result: 0 for the start of that load.)
+	 */
+	CU_ASSERT(g_lvs_init_count == 0);
+	CU_ASSERT(g_lvserrno == 1);
+	g_examine_done = false;
+	g_lvs_op_defer = true;
+	g_lvserrno = 0;
+	vbdev_lvs_examine_disk(&g_bdev);
+	g_lvserrno = 1;
+	CU_ASSERT(g_lvs_load_count == 2);
+	CU_ASSERT(g_create_bs_dev_count == 2);
+	CU_ASSERT(!TAILQ_EMPTY(&g_lvs_loads));
+	poll_threads();
+	CU_ASSERT(g_create_bs_dev_count == 2);
+	CU_ASSERT(g_lvs_init_count == 0);
+	SPDK_CU_ASSERT_FATAL(!TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(TAILQ_FIRST(&g_lvs_creates)->waiting);
+	CU_ASSERT(g_lvserrno == 1);
+	ut_lvs_load_fail_deferred(-EILSEQ);
+	CU_ASSERT(g_examine_done == true);
+	CU_ASSERT(g_lvs_init_count == 0);
+	poll_threads();
+	CU_ASSERT(g_create_bs_dev_count == 3);
+	CU_ASSERT(g_lvs_init_count == 1);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	CU_ASSERT(strcmp(g_lvol_store->name, "lvs") == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(g_lvs_inflight == 0);
+	ut_lvs_destruct_first();
+
+	/*
+	 * A load that starts before the message and ends at once (its open fails; the stub
+	 * fails it while lvol_already_opened is set) resumes nothing more: the create starts once.
+	 */
+	ut_reset_load_state();
+	g_lvs_init_count = 0;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	g_lvserrno = 1;
+	g_lvol_store = NULL;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	ut_lvs_load_fail_deferred(-EILSEQ);
+	g_examine_done = false;
+	lvol_already_opened = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	lvol_already_opened = false;
+	CU_ASSERT(g_examine_done == true);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_loads));
+	CU_ASSERT(g_lvs_init_count == 0);
+	poll_threads();
+	CU_ASSERT(g_lvs_init_count == 1);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_lvol_store != NULL);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(g_lvs_inflight == 0);
+	ut_lvs_destruct_first();
+
+	/*
+	 * The load read a store but could not use it (its name is taken by a loaded store): the
+	 * bdev is free, and the create goes ahead, as a create sent after the load would.
+	 */
+	ut_reset_load_state();
+	g_lvs_init_count = 0;
+	g_num_lvols = 1;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	g_lvserrno = 1;
+	g_lvol_store = NULL;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	ut_lvs_load_fail_deferred(-EEXIST);
+	CU_ASSERT(g_examine_done == true);
+	poll_threads();
+	CU_ASSERT(g_lvs_init_count == 1);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_lvol_store != NULL);
+	ut_lvs_destruct_first();
+
+	/* A bdev with a store: the create waits through the lvol opens, then fails at the open */
+	ut_reset_load_state();
+	g_lvs_init_count = 0;
+	g_num_lvols = 1;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	opens = g_create_bs_dev_count;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	g_lvol_open_defer = true;
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_lvol_open_deferred_count == 1);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(!TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(TAILQ_FIRST(&g_lvs_creates)->waiting);
+	ut_lvol_open_complete_deferred(0);
+	g_lvol_open_defer = false;
+	CU_ASSERT(g_examine_done == true);
+	CU_ASSERT(g_registered_bdevs == 1);
+	poll_threads();
+	/* The open failed (lib/bdev: -EPERM, the bdev is claimed; the stub: -EINVAL) */
+	CU_ASSERT(g_create_bs_dev_count == opens + 1);
+	CU_ASSERT(g_lvs_init_count == 0);
+	CU_ASSERT(g_lvserrno == -EINVAL);
+	CU_ASSERT(g_lvol_store == NULL);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(g_lvs_inflight == 0);
+	CU_ASSERT(!TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	ut_lvs_destruct_first();
+
+	/*
+	 * A create sent while the lvols open: the load has claimed the bdev, so the open fails at
+	 * once (lib/bdev: -EPERM; the stub: -EINVAL), as in stock: no wait, no callback.
+	 */
+	ut_reset_load_state();
+	g_lvs_init_count = 0;
+	g_num_lvols = 1;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	g_lvol_open_defer = true;
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_lvol_open_deferred_count == 1);
+	opens = g_create_bs_dev_count;
+	g_lvserrno = 1;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == -EINVAL);
+	CU_ASSERT(g_create_bs_dev_count == opens + 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(g_lvs_inflight == 0);
+	ut_lvol_open_complete_deferred(0);
+	g_lvol_open_defer = false;
+	CU_ASSERT(g_examine_done == true);
+	poll_threads();
+	CU_ASSERT(g_lvserrno == 1);
+	CU_ASSERT(g_lvs_init_count == 0);
+	CU_ASSERT(g_registered_bdevs == 1);
+	ut_lvs_destruct_first();
+
+	/*
+	 * A create sent while the load unloads the store of a removed base (lib/lvol loaded it):
+	 * lib/bdev refuses the open at once (-ENODEV), as in stock.
+	 */
+	ut_reset_load_state();
+	g_num_lvols = 0;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	vbdev_lvs_hotremove_cb(&g_bdev);
+	g_bdev_removing = true;
+	g_lvs_unload_defer = true;
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(!TAILQ_EMPTY(&g_lvs_loads));
+	opens = g_create_bs_dev_count;
+	g_lvserrno = 1;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == -ENODEV);
+	CU_ASSERT(g_create_bs_dev_count == opens + 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+	g_lvs_unload_defer = false;
+	ut_lvs_unload_complete();
+	CU_ASSERT(g_examine_done == true);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_loads));
+	poll_threads();
+	CU_ASSERT(g_lvserrno == 1);
+	CU_ASSERT(g_lvs_inflight == 0);
+
+	/*
+	 * The base removed during the load, before or after the create was sent (lib/bdev still
+	 * finds a bdev being removed by its name): the waiting create is not marked; the load
+	 * unloads its store, and the create's open is then refused (-ENODEV)
+	 */
+	for (i = 0; i < 2; i++) {
+		ut_reset_load_state();
+		g_lvs_init_count = 0;
+		g_num_lvols = 0;
+		g_lvs_op_defer = true;
+		vbdev_lvs_examine_disk(&g_bdev);
+		opens = g_create_bs_dev_count;
+		g_lvserrno = 1;
+		if (i == 1) {
+			vbdev_lvs_hotremove_cb(&g_bdev);
+			g_bdev_removing = true;
+		}
+		rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+				      lvol_store_op_with_handle_complete, NULL);
+		CU_ASSERT(rc == 0);
+		if (i == 0) {
+			vbdev_lvs_hotremove_cb(&g_bdev);
+			g_bdev_removing = true;
+		}
+		SPDK_CU_ASSERT_FATAL(!TAILQ_EMPTY(&g_lvs_loads));
+		CU_ASSERT(TAILQ_FIRST(&g_lvs_loads)->remove_pending);
+		SPDK_CU_ASSERT_FATAL(!TAILQ_EMPTY(&g_lvs_creates));
+		CU_ASSERT(TAILQ_FIRST(&g_lvs_creates)->waiting);
+		CU_ASSERT(!TAILQ_FIRST(&g_lvs_creates)->remove_pending);
+		ut_lvs_op_complete_deferred(0);
+		CU_ASSERT(g_lvs_unload_count == 1);
+		CU_ASSERT(g_lvs_unload_abandoned);
+		CU_ASSERT(g_examine_done == true);
+		CU_ASSERT(g_lvserrno == 1);
+		poll_threads();
+		CU_ASSERT(g_lvserrno == -ENODEV);
+		CU_ASSERT(g_create_bs_dev_count == opens + 1);
+		CU_ASSERT(g_lvs_init_count == 0);
+		CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+		CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+		CU_ASSERT(g_lvs_inflight == 0);
+	}
+
+	/* Removed after the load listed its store, before the create started */
+	ut_reset_load_state();
+	g_lvs_init_count = 0;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	opens = g_create_bs_dev_count;
+	g_lvserrno = 1;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_examine_done == true);
+	CU_ASSERT(!TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	vbdev_lvs_hotremove_cb(&g_bdev);
+	g_bdev_removing = true;
+	/* The event was for the store: unloaded */
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	SPDK_CU_ASSERT_FATAL(!TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(!TAILQ_FIRST(&g_lvs_creates)->remove_pending);
+	poll_threads();
+	CU_ASSERT(g_lvserrno == -ENODEV);
+	CU_ASSERT(g_create_bs_dev_count == opens + 1);
+	CU_ASSERT(g_lvs_init_count == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(g_lvs_inflight == 0);
+
+	/*
+	 * Removed during the load, and unregistered once the load released it: before the message
+	 * runs, another bdev registers under the same name and is examined. The create fails with
+	 * -ENODEV without opening the other bdev (whose examine it did not hold off), and that
+	 * bdev's load goes on.
+	 */
+	ut_reset_load_state();
+	g_lvs_init_count = 0;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	vbdev_lvs_hotremove_cb(&g_bdev);
+	g_bdev_removing = true;
+	g_lvserrno = 1;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_examine_done == true);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_loads));
+	memset(&bdev2, 0, sizeof(bdev2));
+	bdev2.name = DEFAULT_BDEV_NAME;
+	SPDK_CU_ASSERT_FATAL(spdk_uuid_parse(&bdev2.uuid,
+					     "11111111-2222-3333-4444-555555555555") == 0);
+	g_bdev_unregistered = true;
+	g_bdev_takeover = &bdev2;
+	g_examine_done = false;
+	g_lvs_op_defer = true;
+	g_lvserrno = 0;
+	vbdev_lvs_examine_disk(&bdev2);
+	g_lvserrno = 1;
+	CU_ASSERT(g_lvs_load_count == 2);
+	CU_ASSERT(vbdev_lvs_load_find(&bdev2) != NULL);
+	opens = g_create_bs_dev_count;
+	g_lvs_op_defer = false;
+	poll_threads();
+	CU_ASSERT(g_lvserrno == -ENODEV);
+	CU_ASSERT(g_create_bs_dev_count == opens);
+	CU_ASSERT(g_lvs_init_count == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(vbdev_lvs_load_find(&bdev2) != NULL);
+	CU_ASSERT(g_lvs_inflight == 1);
+	ut_lvs_load_fail_deferred(-EILSEQ);
+	CU_ASSERT(g_examine_done == true);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_loads));
+	CU_ASSERT(g_lvs_inflight == 0);
+	poll_threads();
+	CU_ASSERT(g_lvs_init_count == 0);
+
+	/* Module fini meanwhile: it waits for the load, the create fails, fini goes on */
+	ut_reset_load_state();
+	g_lvs_init_count = 0;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	opens = g_create_bs_dev_count;
+	g_lvserrno = 1;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	g_fini_start_done_count = 0;
+	vbdev_lvs_fini_start();
+	CU_ASSERT(g_fini_start_done_count == 0);
+	ut_lvs_load_fail_deferred(-EILSEQ);
+	CU_ASSERT(g_fini_start_done_count == 0);
+	CU_ASSERT(g_lvserrno == 1);
+	poll_threads();
+	CU_ASSERT(g_lvserrno == -ESHUTDOWN);
+	CU_ASSERT(g_create_bs_dev_count == opens);
+	CU_ASSERT(g_lvs_init_count == 0);
+	CU_ASSERT(g_fini_start_done_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 0);
+	g_shutdown_started = false;
+	ut_reset_load_state();
+	g_lvs_init_count = 0;
+	g_create_bs_dev_count = 0;
+
+	/* No load: a create goes ahead. Another create meanwhile is refused before any open. */
+	g_lvs_op_defer = true;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvs_init_count == 1);
+	CU_ASSERT(g_create_bs_dev_count == 1);
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs2", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == -EBUSY);
+	CU_ASSERT(g_lvs_init_count == 1);
+	CU_ASSERT(g_create_bs_dev_count == 1);
+	/* An examine meanwhile is done at once, without a load */
+	vbdev_lvs_examine_disk(&g_bdev);
+	CU_ASSERT(g_examine_done == true);
+	CU_ASSERT(g_lvs_load_count == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_loads));
+	g_examine_done = false;
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_lvol_store != NULL);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(g_lvs_inflight == 0);
+	ut_lvs_destruct_first();
+	lvol_already_opened = false;
+
+	/* A create whose claim failed is in progress until its store is unloaded */
+	g_bs_bdev_claim_rc = -EPERM;
+	g_lvs_unload_refuse_rc = -EBUSY;
+	g_lvs_unload_refuse_count = 1;
+	g_lvs_unload_count = 0;
+	g_lvserrno = 1;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvserrno == 1);
+	CU_ASSERT(!TAILQ_EMPTY(&g_lvs_creates));
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs2", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == -EBUSY);
+	CU_ASSERT(g_lvs_init_count == 2);
+	vbdev_lvs_examine_disk(&g_bdev);
+	CU_ASSERT(g_examine_done == true);
+	CU_ASSERT(g_lvs_load_count == 0);
+	g_examine_done = false;
+	spdk_delay_us(VBDEV_LVOL_RETRY_US);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 2);
+	CU_ASSERT(g_lvserrno == -EPERM);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	ut_reset_unload_faults();
+
+	ut_reset_load_state();
+	g_num_lvols = num_lvols;
+	g_lvol_store = NULL;
+}
+
+/*
+ * The base bdev is removed while a create of a store on it is in flight (spdk_lvs_init() not
+ * over): the REMOVE event used to be dropped (no lvs_bdev yet), and the create then claimed the
+ * base and listed the store, which kept the base for ever. Now the event is recorded on the
+ * create in progress; once spdk_lvs_init() is over, the new store is unloaded (normally: this
+ * process created it) instead of claimed, and the create fails with -ENODEV once the base is
+ * released. Again with that unload refused once (-EBUSY): retried 10 ms later, the create still
+ * in progress until then. And with spdk_lvs_init() failing: no store, its own error reported.
+ */
+static void
+ut_lvol_hotremove_during_lvs_create(void)
+{
+	int rc, i;
+
+	for (i = 0; i < 3; i++) {
+		ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+		ut_reset_load_state();
+		g_bs_dev_destroy_count = 0;
+		g_lvserrno = 1;
+		g_lvol_store = NULL;
+		g_lvs_op_defer = true;
+		lvol_store_initialize_cb_fail = (i == 2);
+		rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+				      lvol_store_op_with_handle_complete, NULL);
+		CU_ASSERT(rc == 0);
+		SPDK_CU_ASSERT_FATAL(!TAILQ_EMPTY(&g_lvs_creates));
+
+		vbdev_lvs_hotremove_cb(&g_bdev);
+		CU_ASSERT(TAILQ_FIRST(&g_lvs_creates)->remove_pending);
+		CU_ASSERT(g_lvs_unload_count == 0);
+		CU_ASSERT(g_lvserrno == 1);
+
+		if (i == 2) {
+			/* The stub destroyed bs_dev with the failure, as the blobstore does */
+			ut_lvs_op_complete_deferred(-1);
+			lvol_store_initialize_cb_fail = false;
+			CU_ASSERT(g_lvs_unload_count == 0);
+			CU_ASSERT(g_lvserrno == -1);
+		} else {
+			if (i == 1) {
+				g_lvs_unload_refuse_rc = -EBUSY;
+				g_lvs_unload_refuse_count = 1;
+			}
+			ut_lvs_op_complete_deferred(0);
+			/* Unloaded, normally, instead of claimed */
+			CU_ASSERT(g_lvs_unload_count == 1);
+			CU_ASSERT(g_lvs_set_abandoned_count == 0);
+			CU_ASSERT(!lvol_already_opened);
+			CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+			if (i == 1) {
+				/* Refused: the base is still open, and the create not over */
+				CU_ASSERT(g_bs_dev_destroy_count == 0);
+				CU_ASSERT(g_lvserrno == 1);
+				CU_ASSERT(!TAILQ_EMPTY(&g_lvs_creates));
+				spdk_delay_us(VBDEV_LVOL_RETRY_US);
+				poll_threads();
+				CU_ASSERT(g_lvs_unload_count == 2);
+			}
+			CU_ASSERT(g_lvserrno == -ENODEV);
+		}
+		CU_ASSERT(g_bs_dev_destroy_count == 1);
+		CU_ASSERT(g_lvol_store == NULL);
+		CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+		CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+		CU_ASSERT(g_lvs_inflight == 0);
+		/* Nothing is left pending */
+		spdk_delay_us(10 * VBDEV_LVOL_RETRY_US);
+		poll_threads();
+		CU_ASSERT(g_lvs_unload_count == (i == 2 ? 0 : i + 1));
+	}
+
+	ut_reset_unload_faults();
+	ut_reset_load_state();
+	g_lvol_store = NULL;
+}
+
+/*
  * A rename of a store whose lvols are still opening goes through: the lvols with a bdev get
  * the new alias at once, those still opening (no bdev yet) are skipped by the alias update
  * and get the new name's alias when their bdev is registered.
@@ -4971,6 +5551,89 @@ ut_lvs_load_bdev_refused(void)
 	CU_ASSERT(g_lvs_load_count == 1);
 	ut_lvs_destruct_first();
 
+	/*
+	 * A create of a store on the bdev in progress: while spdk_lvs_init() runs, then while the
+	 * store it made is unloaded after its claim failed (the base is still open)
+	 */
+	ut_reset_load_state();
+	ut_reset_load_cb();
+	g_lvs_op_defer = true;
+	g_lvserrno = 1;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EBUSY);
+	g_bs_bdev_claim_rc = -EPERM;
+	g_lvs_unload_refuse_rc = -EBUSY;
+	g_lvs_unload_refuse_count = 1;
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvserrno == 1);
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EBUSY);
+	spdk_delay_us(VBDEV_LVOL_RETRY_US);
+	poll_threads();
+	CU_ASSERT(g_lvs_unload_count == 2);
+	CU_ASSERT(g_lvserrno == -EPERM);
+	CU_ASSERT(g_lvs_load_count == 0);
+	CU_ASSERT(g_load_cb_count == 0);
+	ut_reset_unload_faults();
+	/* The create is over: the load goes ahead (g_lvserrno is lvs_load()'s result) */
+	g_lvserrno = 0;
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_load_rc == 0);
+	CU_ASSERT(g_lvs_load_count == 1);
+	ut_lvs_destruct_first();
+
+	/*
+	 * A create waiting for the load RPC's load: the load answers first (no store, -EILSEQ);
+	 * while the first load runs, a second one is refused (-EBUSY); after it, before the create
+	 * has started from a message, a load goes ahead (the waiting create holds nothing), and
+	 * the create waits for it too; then the create goes ahead, and the bdev holds its store
+	 * (-EEXIST).
+	 */
+	ut_reset_load_state();
+	ut_reset_load_cb();
+	g_lvs_op_defer = true;
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	g_lvserrno = 1;
+	g_lvol_store = NULL;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EBUSY);
+	ut_lvs_load_fail_deferred(-EILSEQ);
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == -EILSEQ);
+	CU_ASSERT(g_lvserrno == 1);
+	g_lvs_op_defer = true;
+	g_lvserrno = 0;
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	g_lvserrno = 1;
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvs_load_count == 2);
+	poll_threads();
+	CU_ASSERT(g_lvserrno == 1);
+	SPDK_CU_ASSERT_FATAL(!TAILQ_EMPTY(&g_lvs_creates));
+	CU_ASSERT(TAILQ_FIRST(&g_lvs_creates)->waiting);
+	ut_lvs_load_fail_deferred(-EILSEQ);
+	CU_ASSERT(g_load_cb_count == 2);
+	CU_ASSERT(g_load_rc == -EILSEQ);
+	CU_ASSERT(g_lvserrno == 1);
+	poll_threads();
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EEXIST);
+	CU_ASSERT(g_lvs_load_count == 2);
+	CU_ASSERT(g_load_cb_count == 2);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_creates));
+	ut_lvs_destruct_first();
+
 	CU_ASSERT(g_examine_done == false);
 	ut_reset_load_state();
 	g_num_lvols = num_lvols;
@@ -5208,6 +5871,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, ut_lvol_destroy_during_lvol_open);
 	CU_ADD_TEST(suite, ut_bdev_finish_during_load);
 	CU_ADD_TEST(suite, ut_lvol_examine_open_enomem_retry);
+	CU_ADD_TEST(suite, ut_lvs_create_during_load);
+	CU_ADD_TEST(suite, ut_lvol_hotremove_during_lvs_create);
 	CU_ADD_TEST(suite, ut_lvs_rename_during_lvol_open);
 	CU_ADD_TEST(suite, ut_lvs_load_bdev);
 	CU_ADD_TEST(suite, ut_lvs_load_bdev_refused);

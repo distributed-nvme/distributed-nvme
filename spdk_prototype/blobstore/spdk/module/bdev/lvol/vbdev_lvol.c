@@ -72,6 +72,40 @@ struct vbdev_lvs_load {
 
 static TAILQ_HEAD(, vbdev_lvs_load) g_lvs_loads = TAILQ_HEAD_INITIALIZER(g_lvs_loads);
 
+/*
+ * A create of an lvol store in progress: from vbdev_lvs_create_ext() until the store is in
+ * g_spdk_lvol_pairs, or until the create has failed (a store that spdk_lvs_init() made but that
+ * cannot be used is unloaded first). From vbdev_lvs_create_start() on, its descriptor of the base
+ * is open for writing. If spdk_lvs_init() itself fails after the blobstore was initialized,
+ * lib/lvol reports the failure before it destroys that blobstore, and the descriptor may still
+ * be open (or, if that destroy fails, stay open) when the create is over.
+ */
+struct vbdev_lvs_create {
+	/* The context of spdk_lvs_init(); req.base_bdev is the base */
+	struct spdk_lvs_with_handle_req	req;
+	/*
+	 * Sent while a load of the bdev was reading its store: waits, with nothing opened, until
+	 * that load (and any other load of req.base_bdev started meanwhile) is over, then starts
+	 * (vbdev_lvs_create_resume()), as if it had been sent then. Until it starts, req.base_bdev
+	 * only identifies the bdev (it may be gone): it is compared, never dereferenced.
+	 */
+	bool				waiting;
+	/* vbdev_lvs_create_resume() is on its way, from a message */
+	bool				resume_posted;
+	/* For a waiting create: the base's name as the caller gave it, and the store's options */
+	char				*base_bdev_name;
+	struct spdk_lvs_opts		opts;
+	/*
+	 * The base bdev was hot-removed while spdk_lvs_init() ran: once it is over, the new store
+	 * is unloaded instead of claimed and listed, and the create fails with -ENODEV. (A waiting
+	 * create is never marked: lib/bdev refuses its open when it starts.)
+	 */
+	bool				remove_pending;
+	TAILQ_ENTRY(vbdev_lvs_create)	link;
+};
+
+static TAILQ_HEAD(, vbdev_lvs_create) g_lvs_creates = TAILQ_HEAD_INITIALIZER(g_lvs_creates);
+
 /* Module fini waits for the loads in progress to end (see vbdev_lvs_fini_start()) */
 static bool g_lvs_fini_start_pending;
 
@@ -86,6 +120,34 @@ vbdev_lvs_load_find(const struct spdk_bdev *bdev)
 		}
 	}
 	return NULL;
+}
+
+static struct vbdev_lvs_create *
+vbdev_lvs_create_find(const struct spdk_bdev *bdev)
+{
+	struct vbdev_lvs_create *create;
+
+	TAILQ_FOREACH(create, &g_lvs_creates, link) {
+		if (create->req.base_bdev == bdev) {
+			return create;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * A load, or a create that has started, is in progress on bdev. Its descriptor of the bdev is
+ * open for writing and the bdev is not claimed yet (or no more), so a load would write to the
+ * bdev, or read a store being written, before either claim could fail. A create waiting for a
+ * load does not count: it has nothing open, and it also waits for a load that starts before it
+ * does (vbdev_lvs_create_resume()).
+ */
+static bool
+vbdev_lvs_base_busy(const struct spdk_bdev *bdev)
+{
+	struct vbdev_lvs_create *create = vbdev_lvs_create_find(bdev);
+
+	return vbdev_lvs_load_find(bdev) != NULL || (create != NULL && !create->waiting);
 }
 
 /* The store is in g_spdk_lvol_pairs, but its load is still opening its lvols */
@@ -354,6 +416,7 @@ vbdev_lvs_hotremove_cb(struct spdk_bdev *bdev)
 {
 	struct lvol_store_bdev *lvs_bdev;
 	struct vbdev_lvs_load *load;
+	struct vbdev_lvs_create *create;
 
 	/*
 	 * A load in progress first, even if its store is in g_spdk_lvol_pairs already (its lvols
@@ -363,14 +426,31 @@ vbdev_lvs_hotremove_cb(struct spdk_bdev *bdev)
 	 *
 	 * No other store of this module is on the bdev meanwhile. The load's descriptor of the base
 	 * is open for writing from its start until its end, so the read-many-write-one claim of a
-	 * store created on the bdev would fail, and the load could not open a bdev that a store had
-	 * claimed.
+	 * store created on the bdev would fail (and a create sent while the load reads the store
+	 * waits for the load anyway), and the load could not open a bdev that a store had claimed.
 	 */
 	load = vbdev_lvs_load_find(bdev);
 	if (load != NULL) {
 		SPDK_NOTICELOG("bdev %s being removed: its lvstore is still loading, and is unloaded "
 			       "(abandoned) once the load is over\n", spdk_bdev_get_name(bdev));
 		load->remove_pending = true;
+		return;
+	}
+
+	/*
+	 * Likewise a create in progress: the event would be dropped (no lvs_bdev yet), and the
+	 * create would then claim the base and keep it for ever. The create unloads its store
+	 * instead, once spdk_lvs_init() is over. No other store is on the bdev, for the same
+	 * reasons. A create waiting for a load has nothing open and is left alone: when it starts,
+	 * lib/bdev refuses to open a bdev being removed (-ENODEV), and the create does not open a
+	 * bdev that is gone, or another bdev that took its name (vbdev_lvs_create_resume()). The
+	 * event is for the load, or, once the load is over, for the store it listed (below).
+	 */
+	create = vbdev_lvs_create_find(bdev);
+	if (create != NULL && !create->waiting) {
+		SPDK_NOTICELOG("bdev %s being removed: an lvstore is being created on it, and is "
+			       "unloaded once created\n", spdk_bdev_get_name(bdev));
+		create->remove_pending = true;
 		return;
 	}
 
@@ -419,6 +499,7 @@ static void
 _vbdev_lvs_create_unload_cb(void *cb_arg, int lvserrno)
 {
 	struct spdk_lvs_with_handle_req *req = cb_arg;
+	struct vbdev_lvs_create *create = SPDK_CONTAINEROF(req, struct vbdev_lvs_create, req);
 
 	if (vbdev_lvs_unload_refused(lvserrno)) {
 		vbdev_lvs_unload_retry_later(req->lvol_store, _vbdev_lvs_create_unload_cb, req);
@@ -428,14 +509,17 @@ _vbdev_lvs_create_unload_cb(void *cb_arg, int lvserrno)
 		SPDK_ERRLOG("Lvol store of a failed create unloaded with error %d\n", lvserrno);
 	}
 
+	/* The base is released: the create is over. */
+	TAILQ_REMOVE(&g_lvs_creates, create, link);
 	req->cb_fn(req->cb_arg, NULL, req->lvserrno);
-	free(req);
+	free(create);
 }
 
 static void
 _vbdev_lvs_create_cb(void *cb_arg, struct spdk_lvol_store *lvs, int lvserrno)
 {
 	struct spdk_lvs_with_handle_req *req = cb_arg;
+	struct vbdev_lvs_create *create = SPDK_CONTAINEROF(req, struct vbdev_lvs_create, req);
 	struct lvol_store_bdev *lvs_bdev;
 	struct spdk_bdev *bdev = req->base_bdev;
 	struct spdk_bs_dev *bs_dev = req->bs_dev;
@@ -447,6 +531,17 @@ _vbdev_lvs_create_cb(void *cb_arg, struct spdk_lvol_store *lvs, int lvserrno)
 	}
 
 	assert(lvs != NULL);
+
+	if (create->remove_pending) {
+		/*
+		 * The base went away during the create: the REMOVE event will not come again, so a
+		 * store claimed and listed now would keep the base for ever. Unload it instead.
+		 */
+		SPDK_NOTICELOG("bdev %s was removed during the create of lvstore %s: unloading the "
+			       "store\n", spdk_bdev_get_name(bdev), lvs->name);
+		lvserrno = -ENODEV;
+		goto unload;
+	}
 
 	lvserrno = spdk_bs_bdev_claim(bs_dev, &g_lvol_if);
 	if (lvserrno != 0) {
@@ -468,10 +563,11 @@ _vbdev_lvs_create_cb(void *cb_arg, struct spdk_lvol_store *lvs, int lvserrno)
 
 end:
 	/* The create is over: the store is in g_spdk_lvol_pairs, or it failed. */
+	TAILQ_REMOVE(&g_lvs_creates, create, link);
 	assert(g_lvs_inflight > 0);
 	g_lvs_inflight--;
 	req->cb_fn(req->cb_arg, lvs, lvserrno);
-	free(req);
+	free(create);
 
 	return;
 
@@ -480,8 +576,9 @@ unload:
 	 * The store exists and is loaded, but cannot be used: unload it, a normal unload (this
 	 * process created it). Its blobstore destroys bs_dev, which closes the base's descriptor;
 	 * destroying bs_dev here, under the live blobstore, would be a use after free. The create
-	 * fails with the original error once the unload is over. As for a failed examine, the
-	 * store no longer counts as in flight: it serves no IO.
+	 * fails with the original error once the unload is over, and stays in g_lvs_creates until
+	 * then (the base is still open). As for a failed examine, the store no longer counts as in
+	 * flight: it serves no IO.
 	 */
 	assert(g_lvs_inflight > 0);
 	g_lvs_inflight--;
@@ -490,14 +587,137 @@ unload:
 	spdk_lvs_unload(lvs, _vbdev_lvs_create_unload_cb, req);
 }
 
+/*
+ * Open the base and start spdk_lvs_init(). The create is in g_lvs_creates and counted in
+ * g_lvs_inflight. On an error returned here, _vbdev_lvs_create_cb() is not called and nothing of
+ * the base is open: the caller drops the create.
+ */
+static int
+vbdev_lvs_create_start(struct vbdev_lvs_create *create, const char *base_bdev_name)
+{
+	struct spdk_lvs_with_handle_req *lvs_req = &create->req;
+	struct spdk_bs_dev *bs_dev;
+	int rc;
+
+	rc = spdk_bdev_create_bs_dev_ext(base_bdev_name, vbdev_lvs_base_bdev_event_cb,
+					 NULL, &bs_dev);
+	if (rc < 0) {
+		SPDK_ERRLOG("Cannot create blobstore device\n");
+		return rc;
+	}
+
+	if (create->opts.md_page_size > bs_dev->phys_blocklen) {
+		SPDK_WARNLOG("Metadata page size is greater than physical block length\n");
+	}
+
+	lvs_req->bs_dev = bs_dev;
+	lvs_req->base_bdev = bs_dev->get_base_bdev(bs_dev);
+
+	/* spdk_lvs_init() may call back at once: create may be freed when it returns 0. */
+	rc = spdk_lvs_init(bs_dev, &create->opts, _vbdev_lvs_create_cb, lvs_req);
+	if (rc < 0) {
+		bs_dev->destroy(bs_dev);
+		return rc;
+	}
+
+	return 0;
+}
+
+/* The create is over, and nothing of the base was opened (or it is closed again): forget it */
+static void
+vbdev_lvs_create_drop(struct vbdev_lvs_create *create)
+{
+	TAILQ_REMOVE(&g_lvs_creates, create, link);
+	assert(g_lvs_inflight > 0);
+	g_lvs_inflight--;
+	free(create->base_bdev_name);
+	free(create);
+}
+
+/*
+ * A create that waited for the load of its base starts now that the load is over, as if it had
+ * been sent now: lib/bdev then refuses to open the base if the load left a store on it (claimed,
+ * -EPERM) or if the base is being removed (-ENODEV).
+ */
+static void
+vbdev_lvs_create_resume(void *ctx)
+{
+	struct vbdev_lvs_create *create = ctx;
+	spdk_lvs_op_with_handle_complete cb_fn = create->req.cb_fn;
+	void *cb_arg = create->req.cb_arg;
+	char *base_bdev_name;
+	int rc;
+
+	assert(create->waiting);
+	create->resume_posted = false;
+	if (vbdev_lvs_load_find(create->req.base_bdev) != NULL) {
+		/*
+		 * Another load of the bdev started after the first one was over, before this
+		 * message (a create that waits does not hold loads off): wait for it too. Its end
+		 * resumes this create.
+		 */
+		return;
+	}
+
+	create->waiting = false;
+	if (spdk_bdev_get_by_name(create->base_bdev_name) != create->req.base_bdev) {
+		/*
+		 * The bdev waited for is gone: unregistered after its removal (its name is free,
+		 * or another bdev has it by now, whose examine this create did not hold off).
+		 */
+		SPDK_NOTICELOG("bdev %s was removed during the load that the create of lvol store "
+			       "%s waited for\n", create->base_bdev_name, create->opts.name);
+		rc = -ENODEV;
+	} else if (g_shutdown_started) {
+		SPDK_NOTICELOG("lvol store %s not created on bdev %s: the module is shutting "
+			       "down\n", create->opts.name, create->base_bdev_name);
+		rc = -ESHUTDOWN;
+	} else {
+		SPDK_INFOLOG(vbdev_lvol, "bdev %s: the load is over, creating lvol store %s\n",
+			     create->base_bdev_name, create->opts.name);
+		/* create may be freed before vbdev_lvs_create_start() returns */
+		base_bdev_name = create->base_bdev_name;
+		create->base_bdev_name = NULL;
+		rc = vbdev_lvs_create_start(create, base_bdev_name);
+		free(base_bdev_name);
+		if (rc == 0) {
+			return;
+		}
+	}
+
+	vbdev_lvs_create_drop(create);
+	cb_fn(cb_arg, NULL, rc);
+}
+
+/*
+ * The load of bdev is over: a create that waited for it starts, from a message, once lib/lvol
+ * and the blobstore are off the stack. (A failed load's blobstore may still close its descriptor
+ * of the base a few messages later, as in stock, where a create could overlap that descriptor
+ * too: the create claims the base only after spdk_lvs_init()'s writes.)
+ */
+static void
+vbdev_lvs_create_resume_later(struct spdk_bdev *bdev)
+{
+	struct vbdev_lvs_create *create = vbdev_lvs_create_find(bdev);
+
+	/* Once: a load that starts and ends before the message runs posts no second one */
+	if (create == NULL || !create->waiting || create->resume_posted) {
+		return;
+	}
+	create->resume_posted = true;
+	/* spdk_thread_send_msg() aborts rather than fail, as lib/bdev relies on */
+	spdk_thread_send_msg(spdk_get_thread(), vbdev_lvs_create_resume, create);
+}
+
 int
 vbdev_lvs_create_ext(const char *base_bdev_name, const char *name, uint32_t cluster_sz,
 		     enum lvs_clear_method clear_method, uint32_t num_md_pages_per_cluster_ratio,
 		     uint32_t md_page_size, uint64_t max_growable_size,
 		     spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg)
 {
-	struct spdk_bs_dev *bs_dev;
-	struct spdk_lvs_with_handle_req *lvs_req;
+	struct spdk_bdev *bdev;
+	struct vbdev_lvs_create *create;
+	struct vbdev_lvs_load *load;
 	struct spdk_lvs_opts opts;
 	int rc;
 	int len;
@@ -545,39 +765,64 @@ vbdev_lvs_create_ext(const char *base_bdev_name, const char *name, uint32_t clus
 		return -EINVAL;
 	}
 
-	lvs_req = calloc(1, sizeof(*lvs_req));
-	if (!lvs_req) {
-		SPDK_ERRLOG("Cannot alloc memory for vbdev lvol store request pointer\n");
-		return -ENOMEM;
-	}
-
-	rc = spdk_bdev_create_bs_dev_ext(base_bdev_name, vbdev_lvs_base_bdev_event_cb,
-					 NULL, &bs_dev);
-	if (rc < 0) {
-		SPDK_ERRLOG("Cannot create blobstore device\n");
-		free(lvs_req);
-		return rc;
-	}
-
-	if (md_page_size > bs_dev->phys_blocklen) {
-		SPDK_WARNLOG("Metadata page size is greater than physical block length\n");
-	}
-
 	opts.md_page_size = md_page_size;
 	opts.max_growable_size = max_growable_size;
 	opts.zero_on_alloc = g_vbdev_lvol_opts.zero_on_allocate;
-	lvs_req->bs_dev = bs_dev;
-	lvs_req->base_bdev = bs_dev->get_base_bdev(bs_dev);
-	lvs_req->cb_fn = cb_fn;
-	lvs_req->cb_arg = cb_arg;
+
+	/*
+	 * Another create on the bdev has it open for writing, not claimed yet (or waits to):
+	 * spdk_lvs_init() would write a new store over the one being created before either claim
+	 * could fail.
+	 */
+	bdev = spdk_bdev_get_by_name(base_bdev_name);
+	if (bdev != NULL && vbdev_lvs_create_find(bdev) != NULL) {
+		SPDK_ERRLOG("bdev %s: an lvol store create is in progress on it\n", base_bdev_name);
+		return -EBUSY;
+	}
+
+	create = calloc(1, sizeof(*create));
+	if (!create) {
+		SPDK_ERRLOG("Cannot alloc memory for vbdev lvol store request pointer\n");
+		return -ENOMEM;
+	}
+	create->req.base_bdev = bdev;
+	create->req.cb_fn = cb_fn;
+	create->req.cb_arg = cb_arg;
+	create->opts = opts;
+
+	/*
+	 * A load of the bdev is reading its store (lib/lvol has not loaded it yet): it has the
+	 * bdev open for writing, not claimed, and a store spdk_lvs_init() wrote now would go over
+	 * the one being loaded. With auto examine on, this is also the examine of a bdev just
+	 * registered, even an empty one, whose load ends after one read. Wait until the load is
+	 * over, then start as if sent then: the open fails if the load left a store holding the
+	 * bdev (-EPERM), and the create goes ahead otherwise. Once lib/lvol has loaded the store,
+	 * the load has claimed the bdev, or is unloading a store it could not use from a bdev that
+	 * is claimed or being removed: the open below fails at once, as in stock. The module
+	 * options are taken now: the create counts as in flight from now on.
+	 */
+	load = bdev != NULL ? vbdev_lvs_load_find(bdev) : NULL;
+	if (load != NULL && load->lvs == NULL) {
+		create->base_bdev_name = strdup(base_bdev_name);
+		if (create->base_bdev_name == NULL) {
+			free(create);
+			return -ENOMEM;
+		}
+		create->waiting = true;
+		g_lvs_inflight++;
+		TAILQ_INSERT_TAIL(&g_lvs_creates, create, link);
+		SPDK_NOTICELOG("bdev %s: an lvol store load is in progress on it; the create of "
+			       "lvol store %s waits for it\n", base_bdev_name, name);
+		return 0;
+	}
 
 	/* Until _vbdev_lvs_create_cb(), or a failure here that does not call it. */
 	g_lvs_inflight++;
-	rc = spdk_lvs_init(bs_dev, &opts, _vbdev_lvs_create_cb, lvs_req);
+	/* Before spdk_lvs_init(), which may call back at once. */
+	TAILQ_INSERT_TAIL(&g_lvs_creates, create, link);
+	rc = vbdev_lvs_create_start(create, base_bdev_name);
 	if (rc < 0) {
-		g_lvs_inflight--;
-		free(lvs_req);
-		bs_dev->destroy(bs_dev);
+		vbdev_lvs_create_drop(create);
 		return rc;
 	}
 
@@ -2198,6 +2443,7 @@ _vbdev_lvs_examine_done(struct vbdev_lvs_load *load, int lvserrno)
 {
 	vbdev_lvs_load_cb cb_fn = load->cb_fn;
 	void *cb_arg = load->cb_arg;
+	struct spdk_bdev *bdev = load->bdev;
 	struct spdk_lvol_store *lvs = NULL;
 	int lvols_found = 0, lvols_opened = 0;
 
@@ -2212,6 +2458,9 @@ _vbdev_lvs_examine_done(struct vbdev_lvs_load *load, int lvserrno)
 	free(load);
 
 	cb_fn(cb_arg, lvs, lvols_found, lvols_opened, lvserrno);
+
+	/* A create of a store on the bdev that waited for this load starts now. */
+	vbdev_lvs_create_resume_later(bdev);
 
 	if (g_lvs_fini_start_pending && TAILQ_EMPTY(&g_lvs_loads)) {
 		/*
@@ -2615,11 +2864,12 @@ vbdev_lvs_examine_disk(struct spdk_bdev *bdev)
 
 	/*
 	 * Two loads of one store would both write to it (recovery, unfinished snapshots) before
-	 * either claims its base.
+	 * either claims its base; a load during a create would read a store being written. (A
+	 * create that waits for a load has not started: it waits for this load too.)
 	 */
-	if (vbdev_lvs_load_find(bdev) != NULL) {
-		SPDK_INFOLOG(vbdev_lvol, "bdev %s: an lvstore load is in progress already\n",
-			     bdev->name);
+	if (vbdev_lvs_base_busy(bdev)) {
+		SPDK_INFOLOG(vbdev_lvol, "bdev %s: an lvstore load or create is in progress "
+			     "already\n", bdev->name);
 		spdk_bdev_module_examine_done(&g_lvol_if);
 		return;
 	}
@@ -2692,10 +2942,12 @@ vbdev_lvs_load_bdev(const char *base_bdev_name, bool force_recover, vbdev_lvs_lo
 
 	/*
 	 * A load would race with the other load (one that has not listed a store: the loop above
-	 * found the others).
+	 * found the others), or read a store being created. (A create that waits for a load has
+	 * not started: it waits for this load too.)
 	 */
-	if (vbdev_lvs_load_find(bdev) != NULL) {
-		SPDK_ERRLOG("bdev %s: an lvol store load is in progress already\n", base_bdev_name);
+	if (vbdev_lvs_base_busy(bdev)) {
+		SPDK_ERRLOG("bdev %s: an lvol store load or create is in progress already\n",
+			    base_bdev_name);
 		return -EBUSY;
 	}
 
