@@ -195,6 +195,26 @@ int spdk_lvs_unload(struct spdk_lvol_store *lvol_store,
 		    spdk_lvs_op_complete cb_fn, void *cb_arg);
 
 /**
+ * Abandon the lvolstore: its blobstore writes nothing more to the base device
+ * (spdk_bs_set_abandoned()).
+ *
+ * Closing an lvol then writes no metadata, every write to an lvol of the store fails with
+ * -EIO, and spdk_lvs_unload() writes neither the used masks nor the clean flag: a store that
+ * is dirty on the device is recovered by its next load. There is no way back: an abandoned
+ * lvolstore is meant to be unloaded. For a store that this process must stop writing to, for
+ * example because another process took it over.
+ *
+ * A load (spdk_lvs_load(), spdk_lvs_load_ext(), spdk_lvs_grow()) that fails after the
+ * blobstore loaded abandons it before unloading it, so a failed load writes nothing that
+ * says the store was shut down cleanly.
+ *
+ * Call it on the thread that loaded or created the lvolstore.
+ *
+ * \param lvs Handle to lvolstore.
+ */
+void spdk_lvs_set_abandoned(struct spdk_lvol_store *lvs);
+
+/**
  * Destroy lvolstore.
  *
  * All lvols have to be closed beforehand, when doing destroy.

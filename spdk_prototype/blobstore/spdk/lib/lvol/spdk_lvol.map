@@ -6,6 +6,7 @@
 	spdk_lvs_init;
 	spdk_lvs_rename;
 	spdk_lvs_unload;
+	spdk_lvs_set_abandoned;
 	spdk_lvs_destroy;
 	spdk_lvs_grow;
 	spdk_lvs_grow_live;

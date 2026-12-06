@@ -77,6 +77,8 @@ struct spdk_blob_store {
 	TAILQ_HEAD(, spdk_blob)	blobs;
 	int			get_super_status;
 	spdk_bs_esnap_dev_create esnap_bs_dev_create;
+	/* spdk_bs_set_abandoned() was called */
+	bool			abandoned;
 };
 
 struct lvol_ut_bs_dev {
@@ -373,10 +375,24 @@ spdk_bs_init(struct spdk_bs_dev *dev, struct spdk_bs_opts *o,
 	cb_fn(cb_arg, bs, 0);
 }
 
+/* spdk_bs_unload() calls, and those of them on an abandoned blobstore */
+static int g_bs_unload_count;
+static int g_bs_unload_abandoned_count;
+
 void
 spdk_bs_unload(struct spdk_blob_store *bs, spdk_bs_op_complete cb_fn, void *cb_arg)
 {
+	g_bs_unload_count++;
+	if (bs->abandoned) {
+		g_bs_unload_abandoned_count++;
+	}
 	cb_fn(cb_arg, 0);
+}
+
+void
+spdk_bs_set_abandoned(struct spdk_blob_store *bs)
+{
+	bs->abandoned = true;
 }
 
 void
@@ -1626,6 +1642,177 @@ test_lvs_load(void)
 	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
 
 	free(req);
+	free_dev(&dev);
+}
+
+/*
+ * Load dev, which must fail with expected_errno after its blobstore loaded: the blobstore is
+ * unloaded once, and abandoned first, so that the failed load writes nothing to the store.
+ */
+static void
+ut_lvs_load_fails_abandoned(struct lvol_ut_bs_dev *dev, int expected_errno)
+{
+	dev->bs->abandoned = false;
+	g_bs_unload_count = 0;
+	g_bs_unload_abandoned_count = 0;
+	g_lvserrno = 0;
+	g_lvol_store = (struct spdk_lvol_store *)0x1;
+
+	spdk_lvs_load(&dev->bs_dev, lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(g_lvserrno == expected_errno);
+	CU_ASSERT(g_lvol_store == NULL);
+	CU_ASSERT(g_bs_unload_count == 1);
+	CU_ASSERT(g_bs_unload_abandoned_count == 1);
+	CU_ASSERT(dev->bs->abandoned);
+}
+
+/*
+ * Every load failure after the blobstore loaded abandons the blobstore before unloading it:
+ * this process never used the store, and another one may own it, so the failed load must not
+ * write the used masks and clean=1 to it. A successful load is not abandoned.
+ */
+static void
+lvs_load_failure_abandons(void)
+{
+	struct lvol_ut_bs_dev dev, dev_other;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_lvs_opts lvs_opts;
+	struct spdk_blob *super_blob, *blob1;
+	struct spdk_lvol_store *lvs_other;
+	int rc;
+
+	init_dev(&dev);
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	snprintf(bs_opts.bstype.bstype, sizeof(bs_opts.bstype.bstype), "LVOLSTORE");
+	spdk_bs_init(&dev.bs_dev, &bs_opts, null_cb, NULL);
+	SPDK_CU_ASSERT_FATAL(dev.bs != NULL);
+
+	/* The blobstore load fails: there is no blobstore to unload. */
+	dev.load_status = -1;
+	g_bs_unload_count = 0;
+	g_lvserrno = 0;
+	spdk_lvs_load(&dev.bs_dev, lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(g_lvserrno == -1);
+	CU_ASSERT(g_bs_unload_count == 0);
+	dev.load_status = 0;
+
+	/* No super blob (lvs_open_super()) */
+	dev.bs->get_super_status = -1;
+	ut_lvs_load_fails_abandoned(&dev, -ENODEV);
+	dev.bs->get_super_status = 0;
+
+	/* The super blob does not open (lvs_read_uuid()) */
+	super_blob = calloc(1, sizeof(*super_blob));
+	SPDK_CU_ASSERT_FATAL(super_blob != NULL);
+	super_blob->id = 0x100;
+	super_blob->open_status = -1;
+	TAILQ_INSERT_TAIL(&dev.bs->blobs, super_blob, link);
+	dev.bs->super_blobid = 0x100;
+	ut_lvs_load_fails_abandoned(&dev, -ENODEV);
+	super_blob->open_status = 0;
+
+	/* No uuid, then a uuid that does not parse (close_super_blob_with_error_cb()) */
+	ut_lvs_load_fails_abandoned(&dev, -EINVAL);
+	spdk_blob_set_xattr(super_blob, "uuid", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+			    SPDK_UUID_STRING_LEN);
+	ut_lvs_load_fails_abandoned(&dev, -EINVAL);
+	spdk_blob_set_xattr(super_blob, "uuid", uuid, SPDK_UUID_STRING_LEN);
+
+	/* No name (close_super_blob_with_error_cb()) */
+	ut_lvs_load_fails_abandoned(&dev, -EINVAL);
+	spdk_blob_set_xattr(super_blob, "name", "lvs", strlen("lvs") + 1);
+
+	/* The name is taken by a loaded store (close_super_blob_with_error_cb()) */
+	init_dev(&dev_other);
+	spdk_lvs_opts_init(&lvs_opts);
+	snprintf(lvs_opts.name, sizeof(lvs_opts.name), "lvs");
+	g_lvserrno = -1;
+	rc = spdk_lvs_init(&dev_other.bs_dev, &lvs_opts, lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	lvs_other = g_lvol_store;
+	ut_lvs_load_fails_abandoned(&dev, -EEXIST);
+	CU_ASSERT(!dev_other.bs->abandoned);
+	g_lvserrno = -1;
+	rc = spdk_lvs_unload(lvs_other, op_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+	free_dev(&dev_other);
+
+	/* The super blob does not close (close_super_cb()) */
+	super_blob->close_status = -1;
+	ut_lvs_load_fails_abandoned(&dev, -ENODEV);
+	super_blob->close_status = 0;
+
+	/* An lvol blob fails to load, then one has no name (load_next_lvol()) */
+	blob1 = calloc(1, sizeof(*blob1));
+	SPDK_CU_ASSERT_FATAL(blob1 != NULL);
+	blob1->id = 0x1;
+	spdk_blob_set_xattr(blob1, "uuid", uuid, SPDK_UUID_STRING_LEN);
+	blob1->load_status = -1;
+	TAILQ_INSERT_TAIL(&dev.bs->blobs, blob1, link);
+	ut_lvs_load_fails_abandoned(&dev, -1);
+	blob1->load_status = 0;
+	ut_lvs_load_fails_abandoned(&dev, -EINVAL);
+	spdk_blob_set_xattr(blob1, "name", "lvol1", strlen("lvol1") + 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+	/* A successful load is not abandoned, and its unload writes as usual. */
+	dev.bs->abandoned = false;
+	g_bs_unload_count = 0;
+	g_bs_unload_abandoned_count = 0;
+	g_lvserrno = -1;
+	spdk_lvs_load(&dev.bs_dev, lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	CU_ASSERT(g_lvol_store->lvol_count == 1);
+	CU_ASSERT(!dev.bs->abandoned);
+	g_lvserrno = -1;
+	rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_bs_unload_count == 1);
+	CU_ASSERT(g_bs_unload_abandoned_count == 0);
+	g_lvol_store = NULL;
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+	free_dev(&dev);
+}
+
+/* spdk_lvs_set_abandoned() abandons the store's blobstore, which spdk_lvs_unload() unloads. */
+static void
+lvs_set_abandoned(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvs_opts opts;
+	int rc;
+
+	init_dev(&dev);
+	spdk_lvs_opts_init(&opts);
+	snprintf(opts.name, sizeof(opts.name), "lvs");
+	g_lvserrno = -1;
+	rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	CU_ASSERT(!dev.bs->abandoned);
+
+	spdk_lvs_set_abandoned(g_lvol_store);
+	CU_ASSERT(dev.bs->abandoned);
+
+	g_bs_unload_count = 0;
+	g_bs_unload_abandoned_count = 0;
+	g_lvserrno = -1;
+	rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(g_bs_unload_count == 1);
+	CU_ASSERT(g_bs_unload_abandoned_count == 1);
+	g_lvol_store = NULL;
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
 	free_dev(&dev);
 }
 
@@ -3979,6 +4166,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, lvol_resize);
 	CU_ADD_TEST(suite, lvol_set_read_only);
 	CU_ADD_TEST(suite, test_lvs_load);
+	CU_ADD_TEST(suite, lvs_load_failure_abandons);
+	CU_ADD_TEST(suite, lvs_set_abandoned);
 	CU_ADD_TEST(suite, lvols_load);
 	CU_ADD_TEST(suite, lvol_open);
 	CU_ADD_TEST(suite, lvol_snapshot);

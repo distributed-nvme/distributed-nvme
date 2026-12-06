@@ -194,6 +194,18 @@ bs_unload_with_error_cb(void *cb_arg, int lvolerrno)
 	free(req);
 }
 
+/*
+ * The load failed after the blobstore loaded. This process never used the store, and
+ * another process may own it: abandon the blobstore before unloading it, so that the unload
+ * writes nothing to it, in particular no clean flag on a store that may be dirty.
+ */
+static void
+lvs_load_failed_unload(struct spdk_blob_store *bs, struct spdk_lvs_with_handle_req *req)
+{
+	spdk_bs_set_abandoned(bs);
+	spdk_bs_unload(bs, bs_unload_with_error_cb, req);
+}
+
 static void
 load_next_lvol(void *cb_arg, struct spdk_blob *blob, int lvolerrno)
 {
@@ -218,7 +230,7 @@ load_next_lvol(void *cb_arg, struct spdk_blob *blob, int lvolerrno)
 				lvol_free(lvol);
 			}
 			lvs_free(lvs);
-			spdk_bs_unload(bs, bs_unload_with_error_cb, req);
+			lvs_load_failed_unload(bs, req);
 		}
 		return;
 	} else if (lvolerrno < 0) {
@@ -297,7 +309,7 @@ close_super_cb(void *cb_arg, int lvolerrno)
 		SPDK_INFOLOG(lvol, "Could not close super blob\n");
 		lvs_free(lvs);
 		req->lvserrno = -ENODEV;
-		spdk_bs_unload(bs, bs_unload_with_error_cb, req);
+		lvs_load_failed_unload(bs, req);
 		return;
 	}
 
@@ -314,7 +326,7 @@ close_super_blob_with_error_cb(void *cb_arg, int lvolerrno)
 
 	lvs_free(lvs);
 
-	spdk_bs_unload(bs, bs_unload_with_error_cb, req);
+	lvs_load_failed_unload(bs, req);
 }
 
 static void
@@ -331,7 +343,7 @@ lvs_read_uuid(void *cb_arg, struct spdk_blob *blob, int lvolerrno)
 		SPDK_INFOLOG(lvol, "Could not open super blob\n");
 		lvs_free(lvs);
 		req->lvserrno = -ENODEV;
-		spdk_bs_unload(bs, bs_unload_with_error_cb, req);
+		lvs_load_failed_unload(bs, req);
 		return;
 	}
 
@@ -384,7 +396,7 @@ lvs_open_super(void *cb_arg, spdk_blob_id blobid, int lvolerrno)
 		SPDK_INFOLOG(lvol, "Super blob not found\n");
 		lvs_free(lvs);
 		req->lvserrno = -ENODEV;
-		spdk_bs_unload(bs, bs_unload_with_error_cb, req);
+		lvs_load_failed_unload(bs, req);
 		return;
 	}
 
@@ -965,6 +977,13 @@ spdk_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
 	lvs_free(lvs);
 
 	return 0;
+}
+
+void
+spdk_lvs_set_abandoned(struct spdk_lvol_store *lvs)
+{
+	SPDK_NOTICELOG("lvol store %s abandoned: nothing more is written to its base\n", lvs->name);
+	spdk_bs_set_abandoned(lvs->blobstore);
 }
 
 static void
