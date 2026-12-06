@@ -530,10 +530,31 @@ spdk_lvs_init(struct spdk_bs_dev *bs_dev, struct spdk_lvs_opts *o,
 	return 0;
 }
 
+/* spdk_lvs_set_abandoned() calls, and the store of the last call until it is unloaded */
+int g_lvs_set_abandoned_count;
+struct spdk_lvol_store *g_lvs_abandoned;
+/* The last spdk_lvs_unload() unloaded an abandoned store */
+bool g_lvs_unload_abandoned;
+/* spdk_lvol_close() calls, and whether the last one closed an lvol of an abandoned store */
+int g_lvol_close_count;
+bool g_lvol_close_abandoned;
+
+void
+spdk_lvs_set_abandoned(struct spdk_lvol_store *lvs)
+{
+	g_lvs_set_abandoned_count++;
+	g_lvs_abandoned = lvs;
+}
+
 int
 spdk_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg)
 {
 	struct spdk_lvol *lvol, *tmp;
+
+	g_lvs_unload_abandoned = (lvs == g_lvs_abandoned);
+	if (lvs == g_lvs_abandoned) {
+		g_lvs_abandoned = NULL;
+	}
 
 	TAILQ_FOREACH_SAFE(lvol, &lvs->lvols, link, tmp) {
 		TAILQ_REMOVE(&lvs->lvols, lvol, link);
@@ -670,6 +691,8 @@ spdk_bdev_desc_get_bdev(struct spdk_bdev_desc *desc)
 void
 spdk_lvol_close(struct spdk_lvol *lvol, spdk_lvol_op_complete cb_fn, void *cb_arg)
 {
+	g_lvol_close_count++;
+	g_lvol_close_abandoned = (lvol->lvol_store == g_lvs_abandoned);
 	lvol->ref_count--;
 
 	SPDK_CU_ASSERT_FATAL(cb_fn != NULL);
@@ -2375,6 +2398,178 @@ ut_lvol_set_opts(void)
 	g_lvol_store = NULL;
 }
 
+static struct spdk_lvol_store *
+ut_lvs_create_with_lvol(void)
+{
+	struct spdk_lvol_store *lvs;
+	int rc;
+
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	lvol_already_opened = false;
+	g_lvserrno = -1;
+	g_lvol_store = NULL;
+	rc = vbdev_lvs_create(DEFAULT_BDEV_NAME, "lvs", 0, LVS_CLEAR_WITH_UNMAP, 0,
+			      lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	lvs = g_lvol_store;
+	g_lvol_store = NULL;
+
+	g_lvolerrno = -1;
+	rc = vbdev_lvol_create(lvs, "lvol", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			       vbdev_lvol_create_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvolerrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol != NULL);
+
+	return lvs;
+}
+
+/*
+ * vbdev_lvs_unload_ext() with abandon abandons the store first, before its lvol bdev is
+ * unregistered and its lvol closed, then unloads it; without abandon, and through
+ * vbdev_lvs_unload(), the unload is a normal one. A store that is not loaded, or that is
+ * already being removed, is not touched.
+ */
+static void
+ut_lvs_unload_abandon(void)
+{
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol_store unknown = {};
+	struct lvol_store_bdev *lvs_bdev;
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		lvs = ut_lvs_create_with_lvol();
+		g_lvs_set_abandoned_count = 0;
+		g_lvs_abandoned = NULL;
+		g_lvs_unload_abandoned = (i != 0);
+		g_lvol_close_count = 0;
+		g_lvol_close_abandoned = (i != 0);
+		g_lvserrno = -1;
+		if (i == 2) {
+			vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+		} else {
+			vbdev_lvs_unload_ext(lvs, i == 0, lvol_store_op_complete, NULL);
+		}
+		CU_ASSERT(g_lvserrno == 0);
+		CU_ASSERT(g_lvs_set_abandoned_count == (i == 0 ? 1 : 0));
+		/* With abandon, the lvol was closed with its store already abandoned. */
+		CU_ASSERT(g_lvol_close_count == 1);
+		CU_ASSERT(g_lvol_close_abandoned == (i == 0));
+		CU_ASSERT(g_lvs_unload_abandoned == (i == 0));
+		CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	}
+
+	g_lvs_set_abandoned_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_unload_ext(&unknown, true, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == -ENODEV);
+	CU_ASSERT(g_lvs_set_abandoned_count == 0);
+
+	/*
+	 * A store whose removal is in progress (a normal unload or a hot-remove that waits for
+	 * its lvols to close) gets -ENODEV and is not abandoned: lib/lvol may free it at any
+	 * time from then on.
+	 */
+	lvs = ut_lvs_create_with_lvol();
+	lvs_bdev = vbdev_get_lvs_bdev_by_lvs(lvs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	lvs_bdev->removal_in_progress = true;
+	g_lvs_set_abandoned_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_unload_ext(lvs, true, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == -ENODEV);
+	CU_ASSERT(g_lvs_set_abandoned_count == 0);
+	lvs_bdev->removal_in_progress = false;
+	g_lvserrno = -1;
+	vbdev_lvs_unload(lvs, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	g_lvol_store = NULL;
+	g_lvol = NULL;
+}
+
+/*
+ * A store that examine loaded but cannot claim or track is abandoned before it is unloaded:
+ * this process never used it (and the claim failed because another module claimed the base),
+ * so its unload must not write the used masks and clean=1 to it. A load that lib/lvol fails
+ * was already abandoned and unloaded there; a successful examine abandons nothing.
+ */
+static void
+ut_lvol_examine_failure_abandons(void)
+{
+	int num_lvols = g_num_lvols;
+
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	g_num_lvols = 1;
+	g_lvolerrno = 0;
+	g_lvol_open_enomem = -1;
+	lvol_already_opened = false;
+	g_examine_done = false;
+
+	/* The claim fails: the load completes once another module holds the base. */
+	g_lvs_set_abandoned_count = 0;
+	g_lvs_abandoned = NULL;
+	g_lvs_unload_abandoned = false;
+	g_lvserrno = 0;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	CU_ASSERT(g_examine_done == false);
+	lvol_already_opened = true;
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_examine_done == true);
+	g_examine_done = false;
+	CU_ASSERT(g_lvs_set_abandoned_count == 1);
+	CU_ASSERT(g_lvs_unload_abandoned);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 0);
+	lvol_already_opened = false;
+
+	/* The allocation of the store's lvs_bdev fails, after the claim. */
+	g_lvs_set_abandoned_count = 0;
+	g_lvs_abandoned = NULL;
+	g_lvs_unload_abandoned = false;
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	CU_ASSERT(g_examine_done == false);
+	MOCK_SET(calloc, NULL);
+	ut_lvs_op_complete_deferred(0);
+	MOCK_CLEAR(calloc);
+	CU_ASSERT(g_examine_done == true);
+	g_examine_done = false;
+	CU_ASSERT(g_lvs_set_abandoned_count == 1);
+	CU_ASSERT(g_lvs_unload_abandoned);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	CU_ASSERT(g_lvs_inflight == 0);
+	lvol_already_opened = false;
+
+	/* lib/lvol fails the load. */
+	g_lvs_set_abandoned_count = 0;
+	g_lvserrno = -1;
+	vbdev_lvs_examine_disk(&g_bdev);
+	CU_ASSERT(g_examine_done == true);
+	g_examine_done = false;
+	CU_ASSERT(g_lvs_set_abandoned_count == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	/* The examine succeeds. */
+	g_lvserrno = 0;
+	g_registered_bdevs = 0;
+	vbdev_lvs_examine_disk(&g_bdev);
+	ut_lvs_examine_check(true);
+	CU_ASSERT(g_lvs_set_abandoned_count == 0);
+	vbdev_lvs_destruct(g_lvol_store, lvol_store_op_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	g_lvol_store = NULL;
+	lvol_already_opened = false;
+	g_num_lvols = num_lvols;
+}
+
 /* vbdev_lvs_create_ext() passes max_growable_size to spdk_lvs_init(); vbdev_lvs_create() 0. */
 static void
 ut_lvs_create_max_growable_size(void)
@@ -2439,6 +2634,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, ut_lvol_set_external_parent);
 	CU_ADD_TEST(suite, ut_lvol_set_opts);
 	CU_ADD_TEST(suite, ut_lvs_create_max_growable_size);
+	CU_ADD_TEST(suite, ut_lvs_unload_abandon);
+	CU_ADD_TEST(suite, ut_lvol_examine_failure_abandons);
 
 	allocate_threads(1);
 	set_thread(0);

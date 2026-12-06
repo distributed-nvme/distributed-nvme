@@ -551,9 +551,28 @@ _vbdev_lvs_remove(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void 
 }
 
 void
+vbdev_lvs_unload_ext(struct spdk_lvol_store *lvs, bool abandon, spdk_lvs_op_complete cb_fn,
+		     void *cb_arg)
+{
+	/*
+	 * Abandon first, so that nothing more is written to the base while the lvol bdevs are
+	 * unregistered and the lvols closed. Only a store of this module that is not already
+	 * being removed (vbdev_get_lvs_bdev_by_lvs() returns NULL for both): for any other,
+	 * _vbdev_lvs_remove() answers -ENODEV without touching it. A store being removed may
+	 * already be freed, so an abandon that comes during a normal unload or a hot-remove of
+	 * the same store is refused with -ENODEV, and that unload still writes its clean state.
+	 */
+	if (abandon && vbdev_get_lvs_bdev_by_lvs(lvs) != NULL) {
+		spdk_lvs_set_abandoned(lvs);
+	}
+
+	_vbdev_lvs_remove(lvs, cb_fn, cb_arg, false);
+}
+
+void
 vbdev_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg)
 {
-	_vbdev_lvs_remove(lvs, cb_fn, cb_arg, false);
+	vbdev_lvs_unload_ext(lvs, false, cb_fn, cb_arg);
 }
 
 void
@@ -1760,10 +1779,16 @@ _vbdev_lvs_examine_cb(void *arg, struct spdk_lvol_store *lvol_store, int lvserrn
 		goto end;
 	}
 
+	/*
+	 * On the two failures below, this process never used the store, and another module may
+	 * hold its base: abandon it before the unload, which then writes nothing to the base (no
+	 * used masks, no clean flag on a store that may be dirty).
+	 */
 	lvserrno = spdk_bs_bdev_claim(lvol_store->bs_dev, &g_lvol_if);
 	if (lvserrno != 0) {
 		SPDK_INFOLOG(vbdev_lvol, "Lvol store base bdev already claimed by another bdev\n");
 		ori_req->lvserrno = lvserrno;
+		spdk_lvs_set_abandoned(lvol_store);
 		spdk_lvs_unload(lvol_store, _vbdev_lvs_examine_failed, ori_req);
 		goto end;
 	}
@@ -1771,7 +1796,8 @@ _vbdev_lvs_examine_cb(void *arg, struct spdk_lvol_store *lvol_store, int lvserrn
 	lvs_bdev = calloc(1, sizeof(*lvs_bdev));
 	if (!lvs_bdev) {
 		SPDK_ERRLOG("Cannot alloc memory for lvs_bdev\n");
-		ori_req->lvserrno = lvserrno;
+		ori_req->lvserrno = -ENOMEM;
+		spdk_lvs_set_abandoned(lvol_store);
 		spdk_lvs_unload(lvol_store, _vbdev_lvs_examine_failed, ori_req);
 		goto end;
 	}

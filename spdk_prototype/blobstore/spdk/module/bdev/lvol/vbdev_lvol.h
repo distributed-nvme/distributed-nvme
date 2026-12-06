@@ -60,6 +60,16 @@ int vbdev_lvs_create_ext(const char *base_bdev_name, const char *name, uint32_t 
 			 spdk_lvs_op_with_handle_complete cb_fn, void *cb_arg);
 void vbdev_lvs_destruct(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg);
 void vbdev_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, void *cb_arg);
+/*
+ * Unload the lvol store: unregister its lvol bdevs, close its lvols, unload it. With abandon,
+ * spdk_lvs_set_abandoned() first: from then on nothing more is written to the base, host
+ * writes to its lvol bdevs fail with -EIO, and the unload writes neither the used masks nor
+ * the clean flag. A store that is not loaded, or that is already being removed (a normal
+ * unload or a hot-remove in progress), gets -ENODEV and is not abandoned.
+ * vbdev_lvs_unload() is vbdev_lvs_unload_ext() without abandon.
+ */
+void vbdev_lvs_unload_ext(struct spdk_lvol_store *lvs, bool abandon, spdk_lvs_op_complete cb_fn,
+			  void *cb_arg);
 
 int vbdev_lvol_create(struct spdk_lvol_store *lvs, const char *name, uint64_t sz,
 		      bool thin_provisioned, enum lvol_clear_method clear_method,
