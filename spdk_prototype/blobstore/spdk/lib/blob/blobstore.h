@@ -200,6 +200,10 @@ struct spdk_blob_store {
 
 	bool				clean;
 
+	/* Zero a new cluster of a thin blob before mapping it (spdk_bs_opts.zero_on_alloc).
+	 * Set at init, load and offline grow (bs_alloc), never changed afterwards. */
+	bool				zero_on_alloc;
+
 	spdk_bs_esnap_dev_create	esnap_bs_dev_create;
 	void				*esnap_ctx;
 

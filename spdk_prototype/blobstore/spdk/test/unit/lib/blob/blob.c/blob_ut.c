@@ -7446,6 +7446,633 @@ blob_alloc_spare_md_page_released_once(void)
 	CU_ASSERT(ut_md_pages_used(bs) == md_before - 1);
 }
 
+/* A blobstore with small clusters, so that a cluster is cheap to check. */
+static struct spdk_blob_store *
+ut_zoa_bs_init(bool zero_on_alloc)
+{
+	struct spdk_bs_dev *dev;
+	struct spdk_bs_opts bs_opts;
+
+	dev = init_dev();
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	bs_opts.cluster_sz = 4 * g_phys_blocklen;
+	bs_opts.zero_on_alloc = zero_on_alloc;
+	g_bs = NULL;
+	spdk_bs_init(dev, &bs_opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	CU_ASSERT(g_bs->zero_on_alloc == zero_on_alloc);
+
+	return g_bs;
+}
+
+/* Also clears the device: the tests fill free clusters with old bytes, and the
+ * tests of this suite kind that run after them expect a clean device. */
+static void
+ut_zoa_bs_unload(struct spdk_blob_store *bs)
+{
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+	memset(g_dev_buffer, 0, DEV_BUFFER_SIZE);
+}
+
+/* Fill every free cluster with `val`: the bytes a deleted blob left behind. */
+static void
+ut_fill_free_clusters(struct spdk_blob_store *bs, uint8_t val)
+{
+	uint64_t c;
+
+	for (c = 0; c < bs->total_clusters; c++) {
+		if (!spdk_bit_pool_is_allocated(bs->used_clusters, c)) {
+			memset(&g_dev_buffer[bs_cluster_to_lba(bs, c) * bs->dev->blocklen], val,
+			       bs->cluster_sz);
+		}
+	}
+}
+
+static bool
+ut_bytes_are(const uint8_t *buf, uint64_t len, uint8_t val)
+{
+	uint64_t i;
+
+	for (i = 0; i < len; i++) {
+		if (buf[i] != val) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Read cluster `cluster` of the blob into buf (one cluster long). */
+static void
+ut_read_cluster(struct spdk_blob *blob, struct spdk_io_channel *channel, uint64_t cluster,
+		uint8_t *buf)
+{
+	uint64_t cluster_sz = spdk_bs_get_cluster_size(blob->bs);
+	uint64_t cluster_io = cluster_sz / spdk_bs_get_io_unit_size(blob->bs);
+
+	memset(buf, 0x77, cluster_sz);
+	g_bserrno = 1;
+	spdk_blob_io_read(blob, channel, buf, cluster * cluster_io, cluster_io, blob_op_complete,
+			  NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+}
+
+/*
+ * zero_on_alloc is honored only within the caller's opts_size: a caller built
+ * against the 88-byte struct spdk_bs_opts gets it off, whatever follows its
+ * struct. The option is not on disk: a load takes it from its own options.
+ */
+static void
+bs_opts_zero_on_alloc(void)
+{
+	struct spdk_bs_dev *dev;
+	struct spdk_bs_opts defaults, *o;
+	struct spdk_blob_store *bs;
+	uint8_t buf[sizeof(struct spdk_bs_opts) + 16];
+
+	spdk_bs_opts_init(&defaults, sizeof(defaults));
+	CU_ASSERT(defaults.zero_on_alloc == 0);
+
+	memset(buf, 0xFF, sizeof(buf));
+	o = (struct spdk_bs_opts *)buf;
+	spdk_bs_opts_init(o, offsetof(struct spdk_bs_opts, zero_on_alloc));
+	CU_ASSERT(o->opts_size == 88);
+	CU_ASSERT(o->zero_on_alloc != 0);
+	dev = init_dev();
+	g_bs = NULL;
+	spdk_bs_init(dev, o, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	CU_ASSERT(bs->zero_on_alloc == false);
+
+	spdk_bs_opts_init(&defaults, sizeof(defaults));
+	defaults.zero_on_alloc = true;
+	ut_bs_reload(&bs, &defaults);
+	CU_ASSERT(bs->zero_on_alloc == true);
+	ut_bs_reload(&bs, NULL);
+	CU_ASSERT(bs->zero_on_alloc == false);
+	ut_zoa_bs_unload(bs);
+}
+
+/*
+ * Zero-on-allocate: the first write to a cluster of a thin blob zeroes the new
+ * cluster before it is mapped, so the rest of the cluster reads zeros, not the
+ * bytes a deleted blob left there (0xA5 here). One Write Zeroes of the cluster
+ * is the only extra IO. Inflating a thin blob allocates the clusters it lacks
+ * through the same path, so they are zeroed too. With the option off (the
+ * default) the old bytes show through, as before.
+ */
+static void
+ut_zero_on_alloc_thin(bool zero_on_alloc)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_io_channel *channel;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	uint64_t cluster_sz, io_unit_size, cluster_io, md_bytes;
+	uint64_t free_clusters, write_bytes, read_bytes, expected, i;
+	uint8_t old = zero_on_alloc ? 0 : 0xA5;
+	uint8_t *buf;
+
+	bs = ut_zoa_bs_init(zero_on_alloc);
+	cluster_sz = spdk_bs_get_cluster_size(bs);
+	io_unit_size = spdk_bs_get_io_unit_size(bs);
+	cluster_io = cluster_sz / io_unit_size;
+	buf = calloc(1, cluster_sz);
+	SPDK_CU_ASSERT_FATAL(buf != NULL);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 4;
+	blob = ut_blob_create_and_open(bs, &opts);
+	free_clusters = spdk_bs_free_cluster_count(bs);
+	ut_fill_free_clusters(bs, 0xA5);
+
+	/* One block into cluster 1. */
+	write_bytes = g_dev_write_bytes;
+	read_bytes = g_dev_read_bytes;
+	ut_write_unit(blob, channel, cluster_io + 1, 0x5C);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 1);
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 1);
+	/* The data and the md (a new extent page and the root page, or the root
+	 * page), plus the zeroing of the whole cluster. */
+	md_bytes = spdk_bs_get_page_size(bs) * (g_use_extent_table ? 2 : 1);
+	expected = io_unit_size + md_bytes + (zero_on_alloc ? cluster_sz : 0);
+	CU_ASSERT(g_dev_write_bytes - write_bytes == expected);
+	CU_ASSERT(g_dev_read_bytes == read_bytes);
+
+	ut_read_cluster(blob, channel, 1, buf);
+	CU_ASSERT(ut_bytes_are(buf, io_unit_size, old));
+	CU_ASSERT(ut_bytes_are(buf + io_unit_size, io_unit_size, 0x5C));
+	CU_ASSERT(ut_bytes_are(buf + 2 * io_unit_size, cluster_sz - 2 * io_unit_size, old));
+
+	/* Inflate allocates clusters 0, 2 and 3. */
+	g_bserrno = 1;
+	spdk_bs_inflate_blob(bs, channel, spdk_blob_get_id(blob), blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(!spdk_blob_is_thin_provisioned(blob));
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 4);
+	for (i = 0; i < 4; i++) {
+		if (i == 1) {
+			continue;
+		}
+		ut_read_cluster(blob, channel, i, buf);
+		CU_ASSERT(ut_bytes_are(buf, cluster_sz, old));
+	}
+	ut_read_cluster(blob, channel, 1, buf);
+	CU_ASSERT(ut_bytes_are(buf + io_unit_size, io_unit_size, 0x5C));
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
+	ut_zoa_bs_unload(bs);
+	free(buf);
+}
+
+static void
+blob_zero_on_alloc_thin(void)
+{
+	ut_zero_on_alloc_thin(true);
+	ut_zero_on_alloc_thin(false);
+}
+
+/*
+ * A clone allocates a cluster its snapshot has no data in through the no-copy
+ * path, so it is zeroed. A cluster the snapshot has data in is copied whole,
+ * and not zeroed as well: one copy (a read and a write, or a device copy), no
+ * Write Zeroes.
+ */
+static void
+blob_zero_on_alloc_clone_empty_parent(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_io_channel *channel;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	uint64_t cluster_sz, io_unit_size, cluster_io, page_size;
+	uint64_t free_clusters, write_bytes, read_bytes, copy_bytes, expected;
+	spdk_blob_id id, snap_id;
+	uint8_t *buf;
+
+	bs = ut_zoa_bs_init(true);
+	cluster_sz = spdk_bs_get_cluster_size(bs);
+	io_unit_size = spdk_bs_get_io_unit_size(bs);
+	cluster_io = cluster_sz / io_unit_size;
+	page_size = spdk_bs_get_page_size(bs);
+	buf = calloc(1, cluster_sz);
+	SPDK_CU_ASSERT_FATAL(buf != NULL);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 2;
+	blob = ut_blob_create_and_open(bs, &opts);
+	id = spdk_blob_get_id(blob);
+	ut_write_unit(blob, channel, 0, 0xC5);
+
+	/* The snapshot has data in cluster 0 only. */
+	spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	snap_id = g_blobid;
+	SPDK_CU_ASSERT_FATAL(blob->parent_id == snap_id);
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 0);
+	free_clusters = spdk_bs_free_cluster_count(bs);
+	ut_fill_free_clusters(bs, 0xA5);
+
+	/* Cluster 1: nothing in the snapshot, so zeroed. */
+	write_bytes = g_dev_write_bytes;
+	read_bytes = g_dev_read_bytes;
+	copy_bytes = g_dev_copy_bytes;
+	ut_write_unit(blob, channel, cluster_io + 1, 0x5C);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 1);
+	expected = cluster_sz + io_unit_size + page_size * (g_use_extent_table ? 2 : 1);
+	CU_ASSERT(g_dev_write_bytes - write_bytes == expected);
+	CU_ASSERT(g_dev_read_bytes == read_bytes);
+	CU_ASSERT(g_dev_copy_bytes == copy_bytes);
+	ut_read_cluster(blob, channel, 1, buf);
+	CU_ASSERT(ut_bytes_are(buf, io_unit_size, 0));
+	CU_ASSERT(ut_bytes_are(buf + io_unit_size, io_unit_size, 0x5C));
+	CU_ASSERT(ut_bytes_are(buf + 2 * io_unit_size, cluster_sz - 2 * io_unit_size, 0));
+
+	/* Cluster 0: data in the snapshot, so copied. The snapshot's cluster was
+	 * zeroed when the origin allocated it, so only unit 0 holds data. */
+	write_bytes = g_dev_write_bytes;
+	read_bytes = g_dev_read_bytes;
+	copy_bytes = g_dev_copy_bytes;
+	ut_write_unit(blob, channel, 1, 0x5D);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 2);
+	if (g_dev_copy_enabled) {
+		CU_ASSERT(g_dev_copy_bytes - copy_bytes == cluster_sz);
+		CU_ASSERT(g_dev_read_bytes == read_bytes);
+		expected = io_unit_size + page_size;
+	} else {
+		CU_ASSERT(g_dev_copy_bytes == copy_bytes);
+		CU_ASSERT(g_dev_read_bytes - read_bytes == cluster_sz);
+		expected = cluster_sz + io_unit_size + page_size;
+	}
+	CU_ASSERT(g_dev_write_bytes - write_bytes == expected);
+	ut_read_cluster(blob, channel, 0, buf);
+	CU_ASSERT(ut_bytes_are(buf, io_unit_size, 0xC5));
+	CU_ASSERT(ut_bytes_are(buf + io_unit_size, io_unit_size, 0x5D));
+	CU_ASSERT(ut_bytes_are(buf + 2 * io_unit_size, cluster_sz - 2 * io_unit_size, 0));
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+	spdk_bs_delete_blob(bs, snap_id, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	ut_zoa_bs_unload(bs);
+	free(buf);
+}
+
+/*
+ * A failed zeroing write fails the write with its error and gives back the
+ * cluster and the md page claimed for a new extent page; the cluster stays
+ * unmapped, also after a clean reload (a clean unload writes the in-memory
+ * masks, so a leak would survive it). Only zeros were written to the cluster,
+ * so it is given back as it is, without the clear that a failed copy gets: the
+ * 0xA5 it held is still there (the test device's failed Write Zeroes writes
+ * nothing; the default clear method, unmap, would zero it). A retry after the
+ * reload, with the option given to the load, zeroes and writes.
+ */
+static void
+blob_zero_on_alloc_write_zeroes_fails_releases(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_io_channel *channel;
+	struct spdk_power_failure_thresholds thresholds = {};
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	uint64_t free_before, md_before;
+	uint32_t new_cluster;
+	uint8_t *cluster_bytes;
+	uint8_t x[BLOCKLEN];
+	spdk_blob_id id;
+
+	bs = ut_zoa_bs_init(true);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 2;
+	blob = ut_blob_create_and_open(bs, &opts);
+	id = spdk_blob_get_id(blob);
+	free_before = spdk_bs_free_cluster_count(bs);
+	md_before = ut_md_pages_used(bs);
+	ut_fill_free_clusters(bs, 0xA5);
+	/* The write claims the lowest free cluster. */
+	new_cluster = 0;
+	while (spdk_bit_pool_is_allocated(bs->used_clusters, new_cluster)) {
+		new_cluster++;
+	}
+	SPDK_CU_ASSERT_FATAL(new_cluster < bs->total_clusters);
+	cluster_bytes = &g_dev_buffer[bs_cluster_to_lba(bs, new_cluster) * bs->dev->blocklen];
+
+	memset(x, 0x5C, sizeof(x));
+	thresholds.write_zero_threshold = 1;
+	dev_set_power_failure_thresholds(thresholds);
+	g_bserrno = 1;
+	spdk_blob_io_write(blob, channel, x, 1, 1, blob_op_complete, NULL);
+	poll_threads();
+	dev_reset_power_failure_event();
+	CU_ASSERT(g_bserrno == -EIO);
+	CU_ASSERT(blob->active.clusters[0] == 0);
+	if (blob->use_extent_table) {
+		CU_ASSERT(blob->active.extent_pages[0] == 0);
+	}
+	ut_check_cluster_map(blob);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+	CU_ASSERT(ut_md_pages_used(bs) == md_before);
+	CU_ASSERT(!spdk_bit_pool_is_allocated(bs->used_clusters, new_cluster));
+	CU_ASSERT(ut_bytes_are(cluster_bytes, bs->cluster_sz, 0xA5));
+	ut_read_unit_is(blob, channel, 1, 0);
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	bs_opts.zero_on_alloc = true;
+	ut_bs_reload(&bs, &bs_opts);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+	CU_ASSERT(ut_md_pages_used(bs) == md_before);
+
+	spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	blob = g_blob;
+	CU_ASSERT(blob->active.clusters[0] == 0);
+	ut_check_cluster_map(blob);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_write_unit(blob, channel, 1, 0x5C);
+	CU_ASSERT(blob->active.clusters[0] != 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before - 1);
+	ut_read_unit_is(blob, channel, 0, 0);
+	ut_read_unit_is(blob, channel, 1, 0x5C);
+	ut_read_unit_is(blob, channel, 2, 0);
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+	ut_zoa_bs_unload(bs);
+}
+
+/*
+ * Two channels first-write the same cluster at once (as blob_thin_prov_rw).
+ * Both allocate and zero a cluster; the insert that comes second gets -EEXIST,
+ * and its op is re-executed into the first one's cluster. Both writes
+ * complete, one cluster is used, it holds both writes and zeros elsewhere.
+ */
+static void
+blob_zero_on_alloc_two_threads(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_io_channel *channel0, *channel1;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	struct ut_op_count a = {}, b = {};
+	uint64_t cluster_sz, io_unit_size, free_clusters, write_bytes, read_bytes, expected;
+	uint8_t xa[BLOCKLEN], xb[BLOCKLEN];
+	uint8_t *buf;
+
+	bs = ut_zoa_bs_init(true);
+	cluster_sz = spdk_bs_get_cluster_size(bs);
+	io_unit_size = spdk_bs_get_io_unit_size(bs);
+	buf = calloc(1, cluster_sz);
+	SPDK_CU_ASSERT_FATAL(buf != NULL);
+	channel0 = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel0 != NULL);
+	set_thread(1);
+	channel1 = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel1 != NULL);
+	set_thread(0);
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 5;
+	blob = ut_blob_create_and_open(bs, &opts);
+	free_clusters = spdk_bs_free_cluster_count(bs);
+	ut_fill_free_clusters(bs, 0xA5);
+
+	write_bytes = g_dev_write_bytes;
+	read_bytes = g_dev_read_bytes;
+	memset(xa, 0xE5, sizeof(xa));
+	memset(xb, 0xE6, sizeof(xb));
+	set_thread(1);
+	spdk_blob_io_write(blob, channel1, xa, 1, 1, ut_op_count_cpl, &a);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 1);
+	set_thread(0);
+	spdk_blob_io_write(blob, channel0, xb, 2, 1, ut_op_count_cpl, &b);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 2);
+	poll_threads();
+	CU_ASSERT(a.calls == 1 && a.rc == 0);
+	CU_ASSERT(b.calls == 1 && b.rc == 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 1);
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 1);
+	ut_check_cluster_map(blob);
+	/* Two zeroings, two data writes, and the md of one insert. */
+	expected = 2 * cluster_sz + 2 * io_unit_size + spdk_bs_get_page_size(bs);
+	if (g_use_extent_table) {
+		expected += spdk_bs_get_page_size(bs);
+	}
+	CU_ASSERT(g_dev_write_bytes - write_bytes == expected);
+	CU_ASSERT(g_dev_read_bytes == read_bytes);
+
+	ut_read_cluster(blob, channel0, 0, buf);
+	CU_ASSERT(ut_bytes_are(buf, io_unit_size, 0));
+	CU_ASSERT(ut_bytes_are(buf + io_unit_size, io_unit_size, 0xE5));
+	CU_ASSERT(ut_bytes_are(buf + 2 * io_unit_size, io_unit_size, 0xE6));
+	CU_ASSERT(ut_bytes_are(buf + 3 * io_unit_size, cluster_sz - 3 * io_unit_size, 0));
+
+	set_thread(1);
+	spdk_bs_free_io_channel(channel1);
+	set_thread(0);
+	spdk_bs_free_io_channel(channel0);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
+	ut_zoa_bs_unload(bs);
+	free(buf);
+}
+
+/*
+ * With zero-on-allocate, a Write Zeroes to a cluster of a thin blob that is not
+ * allocated and reads zeros from its back device completes at once, without
+ * allocating and without IO: the cluster already reads zeros, and a later
+ * allocation zeroes it. The blobstore splits ops at cluster boundaries, so a
+ * Write Zeroes over an allocated and an unallocated cluster zeroes its range in
+ * the allocated one only. A Write Zeroes to the cluster this channel is
+ * allocating right now queues behind the allocation like any op, so it still
+ * lands after the write that started it; so does a Write Zeroes sent after a
+ * write to its cluster that waits behind the allocation of another cluster. A
+ * clone whose snapshot has data in the cluster allocates, copies and zeros the
+ * range, as before. With the option off, a Write Zeroes allocates, as before.
+ */
+static void
+ut_write_zeroes_unallocated(bool zero_on_alloc)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_io_channel *channel;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	struct ut_op_count w = {}, wz = {}, w1 = {}, w3 = {}, wz3 = {};
+	uint64_t cluster_io, free_clusters, md_pages, write_bytes;
+	uint8_t x[BLOCKLEN];
+	spdk_blob_id id, snap_id;
+
+	bs = ut_zoa_bs_init(zero_on_alloc);
+	cluster_io = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 4;
+	blob = ut_blob_create_and_open(bs, &opts);
+	id = spdk_blob_get_id(blob);
+	free_clusters = spdk_bs_free_cluster_count(bs);
+	md_pages = ut_md_pages_used(bs);
+	write_bytes = g_dev_write_bytes;
+
+	/* Two units of cluster 0. */
+	g_bserrno = 1;
+	spdk_blob_io_write_zeroes(blob, channel, 1, 2, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	if (!zero_on_alloc) {
+		CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 1);
+		CU_ASSERT(blob->active.clusters[0] != 0);
+		ut_read_unit_is(blob, channel, 1, 0);
+		goto out;
+	}
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
+	CU_ASSERT(ut_md_pages_used(bs) == md_pages);
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(blob->active.clusters[0] == 0);
+	ut_read_unit_is(blob, channel, 1, 0);
+	ut_read_unit_is(blob, channel, 2, 0);
+
+	/* All of cluster 1. */
+	g_bserrno = 1;
+	spdk_blob_io_write_zeroes(blob, channel, cluster_io, cluster_io, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(blob->active.clusters[1] == 0);
+
+	/* The last unit of cluster 2 (allocated) and the first of cluster 3 (not). */
+	ut_write_unit(blob, channel, 3 * cluster_io - 2, 0x5D);
+	ut_write_unit(blob, channel, 3 * cluster_io - 1, 0x5C);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 1);
+	CU_ASSERT(blob->active.clusters[2] != 0);
+	g_bserrno = 1;
+	spdk_blob_io_write_zeroes(blob, channel, 3 * cluster_io - 1, 2, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 1);
+	CU_ASSERT(blob->active.clusters[3] == 0);
+	ut_read_unit_is(blob, channel, 3 * cluster_io - 2, 0x5D);
+	ut_read_unit_is(blob, channel, 3 * cluster_io - 1, 0);
+	ut_read_unit_is(blob, channel, 3 * cluster_io, 0);
+	/* Data in unit 1 of cluster 2, for the clone below to zero. */
+	ut_write_unit(blob, channel, 2 * cluster_io + 1, 0x5B);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 1);
+
+	/* A write to cluster 0 starts its allocation; a Write Zeroes of the same
+	 * unit on the same channel must wait for it and land after the write. */
+	memset(x, 0x5E, sizeof(x));
+	spdk_blob_io_write(blob, channel, x, 1, 1, ut_op_count_cpl, &w);
+	spdk_blob_io_write_zeroes(blob, channel, 1, 1, ut_op_count_cpl, &wz);
+	CU_ASSERT(w.calls == 0);
+	CU_ASSERT(wz.calls == 0);
+	poll_threads();
+	CU_ASSERT(w.calls == 1 && w.rc == 0);
+	CU_ASSERT(wz.calls == 1 && wz.rc == 0);
+	CU_ASSERT(blob->active.clusters[0] != 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 2);
+	ut_read_unit_is(blob, channel, 1, 0);
+
+	/* The snapshot has data in clusters 0 and 2. */
+	spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	snap_id = g_blobid;
+	SPDK_CU_ASSERT_FATAL(blob->parent_id == snap_id);
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 0);
+	ut_read_unit_is(blob, channel, 2 * cluster_io + 1, 0x5B);
+	g_bserrno = 1;
+	spdk_blob_io_write_zeroes(blob, channel, 2 * cluster_io + 1, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 3);
+	CU_ASSERT(blob->active.clusters[2] != 0);
+	ut_read_unit_is(blob, channel, 2 * cluster_io + 1, 0);
+	ut_read_unit_is(blob, channel, 3 * cluster_io - 2, 0x5D);
+	g_bserrno = 1;
+	spdk_blob_io_write_zeroes(blob, channel, cluster_io + 1, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 3);
+	CU_ASSERT(blob->active.clusters[1] == 0);
+
+	/* Clusters 1 and 3 read zeros from the snapshot. A write to cluster 1
+	 * starts its allocation, a write to cluster 3 waits behind it, and a Write
+	 * Zeroes of the same unit of cluster 3, sent after that write, must land
+	 * after it, though this channel is not allocating cluster 3 yet. */
+	memset(x, 0x5F, sizeof(x));
+	spdk_blob_io_write(blob, channel, x, cluster_io + 2, 1, ut_op_count_cpl, &w1);
+	spdk_blob_io_write(blob, channel, x, 3 * cluster_io + 1, 1, ut_op_count_cpl, &w3);
+	spdk_blob_io_write_zeroes(blob, channel, 3 * cluster_io + 1, 1, ut_op_count_cpl, &wz3);
+	CU_ASSERT(w1.calls == 0);
+	CU_ASSERT(w3.calls == 0);
+	CU_ASSERT(wz3.calls == 0);
+	poll_threads();
+	CU_ASSERT(w1.calls == 1 && w1.rc == 0);
+	CU_ASSERT(w3.calls == 1 && w3.rc == 0);
+	CU_ASSERT(wz3.calls == 1 && wz3.rc == 0);
+	CU_ASSERT(blob->active.clusters[1] != 0);
+	CU_ASSERT(blob->active.clusters[3] != 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 5);
+	ut_read_unit_is(blob, channel, cluster_io + 2, 0x5F);
+	ut_read_unit_is(blob, channel, 3 * cluster_io + 1, 0);
+	ut_read_unit_is(blob, channel, 3 * cluster_io + 2, 0);
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+	spdk_bs_delete_blob(bs, snap_id, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	ut_zoa_bs_unload(bs);
+	return;
+
+out:
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+	ut_zoa_bs_unload(bs);
+}
+
+static void
+blob_write_zeroes_unallocated_noop(void)
+{
+	ut_write_zeroes_unallocated(true);
+	ut_write_zeroes_unallocated(false);
+}
+
 /* The parent of `blob` is `parent_id`: its parent_id, its BLOB_SNAPSHOT xattr
  * and the blob list agree. */
 static void
@@ -14663,6 +15290,12 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite_bs, blob_alloc_cow_read_fails_releases);
 		CU_ADD_TEST(suite, blob_alloc_no_reqs_releases_md_page);
 		CU_ADD_TEST(suite_bs, blob_alloc_spare_md_page_released_once);
+		CU_ADD_TEST(suite, bs_opts_zero_on_alloc);
+		CU_ADD_TEST(suite, blob_zero_on_alloc_thin);
+		CU_ADD_TEST(suite, blob_zero_on_alloc_clone_empty_parent);
+		CU_ADD_TEST(suite, blob_zero_on_alloc_write_zeroes_fails_releases);
+		CU_ADD_TEST(suite, blob_zero_on_alloc_two_threads);
+		CU_ADD_TEST(suite, blob_write_zeroes_unallocated_noop);
 		CU_ADD_TEST(suite_bs, blob_thin_prov_rw);
 		CU_ADD_TEST(suite, blob_thin_prov_write_count_io);
 		CU_ADD_TEST(suite, blob_thin_prov_unmap_cluster);

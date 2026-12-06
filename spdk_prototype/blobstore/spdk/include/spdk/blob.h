@@ -315,8 +315,20 @@ struct spdk_bs_opts {
 	 * Context to pass with esnap_bs_dev_create.
 	 */
 	void *esnap_ctx;
+
+	/**
+	 * Zero a newly allocated cluster of a thin blob before it is mapped, when no data is
+	 * copied into it from a parent. Thick allocations (blob creation and resize of a thick
+	 * blob) are never zeroed. With this set, a Write Zeroes to a cluster of a thin blob that
+	 * is not allocated and reads zeros from its back device completes without allocating.
+	 * Such a range stays unallocated, like an unmapped one: if a parent is attached or
+	 * replaced later (spdk_bs_blob_set_parent(), spdk_bs_blob_set_external_parent()), it
+	 * reads the new parent's data, not zeros. The device should support Write Zeroes
+	 * natively. This is a uint64_t for padding reasons, treated as a bool. Default: false.
+	 */
+	uint64_t zero_on_alloc;
 } __attribute__((packed));
-SPDK_STATIC_ASSERT(sizeof(struct spdk_bs_opts) == 88, "Incorrect size");
+SPDK_STATIC_ASSERT(sizeof(struct spdk_bs_opts) == 96, "Incorrect size");
 
 /**
  * Initialize a spdk_bs_opts structure to the default blobstore option values.

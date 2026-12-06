@@ -3022,10 +3022,11 @@ blob_free_cluster_serially(struct spdk_blob_free_cluster_ctx *ctx)
  * Give back what bs_allocate_cluster() claimed for this allocation: the cluster
  * and, if the extent page slot was empty, an md page for the extent page. Every
  * exit after the claim that does not end with the cluster mapped calls this
- * once: a failed copy-on-write read, no request set for the sequence, and a
- * failed insert directly; a failed copy-on-write write or device copy, and the
- * -EEXIST insert, through blob_insert_cluster_clear(), which first clears the
- * data they may have put in the cluster. A failed insert leaves that md page
+ * once: a failed copy-on-write read, a failed zeroing write (zero-on-allocate),
+ * no request set for the sequence, and a failed insert directly; a failed
+ * copy-on-write write or device copy, and the -EEXIST insert, through
+ * blob_insert_cluster_clear(), which first clears the data they may have put in
+ * the cluster. A failed insert leaves that md page
  * claimed for this, also when another insert wrote the extent page meanwhile
  * (see blob_insert_cluster_msg()). Not releasing them leaks them for good: a
  * clean unload writes the in-memory masks.
@@ -3127,6 +3128,32 @@ blob_write_copy_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 
 	blob_insert_cluster_on_md_thread(ctx->blob, cluster_number, ctx->new_cluster,
 					 ctx->new_extent_page, ctx->new_cluster_page, blob_insert_cluster_cpl, ctx);
+}
+
+/*
+ * The new cluster of a thin blob was zeroed (zero-on-allocate) before it is
+ * mapped: the zeros land before the insert publishes the mapping, so whoever
+ * sees the mapping, the -EEXIST loser on another channel included, sees a
+ * zeroed cluster. The order per cluster stays: zero, persist the mapping, then
+ * the data write (the op re-executed by blob_allocate_and_copy_cluster_cpl()).
+ */
+static void
+blob_zero_cluster_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
+{
+	struct spdk_blob_copy_cluster_ctx *ctx = cb_arg;
+
+	if (bserrno != 0) {
+		/* Only zeros were written to the cluster, and maybe not all of
+		 * them: no blob's data is in it, unlike after a failed copy, so it
+		 * is given back as it is, without a clear (which would be another
+		 * IO to a device that just failed one). The final completion
+		 * handler frees ctx. */
+		blob_insert_cluster_revert(ctx);
+		bs_sequence_finish(seq, bserrno);
+		return;
+	}
+
+	blob_write_copy_cpl(seq, ctx, 0);
 }
 
 static void
@@ -3282,6 +3309,13 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
 						blob_write_copy, ctx);
 		}
 
+	} else if (blob->bs->zero_on_alloc) {
+		/* Nothing is copied into the cluster: zero it before it is mapped,
+		 * so that it does not show what a deleted blob left there. */
+		bs_sequence_write_zeroes_dev(ctx->seq,
+					     bs_cluster_to_lba(blob->bs, ctx->new_cluster),
+					     bs_cluster_to_lba(blob->bs, 1),
+					     blob_zero_cluster_cpl, ctx);
 	} else {
 		blob_insert_cluster_on_md_thread(ctx->blob, cluster_number, ctx->new_cluster,
 						 ctx->new_extent_page, ctx->new_cluster_page, blob_insert_cluster_cpl, ctx);
@@ -3524,6 +3558,49 @@ spdk_free_cluster_unmap_complete(void *cb_arg, int bserrno)
 	blob_free_cluster_serially(ctx);
 }
 
+/*
+ * With zero-on-allocate, a Write Zeroes to a cluster of a thin blob that is not
+ * allocated has nothing to do when the cluster reads zeros from the back device
+ * (no parent, or a parent chain with no data there): it reads zeros already, and
+ * an allocation would zero it before mapping it. It completes without
+ * allocating. The test of the back device is the one bs_allocate_and_copy_cluster()
+ * uses to choose between copying and not copying.
+ *
+ * Not while this channel has an allocation in flight (need_cluster_alloc is not
+ * empty): the op then takes the unallocated path, which queues it behind the
+ * allocation like every op for an unallocated cluster, and it is decided again
+ * when it is re-executed. So it still lands after the ops of this channel sent
+ * before it: a write to this cluster that started its allocation (29556's
+ * ch->alloc_blob/alloc_cluster_num), and a write to this cluster that waits
+ * behind the allocation of another one and will allocate this cluster when it
+ * is re-executed. (bs_queue_behind_cluster_alloc() covers the ops that see the
+ * cluster allocated already.) An allocation of the cluster on another channel
+ * is concurrent IO: completing first is a valid order. A Write Zeroes issued
+ * after that allocation's write completed sees the cluster allocated.
+ */
+static bool
+blob_write_zeroes_unallocated_is_noop(struct spdk_io_channel *_ch, struct spdk_blob *blob,
+				      uint64_t io_unit)
+{
+	struct spdk_bs_channel *ch = spdk_io_channel_get_ctx(_ch);
+	uint64_t cluster_start_io_unit, lba, lba_count;
+
+	if (!blob->bs->zero_on_alloc || !spdk_blob_is_thin_provisioned(blob)) {
+		return false;
+	}
+
+	if (!TAILQ_EMPTY(&ch->need_cluster_alloc)) {
+		return false;
+	}
+
+	cluster_start_io_unit = bs_io_unit_to_cluster_start(blob, io_unit);
+	lba = bs_dev_io_unit_to_lba(blob, blob->back_bs_dev, cluster_start_io_unit);
+	lba_count = bs_dev_byte_to_lba(blob->back_bs_dev, blob->bs->cluster_sz);
+
+	return blob->back_bs_dev->is_range_valid(blob->back_bs_dev, lba, lba_count) &&
+	       blob->back_bs_dev->is_zeroes(blob->back_bs_dev, lba, lba_count);
+}
+
 static void
 blob_request_submit_op_single(struct spdk_io_channel *_ch, struct spdk_blob *blob,
 			      void *payload, uint64_t offset, uint64_t length,
@@ -3608,6 +3685,9 @@ blob_request_submit_op_single(struct spdk_io_channel *_ch, struct spdk_blob *blo
 			}
 
 			bs_batch_close(batch);
+		} else if (op_type == SPDK_BLOB_WRITE_ZEROES &&
+			   blob_write_zeroes_unallocated_is_noop(_ch, blob, offset)) {
+			cb_fn(cb_arg, 0);
 		} else {
 			/* Queue this operation and allocate the cluster */
 			spdk_bs_user_op_t *op;
@@ -4289,6 +4369,7 @@ spdk_bs_opts_init(struct spdk_bs_opts *opts, size_t opts_size)
 	SET_FIELD(force_recover, false);
 	SET_FIELD(esnap_bs_dev_create, NULL);
 	SET_FIELD(esnap_ctx, NULL);
+	SET_FIELD(zero_on_alloc, false);
 
 #undef FIELD_OK
 #undef SET_FIELD
@@ -4439,6 +4520,7 @@ bs_alloc(struct spdk_bs_dev *dev, struct spdk_bs_opts *opts, struct spdk_blob_st
 	memcpy(&bs->bstype, &opts->bstype, sizeof(opts->bstype));
 	bs->esnap_bs_dev_create = opts->esnap_bs_dev_create;
 	bs->esnap_ctx = opts->esnap_ctx;
+	bs->zero_on_alloc = opts->zero_on_alloc != 0;
 
 	/* The metadata is assumed to be at least 1 page */
 	bs->used_md_pages = spdk_bit_array_create(1);
@@ -5495,12 +5577,13 @@ bs_opts_copy(struct spdk_bs_opts *src, struct spdk_bs_opts *dst)
 	SET_FIELD(force_recover);
 	SET_FIELD(esnap_bs_dev_create);
 	SET_FIELD(esnap_ctx);
+	SET_FIELD(zero_on_alloc);
 
 	dst->opts_size = src->opts_size;
 
 	/* You should not remove this statement, but need to update the assert statement
 	 * if you add a new field, and also add a corresponding SET_FIELD statement */
-	SPDK_STATIC_ASSERT(sizeof(struct spdk_bs_opts) == 88, "Incorrect size");
+	SPDK_STATIC_ASSERT(sizeof(struct spdk_bs_opts) == 96, "Incorrect size");
 
 #undef FIELD_OK
 #undef SET_FIELD
