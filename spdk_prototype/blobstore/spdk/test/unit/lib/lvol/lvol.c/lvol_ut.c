@@ -378,15 +378,44 @@ spdk_bs_init(struct spdk_bs_dev *dev, struct spdk_bs_opts *o,
 /* spdk_bs_unload() calls, and those of them on an abandoned blobstore */
 static int g_bs_unload_count;
 static int g_bs_unload_abandoned_count;
+/*
+ * Results of the next spdk_bs_unload() calls, in order (ut_bs_unload_rc_queue()); 0 once the
+ * queue is used up. The stub never frees the blobstore: free_dev() does.
+ */
+#define UT_BS_UNLOAD_RC_MAX 8
+static int g_bs_unload_rc[UT_BS_UNLOAD_RC_MAX];
+static int g_bs_unload_rc_count;
+static int g_bs_unload_rc_next;
+
+static void
+ut_bs_unload_rc_queue(int rc)
+{
+	SPDK_CU_ASSERT_FATAL(g_bs_unload_rc_count < UT_BS_UNLOAD_RC_MAX);
+	g_bs_unload_rc[g_bs_unload_rc_count++] = rc;
+}
+
+static void
+ut_bs_unload_rc_reset(void)
+{
+	g_bs_unload_rc_count = 0;
+	g_bs_unload_rc_next = 0;
+	g_bs_unload_count = 0;
+	g_bs_unload_abandoned_count = 0;
+}
 
 void
 spdk_bs_unload(struct spdk_blob_store *bs, spdk_bs_op_complete cb_fn, void *cb_arg)
 {
+	int rc = 0;
+
 	g_bs_unload_count++;
 	if (bs->abandoned) {
 		g_bs_unload_abandoned_count++;
 	}
-	cb_fn(cb_arg, 0);
+	if (g_bs_unload_rc_next < g_bs_unload_rc_count) {
+		rc = g_bs_unload_rc[g_bs_unload_rc_next++];
+	}
+	cb_fn(cb_arg, rc);
 }
 
 void
@@ -395,10 +424,24 @@ spdk_bs_set_abandoned(struct spdk_blob_store *bs)
 	bs->abandoned = true;
 }
 
+/* spdk_bs_destroy() calls */
+static int g_bs_destroy_count;
+/*
+ * When not 0, spdk_bs_destroy() fails with it and, as the blobstore does on every error, keeps
+ * the blobstore (free_dev() frees it then).
+ */
+static int g_bs_destroy_rc;
+
 void
 spdk_bs_destroy(struct spdk_blob_store *bs, spdk_bs_op_complete cb_fn,
 		void *cb_arg)
 {
+	g_bs_destroy_count++;
+	if (g_bs_destroy_rc != 0) {
+		cb_fn(cb_arg, g_bs_destroy_rc);
+		return;
+	}
+
 	free(bs);
 
 	cb_fn(cb_arg, 0);
@@ -440,6 +483,9 @@ spdk_bs_opts_init(struct spdk_bs_opts *opts, size_t opts_size)
 
 DEFINE_STUB(spdk_bs_get_cluster_size, uint64_t, (struct spdk_blob_store *bs), BS_CLUSTER_SIZE);
 
+/* The next g_blob_close_enomem_count spdk_blob_close() calls, of any blob, fail with -ENOMEM */
+static int g_blob_close_enomem_count;
+
 /*
  * As the blobstore does, the close drops the blob's reference on every error except -ENOMEM,
  * which leaves the blob open (and a retry legal).
@@ -447,11 +493,17 @@ DEFINE_STUB(spdk_bs_get_cluster_size, uint64_t, (struct spdk_blob_store *bs), BS
 void
 spdk_blob_close(struct spdk_blob *b, spdk_blob_op_complete cb_fn, void *cb_arg)
 {
-	if (b->close_status != -ENOMEM) {
+	int rc = b->close_status;
+
+	if (g_blob_close_enomem_count > 0) {
+		g_blob_close_enomem_count--;
+		rc = -ENOMEM;
+	}
+	if (rc != -ENOMEM) {
 		b->ref--;
 	}
 
-	cb_fn(cb_arg, b->close_status);
+	cb_fn(cb_arg, rc);
 }
 
 void
@@ -641,9 +693,13 @@ lvol_op_with_handle_complete(void *cb_arg, struct spdk_lvol *lvol, int lvserrno)
 	}
 }
 
+/* op_complete() calls, for the tests that check a callback comes exactly once */
+static int g_op_complete_count;
+
 static void
 op_complete(void *cb_arg, int lvserrno)
 {
+	g_op_complete_count++;
 	g_lvserrno = lvserrno;
 	if (cb_arg != NULL) {
 		struct ut_cb_res *res = cb_arg;
@@ -1126,10 +1182,501 @@ lvs_unload_lvs_is_null_fail(void)
 {
 	int rc = 0;
 
+	/* The callback is called on every exit, this one too */
 	g_lvserrno = -1;
+	g_op_complete_count = 0;
 	rc = spdk_lvs_unload(NULL, op_complete, NULL);
 	CU_ASSERT(rc == -ENODEV);
-	CU_ASSERT(g_lvserrno == -1);
+	CU_ASSERT(g_lvserrno == -ENODEV);
+	CU_ASSERT(g_op_complete_count == 1);
+
+	/* ... if there is one */
+	rc = spdk_lvs_unload(NULL, NULL, NULL);
+	CU_ASSERT(rc == -ENODEV);
+	CU_ASSERT(g_op_complete_count == 1);
+}
+
+/* A store "lvs" on dev with one closed lvol; returns the store */
+static struct spdk_lvol_store *
+ut_lvs_with_closed_lvol(struct lvol_ut_bs_dev *dev, struct spdk_lvol **lvol)
+{
+	struct spdk_lvs_opts opts;
+	struct ut_cb_res cb_res;
+	struct spdk_lvol_store *lvs;
+	int rc;
+
+	init_dev(dev);
+	spdk_lvs_opts_init(&opts);
+	snprintf(opts.name, sizeof(opts.name), "lvs");
+	rc = spdk_lvs_init(&dev->bs_dev, &opts, lvol_store_op_with_handle_complete,
+			   ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0);
+	SPDK_CU_ASSERT_FATAL(cb_res.data != NULL);
+	lvs = cb_res.data;
+	/* Other tests expect it NULL; the store is unloaded by the caller */
+	g_lvol_store = NULL;
+
+	spdk_lvol_create(lvs, "lvol", 10, false, LVOL_CLEAR_WITH_DEFAULT,
+			 lvol_op_with_handle_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(cb_res.err == 0);
+	SPDK_CU_ASSERT_FATAL(cb_res.data != NULL);
+	*lvol = cb_res.data;
+	g_lvol = NULL;
+	spdk_lvol_close(*lvol, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(cb_res.err == 0);
+	CU_ASSERT((*lvol)->ref_count == 0);
+
+	return lvs;
+}
+
+/*
+ * spdk_lvs_unload() refuses before touching the store when it cannot allocate its request:
+ * the callback gets -ENOMEM, and the store and its lvols are still there to retry with.
+ */
+static void
+lvs_unload_enomem(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol;
+	struct ut_cb_res cb_res;
+	int rc;
+
+	lvs = ut_lvs_with_closed_lvol(&dev, &lvol);
+	ut_bs_unload_rc_reset();
+
+	g_op_complete_count = 0;
+	MOCK_SET(calloc, NULL);
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	MOCK_CLEAR(calloc);
+	CU_ASSERT(rc == -ENOMEM);
+	CU_ASSERT(cb_res.err == -ENOMEM);
+	CU_ASSERT(g_op_complete_count == 1);
+	CU_ASSERT(g_bs_unload_count == 0);
+	/* Still loaded, lvol included */
+	CU_ASSERT(TAILQ_FIRST(&g_lvol_stores) == lvs);
+	CU_ASSERT(TAILQ_FIRST(&lvs->lvols) == lvol);
+	CU_ASSERT(spdk_lvol_get_by_names("lvs", "lvol") == lvol);
+
+	g_op_complete_count = 0;
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0);
+	CU_ASSERT(g_op_complete_count == 1);
+	CU_ASSERT(g_bs_unload_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+	free_dev(&dev);
+}
+
+/* 0 and -EIO from the blobstore unload are final: the store is unloaded, the result reported */
+static void
+lvs_unload_bs_result(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol;
+	struct ut_cb_res cb_res;
+	const int results[] = { 0, -EIO };
+	size_t i;
+	int rc;
+
+	for (i = 0; i < SPDK_COUNTOF(results); i++) {
+		lvs = ut_lvs_with_closed_lvol(&dev, &lvol);
+		ut_bs_unload_rc_reset();
+		ut_bs_unload_rc_queue(results[i]);
+
+		g_op_complete_count = 0;
+		rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(cb_res.err == results[i]);
+		CU_ASSERT(g_op_complete_count == 1);
+		CU_ASSERT(g_bs_unload_count == 1);
+		CU_ASSERT(g_bs_unload_abandoned_count == 0);
+		CU_ASSERT(!dev.bs->abandoned);
+		CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+		free_dev(&dev);
+	}
+	ut_bs_unload_rc_reset();
+}
+
+/*
+ * Any other blobstore unload error leaves the blobstore allocated, holding its device, while the
+ * lvol store is gone already: spdk_lvs_unload() abandons the blobstore and unloads it again,
+ * which writes nothing, and reports -EIO (unloaded, clean state not written).
+ */
+static void
+lvs_unload_bs_error_abandons(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol;
+	struct ut_cb_res cb_res;
+	int rc;
+
+	lvs = ut_lvs_with_closed_lvol(&dev, &lvol);
+	ut_bs_unload_rc_reset();
+	ut_bs_unload_rc_queue(-EINVAL);
+
+	g_op_complete_count = 0;
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == -EIO);
+	CU_ASSERT(g_op_complete_count == 1);
+	CU_ASSERT(g_bs_unload_count == 2);
+	CU_ASSERT(g_bs_unload_abandoned_count == 1);
+	CU_ASSERT(dev.bs->abandoned);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+	free_dev(&dev);
+
+	/* The same when the abandoned unload is refused for a while first */
+	lvs = ut_lvs_with_closed_lvol(&dev, &lvol);
+	ut_bs_unload_rc_reset();
+	ut_bs_unload_rc_queue(-ENOMEM);
+	ut_bs_unload_rc_queue(-EBUSY);
+
+	g_op_complete_count = 0;
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0xbad);
+	CU_ASSERT(g_op_complete_count == 0);
+	CU_ASSERT(g_bs_unload_count == 2);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(cb_res.err == -EIO);
+	CU_ASSERT(g_op_complete_count == 1);
+	CU_ASSERT(g_bs_unload_count == 3);
+	CU_ASSERT(g_bs_unload_abandoned_count == 2);
+
+	free_dev(&dev);
+	ut_bs_unload_rc_reset();
+}
+
+/*
+ * -EBUSY from the blobstore unload (a blobstore operation still holds a blob open) is waited
+ * for: the unload is retried every 10 ms until it goes through, and only then called back.
+ */
+static void
+lvs_unload_bs_busy_retry(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol;
+	struct ut_cb_res cb_res;
+	int rc;
+
+	lvs = ut_lvs_with_closed_lvol(&dev, &lvol);
+	ut_bs_unload_rc_reset();
+	ut_bs_unload_rc_queue(-EBUSY);
+	ut_bs_unload_rc_queue(-EBUSY);
+	ut_bs_unload_rc_queue(-EIO);
+
+	g_op_complete_count = 0;
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_bs_unload_count == 1);
+	/* Not reported yet; the lvol store itself is gone already */
+	CU_ASSERT(cb_res.err == 0xbad);
+	CU_ASSERT(g_op_complete_count == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+	/* Nothing before the retry is due */
+	poll_threads();
+	CU_ASSERT(g_bs_unload_count == 1);
+	spdk_delay_us(5 * 1000);
+	poll_threads();
+	CU_ASSERT(g_bs_unload_count == 1);
+
+	spdk_delay_us(5 * 1000);
+	poll_threads();
+	CU_ASSERT(g_bs_unload_count == 2);
+	CU_ASSERT(cb_res.err == 0xbad);
+	CU_ASSERT(g_op_complete_count == 0);
+
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_bs_unload_count == 3);
+	CU_ASSERT(cb_res.err == -EIO);
+	CU_ASSERT(g_op_complete_count == 1);
+	/* Waited, never abandoned */
+	CU_ASSERT(g_bs_unload_abandoned_count == 0);
+	CU_ASSERT(!dev.bs->abandoned);
+
+	/* Called back once: nothing more happens */
+	spdk_delay_us(100 * 1000);
+	poll_threads();
+	CU_ASSERT(g_bs_unload_count == 3);
+	CU_ASSERT(g_op_complete_count == 1);
+
+	free_dev(&dev);
+	ut_bs_unload_rc_reset();
+}
+
+/*
+ * spdk_lvs_unload() refuses with -EBUSY, before touching the store, while an lvol has an
+ * operation in progress (a close or a destroy in flight), even when every lvol is closed.
+ */
+static void
+lvs_unload_lvol_busy(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol;
+	struct ut_cb_res cb_res;
+	int rc;
+
+	lvs = ut_lvs_with_closed_lvol(&dev, &lvol);
+	ut_bs_unload_rc_reset();
+	lvol->action_in_progress = true;
+
+	g_op_complete_count = 0;
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == -EBUSY);
+	CU_ASSERT(cb_res.err == -EBUSY);
+	CU_ASSERT(g_op_complete_count == 1);
+	CU_ASSERT(g_bs_unload_count == 0);
+	CU_ASSERT(TAILQ_FIRST(&g_lvol_stores) == lvs);
+	CU_ASSERT(TAILQ_FIRST(&lvs->lvols) == lvol);
+
+	lvol->action_in_progress = false;
+	g_op_complete_count = 0;
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0);
+	CU_ASSERT(g_op_complete_count == 1);
+	CU_ASSERT(g_bs_unload_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+	free_dev(&dev);
+	ut_bs_unload_rc_reset();
+}
+
+/*
+ * spdk_lvs_destroy() calls back on every exit: -ENODEV for a NULL store; -EBUSY (an lvol with
+ * an operation in progress) and -ENOMEM (no request) refuse before the store is touched, so
+ * the store and its lvols are still there to retry with.
+ */
+static void
+lvs_destroy_refused(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol;
+	struct ut_cb_res cb_res;
+	int rc;
+
+	g_op_complete_count = 0;
+	rc = spdk_lvs_destroy(NULL, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == -ENODEV);
+	CU_ASSERT(cb_res.err == -ENODEV);
+	CU_ASSERT(g_op_complete_count == 1);
+	rc = spdk_lvs_destroy(NULL, NULL, NULL);
+	CU_ASSERT(rc == -ENODEV);
+	CU_ASSERT(g_op_complete_count == 1);
+
+	lvs = ut_lvs_with_closed_lvol(&dev, &lvol);
+	g_bs_destroy_count = 0;
+
+	lvol->action_in_progress = true;
+	g_op_complete_count = 0;
+	rc = spdk_lvs_destroy(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == -EBUSY);
+	CU_ASSERT(cb_res.err == -EBUSY);
+	CU_ASSERT(g_op_complete_count == 1);
+	lvol->action_in_progress = false;
+
+	g_op_complete_count = 0;
+	MOCK_SET(calloc, NULL);
+	rc = spdk_lvs_destroy(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	MOCK_CLEAR(calloc);
+	CU_ASSERT(rc == -ENOMEM);
+	CU_ASSERT(cb_res.err == -ENOMEM);
+	CU_ASSERT(g_op_complete_count == 1);
+	CU_ASSERT(g_bs_destroy_count == 0);
+	/* Still loaded, lvol included */
+	CU_ASSERT(TAILQ_FIRST(&g_lvol_stores) == lvs);
+	CU_ASSERT(TAILQ_FIRST(&lvs->lvols) == lvol);
+	CU_ASSERT(spdk_lvol_get_by_names("lvs", "lvol") == lvol);
+
+	/* (the stub of the blobstore destroy frees the blobstore, not its blobs) */
+	spdk_lvol_destroy(lvol, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(cb_res.err == 0);
+	g_op_complete_count = 0;
+	rc = spdk_lvs_destroy(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0);
+	CU_ASSERT(g_op_complete_count == 1);
+	CU_ASSERT(g_bs_destroy_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+	dev.bs = NULL;
+}
+
+/*
+ * A blobstore destroy that fails leaves the blobstore allocated, holding its device, while the
+ * lvol store is gone already: spdk_lvs_destroy() abandons the blobstore and unloads it, which
+ * writes nothing and releases the device, waits while that unload is refused with -EBUSY, and
+ * reports -EIO once.
+ */
+static void
+lvs_destroy_bs_error_releases(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvol_store *lvs;
+	struct spdk_lvol *lvol;
+	struct ut_cb_res cb_res;
+	const int errors[] = { -EIO, -EBUSY, -ENOMEM };
+	size_t i;
+	int rc;
+
+	for (i = 0; i < SPDK_COUNTOF(errors); i++) {
+		lvs = ut_lvs_with_closed_lvol(&dev, &lvol);
+		ut_bs_unload_rc_reset();
+		g_bs_destroy_count = 0;
+		g_bs_destroy_rc = errors[i];
+
+		g_op_complete_count = 0;
+		rc = spdk_lvs_destroy(lvs, op_complete, ut_cb_res_clear(&cb_res));
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_bs_destroy_count == 1);
+		CU_ASSERT(cb_res.err == -EIO);
+		CU_ASSERT(g_op_complete_count == 1);
+		CU_ASSERT(g_bs_unload_count == 1);
+		CU_ASSERT(g_bs_unload_abandoned_count == 1);
+		CU_ASSERT(dev.bs->abandoned);
+		CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+		free_dev(&dev);
+	}
+
+	/* The fallback unload is refused for a while (a blob still open) */
+	lvs = ut_lvs_with_closed_lvol(&dev, &lvol);
+	ut_bs_unload_rc_reset();
+	ut_bs_unload_rc_queue(-EBUSY);
+	g_bs_destroy_rc = -EIO;
+
+	g_op_complete_count = 0;
+	rc = spdk_lvs_destroy(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0xbad);
+	CU_ASSERT(g_op_complete_count == 0);
+	CU_ASSERT(g_bs_unload_count == 1);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(cb_res.err == -EIO);
+	CU_ASSERT(g_op_complete_count == 1);
+	CU_ASSERT(g_bs_unload_count == 2);
+	CU_ASSERT(g_bs_unload_abandoned_count == 2);
+
+	free_dev(&dev);
+	g_bs_destroy_rc = 0;
+	ut_bs_unload_rc_reset();
+}
+
+/*
+ * A super blob close that fails with -ENOMEM leaves the super blob open (the blobstore keeps a
+ * blob open on -ENOMEM), and an open super blob would make every later unload of the blobstore
+ * fail with -EBUSY. lib/lvol retries such a close every 10 ms: in spdk_lvs_init(), in
+ * spdk_lvs_rename(), and in spdk_lvs_load(), both on success and on a load failure.
+ */
+static void
+lvs_super_blob_close_enomem(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvs_opts opts;
+	struct spdk_bs_opts bs_opts = {};
+	struct spdk_lvol_store *lvs;
+	struct spdk_blob *super_blob;
+	struct ut_cb_res cb_res;
+	int rc;
+
+	/* spdk_lvs_init() */
+	init_dev(&dev);
+	spdk_lvs_opts_init(&opts);
+	snprintf(opts.name, sizeof(opts.name), "lvs");
+	g_blob_close_enomem_count = 1;
+	rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete,
+			   ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(ut_cb_res_untouched(&cb_res));
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(cb_res.err == 0);
+	SPDK_CU_ASSERT_FATAL(cb_res.data != NULL);
+	lvs = cb_res.data;
+	g_lvol_store = NULL;
+	SPDK_CU_ASSERT_FATAL(dev.bs != NULL);
+	super_blob = TAILQ_FIRST(&dev.bs->blobs);
+	SPDK_CU_ASSERT_FATAL(super_blob != NULL);
+	CU_ASSERT(super_blob->ref == 0);
+
+	/* spdk_lvs_rename(): the rename completes once the close went through */
+	g_blob_close_enomem_count = 2;
+	g_op_complete_count = 0;
+	spdk_lvs_rename(lvs, "new_lvs_name", op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(g_op_complete_count == 0);
+	CU_ASSERT(super_blob->ref == 1);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_op_complete_count == 0);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(g_op_complete_count == 1);
+	CU_ASSERT(cb_res.err == 0);
+	CU_ASSERT_STRING_EQUAL(lvs->name, "new_lvs_name");
+	CU_ASSERT(super_blob->ref == 0);
+
+	ut_bs_unload_rc_reset();
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+	/* spdk_lvs_load() of that store: the load goes on once the close went through */
+	snprintf(bs_opts.bstype.bstype, sizeof(bs_opts.bstype.bstype), "LVOLSTORE");
+	dev.bs->super_blobid = super_blob->id;
+	g_blob_close_enomem_count = 1;
+	spdk_lvs_load(&dev.bs_dev, lvol_store_op_with_handle_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(ut_cb_res_untouched(&cb_res));
+	CU_ASSERT(super_blob->ref == 1);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(cb_res.err == 0);
+	SPDK_CU_ASSERT_FATAL(cb_res.data != NULL);
+	lvs = cb_res.data;
+	g_lvol_store = NULL;
+	CU_ASSERT(super_blob->ref == 0);
+	rc = spdk_lvs_unload(lvs, op_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(cb_res.err == 0);
+
+	/*
+	 * A load that fails (an invalid uuid): the abandoned blobstore unload comes only once the
+	 * super blob is closed.
+	 */
+	spdk_blob_set_xattr(super_blob, "uuid", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+			    SPDK_UUID_STRING_LEN);
+	ut_bs_unload_rc_reset();
+	g_blob_close_enomem_count = 1;
+	spdk_lvs_load(&dev.bs_dev, lvol_store_op_with_handle_complete, ut_cb_res_clear(&cb_res));
+	CU_ASSERT(ut_cb_res_untouched(&cb_res));
+	CU_ASSERT(g_bs_unload_count == 0);
+	CU_ASSERT(super_blob->ref == 1);
+	spdk_delay_us(10 * 1000);
+	poll_threads();
+	CU_ASSERT(cb_res.err == -EINVAL);
+	CU_ASSERT(cb_res.data == NULL);
+	CU_ASSERT(super_blob->ref == 0);
+	CU_ASSERT(g_bs_unload_count == 1);
+	CU_ASSERT(g_bs_unload_abandoned_count == 1);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+	g_blob_close_enomem_count = 0;
+	g_lvol_store = NULL;
+	ut_bs_unload_rc_reset();
+	free_dev(&dev);
 }
 
 static void
@@ -4283,6 +4830,14 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, lvs_init_md_pages_64bit);
 	CU_ADD_TEST(suite, lvs_load_zero_on_alloc);
 	CU_ADD_TEST(suite, lvs_unload_lvs_is_null_fail);
+	CU_ADD_TEST(suite, lvs_unload_enomem);
+	CU_ADD_TEST(suite, lvs_unload_bs_result);
+	CU_ADD_TEST(suite, lvs_unload_bs_error_abandons);
+	CU_ADD_TEST(suite, lvs_unload_bs_busy_retry);
+	CU_ADD_TEST(suite, lvs_unload_lvol_busy);
+	CU_ADD_TEST(suite, lvs_destroy_refused);
+	CU_ADD_TEST(suite, lvs_destroy_bs_error_releases);
+	CU_ADD_TEST(suite, lvs_super_blob_close_enomem);
 	CU_ADD_TEST(suite, lvs_names);
 	CU_ADD_TEST(suite, lvol_create_destroy_success);
 	CU_ADD_TEST(suite, lvol_create_fail);

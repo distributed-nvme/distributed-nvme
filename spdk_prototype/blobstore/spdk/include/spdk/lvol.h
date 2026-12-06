@@ -185,11 +185,34 @@ void spdk_lvs_rename(struct spdk_lvol_store *lvs, const char *new_name,
  *
  * All lvols have to be closed beforehand, when doing unload.
  *
+ * cb_fn is called exactly once, on every exit (possibly before this function returns), with:
+ * - 0: the lvolstore is unloaded and its base device released (the blobstore's device is
+ *   destroyed: for a bdev, its descriptor is closed and its claim released). The clean state
+ *   (used masks, clean flag) was written, or the store was abandoned on request
+ *   (spdk_lvs_set_abandoned()) and nothing was written.
+ * - -EIO: unloaded and released, but the clean state was not written: the base device failed,
+ *   or the blobstore unload failed in another way, and the blobstore was then abandoned and
+ *   unloaded without writing anything. The next load recovers the store.
+ * - -EBUSY or -ENOMEM: refused before the store was touched (an lvol is open or has an
+ *   operation in progress, or no memory). The lvolstore is still loaded and the handle valid:
+ *   retry later.
+ * - -ENODEV: lvol_store is NULL. Only then may cb_fn be NULL.
+ *
+ * Once the unload has started (return value 0), the lvolstore handle and its lvols are invalid,
+ * even before cb_fn runs. While a blobstore operation still holds a blob open (the blobstore
+ * unload answers -EBUSY, for example during a snapshot), the blobstore unload is retried every
+ * 10 ms until it goes through; cb_fn runs after that. Nothing bounds that wait: cb_fn waits
+ * for as long as a blob of the store stays open (for example behind an operation on a base
+ * device that hangs). The one exception to "exactly once": if such a retry cannot be scheduled
+ * (no memory for its poller), the error is logged, the blobstore stays loaded, and cb_fn is
+ * never called.
+ *
  * \param lvol_store Handle to lvolstore.
  * \param cb_fn Completion callback.
  * \param cb_arg Completion callback custom arguments.
  *
- * \return 0 on success, negative errno on failure.
+ * \return 0 if the unload started, or the negative errno that cb_fn got (-ENODEV, -EBUSY,
+ * -ENOMEM). The return value is kept for compatibility: rely on cb_fn.
  */
 int spdk_lvs_unload(struct spdk_lvol_store *lvol_store,
 		    spdk_lvs_op_complete cb_fn, void *cb_arg);
@@ -219,11 +242,27 @@ void spdk_lvs_set_abandoned(struct spdk_lvol_store *lvs);
  *
  * All lvols have to be closed beforehand, when doing destroy.
  *
+ * cb_fn is called exactly once, on every exit (possibly before this function returns), with:
+ * - 0: the lvolstore is destroyed (its blobstore's super block is zeroed) and its base device
+ *   released.
+ * - -EIO: the lvolstore is gone and its base device released, but the destroy on the device
+ *   failed: the blobstore could not be destroyed (the base device failed, for example), so it
+ *   was abandoned and unloaded without writing anything. The store may still be found on the
+ *   device by a later load.
+ * - -EBUSY or -ENOMEM: refused before the store was touched (an lvol is open or has an
+ *   operation in progress, or no memory). The lvolstore is still loaded and the handle valid.
+ * - -ENODEV: lvol_store is NULL. Only then may cb_fn be NULL.
+ *
+ * Once the destroy has started (return value 0), the lvolstore handle and its lvols are
+ * invalid, even before cb_fn runs. The unload that follows a failed blobstore destroy waits
+ * for open blobs, and has the same one exception to "exactly once", as spdk_lvs_unload().
+ *
  * \param lvol_store Handle to lvolstore.
  * \param cb_fn Completion callback.
  * \param cb_arg Completion callback custom arguments.
  *
- * \return 0 on success, negative errno on failure.
+ * \return 0 if the destroy started, or the negative errno that cb_fn got (-ENODEV, -EBUSY,
+ * -ENOMEM). The return value is kept for compatibility: rely on cb_fn.
  */
 int spdk_lvs_destroy(struct spdk_lvol_store *lvol_store,
 		     spdk_lvs_op_complete cb_fn, void *cb_arg);

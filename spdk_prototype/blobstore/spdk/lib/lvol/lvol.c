@@ -124,6 +124,73 @@ lvol_free(struct spdk_lvol *lvol)
 	free(lvol);
 }
 
+/* Retry interval of a super blob close that failed with -ENOMEM */
+#define LVS_SUPER_CLOSE_RETRY_US	(10 * 1000)
+
+struct lvs_super_close_req {
+	struct spdk_blob	*blob;
+	spdk_blob_op_complete	cb_fn;
+	void			*cb_arg;
+	struct spdk_poller	*retry_poller;
+};
+
+static void lvs_super_blob_close_cb(void *cb_arg, int bserrno);
+
+static int
+lvs_super_blob_close_retry(void *arg)
+{
+	struct lvs_super_close_req *req = arg;
+
+	spdk_poller_unregister(&req->retry_poller);
+	spdk_blob_close(req->blob, lvs_super_blob_close_cb, req);
+
+	return SPDK_POLLER_BUSY;
+}
+
+static void
+lvs_super_blob_close_cb(void *cb_arg, int bserrno)
+{
+	struct lvs_super_close_req *req = cb_arg;
+
+	if (bserrno == -ENOMEM) {
+		req->retry_poller = SPDK_POLLER_REGISTER(lvs_super_blob_close_retry, req,
+				    LVS_SUPER_CLOSE_RETRY_US);
+		if (req->retry_poller != NULL) {
+			SPDK_INFOLOG(lvol, "super blob close failed with -ENOMEM, retrying in %d "
+				     "ms\n", LVS_SUPER_CLOSE_RETRY_US / 1000);
+			return;
+		}
+		SPDK_ERRLOG("cannot schedule the retry of a super blob close; the blob stays "
+			    "open\n");
+	}
+
+	req->cb_fn(req->cb_arg, bserrno);
+	free(req);
+}
+
+/*
+ * Close the super blob, retrying every 10 ms while the close fails with -ENOMEM. The blobstore
+ * closes a blob on every other error, but keeps it open on -ENOMEM, and an open super blob
+ * makes every later unload or destroy of the blobstore fail with -EBUSY, so it must not be
+ * left open. If the retry cannot be allocated, cb_fn gets the -ENOMEM (the blob stays open).
+ */
+static void
+lvs_close_super_blob(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_arg)
+{
+	struct lvs_super_close_req *req;
+
+	req = calloc(1, sizeof(*req));
+	if (req == NULL) {
+		spdk_blob_close(blob, cb_fn, cb_arg);
+		return;
+	}
+
+	req->blob = blob;
+	req->cb_fn = cb_fn;
+	req->cb_arg = cb_arg;
+	spdk_blob_close(blob, lvs_super_blob_close_cb, req);
+}
+
 static void
 lvol_open_cb(void *cb_arg, struct spdk_blob *blob, int lvolerrno)
 {
@@ -351,14 +418,14 @@ lvs_read_uuid(void *cb_arg, struct spdk_blob *blob, int lvolerrno)
 	if (rc != 0 || value_len != SPDK_UUID_STRING_LEN || attr[SPDK_UUID_STRING_LEN - 1] != '\0') {
 		SPDK_INFOLOG(lvol, "degraded_set or incorrect UUID\n");
 		req->lvserrno = -EINVAL;
-		spdk_blob_close(blob, close_super_blob_with_error_cb, req);
+		lvs_close_super_blob(blob, close_super_blob_with_error_cb, req);
 		return;
 	}
 
 	if (spdk_uuid_parse(&lvs->uuid, attr)) {
 		SPDK_INFOLOG(lvol, "incorrect UUID '%s'\n", attr);
 		req->lvserrno = -EINVAL;
-		spdk_blob_close(blob, close_super_blob_with_error_cb, req);
+		lvs_close_super_blob(blob, close_super_blob_with_error_cb, req);
 		return;
 	}
 
@@ -366,7 +433,7 @@ lvs_read_uuid(void *cb_arg, struct spdk_blob *blob, int lvolerrno)
 	if (rc != 0 || value_len > SPDK_LVS_NAME_MAX) {
 		SPDK_INFOLOG(lvol, "degraded_set or invalid name\n");
 		req->lvserrno = -EINVAL;
-		spdk_blob_close(blob, close_super_blob_with_error_cb, req);
+		lvs_close_super_blob(blob, close_super_blob_with_error_cb, req);
 		return;
 	}
 
@@ -376,13 +443,13 @@ lvs_read_uuid(void *cb_arg, struct spdk_blob *blob, int lvolerrno)
 	if (rc) {
 		SPDK_INFOLOG(lvol, "lvolstore with name %s already exists\n", lvs->name);
 		req->lvserrno = -EEXIST;
-		spdk_blob_close(blob, close_super_blob_with_error_cb, req);
+		lvs_close_super_blob(blob, close_super_blob_with_error_cb, req);
 		return;
 	}
 
 	lvs->super_blob_id = spdk_blob_get_id(blob);
 
-	spdk_blob_close(blob, close_super_cb, req);
+	lvs_close_super_blob(blob, close_super_cb, req);
 }
 
 static void
@@ -542,7 +609,7 @@ super_blob_set_cb(void *cb_arg, int lvolerrno)
 		return;
 	}
 
-	spdk_blob_close(blob, super_create_close_cb, req);
+	lvs_close_super_blob(blob, super_create_close_cb, req);
 }
 
 static void
@@ -855,7 +922,7 @@ lvs_rename_sync_cb(void *cb_arg, int lvolerrno)
 		}
 	}
 
-	spdk_blob_close(blob, lvs_rename_cb, req);
+	lvs_close_super_blob(blob, lvs_rename_cb, req);
 }
 
 static void
@@ -922,29 +989,115 @@ spdk_lvs_rename(struct spdk_lvol_store *lvs, const char *new_name,
 	spdk_bs_open_blob(lvs->blobstore, lvs->super_blob_id, lvs_rename_open_cb, req);
 }
 
-static void
-_lvs_unload_cb(void *cb_arg, int lvserrno)
-{
-	struct spdk_lvs_req *lvs_req = cb_arg;
+/* Retry interval of a blobstore unload refused with -EBUSY */
+#define LVS_UNLOAD_RETRY_US		(10 * 1000)
+/* Log a blobstore unload that keeps being refused once per this many retries (one second) */
+#define LVS_UNLOAD_RETRY_LOG_EVERY	(1000 * 1000 / LVS_UNLOAD_RETRY_US)
 
-	SPDK_INFOLOG(lvol, "Lvol store unloaded\n");
-	assert(lvs_req->cb_fn != NULL);
-	lvs_req->cb_fn(lvs_req->cb_arg, lvserrno);
-	free(lvs_req);
+/*
+ * The blobstore unload of spdk_lvs_unload(), or the blobstore destroy of spdk_lvs_destroy()
+ * (and its fallback unload). The lvol store and its lvols are freed already, so it keeps what
+ * it needs: the blobstore, and the store's name for the log.
+ */
+struct lvs_unload_req {
+	spdk_lvs_op_complete	cb_fn;
+	void			*cb_arg;
+	struct spdk_blob_store	*bs;
+	char			name[SPDK_LVS_NAME_MAX];
+	/*
+	 * The blobstore unload (or destroy) failed, so the blobstore was abandoned and unloaded
+	 * (again)
+	 */
+	bool			abandoned_on_error;
+	/* Retries after -EBUSY */
+	uint32_t		retries;
+	struct spdk_poller	*retry_poller;
+};
+
+static void _lvs_unload_cb(void *cb_arg, int bserrno);
+
+static int
+lvs_unload_retry(void *arg)
+{
+	struct lvs_unload_req *req = arg;
+
+	spdk_poller_unregister(&req->retry_poller);
+	spdk_bs_unload(req->bs, _lvs_unload_cb, req);
+
+	return SPDK_POLLER_BUSY;
+}
+
+static void
+_lvs_unload_cb(void *cb_arg, int bserrno)
+{
+	struct lvs_unload_req *req = cb_arg;
+	int lvserrno = bserrno;
+
+	if (bserrno == 0 || bserrno == -EIO) {
+		/*
+		 * The blobstore is unloaded and freed, and its device destroyed (for a bdev, its
+		 * descriptor is closed and its claim released). -EIO: the clean state was not
+		 * written. Neither was it when the blobstore had to be abandoned after a failure.
+		 */
+		if (req->abandoned_on_error) {
+			lvserrno = -EIO;
+		}
+		SPDK_INFOLOG(lvol, "Lvol store %s unloaded (%d)\n", req->name, lvserrno);
+		assert(req->cb_fn != NULL);
+		req->cb_fn(req->cb_arg, lvserrno);
+		free(req);
+		return;
+	}
+
+	if (bserrno != -EBUSY && !req->abandoned_on_error) {
+		/*
+		 * The blobstore is still loaded and holds its device (its handle stays valid on
+		 * errors other than -EIO), and the lvol store is gone: a normal unload cannot be
+		 * retried later. Unload it again without writing anything, and report -EIO.
+		 */
+		SPDK_ERRLOG("lvol store %s: blobstore unload failed (%d); abandoning the blobstore "
+			    "and unloading it again\n", req->name, bserrno);
+		req->abandoned_on_error = true;
+		spdk_bs_set_abandoned(req->bs);
+		spdk_bs_unload(req->bs, _lvs_unload_cb, req);
+		return;
+	}
+
+	/*
+	 * -EBUSY: a blobstore operation still holds a blob open (for example a snapshot in
+	 * flight). It ends, so wait for it: abandoning would not help, since an abandoned
+	 * blobstore refuses to unload with open blobs too. An abandoned unload fails with nothing
+	 * but -EBUSY; any other failure of it is retried the same way.
+	 */
+	if (req->retries % LVS_UNLOAD_RETRY_LOG_EVERY == 0) {
+		SPDK_NOTICELOG("lvol store %s: blobstore unload refused (%d), retrying every %d ms "
+			       "(%" PRIu32 " retries so far)\n", req->name, bserrno,
+			       LVS_UNLOAD_RETRY_US / 1000, req->retries);
+	}
+	req->retries++;
+	req->retry_poller = SPDK_POLLER_REGISTER(lvs_unload_retry, req, LVS_UNLOAD_RETRY_US);
+	if (req->retry_poller == NULL) {
+		SPDK_ERRLOG("lvol store %s: cannot schedule the retry of the blobstore unload; "
+			    "the blobstore stays loaded\n", req->name);
+	}
 }
 
 int
 spdk_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
 		void *cb_arg)
 {
-	struct spdk_lvs_req *lvs_req;
+	struct lvs_unload_req *lvs_req;
 	struct spdk_lvol *lvol, *tmp;
 
 	if (lvs == NULL) {
 		SPDK_ERRLOG("Lvol store is NULL\n");
+		if (cb_fn != NULL) {
+			cb_fn(cb_arg, -ENODEV);
+		}
 		return -ENODEV;
 	}
 
+	/* The refusals come before anything is touched: the store stays loaded. */
 	TAILQ_FOREACH_SAFE(lvol, &lvs->lvols, link, tmp) {
 		if (lvol->action_in_progress == true) {
 			SPDK_ERRLOG("Cannot unload lvol store - operations on lvols pending\n");
@@ -957,24 +1110,28 @@ spdk_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
 		}
 	}
 
+	lvs_req = calloc(1, sizeof(*lvs_req));
+	if (!lvs_req) {
+		SPDK_ERRLOG("Cannot alloc memory for lvol store request pointer\n");
+		cb_fn(cb_arg, -ENOMEM);
+		return -ENOMEM;
+	}
+
+	lvs_req->cb_fn = cb_fn;
+	lvs_req->cb_arg = cb_arg;
+	lvs_req->bs = lvs->blobstore;
+	snprintf(lvs_req->name, sizeof(lvs_req->name), "%s", lvs->name);
+
 	TAILQ_FOREACH_SAFE(lvol, &lvs->lvols, link, tmp) {
 		spdk_lvs_esnap_missing_remove(lvol);
 		TAILQ_REMOVE(&lvs->lvols, lvol, link);
 		lvol_free(lvol);
 	}
 
-	lvs_req = calloc(1, sizeof(*lvs_req));
-	if (!lvs_req) {
-		SPDK_ERRLOG("Cannot alloc memory for lvol store request pointer\n");
-		return -ENOMEM;
-	}
-
-	lvs_req->cb_fn = cb_fn;
-	lvs_req->cb_arg = cb_arg;
-
 	SPDK_INFOLOG(lvol, "Unloading lvol store\n");
-	spdk_bs_unload(lvs->blobstore, _lvs_unload_cb, lvs_req);
+	/* Its name is free again once cb_fn runs. */
 	lvs_free(lvs);
+	spdk_bs_unload(lvs_req->bs, _lvs_unload_cb, lvs_req);
 
 	return 0;
 }
@@ -986,42 +1143,58 @@ spdk_lvs_set_abandoned(struct spdk_lvol_store *lvs)
 	spdk_bs_set_abandoned(lvs->blobstore);
 }
 
+/*
+ * Completion of the blobstore destroy of spdk_lvs_destroy(). The lvol store is gone already.
+ * When the destroy failed, the blobstore is still loaded and holds its device (spdk_bs_destroy()
+ * frees it only on success): release the device as a failed unload does, by abandoning the
+ * blobstore and unloading it, which writes nothing, and report -EIO once that is over.
+ */
 static void
-_lvs_destroy_cb(void *cb_arg, int lvserrno)
+_lvs_destroy_cb(void *cb_arg, int bserrno)
 {
-	struct spdk_lvs_destroy_req *lvs_req = cb_arg;
+	struct lvs_unload_req *req = cb_arg;
 
-	SPDK_INFOLOG(lvol, "Lvol store destroyed\n");
-	assert(lvs_req->cb_fn != NULL);
-	lvs_req->cb_fn(lvs_req->cb_arg, lvserrno);
-	free(lvs_req);
+	if (bserrno == 0) {
+		SPDK_INFOLOG(lvol, "Lvol store %s destroyed\n", req->name);
+		assert(req->cb_fn != NULL);
+		req->cb_fn(req->cb_arg, 0);
+		free(req);
+		return;
+	}
+
+	SPDK_ERRLOG("lvol store %s: blobstore destroy failed (%d); abandoning the blobstore and "
+		    "unloading it\n", req->name, bserrno);
+	req->abandoned_on_error = true;
+	spdk_bs_set_abandoned(req->bs);
+	spdk_bs_unload(req->bs, _lvs_unload_cb, req);
 }
 
 static void
 _lvs_destroy_super_cb(void *cb_arg, int bserrno)
 {
-	struct spdk_lvs_destroy_req *lvs_req = cb_arg;
-	struct spdk_lvol_store *lvs = lvs_req->lvs;
-
-	assert(lvs != NULL);
+	struct lvs_unload_req *req = cb_arg;
 
 	SPDK_INFOLOG(lvol, "Destroying lvol store\n");
-	spdk_bs_destroy(lvs->blobstore, _lvs_destroy_cb, lvs_req);
-	lvs_free(lvs);
+	spdk_bs_destroy(req->bs, _lvs_destroy_cb, req);
 }
 
 int
 spdk_lvs_destroy(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
 		 void *cb_arg)
 {
-	struct spdk_lvs_destroy_req *lvs_req;
+	struct lvs_unload_req *lvs_req;
 	struct spdk_lvol *iter_lvol, *tmp;
+	spdk_blob_id super_blob_id;
 
 	if (lvs == NULL) {
 		SPDK_ERRLOG("Lvol store is NULL\n");
+		if (cb_fn != NULL) {
+			cb_fn(cb_arg, -ENODEV);
+		}
 		return -ENODEV;
 	}
 
+	/* The refusals come before anything is touched: the store stays loaded. */
 	TAILQ_FOREACH_SAFE(iter_lvol, &lvs->lvols, link, tmp) {
 		if (iter_lvol->action_in_progress == true) {
 			SPDK_ERRLOG("Cannot destroy lvol store - operations on lvols pending\n");
@@ -1034,22 +1207,30 @@ spdk_lvs_destroy(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn,
 		}
 	}
 
-	TAILQ_FOREACH_SAFE(iter_lvol, &lvs->lvols, link, tmp) {
-		free(iter_lvol);
-	}
-
 	lvs_req = calloc(1, sizeof(*lvs_req));
 	if (!lvs_req) {
 		SPDK_ERRLOG("Cannot alloc memory for lvol store request pointer\n");
+		cb_fn(cb_arg, -ENOMEM);
 		return -ENOMEM;
 	}
 
 	lvs_req->cb_fn = cb_fn;
 	lvs_req->cb_arg = cb_arg;
-	lvs_req->lvs = lvs;
+	lvs_req->bs = lvs->blobstore;
+	snprintf(lvs_req->name, sizeof(lvs_req->name), "%s", lvs->name);
+
+	TAILQ_FOREACH_SAFE(iter_lvol, &lvs->lvols, link, tmp) {
+		spdk_lvs_esnap_missing_remove(iter_lvol);
+		TAILQ_REMOVE(&lvs->lvols, iter_lvol, link);
+		lvol_free(iter_lvol);
+	}
+
+	super_blob_id = lvs->super_blob_id;
+	/* Its name is free again once cb_fn runs. */
+	lvs_free(lvs);
 
 	SPDK_INFOLOG(lvol, "Deleting super blob\n");
-	spdk_bs_delete_blob(lvs->blobstore, lvs->super_blob_id, _lvs_destroy_super_cb, lvs_req);
+	spdk_bs_delete_blob(lvs_req->bs, super_blob_id, _lvs_destroy_super_cb, lvs_req);
 
 	return 0;
 }
