@@ -52,6 +52,19 @@ def add_parser(subparsers):
                    'the metadata pages and the size at creation); adds no metadata pages', type=int)
     p.set_defaults(func=bdev_lvol_create_lvstore)
 
+    def bdev_lvol_load_lvstore(args):
+        print_dict(args.client.bdev_lvol_load_lvstore(
+                                                   bdev_name=args.bdev_name,
+                                                   force_recover=args.force_recover))
+
+    p = subparsers.add_parser('bdev_lvol_load_lvstore',
+                              help='Load the logical volume store on a bdev and open its logical volumes '
+                              '(requires auto examine to be disabled); answers once the load is over')
+    p.add_argument('bdev_name', help='Bdev that holds the logical volume store')
+    p.add_argument('--force-recover', dest='force_recover', action=argparse.BooleanOptionalAction,
+                   help='Recover the logical volume store even if it was unloaded cleanly')
+    p.set_defaults(func=bdev_lvol_load_lvstore)
+
     def bdev_lvol_rename_lvstore(args):
         args.client.bdev_lvol_rename_lvstore(
                                           old_name=args.old_name,

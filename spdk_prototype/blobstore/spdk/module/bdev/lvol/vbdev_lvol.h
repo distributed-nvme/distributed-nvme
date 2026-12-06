@@ -108,6 +108,43 @@ void vbdev_lvs_unload(struct spdk_lvol_store *lvs, spdk_lvs_op_complete cb_fn, v
 void vbdev_lvs_unload_ext(struct spdk_lvol_store *lvs, bool abandon, spdk_lvs_op_complete cb_fn,
 			  void *cb_arg);
 
+/*
+ * Completion of vbdev_lvs_load_bdev(): the store (NULL on error), the number of lvols lib/lvol
+ * found in it, the number opened (with a bdev, or with its bdev deferred because it is a degraded
+ * esnap clone), and the result.
+ */
+typedef void (*vbdev_lvs_load_cb)(void *cb_arg, struct spdk_lvol_store *lvs, int lvols_found,
+				  int lvols_opened, int lvserrno);
+
+#define VBDEV_LVS_LOAD_AUTO_EXAMINE_MSG \
+	"bdev_lvol_load_lvstore requires auto examine to be disabled (bdev_set_options --no-auto-examine)"
+
+/*
+ * Load the lvol store on the bdev named base_bdev_name (bdev_lvol_load_lvstore), as examine
+ * does, then open its lvols and register their bdevs. With force_recover, the blobstore is
+ * recovered even if it was unloaded cleanly (spdk_lvs_opts.force_recover). zero_on_allocate of
+ * the module options applies.
+ *
+ * Returns 0 if the load started: cb_fn is then called exactly once, after the load and every lvol
+ * open are over. Errors that cb_fn gets include those of lib/lvol and the blobstore (-EILSEQ for
+ * bad metadata found by recovery, -EEXIST for a store whose name is taken), of the base's open
+ * and claim (-EPERM: claimed by another module), and -ENODEV when the base was hot-removed during
+ * the load: the store is then abandoned and unloaded before cb_fn is called, except when the base
+ * was removed while the lvols opened and lib/lvol refuses that unload (-EBUSY, -ENOMEM): cb_fn
+ * then gets -ENODEV at once, and the abandoned store, still listed, is unloaded by the retries of
+ * the hot-remove until it is gone (its base is held until then). Some failures inside
+ * the blobstore call back before the base's descriptor is closed, so a retry right after one can
+ * fail for a moment, typically with -EPERM (the base cannot be claimed while it is open).
+ *
+ * Returns a negative errno, and does not call cb_fn, if the load is refused. The checks, in order:
+ * -EPERM: auto examine is on (examine loads the stores itself; VBDEV_LVS_LOAD_AUTO_EXAMINE_MSG);
+ * -ENODEV: no such bdev; -EINVAL: the bdev has metadata; -EEXIST: the bdev holds a listed store
+ * (loaded, still opening its lvols, or being removed); -EBUSY: a load of the bdev that has not
+ * listed a store (still reading it, or unloading one it could not use) is in progress.
+ */
+int vbdev_lvs_load_bdev(const char *base_bdev_name, bool force_recover, vbdev_lvs_load_cb cb_fn,
+			void *cb_arg);
+
 int vbdev_lvol_create(struct spdk_lvol_store *lvs, const char *name, uint64_t sz,
 		      bool thin_provisioned, enum lvol_clear_method clear_method,
 		      spdk_lvol_op_with_handle_complete cb_fn,

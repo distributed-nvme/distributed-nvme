@@ -47,6 +47,10 @@ bool g_lvs_init_zero_on_alloc;
 /* max_growable_size of the last spdk_lvs_init() */
 uint64_t g_lvs_init_max_growable_size;
 bool g_lvs_load_zero_on_alloc;
+/* force_recover of the last spdk_lvs_load_ext() */
+bool g_lvs_load_force_recover;
+/* bdev_auto_examine that spdk_bdev_get_opts() reports */
+bool g_bdev_auto_examine;
 /* When set, spdk_lvs_init() and spdk_lvs_load_ext() keep their completion for the test to
  * call, so that the create or load stays in flight. */
 bool g_lvs_op_defer;
@@ -456,6 +460,7 @@ lvs_load(struct spdk_bs_dev *dev, const struct spdk_lvs_opts *lvs_opts,
 	}
 
 	g_lvs_load_zero_on_alloc = lvs_opts->zero_on_alloc;
+	g_lvs_load_force_recover = lvs_opts->force_recover;
 	lvs = calloc(1, sizeof(*lvs));
 	SPDK_CU_ASSERT_FATAL(lvs != NULL);
 	lvs->blobstore = calloc(1, sizeof(*lvs->blobstore));
@@ -609,6 +614,16 @@ spdk_lvs_opts_init(struct spdk_lvs_opts *opts)
 	memset(opts->name, 0, sizeof(opts->name));
 	opts->zero_on_alloc = false;
 	opts->max_growable_size = 0;
+	opts->force_recover = false;
+}
+
+void
+spdk_bdev_get_opts(struct spdk_bdev_opts *opts, size_t opts_size)
+{
+	SPDK_CU_ASSERT_FATAL(opts_size >= offsetof(struct spdk_bdev_opts, bdev_auto_examine) +
+			     sizeof(opts->bdev_auto_examine));
+	opts->opts_size = opts_size;
+	opts->bdev_auto_examine = g_bdev_auto_examine;
 }
 
 int
@@ -4700,6 +4715,344 @@ ut_lvs_rename_during_lvol_open(void)
 	g_lvol_store = NULL;
 }
 
+/* The last completion of vbdev_lvs_load_bdev() */
+int g_load_cb_count;
+struct spdk_lvol_store *g_load_lvs;
+int g_load_found;
+int g_load_opened;
+int g_load_rc;
+
+static void
+ut_lvs_load_bdev_cb(void *cb_arg, struct spdk_lvol_store *lvs, int lvols_found, int lvols_opened,
+		    int lvserrno)
+{
+	g_load_cb_count++;
+	g_load_lvs = lvs;
+	g_load_found = lvols_found;
+	g_load_opened = lvols_opened;
+	g_load_rc = lvserrno;
+}
+
+static void
+ut_reset_load_cb(void)
+{
+	g_load_cb_count = 0;
+	g_load_lvs = NULL;
+	g_load_found = -1;
+	g_load_opened = -1;
+	g_load_rc = 1;
+}
+
+/*
+ * vbdev_lvs_load_bdev() (bdev_lvol_load_lvstore) loads the store on a named bdev, and answers once
+ * the load and the lvol opens are over: the store, the lvols lib/lvol found, and those opened (with
+ * a bdev). force_recover and zero_on_allocate reach spdk_lvs_load_ext(). A failure reports its own
+ * error. The examine counter is never touched.
+ */
+static void
+ut_lvs_load_bdev(void)
+{
+	int num_lvols = g_num_lvols;
+	struct lvol_store_bdev *lvs_bdev;
+	int rc;
+
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	ut_reset_load_state();
+	g_bdev_auto_examine = false;
+
+	/* Four lvols, all opened */
+	g_num_lvols = 4;
+	ut_reset_load_cb();
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == 0);
+	SPDK_CU_ASSERT_FATAL(g_load_lvs != NULL);
+	CU_ASSERT(g_load_found == 4);
+	CU_ASSERT(g_load_opened == 4);
+	CU_ASSERT(g_registered_bdevs == 4);
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	CU_ASSERT(lvs_bdev->lvs == g_load_lvs);
+	CU_ASSERT(lvs_bdev->bdev == &g_bdev);
+	CU_ASSERT(_vbdev_get_lvol_store_by_uuid(&g_load_lvs->uuid) == g_load_lvs);
+	CU_ASSERT(g_lvs_load_force_recover == false);
+	CU_ASSERT(g_lvs_load_zero_on_alloc == false);
+	CU_ASSERT(g_examine_done == false);
+	CU_ASSERT(g_lvs_inflight == 0);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_loads));
+	ut_lvs_destruct_first();
+
+	/* An empty store, named by the bdev's UUID; force_recover and zero_on_allocate */
+	ut_reset_load_state();
+	g_num_lvols = 0;
+	ut_set_zero_on_allocate(true, 0);
+	ut_reset_load_cb();
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_UUID, true, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == 0);
+	CU_ASSERT(g_load_lvs != NULL);
+	CU_ASSERT(g_load_found == 0);
+	CU_ASSERT(g_load_opened == 0);
+	CU_ASSERT(g_lvs_load_force_recover == true);
+	CU_ASSERT(g_lvs_load_zero_on_alloc == true);
+	CU_ASSERT(g_examine_done == false);
+	ut_lvs_destruct_first();
+	ut_set_zero_on_allocate(false, 0);
+
+	/*
+	 * It answers only after the opens. Of three lvols, one fails to open, and one opens but
+	 * gets no bdev (no memory for it): found 3, opened 1.
+	 */
+	ut_reset_load_state();
+	g_num_lvols = 3;
+	g_lvol_open_defer = true;
+	ut_reset_load_cb();
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvol_open_deferred_count == 3);
+	CU_ASSERT(g_load_cb_count == 0);
+	ut_lvol_open_complete_deferred(0);
+	ut_lvol_open_complete_deferred(-EIO);
+	CU_ASSERT(g_load_cb_count == 0);
+	MOCK_SET(calloc, NULL);
+	ut_lvol_open_complete_deferred(0);
+	MOCK_CLEAR(calloc);
+	g_lvol_open_defer = false;
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == 0);
+	CU_ASSERT(g_load_lvs != NULL);
+	CU_ASSERT(g_load_found == 3);
+	CU_ASSERT(g_load_opened == 1);
+	CU_ASSERT(g_examine_done == false);
+	ut_lvs_destruct_first();
+
+	/* lib/lvol fails the load (recovery found bad metadata): its error */
+	ut_reset_load_state();
+	g_lvserrno = -EILSEQ;
+	ut_reset_load_cb();
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == -EILSEQ);
+	CU_ASSERT(g_load_lvs == NULL);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	g_lvserrno = 0;
+
+	/* The claim fails: the store is abandoned and unloaded, the error reported */
+	ut_reset_load_state();
+	g_num_lvols = 1;
+	g_bs_bdev_claim_rc = -EPERM;
+	ut_reset_load_cb();
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == -EPERM);
+	CU_ASSERT(g_load_lvs == NULL);
+	CU_ASSERT(g_lvs_unload_abandoned);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	ut_reset_unload_faults();
+
+	/* The base cannot be opened for writing */
+	ut_reset_load_state();
+	lvol_already_opened = true;
+	ut_reset_load_cb();
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == -EINVAL);
+	CU_ASSERT(g_lvs_load_count == 0);
+	lvol_already_opened = false;
+
+	/* No memory for the load */
+	ut_reset_load_state();
+	ut_reset_load_cb();
+	MOCK_SET(calloc, NULL);
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	MOCK_CLEAR(calloc);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == -ENOMEM);
+	CU_ASSERT(g_lvs_load_count == 0);
+
+	CU_ASSERT(g_examine_done == false);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_loads));
+	CU_ASSERT(g_lvs_inflight == 0);
+	ut_reset_load_state();
+	g_num_lvols = num_lvols;
+	g_lvol_store = NULL;
+}
+
+/*
+ * vbdev_lvs_load_bdev() refuses, without calling back, in this order: auto examine on (-EPERM),
+ * no such bdev (-ENODEV), a bdev with metadata (-EINVAL), a store on the bdev already, being
+ * removed or not (-EEXIST), a load of the bdev in progress (-EBUSY).
+ */
+static void
+ut_lvs_load_bdev_refused(void)
+{
+	int num_lvols = g_num_lvols;
+	struct lvol_store_bdev *lvs_bdev;
+	int rc;
+
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	ut_reset_load_state();
+	ut_reset_load_cb();
+	g_num_lvols = 1;
+
+	rc = vbdev_lvs_load_bdev(NULL, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EINVAL);
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, NULL, NULL);
+	CU_ASSERT(rc == -EINVAL);
+
+	/* Auto examine first, even for a bdev that does not exist */
+	g_bdev_auto_examine = true;
+	rc = vbdev_lvs_load_bdev("no_such_bdev", false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EPERM);
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EPERM);
+	g_bdev_auto_examine = false;
+
+	rc = vbdev_lvs_load_bdev("no_such_bdev", false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -ENODEV);
+
+	g_bdev.md_len = 8;
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EINVAL);
+	g_bdev.md_len = 0;
+	CU_ASSERT(g_lvs_load_count == 0);
+
+	/* A store on the bdev, whether its removal is in progress or not */
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_load_rc == 0);
+	lvs_bdev = TAILQ_FIRST(&g_spdk_lvol_pairs);
+	SPDK_CU_ASSERT_FATAL(lvs_bdev != NULL);
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EEXIST);
+	lvs_bdev->removal_in_progress = true;
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EEXIST);
+	lvs_bdev->removal_in_progress = false;
+	ut_lvs_destruct_first();
+	CU_ASSERT(g_lvs_load_count == 1);
+
+	/* A load in progress: examine's, while lib/lvol loads */
+	ut_reset_load_state();
+	g_lvs_op_defer = true;
+	vbdev_lvs_examine_disk(&g_bdev);
+	CU_ASSERT(g_lvs_load_count == 1);
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EBUSY);
+	CU_ASSERT(g_lvs_load_count == 1);
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_examine_done == true);
+	ut_lvs_destruct_first();
+
+	/* The load RPC's own, while lib/lvol loads, then while its lvols open (store listed) */
+	ut_reset_load_state();
+	ut_reset_load_cb();
+	g_lvs_op_defer = true;
+	g_lvol_open_defer = true;
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EBUSY);
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_lvol_open_deferred_count == 1);
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == -EEXIST);
+	CU_ASSERT(g_load_cb_count == 0);
+	ut_lvol_open_complete_deferred(0);
+	g_lvol_open_defer = false;
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == 0);
+	CU_ASSERT(g_lvs_load_count == 1);
+	ut_lvs_destruct_first();
+
+	CU_ASSERT(g_examine_done == false);
+	ut_reset_load_state();
+	g_num_lvols = num_lvols;
+	g_lvol_store = NULL;
+}
+
+/*
+ * The base bdev is removed during a load by vbdev_lvs_load_bdev(), while lib/lvol loads or while
+ * the lvols open: the load fails with -ENODEV once the store is unloaded with abandon. If lib/lvol
+ * refuses the unload at the end of the opens, the load fails with -ENODEV at once, and the store,
+ * still listed, is unloaded by the hot-remove retry 10 ms later.
+ */
+static void
+ut_lvs_load_bdev_hotremove(void)
+{
+	int num_lvols = g_num_lvols;
+	int rc;
+
+	ut_init_bdev(DEFAULT_BDEV_NAME, DEFAULT_BDEV_UUID);
+	ut_reset_load_state();
+	g_num_lvols = 1;
+
+	ut_reset_load_cb();
+	g_lvs_op_defer = true;
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	vbdev_lvs_hotremove_cb(&g_bdev);
+	CU_ASSERT(g_load_cb_count == 0);
+	ut_lvs_op_complete_deferred(0);
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == -ENODEV);
+	CU_ASSERT(g_load_lvs == NULL);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvs_unload_abandoned);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	ut_reset_load_state();
+	ut_reset_load_cb();
+	g_lvol_open_defer = true;
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	vbdev_lvs_hotremove_cb(&g_bdev);
+	CU_ASSERT(g_lvs_unload_count == 0);
+	ut_lvol_open_complete_deferred(0);
+	g_lvol_open_defer = false;
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == -ENODEV);
+	CU_ASSERT(g_load_lvs == NULL);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(g_lvs_unload_abandoned);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	ut_reset_load_state();
+	ut_reset_load_cb();
+	g_lvol_open_defer = true;
+	rc = vbdev_lvs_load_bdev(DEFAULT_BDEV_NAME, false, ut_lvs_load_bdev_cb, NULL);
+	CU_ASSERT(rc == 0);
+	vbdev_lvs_hotremove_cb(&g_bdev);
+	g_lvs_unload_refuse_rc = -EBUSY;
+	g_lvs_unload_refuse_count = 1;
+	ut_lvol_open_complete_deferred(0);
+	g_lvol_open_defer = false;
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_load_rc == -ENODEV);
+	CU_ASSERT(g_load_lvs == NULL);
+	CU_ASSERT(g_lvs_unload_count == 1);
+	CU_ASSERT(!TAILQ_EMPTY(&g_spdk_lvol_pairs));
+	spdk_delay_us(VBDEV_LVOL_RETRY_US);
+	poll_threads();
+	CU_ASSERT(g_load_cb_count == 1);
+	CU_ASSERT(g_lvs_unload_count == 2);
+	CU_ASSERT(g_lvs_unload_abandoned);
+	CU_ASSERT(TAILQ_EMPTY(&g_spdk_lvol_pairs));
+
+	CU_ASSERT(g_examine_done == false);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvs_loads));
+	ut_reset_unload_faults();
+	ut_reset_load_state();
+	g_num_lvols = num_lvols;
+	g_lvol_store = NULL;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4762,6 +5115,9 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, ut_bdev_finish_during_load);
 	CU_ADD_TEST(suite, ut_lvol_examine_open_enomem_retry);
 	CU_ADD_TEST(suite, ut_lvs_rename_during_lvol_open);
+	CU_ADD_TEST(suite, ut_lvs_load_bdev);
+	CU_ADD_TEST(suite, ut_lvs_load_bdev_refused);
+	CU_ADD_TEST(suite, ut_lvs_load_bdev_hotremove);
 
 	allocate_threads(1);
 	set_thread(0);

@@ -225,6 +225,15 @@ bdev_lvol_create_lvstore [-h] [-c CLUSTER_SZ] bdev_name lvs_name
     --clear-method specify data region clear method "none", "unmap" (default), "write_zeroes"
     --max-growable-size MAX_GROWABLE_SIZE size in bytes the lvolstore must be
     able to grow to with bdev_lvol_grow_lvstore (see Growing an lvolstore)
+bdev_lvol_load_lvstore [-h] [--force-recover | --no-force-recover] bdev_name
+    Load the lvolstore on the specified bdev, open its lvols and register
+    their bdevs; answers once that is over with the lvolstore's uuid, name,
+    base bdev and the numbers of lvols found and opened. Requires automatic
+    examine to be off (bdev_set_options --no-auto-examine); a failed load
+    can be retried. Errors are the negative errno.
+    optional arguments:
+    -h, --help  show help
+    --force-recover  recover the lvolstore even if it was unloaded cleanly
 bdev_lvol_delete_lvstore [-h] [-u UUID] [-l LVS_NAME]
     Destroy lvolstore on specified bdev. Removes lvolstore along with lvols on
     it. User can identify lvol store by UUID or its name. Note that destroying

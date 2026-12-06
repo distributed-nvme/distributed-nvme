@@ -18,6 +18,10 @@
 #   - afterwards no store and no lvol bdev exist;
 #   - the CN is still alive;
 #   - Z still shows clean=0 (after kill -9 of the CN; nothing may have marked it clean);
+#   - with bdev_lvol_load_lvstore (patch 14c), the load answered with code -19 (-ENODEV): the
+#     store was unloaded because its base went away. No answer within the RPC's timeout means a
+#     lost load (or completion), which would also hold module fini; a success or another code
+#     means the removal was not seen;
 #   - (sanity, added to the plan's list) a fresh CN loads Z from z0 and finds lvs9 and lv9.
 # The delete must have been issued while the load ran: the load must have ended at least
 # F9_MARGIN seconds after the delete was sent (or, with the load RPC, been answered ENODEV),
@@ -291,6 +295,15 @@ hotremove_during_load() {
 		detail+="clean=0(ok) "
 	else
 		ok=0 detail+="clean=$F9_CLEAN "
+	fi
+	if ((use_rpc)); then
+		if [[ $bg_rc == ERR || $bg_rc == 124 ]] || grep -q 'Timeout while waiting for response' "$F9_BG_OUT"; then
+			ok=0 detail+="load-rpc-no-answer(rc=$bg_rc) "
+		elif [[ $bg_rc == 0 ]] || ! grep -qE '"code": -19([^0-9]|$)' "$F9_BG_OUT"; then
+			ok=0 detail+="load-rpc-not-ENODEV(rc=$bg_rc) "
+		else
+			detail+="load-rpc=-19(ok) "
+		fi
 	fi
 	detail+="[z0-claimed=$z0_claimed hotremove-unload-logged=$n_hot load-rc=$bg_rc delete-at=${del_at}s load-end=${load_s}s reads=$reads] "
 

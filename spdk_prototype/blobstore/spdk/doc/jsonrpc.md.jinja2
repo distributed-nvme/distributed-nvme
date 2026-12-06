@@ -7710,6 +7710,48 @@ Example response:
 }
 ~~~
 
+### bdev_lvol_load_lvstore {#rpc_bdev_lvol_load_lvstore}
+
+{{ bdev_lvol_load_lvstore_description }}
+
+`lvols_found` counts the logical volumes in the store, `lvols_opened` those opened: a logical volume
+that fails to open, or whose bdev cannot be registered, is in the first count and not in the second.
+The store is loaded even if some of its logical volumes are not opened.
+
+Failure timing: some load failures (for example a failed recovery) are answered before the bdev's
+descriptor is closed, so a retry right after a failure can fail for a moment, typically with -EPERM
+(the bdev cannot be claimed while that descriptor is open); retry after a short delay.
+
+#### Parameters
+
+{{ bdev_lvol_load_lvstore_params }}
+
+#### Response
+
+{{ bdev_lvol_load_lvstore_response }}
+
+#### Example
+
+Example request:
+
+{{ example_request("bdev_lvol_load_lvstore", "Nvme0n1") }}
+
+Example response:
+
+~~~json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "uuid": "a9959197-b5e2-4f2d-8095-251ffb6985a5",
+    "name": "LVS0",
+    "base_bdev": "Nvme0n1",
+    "lvols_found": 2,
+    "lvols_opened": 2
+  }
+}
+~~~
+
 ### bdev_lvol_delete_lvstore {#rpc_bdev_lvol_delete_lvstore}
 
 {{ bdev_lvol_delete_lvstore_description }}

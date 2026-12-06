@@ -684,6 +684,25 @@ return_objects:
       - name: count
         type: uint32
         description: Number of new devices found
+  - name: bdev_lvol_load_lvstore_result
+    fields:
+      - name: uuid
+        type: string
+        description: UUID of the logical volume store
+      - name: name
+        type: string
+        description: Name of the logical volume store
+      - name: base_bdev
+        type: string
+        description: Name of the bdev that holds the logical volume store
+      - name: lvols_found
+        type: int32
+        description: Number of logical volumes found in the logical volume store
+      - name: lvols_opened
+        type: int32
+        description: |-
+          Number of logical volumes opened, each with its bdev registered (or deferred, for a
+          degraded external snapshot clone whose external snapshot is missing)
 return_arrays:
   - name: rpc_methods
     item_type: string
@@ -4479,6 +4498,43 @@ methods:
           bdev_lvol_grow_lvstore, rounded up to whole clusters; 0 (the default) keeps the
           growth limit set by the metadata pages and the size at creation. It does not add
           metadata pages for logical volumes
+  - name: bdev_lvol_load_lvstore
+    description: |
+      Load the logical volume store on a bdev, open its logical volumes and register their bdevs.
+      The answer comes once the load and every open are over.
+
+      Only allowed with auto examine disabled (bdev_set_options --no-auto-examine before
+      framework_start_init): with auto examine on, examine loads every store by itself. Unlike
+      bdev_examine, the load can be retried, and it reports its result. Errors use the negative
+      errno as the code: -EPERM (auto examine on, checked first), -ENODEV (no such bdev), -EINVAL
+      (the bdev has metadata), -EEXIST (the bdev holds a listed store: loaded, still opening its
+      logical volumes, or being unloaded or destroyed), -EBUSY (a load of the bdev that has not
+      listed a store yet is in progress); errors of the load itself, for example -EILSEQ when
+      recovery finds damaged metadata, or -EEXIST when the store's name is taken by another loaded
+      store; and -ENODEV when the bdev is removed during the load. The store is then abandoned and
+      unloaded before the answer; only if the bdev was removed while the logical volumes opened and
+      that unload is refused (an operation in progress, or no memory), the answer comes at once and
+      the abandoned store is unloaded by retries after it, until it is gone. A store that this
+      process could not use is never marked clean.
+
+      Until the store has been read from the bdev, it is not listed: bdev_lvol_unload_lvstore does
+      not find it (-ENODEV), and neither stops nor abandons the load; while the logical volumes
+      open, an unload is refused (-EBUSY). Wait for this answer before unloading or fencing the
+      store.
+    result:
+      type: object
+      class: bdev_lvol_load_lvstore_result
+      description: The loaded logical volume store
+    params:
+      - name: bdev_name
+        type: string
+        required: true
+        description: Bdev that holds the logical volume store
+      - name: force_recover
+        type: boolean
+        description: |-
+          Recover the logical volume store (scan its metadata to rebuild the used masks) even if it
+          was unloaded cleanly
   - name: bdev_lvol_delete_lvstore
     description: Destroy a logical volume store.
     result:

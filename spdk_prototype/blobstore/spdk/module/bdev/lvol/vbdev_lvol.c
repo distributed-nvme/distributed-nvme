@@ -39,15 +39,9 @@ static struct vbdev_lvol_opts g_vbdev_lvol_opts = {
 static uint32_t g_lvs_inflight;
 
 /*
- * Completion of a load: the store (NULL on error), the number of lvols lib/lvol found in it, the
- * number opened (with a bdev, or deferred for a degraded esnap clone), and the result.
- */
-typedef void (*vbdev_lvs_load_cb)(void *cb_arg, struct spdk_lvol_store *lvs, int lvols_found,
-				  int lvols_opened, int lvserrno);
-
-/*
- * A load of an lvol store in progress (examine): from _vbdev_lvs_examine() until
- * _vbdev_lvs_examine_done(), on every path, the opens of its lvols included.
+ * A load of an lvol store in progress (examine or vbdev_lvs_load_bdev()): from
+ * _vbdev_lvs_examine() until _vbdev_lvs_examine_done(), on every path, the opens of its lvols
+ * included.
  */
 struct vbdev_lvs_load {
 	struct spdk_bdev		*bdev;
@@ -2631,6 +2625,88 @@ vbdev_lvs_examine_disk(struct spdk_bdev *bdev)
 	}
 
 	_vbdev_lvs_examine(bdev, vbdev_lvs_load, vbdev_lvs_examine_done, NULL);
+}
+
+/* vbdev_lvs_load() with force_recover */
+static void
+vbdev_lvs_load_recover(struct spdk_bs_dev *bs_dev, spdk_lvs_op_with_handle_complete cb_fn,
+		       void *cb_arg)
+{
+	struct spdk_lvs_opts lvs_opts;
+
+	spdk_lvs_opts_init(&lvs_opts);
+	lvs_opts.esnap_bs_dev_create = vbdev_lvol_esnap_dev_create;
+	lvs_opts.zero_on_alloc = g_vbdev_lvol_opts.zero_on_allocate;
+	lvs_opts.force_recover = true;
+	spdk_lvs_load_ext(bs_dev, &lvs_opts, cb_fn, cb_arg);
+}
+
+int
+vbdev_lvs_load_bdev(const char *base_bdev_name, bool force_recover, vbdev_lvs_load_cb cb_fn,
+		    void *cb_arg)
+{
+	struct spdk_bdev_opts bdev_opts = {};
+	struct lvol_store_bdev *lvs_bdev;
+	struct spdk_bdev *bdev;
+
+	if (base_bdev_name == NULL || cb_fn == NULL) {
+		return -EINVAL;
+	}
+
+	/*
+	 * With auto examine on, examine loads every store as its base appears, and an explicit
+	 * load would race with it.
+	 */
+	spdk_bdev_get_opts(&bdev_opts, sizeof(bdev_opts));
+	if (bdev_opts.bdev_auto_examine) {
+		SPDK_ERRLOG("%s\n", VBDEV_LVS_LOAD_AUTO_EXAMINE_MSG);
+		return -EPERM;
+	}
+
+	bdev = spdk_bdev_get_by_name(base_bdev_name);
+	if (bdev == NULL) {
+		SPDK_ERRLOG("bdev %s not found\n", base_bdev_name);
+		return -ENODEV;
+	}
+
+	if (spdk_bdev_get_md_size(bdev) != 0) {
+		SPDK_ERRLOG("bdev %s is formatted with metadata: it cannot hold an lvol store\n",
+			    base_bdev_name);
+		return -EINVAL;
+	}
+
+	/* Stores being removed too: the base is still theirs. */
+	TAILQ_FOREACH(lvs_bdev, &g_spdk_lvol_pairs, lvol_stores) {
+		if (lvs_bdev->bdev != bdev) {
+			continue;
+		}
+		/* lib/lvol may have freed the lvs of a store being removed already. */
+		if (lvs_bdev->removal_in_progress) {
+			SPDK_ERRLOG("bdev %s holds an lvol store being removed\n", base_bdev_name);
+		} else {
+			SPDK_ERRLOG("bdev %s holds lvol store %s already\n", base_bdev_name,
+				    lvs_bdev->lvs->name);
+		}
+		return -EEXIST;
+	}
+
+	/*
+	 * A load would race with the other load (one that has not listed a store: the loop above
+	 * found the others).
+	 */
+	if (vbdev_lvs_load_find(bdev) != NULL) {
+		SPDK_ERRLOG("bdev %s: an lvol store load is in progress already\n", base_bdev_name);
+		return -EBUSY;
+	}
+
+	/*
+	 * Not examine: the examine counter of the module was not raised for this load, so it must
+	 * never call spdk_bdev_module_examine_done().
+	 */
+	_vbdev_lvs_examine(bdev, force_recover ? vbdev_lvs_load_recover : vbdev_lvs_load, cb_fn,
+			   cb_arg);
+
+	return 0;
 }
 
 struct spdk_lvol *

@@ -149,6 +149,64 @@ cleanup:
 SPDK_RPC_REGISTER("bdev_lvol_create_lvstore", rpc_bdev_lvol_create_lvstore, SPDK_RPC_RUNTIME)
 
 static void
+rpc_bdev_lvol_load_lvstore_cb(void *cb_arg, struct spdk_lvol_store *lvs, int lvols_found,
+			      int lvols_opened, int lvserrno)
+{
+	struct spdk_jsonrpc_request *request = cb_arg;
+	struct lvol_store_bdev *lvs_bdev;
+	struct spdk_json_write_ctx *w;
+
+	if (lvserrno != 0) {
+		spdk_jsonrpc_send_error_response(request, lvserrno, spdk_strerror(-lvserrno));
+		return;
+	}
+
+	/* The load just ended: the store is listed, and no removal of it could start yet. */
+	lvs_bdev = vbdev_get_lvs_bdev_by_lvs(lvs);
+	assert(lvs_bdev != NULL);
+
+	w = spdk_jsonrpc_begin_result(request);
+	spdk_json_write_object_begin(w);
+	spdk_json_write_named_uuid(w, "uuid", &lvs->uuid);
+	spdk_json_write_named_string(w, "name", lvs->name);
+	spdk_json_write_named_string(w, "base_bdev",
+				     lvs_bdev != NULL ? spdk_bdev_get_name(lvs_bdev->bdev) : "");
+	spdk_json_write_named_int32(w, "lvols_found", lvols_found);
+	spdk_json_write_named_int32(w, "lvols_opened", lvols_opened);
+	spdk_json_write_object_end(w);
+	spdk_jsonrpc_end_result(request, w);
+}
+
+static void
+rpc_bdev_lvol_load_lvstore(struct spdk_jsonrpc_request *request,
+			   const struct spdk_json_val *params)
+{
+	struct rpc_bdev_lvol_load_lvstore_ctx req = {};
+	int rc;
+
+	if (spdk_json_decode_object(params, rpc_bdev_lvol_load_lvstore_decoders,
+				    SPDK_COUNTOF(rpc_bdev_lvol_load_lvstore_decoders), &req)) {
+		SPDK_INFOLOG(lvol_rpc, "spdk_json_decode_object failed\n");
+		spdk_jsonrpc_send_error_response(request, -EINVAL, spdk_strerror(EINVAL));
+		goto cleanup;
+	}
+
+	/* The answer comes from the callback, once the load and the lvol opens are over. */
+	rc = vbdev_lvs_load_bdev(req.bdev_name, req.force_recover, rpc_bdev_lvol_load_lvstore_cb,
+				 request);
+	if (rc == -EPERM) {
+		/* The only refusal with -EPERM: auto examine is on. */
+		spdk_jsonrpc_send_error_response(request, rc, VBDEV_LVS_LOAD_AUTO_EXAMINE_MSG);
+	} else if (rc != 0) {
+		spdk_jsonrpc_send_error_response(request, rc, spdk_strerror(-rc));
+	}
+
+cleanup:
+	free_rpc_bdev_lvol_load_lvstore(&req);
+}
+SPDK_RPC_REGISTER("bdev_lvol_load_lvstore", rpc_bdev_lvol_load_lvstore, SPDK_RPC_RUNTIME)
+
+static void
 rpc_bdev_lvol_rename_lvstore_cb(void *cb_arg, int lvserrno)
 {
 	struct spdk_jsonrpc_request *request = cb_arg;
