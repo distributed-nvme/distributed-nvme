@@ -2899,6 +2899,10 @@ struct spdk_blob_copy_cluster_ctx {
 	uint32_t new_extent_page;
 	spdk_bs_sequence_t *seq;
 	struct spdk_blob_md_page *new_cluster_page;
+	/* The error of a failed copy (write or device copy) into new_cluster, which
+	 * is cleared before it is released: the sequence finishes with this error,
+	 * not with the clear's. */
+	int copy_bserrno;
 };
 
 struct spdk_blob_free_cluster_ctx {
@@ -3014,6 +3018,18 @@ blob_free_cluster_serially(struct spdk_blob_free_cluster_ctx *ctx)
 				       blob_free_cluster_cpl, ctx);
 }
 
+/*
+ * Give back what bs_allocate_cluster() claimed for this allocation: the cluster
+ * and, if the extent page slot was empty, an md page for the extent page. Every
+ * exit after the claim that does not end with the cluster mapped calls this
+ * once: a failed copy-on-write read, no request set for the sequence, and a
+ * failed insert directly; a failed copy-on-write write or device copy, and the
+ * -EEXIST insert, through blob_insert_cluster_clear(), which first clears the
+ * data they may have put in the cluster. A failed insert leaves that md page
+ * claimed for this, also when another insert wrote the extent page meanwhile
+ * (see blob_insert_cluster_msg()). Not releasing them leaks them for good: a
+ * clean unload writes the in-memory masks.
+ */
 static void
 blob_insert_cluster_revert(struct spdk_blob_copy_cluster_ctx *ctx)
 {
@@ -3035,7 +3051,9 @@ blob_insert_cluster_clear_cpl(void *cb_arg, int bserrno)
 	}
 
 	blob_insert_cluster_revert(ctx);
-	bs_sequence_finish(ctx->seq, bserrno);
+	/* After a failed copy the op fails with the copy's error, whatever the
+	 * clear returned. After -EEXIST it fails only if the clear failed. */
+	bs_sequence_finish(ctx->seq, ctx->copy_bserrno != 0 ? ctx->copy_bserrno : bserrno);
 }
 
 static void
@@ -3048,7 +3066,7 @@ blob_insert_cluster_clear(struct spdk_blob_copy_cluster_ctx *ctx)
 	/*
 	 * We allocated a cluster and we copied data to it. But now, we realized that we don't need
 	 * this cluster and we want to release it. We must ensure that we clear the data on this
-	 * cluster.
+	 * cluster. The same holds when the copy failed: it may have written part of the data.
 	 * The cluster may later be re-allocated by a thick-provisioned blob for example. When
 	 * reading from this thick-provisioned blob before writing data, we should read zeroes.
 	 */
@@ -3095,8 +3113,13 @@ blob_write_copy_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	uint32_t cluster_number;
 
 	if (bserrno) {
-		/* The write failed, so jump to the final completion handler */
-		bs_sequence_finish(seq, bserrno);
+		/* The write (or the device copy) failed, and may have put part of
+		 * the parent's data in the new cluster: clear it as the -EEXIST
+		 * path does, give the claim back, and finish with this error
+		 * (blob_insert_cluster_clear_cpl()). The final completion handler
+		 * frees ctx. */
+		ctx->copy_bserrno = bserrno;
+		blob_insert_cluster_clear(ctx);
 		return;
 	}
 
@@ -3112,7 +3135,10 @@ blob_write_copy(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	struct spdk_blob_copy_cluster_ctx *ctx = cb_arg;
 
 	if (bserrno != 0) {
-		/* The read failed, so jump to the final completion handler */
+		/* The read failed, and nothing was written to the new cluster: give
+		 * the claim back, and jump to the final completion handler, which
+		 * frees ctx. */
+		blob_insert_cluster_revert(ctx);
 		bs_sequence_finish(seq, bserrno);
 		return;
 	}
@@ -3233,9 +3259,7 @@ bs_allocate_and_copy_cluster(struct spdk_blob *blob,
 
 	ctx->seq = bs_sequence_start_blob(_ch, &cpl, blob);
 	if (!ctx->seq) {
-		spdk_spin_lock(&blob->bs->used_lock);
-		bs_release_cluster(blob->bs, ctx->new_cluster);
-		spdk_spin_unlock(&blob->bs->used_lock);
+		blob_insert_cluster_revert(ctx);
 		spdk_free(ctx->buf);
 		free(ctx);
 		bs_user_op_abort(op, -ENOMEM);
@@ -9535,6 +9559,10 @@ struct spdk_blob_cluster_op_ctx {
 	bool			extent_page_claimed_on_md;
 	/* This insert pointed the extent table at its new extent page. */
 	bool			extent_table_set;
+	/* The md page the allocating thread claimed for the extent page, which
+	 * another insert has written meanwhile: released here once the insert
+	 * succeeded; if it fails, the caller's revert releases it. */
+	uint32_t		spare_extent_page;
 };
 
 static void
@@ -9696,6 +9724,11 @@ blob_insert_cluster_persisted(void *arg, int bserrno)
 	}
 	if (bserrno != 0) {
 		blob_insert_cluster_undo(ctx);
+	} else if (ctx->spare_extent_page != 0) {
+		spdk_spin_lock(&ctx->blob->bs->used_lock);
+		bs_release_md_page(ctx->blob->bs, ctx->spare_extent_page);
+		spdk_spin_unlock(&ctx->blob->bs->used_lock);
+		ctx->spare_extent_page = 0;
 	}
 	blob_op_cluster_msg_cb(ctx, bserrno);
 }
@@ -9945,12 +9978,14 @@ blob_insert_cluster_msg(void *arg)
 	} else {
 		/* It is possible for original thread to allocate extent page for
 		 * different cluster in the same extent page. In such case proceed with
-		 * updating the existing extent page, but release the additional one. */
+		 * updating the existing extent page, but release the additional one,
+		 * once the insert succeeded (blob_insert_cluster_persisted()). If it
+		 * fails, the caller's blob_insert_cluster_revert() releases it: it
+		 * must still be claimed then, or it is released twice, possibly after
+		 * someone else claimed it meanwhile. */
 		if (ctx->extent_page != 0) {
-			spdk_spin_lock(&ctx->blob->bs->used_lock);
 			assert(spdk_bit_array_get(ctx->blob->bs->used_md_pages, ctx->extent_page) == true);
-			bs_release_md_page(ctx->blob->bs, ctx->extent_page);
-			spdk_spin_unlock(&ctx->blob->bs->used_lock);
+			ctx->spare_extent_page = ctx->extent_page;
 			ctx->extent_page = 0;
 		}
 		/* Extent page already allocated.

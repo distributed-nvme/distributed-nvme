@@ -7106,6 +7106,346 @@ ut_write_unit(struct spdk_blob *blob, struct spdk_io_channel *channel, uint64_t 
 	CU_ASSERT(g_bserrno == 0);
 }
 
+/*
+ * A copy-on-write allocation that fails gives back its cluster and the md page
+ * it claimed for a new extent page. The first write to cluster 0 of a clone
+ * whose snapshot has data there copies the cluster: the copy's read (fail_read)
+ * or its write fails. The write fails with -EIO, cluster 0 stays unmapped, and
+ * the free cluster and used md page counts are as before, also after a clean
+ * reload (a clean unload writes the in-memory masks, so a leak survives it).
+ * With copy offload (copy configs) the copy is one device copy, failed through
+ * ut_hold_io(), and there is no read to fail. Stock released neither.
+ *
+ * A failed write or device copy may have left part of the parent's data in the
+ * new cluster, so it is cleared before it is given back, as the -EEXIST path
+ * does (the blob's clear method: an unmap by default, which zeroes in the test
+ * device). The cluster the write claims, the lowest free one, is filled with
+ * 0xA5 first to stand for such bytes. A failed read wrote nothing there, so
+ * that cluster is given back as it was.
+ */
+static void
+ut_alloc_cow_fails_releases(bool fail_read)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_io_channel *channel;
+	struct spdk_power_failure_thresholds thresholds = {};
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob, *snap;
+	uint8_t y[BLOCKLEN];
+	uint64_t free_before, md_before, i;
+	uint32_t new_cluster;
+	uint8_t *cluster_bytes;
+	spdk_blob_id id, snap_id;
+
+	if (fail_read && g_dev_copy_enabled) {
+		return;
+	}
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 2;
+	blob = ut_blob_create_and_open(bs, &opts);
+	id = spdk_blob_get_id(blob);
+	ut_write_unit(blob, channel, 0, 0xC5);
+	spdk_bs_create_snapshot(bs, id, NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	snap_id = g_blobid;
+	spdk_bs_open_blob(bs, snap_id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	snap = g_blob;
+	SPDK_CU_ASSERT_FATAL(blob->parent_id == snap_id);
+	CU_ASSERT(blob->active.clusters[0] == 0);
+	if (blob->use_extent_table) {
+		CU_ASSERT(blob->active.extent_pages[0] == 0);
+	}
+	free_before = spdk_bs_free_cluster_count(bs);
+	md_before = ut_md_pages_used(bs);
+	new_cluster = 0;
+	while (spdk_bit_pool_is_allocated(bs->used_clusters, new_cluster)) {
+		new_cluster++;
+	}
+	SPDK_CU_ASSERT_FATAL(new_cluster < bs->total_clusters);
+	cluster_bytes = &g_dev_buffer[bs_cluster_to_lba(bs, new_cluster) * bs->dev->blocklen];
+	memset(cluster_bytes, 0xA5, bs->cluster_sz);
+
+	memset(y, 0x5C, sizeof(y));
+	g_bserrno = 1;
+	if (g_dev_copy_enabled) {
+		ut_hold_io(bs, true, snap->active.clusters[0]);
+		spdk_blob_io_write(blob, channel, y, 1, 1, blob_op_complete, NULL);
+		poll_threads();
+		SPDK_CU_ASSERT_FATAL(g_held_io.held);
+		CU_ASSERT(g_held_io.kind == HELD_COPY);
+		CU_ASSERT(g_bserrno == 1);
+		ut_release_held_io(bs, true);
+		poll_threads();
+	} else {
+		if (fail_read) {
+			thresholds.read_threshold = 1;
+		} else {
+			thresholds.write_threshold = 1;
+		}
+		dev_set_power_failure_thresholds(thresholds);
+		spdk_blob_io_write(blob, channel, y, 1, 1, blob_op_complete, NULL);
+		poll_threads();
+		dev_reset_power_failure_event();
+	}
+	CU_ASSERT(g_bserrno == -EIO);
+	CU_ASSERT(blob->active.clusters[0] == 0);
+	if (blob->use_extent_table) {
+		CU_ASSERT(blob->active.extent_pages[0] == 0);
+	}
+	ut_check_cluster_map(blob);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+	CU_ASSERT(ut_md_pages_used(bs) == md_before);
+	CU_ASSERT(!spdk_bit_pool_is_allocated(bs->used_clusters, new_cluster));
+	for (i = 0; i < bs->cluster_sz; i++) {
+		if (cluster_bytes[i] != (fail_read ? 0xA5 : 0)) {
+			break;
+		}
+	}
+	CU_ASSERT(i == bs->cluster_sz);
+	ut_read_unit_is(blob, channel, 0, 0xC5);
+
+	spdk_blob_close(snap, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_bs_reload(&bs, NULL);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+	CU_ASSERT(ut_md_pages_used(bs) == md_before);
+
+	/* The clone is as before the failed write; a retry copies the cluster. */
+	spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	blob = g_blob;
+	CU_ASSERT(blob->active.clusters[0] == 0);
+	ut_check_cluster_map(blob);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	ut_write_unit(blob, channel, 1, 0x5C);
+	CU_ASSERT(blob->active.clusters[0] != 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before - 1);
+	ut_read_unit_is(blob, channel, 0, 0xC5);
+	ut_read_unit_is(blob, channel, 1, 0x5C);
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_blob_close_and_delete(bs, blob);
+	spdk_bs_delete_blob(bs, snap_id, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+}
+
+static void
+blob_alloc_cow_write_fails_releases(void)
+{
+	ut_alloc_cow_fails_releases(false);
+}
+
+static void
+blob_alloc_cow_read_fails_releases(void)
+{
+	ut_alloc_cow_fails_releases(true);
+}
+
+/*
+ * An allocation that gets no request set for its sequence gives back its
+ * cluster and the md page it claimed for a new extent page. Each channel has
+ * one request set: the write's user op takes it, so bs_sequence_start_blob()
+ * fails. The first write to a thin blob claims an md page for the extent page
+ * of its range (extent configs). Stock released only the cluster.
+ */
+static void
+blob_alloc_no_reqs_releases_md_page(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_bs_dev *dev;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_blob_opts opts;
+	struct spdk_io_channel *channel;
+	struct spdk_blob *blob;
+	uint8_t x[BLOCKLEN];
+	uint64_t free_before, md_before;
+	spdk_blob_id id;
+
+	dev = init_dev();
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	bs_opts.max_channel_ops = 1;
+	spdk_bs_init(dev, &bs_opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+	CU_ASSERT(bs_channel_get_req_count(channel) == 1);
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 1;
+	blob = ut_blob_create_and_open(bs, &opts);
+	id = spdk_blob_get_id(blob);
+	free_before = spdk_bs_free_cluster_count(bs);
+	md_before = ut_md_pages_used(bs);
+
+	memset(x, 0xA5, sizeof(x));
+	g_bserrno = 1;
+	spdk_blob_io_write(blob, channel, x, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -ENOMEM);
+	CU_ASSERT(blob->active.clusters[0] == 0);
+	if (blob->use_extent_table) {
+		CU_ASSERT(blob->active.extent_pages[0] == 0);
+	}
+	ut_check_cluster_map(blob);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+	CU_ASSERT(ut_md_pages_used(bs) == md_before);
+	CU_ASSERT(bs_channel_get_req_count(channel) == 1);
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	/* Default options: a blob delete needs more than one request set. */
+	ut_bs_reload(&bs, NULL);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+	CU_ASSERT(ut_md_pages_used(bs) == md_before);
+	spdk_bs_delete_blob(bs, id, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+}
+
+/*
+ * Allocations from two threads into one new 512-cluster range both claim an md
+ * page for its extent page. The first insert writes its page; the second finds
+ * the extent page there, so its own page is spare, and its write of the extent
+ * page fails. The spare page is released once. Stock released it on the md
+ * thread before that write, and the failed allocation's revert released it
+ * again: here after a blob created meanwhile had taken it, so the md page mask
+ * lost the new blob's root page (without the create, a debug build asserts).
+ */
+static void
+blob_alloc_spare_md_page_released_once(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_io_channel *channel0, *channel1;
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / spdk_bs_get_io_unit_size(bs);
+	struct ut_op_count a = {}, b = {};
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	uint8_t x[BLOCKLEN];
+	uint64_t free_before, md_before, ep_lba;
+	uint32_t ep_page, other_page;
+	spdk_blob_id id, other_id;
+
+	if (!g_use_extent_table) {
+		return;
+	}
+	channel0 = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel0 != NULL);
+	set_thread(1);
+	channel1 = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel1 != NULL);
+	set_thread(0);
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 2;
+	blob = ut_blob_create_and_open(bs, &opts);
+	id = spdk_blob_get_id(blob);
+	free_before = spdk_bs_free_cluster_count(bs);
+	md_before = ut_md_pages_used(bs);
+
+	/* The first allocation claims the lowest free md page, so its insert
+	 * writes the extent page there. */
+	ep_page = spdk_bit_array_find_first_clear(bs->used_md_pages, 1);
+	ep_lba = bs_md_page_to_lba(bs, ep_page);
+	memset(x, 0xA3, sizeof(x));
+	ut_hold_io(bs, false, ep_lba);
+	spdk_blob_io_write(blob, channel0, x, 0, 1, ut_op_count_cpl, &a);
+	set_thread(1);
+	spdk_blob_io_write(blob, channel1, x, cluster_io, 1, ut_op_count_cpl, &b);
+	set_thread(0);
+	CU_ASSERT(ut_md_pages_used(bs) == md_before + 2);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_held_io.held);
+	CU_ASSERT(a.calls == 0 && b.calls == 0);
+
+	/* The first insert completes; the second one's write of the same extent
+	 * page is held. */
+	ut_release_held_io(bs, false);
+	ut_hold_io(bs, false, ep_lba);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_held_io.held);
+	CU_ASSERT(a.calls == 1 && a.rc == 0);
+	CU_ASSERT(b.calls == 0);
+	CU_ASSERT(blob->active.extent_pages[0] == ep_page);
+	CU_ASSERT(blob->active.clusters[0] != 0);
+
+	/* Meanwhile another md op claims a page. */
+	ut_spdk_blob_opts_init(&opts);
+	g_bserrno = 1;
+	spdk_bs_create_blob_ext(bs, &opts, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	other_id = g_blobid;
+	other_page = bs_blobid_to_page(other_id);
+	SPDK_CU_ASSERT_FATAL(spdk_bit_array_get(bs->used_md_pages, other_page));
+
+	ut_release_held_io(bs, true);
+	poll_threads();
+	CU_ASSERT(b.calls == 1 && b.rc == -EIO);
+	CU_ASSERT(spdk_bit_array_get(bs->used_md_pages, other_page));
+	if (!spdk_bit_array_get(bs->used_md_pages, other_page)) {
+		/* Repair the mask, or deleting the new blob asserts. */
+		spdk_bit_array_set(bs->used_md_pages, other_page);
+	}
+	CU_ASSERT(blob->active.clusters[1] == 0);
+	CU_ASSERT(blob->active.extent_pages[0] == ep_page);
+	ut_check_cluster_map(blob);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before - 1);
+	/* The extent page and the new blob's root page. */
+	CU_ASSERT(ut_md_pages_used(bs) == md_before + 2);
+
+	set_thread(1);
+	spdk_bs_free_io_channel(channel1);
+	set_thread(0);
+	spdk_bs_free_io_channel(channel0);
+	poll_threads();
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	ut_bs_reload(&bs, NULL);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before - 1);
+	CU_ASSERT(ut_md_pages_used(bs) == md_before + 2);
+	spdk_bs_delete_blob(bs, other_id, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_bs_open_blob(bs, id, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	SPDK_CU_ASSERT_FATAL(g_bserrno == 0 && g_blob != NULL);
+	blob = g_blob;
+	CU_ASSERT(blob->active.clusters[0] != 0);
+	CU_ASSERT(blob->active.clusters[1] == 0);
+	ut_check_cluster_map(blob);
+	ut_blob_close_and_delete(bs, blob);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_before);
+	CU_ASSERT(ut_md_pages_used(bs) == md_before - 1);
+}
+
 /* The parent of `blob` is `parent_id`: its parent_id, its BLOB_SNAPSHOT xattr
  * and the blob list agree. */
 static void
@@ -14319,6 +14659,10 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite_bs, blob_delete_snapshot_clone_sync_landed_fails);
 		CU_ADD_TEST(suite_bs, blob_persist_failure_root_on_disk_keeps_pages);
 		CU_ADD_TEST(suite_bs, blob_persist_failed_insert_not_written_by_next);
+		CU_ADD_TEST(suite_bs, blob_alloc_cow_write_fails_releases);
+		CU_ADD_TEST(suite_bs, blob_alloc_cow_read_fails_releases);
+		CU_ADD_TEST(suite, blob_alloc_no_reqs_releases_md_page);
+		CU_ADD_TEST(suite_bs, blob_alloc_spare_md_page_released_once);
 		CU_ADD_TEST(suite_bs, blob_thin_prov_rw);
 		CU_ADD_TEST(suite, blob_thin_prov_write_count_io);
 		CU_ADD_TEST(suite, blob_thin_prov_unmap_cluster);
