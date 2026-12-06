@@ -980,6 +980,125 @@ lvs_init_max_growable_size(void)
 	free_dev(&dev);
 }
 
+/*
+ * spdk_lvs_init sizes the md area as ratio * clusters / 100 md pages. Both the cluster count and
+ * the product are 64-bit: ratio 800 with 6,000,000 clusters is 48,000,000 pages (32-bit
+ * arithmetic wrapped that to 5,050,327, and truncated 2^32 + 1 clusters to 1). More clusters than
+ * UINT32_MAX, or an md page count of UINT32_MAX (the "default" sentinel) or more, is refused with
+ * -EINVAL before anything is created (no callback, the name stays free). The stub spdk_bs_init
+ * does no IO, so blockcnt may be far beyond the 64 MiB buffer.
+ */
+static void
+lvs_init_md_pages_64bit(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_lvs_opts opts;
+	const uint64_t cs = 1024 * 1024;
+	const uint64_t blocks_per_cluster = cs / DEV_BUFFER_BLOCKLEN;
+	const struct {
+		uint32_t ratio;
+		uint64_t clusters;
+		uint32_t md_pages;
+	} ok[] = {
+		{ 100, DEV_BUFFER_SIZE / cs, DEV_BUFFER_SIZE / cs },
+		{ 800, 6000000, 48000000 },
+		{ 800, 5368709, 42949672 },
+		{ 800, 5368710, 42949680 },
+		{ 100, 42949673, 42949673 },
+		{ 100, (uint64_t)UINT32_MAX - 1, UINT32_MAX - 1 },
+		{ 1, UINT32_MAX, UINT32_MAX / 100 },
+	};
+	const struct {
+		uint32_t ratio;
+		uint64_t clusters;
+	} bad[] = {
+		/* more clusters than 32 bits count */
+		{ 100, (uint64_t)UINT32_MAX + 1 },
+		{ 100, (1ULL << 32) + 1 },
+		{ 1, 1ULL << 40 },
+		/* md pages: UINT32_MAX is the "default" sentinel, more does not fit */
+		{ 100, UINT32_MAX },
+		{ 800, 600000000 },
+		{ UINT32_MAX, UINT32_MAX },
+	};
+	size_t i;
+	int rc;
+
+	for (i = 0; i < SPDK_COUNTOF(ok); i++) {
+		init_dev(&dev);
+		dev.bs_dev.blockcnt = ok[i].clusters * blocks_per_cluster;
+		spdk_lvs_opts_init(&opts);
+		snprintf(opts.name, sizeof(opts.name), "lvs");
+		opts.cluster_sz = cs;
+		opts.num_md_pages_per_cluster_ratio = ok[i].ratio;
+
+		g_lvserrno = -1;
+		g_lvol_store = NULL;
+		rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_lvserrno == 0);
+		SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+		SPDK_CU_ASSERT_FATAL(dev.bs != NULL);
+		CU_ASSERT(dev.bs->bs_opts.num_md_pages == ok[i].md_pages);
+		if (dev.bs->bs_opts.num_md_pages != ok[i].md_pages) {
+			fprintf(stderr, "ratio %" PRIu32 ", %" PRIu64 " clusters: %" PRIu32
+				" md pages, want %" PRIu32 "\n", ok[i].ratio, ok[i].clusters,
+				dev.bs->bs_opts.num_md_pages, ok[i].md_pages);
+		}
+
+		g_lvserrno = -1;
+		rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_lvserrno == 0);
+		g_lvol_store = NULL;
+
+		free_dev(&dev);
+	}
+
+	for (i = 0; i < SPDK_COUNTOF(bad); i++) {
+		init_dev(&dev);
+		dev.bs_dev.blockcnt = bad[i].clusters * blocks_per_cluster;
+		spdk_lvs_opts_init(&opts);
+		snprintf(opts.name, sizeof(opts.name), "lvs");
+		opts.cluster_sz = cs;
+		opts.num_md_pages_per_cluster_ratio = bad[i].ratio;
+
+		g_lvserrno = -1;
+		g_lvol_store = NULL;
+		rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
+		CU_ASSERT(rc == -EINVAL);
+		CU_ASSERT(g_lvserrno == -1);
+		CU_ASSERT(g_lvol_store == NULL);
+		CU_ASSERT(dev.bs == NULL);
+		if (rc == 0 && g_lvol_store != NULL) {
+			fprintf(stderr, "ratio %" PRIu32 ", %" PRIu64 " clusters: accepted with %" PRIu32
+				" md pages\n", bad[i].ratio, bad[i].clusters,
+				dev.bs != NULL ? dev.bs->bs_opts.num_md_pages : 0);
+			/* Created by mistake: unload it, or it stays registered under its name
+			 * and the failure shows up in the tests after this one. */
+			spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+			g_lvol_store = NULL;
+		}
+		free_dev(&dev);
+	}
+
+	/* The refused inits left nothing behind: the name is free. */
+	init_dev(&dev);
+	spdk_lvs_opts_init(&opts);
+	snprintf(opts.name, sizeof(opts.name), "lvs");
+	g_lvserrno = -1;
+	rc = spdk_lvs_init(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	g_lvserrno = -1;
+	rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
+	g_lvol_store = NULL;
+	free_dev(&dev);
+}
+
 static void
 lvs_unload_lvs_is_null_fail(void)
 {
@@ -3849,6 +3968,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, lvs_init_short_opts);
 	CU_ADD_TEST(suite, lvs_init_zero_on_alloc);
 	CU_ADD_TEST(suite, lvs_init_max_growable_size);
+	CU_ADD_TEST(suite, lvs_init_md_pages_64bit);
 	CU_ADD_TEST(suite, lvs_load_zero_on_alloc);
 	CU_ADD_TEST(suite, lvs_unload_lvs_is_null_fail);
 	CU_ADD_TEST(suite, lvs_names);

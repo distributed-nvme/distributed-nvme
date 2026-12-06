@@ -673,14 +673,16 @@ lvs_max_growable_clusters(const struct spdk_lvs_opts *o)
 }
 
 static void
-setup_lvs_opts(struct spdk_bs_opts *bs_opts, const struct spdk_lvs_opts *o, uint32_t total_clusters,
+setup_lvs_opts(struct spdk_bs_opts *bs_opts, const struct spdk_lvs_opts *o, uint32_t num_md_pages,
 	       void *esnap_ctx)
 {
 	assert(o != NULL);
+	/* UINT32_MAX would ask the blobstore for its default, one md page per cluster. */
+	assert(num_md_pages != UINT32_MAX);
 	lvs_bs_opts_init(bs_opts);
 	bs_opts->cluster_sz = o->cluster_sz;
 	bs_opts->clear_method = (enum bs_clear_method)o->clear_method;
-	bs_opts->num_md_pages = (o->num_md_pages_per_cluster_ratio * total_clusters) / 100;
+	bs_opts->num_md_pages = num_md_pages;
 	bs_opts->md_page_size = o->md_page_size;
 	bs_opts->esnap_bs_dev_create = o->esnap_bs_dev_create;
 	bs_opts->esnap_ctx = esnap_ctx;
@@ -697,7 +699,7 @@ spdk_lvs_init(struct spdk_bs_dev *bs_dev, struct spdk_lvs_opts *o,
 	struct spdk_lvs_with_handle_req *lvs_req;
 	struct spdk_bs_opts opts = {};
 	struct spdk_lvs_opts lvs_opts;
-	uint32_t total_clusters;
+	uint64_t total_clusters, num_md_pages;
 	int rc, len;
 
 	if (bs_dev == NULL) {
@@ -723,6 +725,26 @@ spdk_lvs_init(struct spdk_bs_dev *bs_dev, struct spdk_lvs_opts *o,
 	}
 	total_clusters = bs_dev->blockcnt / (lvs_opts.cluster_sz / bs_dev->blocklen);
 
+	/* The blobstore counts clusters and md pages in 32 bits. Compute in 64 bits and refuse
+	 * what does not fit, rather than let the md page count wrap. */
+	if (total_clusters > UINT32_MAX) {
+		SPDK_ERRLOG("Device of %" PRIu64 " blocks has %" PRIu64 " clusters of %" PRIu32
+			    " bytes, more than %" PRIu32 "\n", bs_dev->blockcnt, total_clusters,
+			    lvs_opts.cluster_sz, UINT32_MAX);
+		return -EINVAL;
+	}
+	/* Cannot overflow: both factors are at most UINT32_MAX. */
+	num_md_pages = (uint64_t)lvs_opts.num_md_pages_per_cluster_ratio * total_clusters / 100;
+	/* UINT32_MAX is excluded too: as spdk_bs_opts.num_md_pages it means "the blobstore's
+	 * default" (SPDK_BLOB_OPTS_NUM_MD_PAGES), not that many pages. */
+	if (num_md_pages >= UINT32_MAX) {
+		SPDK_ERRLOG("num_md_pages_per_cluster_ratio %" PRIu32 " with %" PRIu64
+			    " clusters needs %" PRIu64 " md pages, more than %" PRIu32 "\n",
+			    lvs_opts.num_md_pages_per_cluster_ratio, total_clusters, num_md_pages,
+			    UINT32_MAX - 1);
+		return -EINVAL;
+	}
+
 	/* The blobstore counts clusters in 32 bits. */
 	if (lvs_max_growable_clusters(&lvs_opts) > UINT32_MAX) {
 		SPDK_ERRLOG("max_growable_size %" PRIu64 " is more than %" PRIu32 " clusters of %"
@@ -738,7 +760,7 @@ spdk_lvs_init(struct spdk_bs_dev *bs_dev, struct spdk_lvs_opts *o,
 	}
 
 	/* Use the validated copy: fields beyond the caller's opts_size must not be read from o. */
-	setup_lvs_opts(&opts, &lvs_opts, total_clusters, lvs);
+	setup_lvs_opts(&opts, &lvs_opts, (uint32_t)num_md_pages, lvs);
 
 	len = strnlen(lvs_opts.name, SPDK_LVS_NAME_MAX);
 	if (len == 0 || len == SPDK_LVS_NAME_MAX) {

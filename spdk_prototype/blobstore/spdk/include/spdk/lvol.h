@@ -53,7 +53,12 @@ struct spdk_lvs_opts {
 	/** Name of the lvolstore */
 	char			name[SPDK_LVS_NAME_MAX];
 
-	/** num_md_pages_per_cluster_ratio = 100 means 1 page per cluster */
+	/**
+	 * num_md_pages_per_cluster_ratio = 100 means 1 page per cluster. spdk_lvs_init() gives
+	 * the blobstore ratio * clusters / 100 metadata pages, computed in 64 bits, and fails with
+	 * -EINVAL if the device has more than UINT32_MAX clusters or that count is UINT32_MAX or
+	 * more.
+	 */
 	uint32_t		num_md_pages_per_cluster_ratio;
 
 	/**
