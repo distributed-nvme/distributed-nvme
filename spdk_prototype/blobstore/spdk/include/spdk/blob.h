@@ -437,6 +437,42 @@ void spdk_bs_destroy(struct spdk_blob_store *bs, spdk_bs_op_complete cb_fn,
 void spdk_bs_unload(struct spdk_blob_store *bs, spdk_bs_op_complete cb_fn, void *cb_arg);
 
 /**
+ * Abandon the blobstore: from now on it writes nothing more to its device.
+ *
+ * For a blobstore that this process must stop writing to: another process may own the
+ * device now, or a load failed and the blobstore was never in use here. Once abandoned:
+ * - spdk_blob_close() frees the blob without writing its metadata, even when the blob is
+ *   dirty, and succeeds. If a metadata write of the blob is still in flight, the close
+ *   waits for it as usual; its own metadata write then fails with -EIO, and the blob is
+ *   closed anyway (the close reports -EIO);
+ * - spdk_bs_unload() reads and writes nothing: no used masks, no clean flag. It still
+ *   fails with -EBUSY while a blob is open. Otherwise it calls back with 0 once every
+ *   channel is released and the device is destroyed. The device keeps what it last
+ *   received; a blobstore that is dirty there is recovered by its next load;
+ * - every other write the blobstore would send to its device, host writes included,
+ *   fails with -EIO without reaching the device. Reads still work.
+ *
+ * There is no way back: an abandoned blobstore is meant to be unloaded.
+ *
+ * Call it on the blobstore's metadata thread. IO threads read the flag without a lock,
+ * which is a benign race: a write already submitted to the device is not recalled, and a
+ * write that another thread submits at the moment the flag is set may still reach the
+ * device; the writes it submits after that see the flag.
+ *
+ * \param bs blobstore to abandon.
+ */
+void spdk_bs_set_abandoned(struct spdk_blob_store *bs);
+
+/**
+ * Tell whether the blobstore was abandoned with spdk_bs_set_abandoned().
+ *
+ * \param bs blobstore.
+ *
+ * \return true if it was abandoned.
+ */
+bool spdk_bs_is_abandoned(struct spdk_blob_store *bs);
+
+/**
  * Set a super blob on the given blobstore.
  *
  * This will be retrievable immediately after spdk_bs_load() on the next initialization.

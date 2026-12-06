@@ -6529,6 +6529,21 @@ spdk_bs_unload(struct spdk_blob_store *bs, spdk_bs_op_complete cb_fn, void *cb_a
 		return;
 	}
 
+	if (bs_is_abandoned(bs)) {
+		/*
+		 * Read and write nothing: no masks, no clean flag. As bs_unload_finish() does,
+		 * call back only from bs_dev_destroy(), once every channel is released and the
+		 * device is destroyed.
+		 */
+		SPDK_NOTICELOG("Unloading abandoned blobstore: nothing is written to its device\n");
+		bs->unload_cpl.type = SPDK_BS_CPL_TYPE_BS_BASIC;
+		bs->unload_cpl.u.bs_basic.cb_fn = cb_fn;
+		bs->unload_cpl.u.bs_basic.cb_arg = cb_arg;
+		bs->unload_err = 0;
+		bs_free(bs);
+		return;
+	}
+
 	ctx = calloc(1, sizeof(*ctx));
 	if (!ctx) {
 		cb_fn(cb_arg, -ENOMEM);
@@ -6564,6 +6579,29 @@ spdk_bs_unload(struct spdk_blob_store *bs, spdk_bs_op_complete cb_fn, void *cb_a
 }
 
 /* END spdk_bs_unload */
+
+/* START spdk_bs_set_abandoned */
+
+void
+spdk_bs_set_abandoned(struct spdk_blob_store *bs)
+{
+	assert(spdk_get_thread() == bs->md_thread);
+
+	if (bs_is_abandoned(bs)) {
+		return;
+	}
+
+	SPDK_NOTICELOG("Blobstore abandoned: nothing more is written to its device\n");
+	__atomic_store_n(&bs->abandoned, true, __ATOMIC_RELAXED);
+}
+
+bool
+spdk_bs_is_abandoned(struct spdk_blob_store *bs)
+{
+	return bs_is_abandoned(bs);
+}
+
+/* END spdk_bs_set_abandoned */
 
 /* START spdk_bs_set_super */
 
@@ -10256,6 +10294,28 @@ blob_close_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	bs_sequence_finish(seq, bserrno);
 }
 
+/*
+ * Write the blob's metadata if it is dirty, then close it. An abandoned blobstore
+ * (spdk_bs_set_abandoned()) writes nothing: the blob is closed without its md save,
+ * and the close succeeds. Not while a persist of the blob is in flight, though: that
+ * persist still uses the blob, so freeing it now would be a use after free. The close
+ * then queues behind it as usual, its own persist fails at the write guard (request.c)
+ * with -EIO, and blob_close_cpl() closes the blob anyway.
+ */
+static void
+blob_close_persist(spdk_bs_sequence_t *seq, struct spdk_blob *blob)
+{
+	if (bs_is_abandoned(blob->bs) && TAILQ_EMPTY(&blob->persists_to_complete)) {
+		SPDK_DEBUGLOG(blob, "blob 0x%" PRIx64 ": abandoned blobstore, no md save at close\n",
+			      blob->id);
+		blob_close_cpl(seq, blob, 0);
+		return;
+	}
+
+	/* Sync metadata */
+	blob_persist(seq, blob, blob_close_cpl, blob);
+}
+
 static void
 blob_close_esnap_done(void *cb_arg, struct spdk_blob *blob, int bserrno)
 {
@@ -10285,8 +10345,7 @@ blob_close_esnap_done(void *cb_arg, struct spdk_blob *blob, int bserrno)
 	SPDK_DEBUGLOG(blob_esnap, "blob 0x%" PRIx64 ": closed, syncing metadata on thread %s\n",
 		      blob->id, spdk_thread_get_name(spdk_get_thread()));
 
-	/* Sync metadata */
-	blob_persist(seq, blob, blob_close_cpl, blob);
+	blob_close_persist(seq, blob);
 }
 
 void
@@ -10319,8 +10378,7 @@ spdk_blob_close(struct spdk_blob *blob, spdk_blob_op_complete cb_fn, void *cb_ar
 		return;
 	}
 
-	/* Sync metadata */
-	blob_persist(seq, blob, blob_close_cpl, blob);
+	blob_close_persist(seq, blob);
 }
 
 /* END spdk_blob_close */

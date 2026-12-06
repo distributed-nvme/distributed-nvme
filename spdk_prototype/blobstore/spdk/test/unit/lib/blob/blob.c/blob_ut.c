@@ -3985,6 +3985,593 @@ bs_unload_hotremove(void)
 	g_bs = NULL;
 }
 
+static void
+ut_bs_abandon_open_blob(struct spdk_blob_store *bs, spdk_blob_id blobid, struct spdk_blob **blob)
+{
+	g_blob = NULL;
+	g_bserrno = -1;
+	spdk_bs_open_blob(bs, blobid, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
+	*blob = g_blob;
+	g_blob = NULL;
+}
+
+static void
+ut_bs_abandon_close_blob(struct spdk_blob *blob)
+{
+	g_bserrno = -1;
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+}
+
+/*
+ * An abandoned blobstore (spdk_bs_set_abandoned()) writes nothing more to its device:
+ * - a close frees a dirty blob without its md save, and succeeds;
+ * - a close behind a persist in flight waits for it; its own persist fails with -EIO, and
+ *   the blob is freed anyway;
+ * - every write the blobstore would send fails with -EIO without reaching the device:
+ *   writes, writev, Write Zeroes and unmap to allocated clusters, writes that allocate (the
+ *   md write of the insert), copy-on-write (copy or read + write), the unmap of a thin
+ *   blob's cluster (the free is not done);
+ * - the unload reads and writes nothing, and the store stays dirty on disk, so the next
+ *   load recovers it;
+ * - a store loaded dirty (recovery: the super block on disk says clean=0, the blobstore in
+ *   memory clean=1), abandoned and unloaded, stays dirty (the VM test F8's twin: a failed
+ *   load must not mark a store it never owned clean).
+ */
+static void
+bs_abandon_no_writes(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_bs_dev *dev;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *dirty, *busy, *thick, *thin, *freeable;
+	spdk_blob_id dirty_id, busy_id, thick_id, thin_id, freeable_id, snapshot_id;
+	struct spdk_io_channel *channel;
+	struct spdk_bs_super_block *super = (struct spdk_bs_super_block *)g_dev_buffer;
+	struct iovec iov;
+	uint8_t *dev_copy, *buf, *pattern;
+	uint64_t io_unit_size, io_units_per_cluster, free_clusters;
+	uint64_t write_bytes, read_bytes, copy_bytes;
+	int sync_rc = -1, close_rc = -1;
+
+	dev_copy = malloc(DEV_BUFFER_SIZE);
+	SPDK_CU_ASSERT_FATAL(dev_copy != NULL);
+
+	dev = init_dev();
+	memset(g_dev_buffer, 0, DEV_BUFFER_SIZE);
+	spdk_bs_init(dev, NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	CU_ASSERT(!spdk_bs_is_abandoned(bs));
+
+	io_unit_size = spdk_bs_get_io_unit_size(bs);
+	io_units_per_cluster = spdk_bs_get_cluster_size(bs) / io_unit_size;
+	buf = calloc(1, io_unit_size);
+	pattern = malloc(io_unit_size);
+	SPDK_CU_ASSERT_FATAL(buf != NULL && pattern != NULL);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+
+	/* A thick blob with data in its first io unit. */
+	ut_spdk_blob_opts_init(&opts);
+	opts.num_clusters = 2;
+	thick = ut_blob_create_and_open(bs, &opts);
+	thick_id = spdk_blob_get_id(thick);
+	memset(pattern, 0xAA, io_unit_size);
+	spdk_blob_io_write(thick, channel, pattern, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+
+	/* A thin blob with data in cluster 0, then a snapshot of it: cluster 0 of the clone
+	 * (thin) is then copied on write from the snapshot, cluster 1 reads zeros. */
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 3;
+	thin = ut_blob_create_and_open(bs, &opts);
+	thin_id = spdk_blob_get_id(thin);
+	memset(pattern, 0xBB, io_unit_size);
+	spdk_blob_io_write(thin, channel, pattern, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_bs_create_snapshot(bs, thin_id, NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(g_blobid != SPDK_BLOBID_INVALID);
+	snapshot_id = g_blobid;
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(thin) == 0);
+
+	/* A thin blob with cluster 0 allocated, which a whole-cluster unmap would free. */
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 2;
+	freeable = ut_blob_create_and_open(bs, &opts);
+	freeable_id = spdk_blob_get_id(freeable);
+	memset(pattern, 0xCC, io_unit_size);
+	spdk_blob_io_write(freeable, channel, pattern, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(freeable) == 1);
+
+	/* A blob made dirty by a resize, not synced. */
+	dirty = ut_blob_create_and_open(bs, NULL);
+	dirty_id = spdk_blob_get_id(dirty);
+	spdk_blob_resize(dirty, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(dirty->state == SPDK_BLOB_STATE_DIRTY);
+
+	/* A blob with its md sync in flight: its root page write is submitted. */
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	busy = ut_blob_create_and_open(bs, &opts);
+	busy_id = spdk_blob_get_id(busy);
+	spdk_blob_resize(busy, 5, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_blob_sync_md(busy, blob_op_complete, &sync_rc);
+	CU_ASSERT(!TAILQ_EMPTY(&busy->persists_to_complete));
+
+	/* The store is dirty on disk: blob creation marked it so. */
+	CU_ASSERT(super->clean == 0);
+
+	spdk_bs_set_abandoned(bs);
+	CU_ASSERT(spdk_bs_is_abandoned(bs));
+	/* The fake device applies a write at submission: the sync's write is in the copy. */
+	memcpy(dev_copy, g_dev_buffer, DEV_BUFFER_SIZE);
+	write_bytes = g_dev_write_bytes;
+	copy_bytes = g_dev_copy_bytes;
+	free_clusters = spdk_bs_free_cluster_count(bs);
+
+	/* The close queues behind the sync, whose write was submitted before the abandon and
+	 * succeeds. The close's own persist fails at the write guard; the blob is freed. */
+	spdk_blob_close(busy, blob_op_complete, &close_rc);
+	poll_threads();
+	CU_ASSERT(sync_rc == 0);
+	CU_ASSERT(close_rc == -EIO);
+	CU_ASSERT(blob_lookup(bs, busy_id) == NULL);
+
+	/* The dirty blob closes without its md save. */
+	g_bserrno = -1;
+	spdk_blob_close(dirty, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(blob_lookup(bs, dirty_id) == NULL);
+
+	/* Writes to allocated clusters: write, writev, Write Zeroes, unmap. */
+	memset(pattern, 0xDD, io_unit_size);
+	g_bserrno = -1;
+	spdk_blob_io_write(thick, channel, pattern, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+
+	iov.iov_base = pattern;
+	iov.iov_len = io_unit_size;
+	g_bserrno = -1;
+	spdk_blob_io_writev(thick, channel, &iov, 1, 1, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+
+	g_bserrno = -1;
+	spdk_blob_io_write_zeroes(thick, channel, 2, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+
+	g_bserrno = -1;
+	spdk_blob_io_unmap(thick, channel, 0, io_units_per_cluster, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+
+	/* A write that allocates: cluster 1 of the clone reads zeros, so nothing is copied and
+	 * the insert's md write is the first write. */
+	g_bserrno = -1;
+	spdk_blob_io_write(thin, channel, pattern, io_units_per_cluster, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+
+	/* Copy-on-write from the snapshot: a device copy (copy configs) or a read and a write. */
+	g_bserrno = -1;
+	spdk_blob_io_write(thin, channel, pattern, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(thin) == 0);
+
+	/* A Write Zeroes that allocates. */
+	g_bserrno = -1;
+	spdk_blob_io_write_zeroes(freeable, channel, io_units_per_cluster, 1, blob_op_complete,
+				  NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+
+	/* A whole-cluster unmap of a thin blob: the device unmap fails, the cluster stays. */
+	g_bserrno = -1;
+	spdk_blob_io_unmap(freeable, channel, 0, io_units_per_cluster, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(freeable) == 1);
+
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
+
+	/* Reads still work. */
+	memset(buf, 0, io_unit_size);
+	spdk_blob_io_read(freeable, channel, buf, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	memset(pattern, 0xCC, io_unit_size);
+	CU_ASSERT(memcmp(buf, pattern, io_unit_size) == 0);
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+
+	/* The other blobs close without writing, dirty or not. */
+	ut_bs_abandon_close_blob(thick);
+	ut_bs_abandon_close_blob(thin);
+	ut_bs_abandon_close_blob(freeable);
+
+	/* The unload reads and writes nothing, and calls back once the device is released. */
+	read_bytes = g_dev_read_bytes;
+	g_bserrno = -1;
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	CU_ASSERT(g_bserrno == -1);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+	CU_ASSERT(g_dev_read_bytes == read_bytes);
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(g_dev_copy_bytes == copy_bytes);
+	CU_ASSERT(memcmp(dev_copy, g_dev_buffer, DEV_BUFFER_SIZE) == 0);
+	/* Still dirty: the next load recovers the store. */
+	CU_ASSERT(super->clean == 0);
+
+	/* Load it (recovery: clean=0 on disk), abandon it at once, unload it: no IO at all, and
+	 * it is still dirty. A normal unload would write the masks and clean=1. */
+	dev = init_dev();
+	spdk_bs_load(dev, NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	CU_ASSERT(bs->clean == 1);
+	spdk_bs_set_abandoned(bs);
+	memcpy(dev_copy, g_dev_buffer, DEV_BUFFER_SIZE);
+	read_bytes = g_dev_read_bytes;
+	write_bytes = g_dev_write_bytes;
+	g_bserrno = -1;
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+	CU_ASSERT(g_dev_read_bytes == read_bytes);
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(memcmp(dev_copy, g_dev_buffer, DEV_BUFFER_SIZE) == 0);
+	CU_ASSERT(super->clean == 0);
+
+	/* Load it again (recovery once more): it holds what was written before the abandon. */
+	dev = init_dev();
+	spdk_bs_load(dev, NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	CU_ASSERT(!spdk_bs_is_abandoned(bs));
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+
+	/* The resize of the dirty blob was never written; the sync of busy was. */
+	ut_bs_abandon_open_blob(bs, dirty_id, &dirty);
+	CU_ASSERT(spdk_blob_get_num_clusters(dirty) == 0);
+	ut_bs_abandon_close_blob(dirty);
+	ut_bs_abandon_open_blob(bs, busy_id, &busy);
+	CU_ASSERT(spdk_blob_get_num_clusters(busy) == 5);
+	ut_bs_abandon_close_blob(busy);
+
+	ut_bs_abandon_open_blob(bs, thick_id, &thick);
+	spdk_blob_io_read(thick, channel, buf, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	memset(pattern, 0xAA, io_unit_size);
+	CU_ASSERT(memcmp(buf, pattern, io_unit_size) == 0);
+	ut_bs_abandon_close_blob(thick);
+
+	ut_bs_abandon_open_blob(bs, thin_id, &thin);
+	CU_ASSERT(spdk_blob_get_parent_snapshot(bs, thin_id) == snapshot_id);
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(thin) == 0);
+	spdk_blob_io_read(thin, channel, buf, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	memset(pattern, 0xBB, io_unit_size);
+	CU_ASSERT(memcmp(buf, pattern, io_unit_size) == 0);
+	ut_bs_abandon_close_blob(thin);
+
+	ut_bs_abandon_open_blob(bs, freeable_id, &freeable);
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(freeable) == 1);
+	spdk_blob_io_read(freeable, channel, buf, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	memset(pattern, 0xCC, io_unit_size);
+	CU_ASSERT(memcmp(buf, pattern, io_unit_size) == 0);
+	ut_bs_abandon_close_blob(freeable);
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+
+	/* A normal unload marks it clean. */
+	g_bserrno = -1;
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+	CU_ASSERT(super->clean == 1);
+
+	free(buf);
+	free(pattern);
+	free(dev_copy);
+}
+
+/* An abandoned blobstore still refuses to unload while a blob is open. */
+static void
+bs_abandon_unload_busy(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_blob *blob;
+	uint64_t write_bytes, read_bytes;
+
+	blob = ut_blob_create_and_open(bs, NULL);
+
+	spdk_bs_set_abandoned(bs);
+	write_bytes = g_dev_write_bytes;
+	read_bytes = g_dev_read_bytes;
+
+	g_bserrno = -1;
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EBUSY);
+	CU_ASSERT(spdk_bs_is_abandoned(bs));
+
+	g_bserrno = -1;
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+
+	g_bserrno = -1;
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(g_dev_read_bytes == read_bytes);
+}
+
+/*
+ * With zero-on-allocate, a write that allocates a cluster first zeroes it
+ * (bs_sequence_write_zeroes_dev()). In an abandoned blobstore that Write Zeroes fails with -EIO
+ * without reaching the device, the write fails, and the cluster is given back.
+ */
+static void
+bs_abandon_zero_on_alloc(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_bs_dev *dev;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_blob_opts opts;
+	struct spdk_blob *blob;
+	struct spdk_io_channel *channel;
+	uint64_t io_unit_size, free_clusters, write_bytes;
+	uint8_t *buf, *dev_copy;
+
+	dev = init_dev();
+	memset(g_dev_buffer, 0, DEV_BUFFER_SIZE);
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	bs_opts.zero_on_alloc = true;
+	spdk_bs_init(dev, &bs_opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	CU_ASSERT(bs->zero_on_alloc);
+
+	io_unit_size = spdk_bs_get_io_unit_size(bs);
+	buf = malloc(io_unit_size);
+	dev_copy = malloc(DEV_BUFFER_SIZE);
+	SPDK_CU_ASSERT_FATAL(buf != NULL && dev_copy != NULL);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+
+	ut_spdk_blob_opts_init(&opts);
+	opts.thin_provision = true;
+	opts.num_clusters = 2;
+	blob = ut_blob_create_and_open(bs, &opts);
+
+	spdk_bs_set_abandoned(bs);
+	memcpy(dev_copy, g_dev_buffer, DEV_BUFFER_SIZE);
+	write_bytes = g_dev_write_bytes;
+	free_clusters = spdk_bs_free_cluster_count(bs);
+
+	memset(buf, 0x77, io_unit_size);
+	g_bserrno = -1;
+	spdk_blob_io_write(blob, channel, buf, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 0);
+	CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	ut_bs_abandon_close_blob(blob);
+
+	g_bserrno = -1;
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(memcmp(dev_copy, g_dev_buffer, DEV_BUFFER_SIZE) == 0);
+	memset(g_dev_buffer, 0, DEV_BUFFER_SIZE);
+
+	free(buf);
+	free(dev_copy);
+}
+
+/*
+ * The close of an esnap clone first destroys its esnap channels (blob_close_esnap_done());
+ * in an abandoned blobstore it then frees the dirty blob without its md save.
+ */
+static void
+blob_esnap_abandon_close(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_blob_opts opts;
+	struct ut_esnap_opts esnap_opts;
+	struct spdk_blob *blob;
+	struct spdk_io_channel *channel;
+	spdk_blob_id id;
+	uint32_t io_unit = spdk_bs_get_io_unit_size(bs);
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / io_unit;
+	uint64_t write_bytes, copy_bytes;
+	uint8_t *buf;
+
+	buf = calloc(1, io_unit);
+	SPDK_CU_ASSERT_FATAL(buf != NULL);
+
+	ut_spdk_blob_opts_init(&opts);
+	ut_esnap_opts_init(io_unit, 4 * cluster_io, __func__, NULL, &esnap_opts);
+	opts.esnap_id = &esnap_opts;
+	opts.esnap_id_len = sizeof(esnap_opts);
+	opts.num_clusters = 2;
+	blob = ut_blob_create_and_open(bs, &opts);
+	SPDK_CU_ASSERT_FATAL(spdk_blob_is_esnap_clone(blob));
+	id = spdk_blob_get_id(blob);
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+
+	/* A read from the esnap gives the blob an esnap channel on this thread. */
+	spdk_blob_io_read(blob, channel, buf, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+
+	spdk_blob_resize(blob, 3, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(blob->state == SPDK_BLOB_STATE_DIRTY);
+
+	spdk_bs_set_abandoned(bs);
+	write_bytes = g_dev_write_bytes;
+	copy_bytes = g_dev_copy_bytes;
+
+	/* Copy-on-write from the esnap: the read works, the write of the cluster fails. */
+	memset(buf, 0x5A, io_unit);
+	g_bserrno = -1;
+	spdk_blob_io_write(blob, channel, buf, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EIO);
+	CU_ASSERT(spdk_blob_get_num_allocated_clusters(blob) == 0);
+
+	/* The close destroys the esnap channels (one is still open), then frees the blob. */
+	g_bserrno = -1;
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(blob_lookup(bs, id) == NULL);
+
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+
+	g_bserrno = -1;
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(g_dev_copy_bytes == copy_bytes);
+
+	free(buf);
+}
+
+/*
+ * The unload of an abandoned blobstore, called while the close of an esnap clone is still
+ * destroying the clone's esnap channels (as an lvol store unload does it, see
+ * blob_esnap_clone_reload()), is deferred like any unload: it frees the blobstore only once
+ * the channels are destroyed and the blob is closed, and it reads and writes nothing.
+ */
+static void
+blob_esnap_abandon_deferred_unload(void)
+{
+	struct spdk_blob_store *bs = g_bs;
+	struct spdk_bs_super_block *super = (struct spdk_bs_super_block *)g_dev_buffer;
+	struct spdk_blob_opts opts;
+	struct ut_esnap_opts esnap_opts;
+	struct spdk_blob *blob;
+	struct spdk_io_channel *channel;
+	uint32_t io_unit = spdk_bs_get_io_unit_size(bs);
+	uint64_t cluster_io = spdk_bs_get_cluster_size(bs) / io_unit;
+	uint64_t write_bytes, read_bytes, copy_bytes;
+	int close_rc, unload_rc;
+	uint8_t *buf;
+
+	buf = calloc(1, io_unit);
+	SPDK_CU_ASSERT_FATAL(buf != NULL);
+
+	ut_spdk_blob_opts_init(&opts);
+	ut_esnap_opts_init(io_unit, 4 * cluster_io, __func__, NULL, &esnap_opts);
+	opts.esnap_id = &esnap_opts;
+	opts.esnap_id_len = sizeof(esnap_opts);
+	opts.num_clusters = 2;
+	blob = ut_blob_create_and_open(bs, &opts);
+	SPDK_CU_ASSERT_FATAL(spdk_blob_is_esnap_clone(blob));
+	channel = spdk_bs_alloc_io_channel(bs);
+	SPDK_CU_ASSERT_FATAL(channel != NULL);
+
+	/* A read from the esnap gives the blob an esnap channel on this thread. */
+	g_bserrno = -1;
+	spdk_blob_io_read(blob, channel, buf, 0, 1, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+
+	spdk_blob_resize(blob, 3, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	CU_ASSERT(blob->state == SPDK_BLOB_STATE_DIRTY);
+	/* The store is dirty on disk: blob creation marked it so. */
+	CU_ASSERT(super->clean == 0);
+
+	spdk_bs_set_abandoned(bs);
+	write_bytes = g_dev_write_bytes;
+	read_bytes = g_dev_read_bytes;
+	copy_bytes = g_dev_copy_bytes;
+
+	/*
+	 * No poll between the close, the unload and the release of the channel: the close is
+	 * still destroying the esnap channels when the unload is called, so the unload is
+	 * deferred (with the blob still open, an unload that went ahead would fail with -EBUSY
+	 * or free the blobstore under the close).
+	 */
+	close_rc = 0xbad;
+	unload_rc = 0xbad;
+	spdk_blob_close(blob, blob_op_complete, &close_rc);
+	CU_ASSERT(bs->esnap_channels_unloading == 1);
+	spdk_bs_unload(bs, blob_op_complete, &unload_rc);
+	CU_ASSERT(bs->esnap_unload_cb_fn == blob_op_complete);
+	CU_ASSERT(unload_rc == 0xbad);
+	spdk_bs_free_io_channel(channel);
+	poll_threads();
+	CU_ASSERT(close_rc == 0);
+	CU_ASSERT(unload_rc == 0);
+	g_bs = NULL;
+
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(g_dev_read_bytes == read_bytes);
+	CU_ASSERT(g_dev_copy_bytes == copy_bytes);
+	CU_ASSERT(super->clean == 0);
+
+	free(buf);
+}
+
 /*
  * Create a blobstore with a cluster size different than the default, and ensure it is
  *  persisted.
@@ -16062,6 +16649,11 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite, bs_load_error);
 		CU_ADD_TEST(suite_bs, bs_unload);
 		CU_ADD_TEST(suite, bs_unload_hotremove);
+		CU_ADD_TEST(suite, bs_abandon_no_writes);
+		CU_ADD_TEST(suite_bs, bs_abandon_unload_busy);
+		CU_ADD_TEST(suite, bs_abandon_zero_on_alloc);
+		CU_ADD_TEST(suite_esnap_bs, blob_esnap_abandon_close);
+		CU_ADD_TEST(suite_esnap_bs, blob_esnap_abandon_deferred_unload);
 		CU_ADD_TEST(suite, bs_cluster_sz);
 		CU_ADD_TEST(suite_bs, bs_usable_clusters);
 		CU_ADD_TEST(suite, bs_resize_md);

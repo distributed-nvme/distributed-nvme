@@ -203,6 +203,10 @@ struct spdk_blob_store {
 
 	bool				clean;
 
+	/* spdk_bs_set_abandoned(): nothing more is written to the device. Set once, on the
+	 * md thread, never cleared; read without a lock on IO threads (bs_is_abandoned()). */
+	bool				abandoned;
+
 	/* Zero a new cluster of a thin blob before mapping it (spdk_bs_opts.zero_on_alloc).
 	 * Set at init, load and offline grow (bs_alloc), never changed afterwards. */
 	bool				zero_on_alloc;
@@ -218,6 +222,14 @@ struct spdk_blob_store {
 	spdk_bs_op_complete		esnap_unload_cb_fn;
 	void				*esnap_unload_cb_arg;
 };
+
+/* A plain bool read while the md thread may set it: a benign race (spdk_bs_set_abandoned()).
+ * The relaxed atomic load only keeps the compiler from tearing or caching the read. */
+static inline bool
+bs_is_abandoned(struct spdk_blob_store *bs)
+{
+	return __atomic_load_n(&bs->abandoned, __ATOMIC_RELAXED);
+}
 
 /* A freeze of `blob` (blob_freeze_io) waiting on a channel for the channel's
  * cluster allocation and cluster frees of the blob to complete (blob_io_sync). */

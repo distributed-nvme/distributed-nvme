@@ -68,6 +68,26 @@ bs_request_set_complete(struct spdk_bs_request_set *set)
 	bs_call_cpl(&cpl, bserrno);
 }
 
+/*
+ * An abandoned blobstore (spdk_bs_set_abandoned()) writes nothing more to its device. Each of
+ * the helpers below that writes to the blobstore's own device (write, writev, Write Zeroes,
+ * copy and unmap; every write of the blobstore to its device goes through them) does its
+ * bookkeeping as before, then, instead of submitting, completes the I/O at once with -EIO, as
+ * the device would. The callers already cope with a completion from within the submit call:
+ * blob_bdev completes an I/O that way when its submission fails.
+ */
+static inline bool
+bs_request_set_abandoned(struct spdk_bs_request_set *set)
+{
+	if (spdk_likely(!bs_is_abandoned(set->channel->bs))) {
+		return false;
+	}
+
+	SPDK_DEBUGLOG(blob_rw, "Blobstore abandoned: write not submitted\n");
+	set->cb_args.cb_fn(set->cb_args.channel, set->cb_args.cb_arg, -EIO);
+	return true;
+}
+
 static void
 bs_sequence_completion(struct spdk_io_channel *channel, void *cb_arg, int bserrno)
 {
@@ -188,6 +208,10 @@ bs_sequence_write_dev(spdk_bs_sequence_t *seq, void *payload,
 	set->u.sequence.cb_fn = cb_fn;
 	set->u.sequence.cb_arg = cb_arg;
 
+	if (bs_request_set_abandoned(set)) {
+		return;
+	}
+
 	channel->dev->write(channel->dev, channel->dev_channel, payload, lba, lba_count,
 			    &set->cb_args);
 }
@@ -250,6 +274,10 @@ bs_sequence_writev_dev(spdk_bs_sequence_t *seq, struct iovec *iov, int iovcnt,
 	set->u.sequence.cb_fn = cb_fn;
 	set->u.sequence.cb_arg = cb_arg;
 
+	if (bs_request_set_abandoned(set)) {
+		return;
+	}
+
 	if (set->ext_io_opts) {
 		assert(channel->dev->writev_ext);
 		channel->dev->writev_ext(channel->dev, channel->dev_channel, iov, iovcnt, lba, lba_count,
@@ -274,6 +302,10 @@ bs_sequence_write_zeroes_dev(spdk_bs_sequence_t *seq,
 	set->u.sequence.cb_fn = cb_fn;
 	set->u.sequence.cb_arg = cb_arg;
 
+	if (bs_request_set_abandoned(set)) {
+		return;
+	}
+
 	channel->dev->write_zeroes(channel->dev, channel->dev_channel, lba, lba_count,
 				   &set->cb_args);
 }
@@ -290,6 +322,10 @@ bs_sequence_copy_dev(spdk_bs_sequence_t *seq, uint64_t dst_lba, uint64_t src_lba
 
 	set->u.sequence.cb_fn = cb_fn;
 	set->u.sequence.cb_arg = cb_arg;
+
+	if (bs_request_set_abandoned(set)) {
+		return;
+	}
 
 	channel->dev->copy(channel->dev, channel->dev_channel, dst_lba, src_lba, lba_count, &set->cb_args);
 }
@@ -413,6 +449,10 @@ bs_batch_write_dev(spdk_bs_batch_t *batch, void *payload,
 	SPDK_DEBUGLOG(blob_rw, "Writing %" PRIu32 " blocks to LBA %" PRIu64 "\n", lba_count, lba);
 
 	set->u.batch.outstanding_ops++;
+	if (bs_request_set_abandoned(set)) {
+		return;
+	}
+
 	channel->dev->write(channel->dev, channel->dev_channel, payload, lba, lba_count,
 			    &set->cb_args);
 }
@@ -428,6 +468,10 @@ bs_batch_unmap_dev(spdk_bs_batch_t *batch,
 		      lba);
 
 	set->u.batch.outstanding_ops++;
+	if (bs_request_set_abandoned(set)) {
+		return;
+	}
+
 	channel->dev->unmap(channel->dev, channel->dev_channel, lba, lba_count,
 			    &set->cb_args);
 }
@@ -442,6 +486,10 @@ bs_batch_write_zeroes_dev(spdk_bs_batch_t *batch,
 	SPDK_DEBUGLOG(blob_rw, "Zeroing %" PRIu64 " blocks at LBA %" PRIu64 "\n", lba_count, lba);
 
 	set->u.batch.outstanding_ops++;
+	if (bs_request_set_abandoned(set)) {
+		return;
+	}
+
 	channel->dev->write_zeroes(channel->dev, channel->dev_channel, lba, lba_count,
 				   &set->cb_args);
 }

@@ -8,6 +8,8 @@
 	spdk_bs_dump;
 	spdk_bs_destroy;
 	spdk_bs_unload;
+	spdk_bs_set_abandoned;
+	spdk_bs_is_abandoned;
 	spdk_bs_set_super;
 	spdk_bs_get_super;
 	spdk_bs_get_cluster_size;
