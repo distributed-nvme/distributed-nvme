@@ -99,8 +99,15 @@ struct spdk_lvs_opts {
 	 * of the existing on-disk layout, so loads keep it without being told. Default: 0.
 	 */
 	uint64_t		max_growable_size;
+
+	/**
+	 * Used by spdk_lvs_load_ext() only: recover the blobstore, that is rebuild its used masks
+	 * by scanning every metadata page, even if its super block says it was unloaded cleanly
+	 * (spdk_bs_opts.force_recover). Default: false.
+	 */
+	bool			force_recover;
 } __attribute__((packed));
-SPDK_STATIC_ASSERT(sizeof(struct spdk_lvs_opts) == 101, "Incorrect size");
+SPDK_STATIC_ASSERT(sizeof(struct spdk_lvs_opts) == 102, "Incorrect size");
 
 /**
  * Initialize an spdk_lvs_opts structure to the defaults.

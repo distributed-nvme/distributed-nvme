@@ -2545,6 +2545,86 @@ lvs_load_zero_on_alloc(void)
 	free_dev(&dev);
 }
 
+/*
+ * spdk_lvs_load_ext passes force_recover to spdk_bs_load, so that the blobstore scans its
+ * metadata even when the super block says it was unloaded cleanly. It is off by default, off
+ * through spdk_lvs_load (no options), and off for a caller whose opts_size does not cover it.
+ */
+static void
+lvs_load_force_recover(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_lvs_opts opts, *short_opts;
+	struct spdk_blob *super_blob;
+	uint8_t buf[sizeof(struct spdk_lvs_opts) + 64];
+	enum { LOAD_EXT_ON, LOAD_EXT_OFF, LOAD_EXT_DEFAULT, LOAD_NO_OPTS, LOAD_SHORT_OPTS, LOAD_END };
+	bool want;
+	int i, rc;
+
+	spdk_lvs_opts_init(&opts);
+	CU_ASSERT(opts.force_recover == false);
+
+	init_dev(&dev);
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	snprintf(bs_opts.bstype.bstype, sizeof(bs_opts.bstype.bstype), "LVOLSTORE");
+	spdk_bs_init(&dev.bs_dev, &bs_opts, null_cb, NULL);
+	SPDK_CU_ASSERT_FATAL(dev.bs != NULL);
+	super_blob = calloc(1, sizeof(*super_blob));
+	SPDK_CU_ASSERT_FATAL(super_blob != NULL);
+	super_blob->id = 0x100;
+	spdk_blob_set_xattr(super_blob, "uuid", uuid, SPDK_UUID_STRING_LEN);
+	spdk_blob_set_xattr(super_blob, "name", "lvs", strlen("lvs") + 1);
+	TAILQ_INSERT_TAIL(&dev.bs->blobs, super_blob, link);
+	dev.bs->super_blobid = 0x100;
+
+	for (i = 0; i < LOAD_END; i++) {
+		memset(&g_bs_load_opts, 0xA5, sizeof(g_bs_load_opts));
+		g_lvserrno = -1;
+		g_lvol_store = NULL;
+		want = false;
+		spdk_lvs_opts_init(&opts);
+		switch (i) {
+		case LOAD_EXT_ON:
+			want = true;
+			opts.force_recover = true;
+			spdk_lvs_load_ext(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
+			break;
+		case LOAD_EXT_OFF:
+			opts.force_recover = false;
+			spdk_lvs_load_ext(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
+			break;
+		case LOAD_EXT_DEFAULT:
+			spdk_lvs_load_ext(&dev.bs_dev, &opts, lvol_store_op_with_handle_complete, NULL);
+			break;
+		case LOAD_NO_OPTS:
+			spdk_lvs_load(&dev.bs_dev, lvol_store_op_with_handle_complete, NULL);
+			break;
+		case LOAD_SHORT_OPTS:
+			/* A caller built before the field existed: what follows its struct is garbage. */
+			memset(buf, 0xA5, sizeof(buf));
+			short_opts = (struct spdk_lvs_opts *)buf;
+			spdk_lvs_opts_init(short_opts);
+			short_opts->opts_size = offsetof(struct spdk_lvs_opts, force_recover);
+			memset(buf + short_opts->opts_size, 0xA5, sizeof(buf) - short_opts->opts_size);
+			spdk_lvs_load_ext(&dev.bs_dev, short_opts, lvol_store_op_with_handle_complete,
+					  NULL);
+			break;
+		}
+		CU_ASSERT(g_lvserrno == 0);
+		SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+		CU_ASSERT(g_bs_load_opts.force_recover == want);
+
+		g_lvserrno = -1;
+		rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(g_lvserrno == 0);
+		g_lvol_store = NULL;
+	}
+
+	free_dev(&dev);
+}
+
 static void
 lvols_load(void)
 {
@@ -4829,6 +4909,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, lvs_init_max_growable_size);
 	CU_ADD_TEST(suite, lvs_init_md_pages_64bit);
 	CU_ADD_TEST(suite, lvs_load_zero_on_alloc);
+	CU_ADD_TEST(suite, lvs_load_force_recover);
 	CU_ADD_TEST(suite, lvs_unload_lvs_is_null_fail);
 	CU_ADD_TEST(suite, lvs_unload_enomem);
 	CU_ADD_TEST(suite, lvs_unload_bs_result);
