@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+#
+# Allowed exceptions for scripts/check_portable.py. One per line, three tab-separated fields:
+#   string or token<TAB>file (relative to spdk_prototype/; fnmatch glob)<TAB>reason
+
+# Upstream SPDK text (blobstore/spdk/ is a copy of SPDK files; not ours to change)
+/home/user	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example (PYTHONPATH of an RPC plugin)
+192.168.0.2	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+192.168.0.123	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+192.168.1.0	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+192.168.7.1	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+192.168.7.2	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+10.0.0.1	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+10.0.0.2	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+10.0.0.3	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+10.169.204.201	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+192.168.100.100	blobstore/spdk/schema/schema.yaml	SPDK RPC schema example address
+
+# Carried text: tokens that only look like paths of this folder (they may not be reworded)
+blobstore/lvol	blobstore/docs/STATUS.md	prose: "blobstore/lvol code", not a path
+blobstore/lvol	docs/investigation/evidence/round5_blobstore_prototype/R3_upstream.md	prose in the title, not a path
+blobstore/lvol	docs/investigation/evidence/round5_blobstore_prototype/R4_build_and_test_infra.md	prose: "blobstore/lvol changes", not a path
+docs/main	docs/investigation/evidence/round2_verification/prior-art-recheck.md	a folder of the OpenEBS website repository, read on the web
+docs/main	docs/investigation/raw/results_json/round2_verify_linux_design_priorart.json	a folder of the OpenEBS website repository, read on the web
+blobstore/docs/upstream/master-fixes/	docs/investigation/evidence/round5_blobstore_prototype/R3_upstream.md	the text says this folder was not created
+mirror/test/harness/vm_setup.sh	mirror/docs/PROGRESS.md	the old harness setup script, replaced by the new VM scripts; named in a section marked superseded
+mirror/module/libdnv_mirror.a	mirror/docs/ARCHITECTURE.md	a build output of the old layout named in the carried text, not in the repo; the new build makes lib/libdnv_mirror.a in the build folder
