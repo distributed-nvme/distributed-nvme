@@ -11,8 +11,9 @@ Two checks:
 Usage:
     python3 tools/check_citations.py [--spdk PATH]
 
-PATH defaults to ../spdk-26.09 next to this folder (the repository root's
-spdk-26.09). Exit status 0 means every citation checked out.
+PATH defaults to spdk-26.09 at the top of the spdk_prototype folder (two
+levels above this folder), the SPDK tree scripts/bootstrap.sh makes. Exit
+status 0 means every citation checked out.
 """
 
 import argparse
@@ -40,8 +41,8 @@ def load_rows(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--spdk", default=os.path.join(os.path.dirname(FOLDER),
-                                                   "spdk-26.09"))
+    ap.add_argument("--spdk", default=os.path.join(
+        os.path.dirname(os.path.dirname(FOLDER)), "spdk-26.09"))
     args = ap.parse_args()
     spdk = args.spdk
     cit = os.path.join(FOLDER, "CITATIONS.md")

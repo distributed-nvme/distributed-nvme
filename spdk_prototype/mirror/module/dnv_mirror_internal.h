@@ -19,7 +19,7 @@
  *   dnv_mirror_rpc.c     JSON-RPC decoders and handlers, status JSON
  *
  * Section references ("DESIGN 5.2") are to
- * distributed-nvme/mirror-design/DESIGN.md. ARCHITECTURE.md in this folder
+ * spdk_prototype/mirror/design/DESIGN.md. mirror/docs/ARCHITECTURE.md
  * explains the choices made where the design leaves room.
  *
  * Threads:

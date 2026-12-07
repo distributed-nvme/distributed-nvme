@@ -1,40 +1,49 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 dnv authors
 #
-# Unit tests (TEST_PLAN.md 3): every test/unit/<name>_ut.c becomes
-# build/unit/<name>_ut, linked with the module sources it names, CUnit and
-# SPDK's libraries (static). Run from the repository root through the top
-# Makefile ("make unit", "make unit-run"), or directly:
+# Unit tests of dnv_mirror (mirror/design/TEST_PLAN.md 3): every
+# mirror/test/unit/<name>_ut.c becomes BUILD_DIR/unit/<name>_ut, linked with
+# the module sources it names, CUnit and SPDK's libraries (static). Run from
+# the spdk_prototype folder through the top Makefile ("make unit", "make
+# unit-run", which also run the fork's unit tests), or directly:
 #
-#   make -f test/unit/Makefile [all|run|clean] [UT="format_ut ..."]
+#   make -f mirror/test/unit/Makefile [all|run|clean] [UT="format_ut ..."]
 #
-# Per-test settings, either below or in a fragment test/unit/<name>.mk that
-# the test's author writes next to the test:
-#   <name>_SRCS    module sources (file names in module/) linked into the
-#                  test. Default: module/dnv_mirror_<stem>.c (or
-#                  module/dnv_<stem>.c, module/<stem>.c) when it exists,
+# Per-test settings, either below or in a fragment mirror/test/unit/<name>.mk
+# that the test's author writes next to the test:
+#   <name>_SRCS    module sources (file names in mirror/module/) linked into
+#                  the test. Default: dnv_mirror_<stem>.c (or dnv_<stem>.c,
+#                  <stem>.c) of mirror/module/ when it exists,
 #                  where <stem> is <name> without "_ut". A module source
 #                  the test #includes itself (SPDK's pattern) is never
 #                  linked a second time.
 #   <name>_PKGS    SPDK pkg-config packages. Default: $(UT_DEFAULT_PKGS).
-#                  A test that includes spdk/test/common/lib/ut_multithread.c
+#                  A test that includes SPDK's test/common/lib/ut_multithread.c
 #                  or test_env.c gets SPDK's env from those mocks and must
 #                  not add spdk_env_dpdk.
 #   <name>_CFLAGS  extra compile flags (test and its module sources)
 #   <name>_LDLIBS  extra link flags
 #   <name>_WRAP    extra symbols for -Wl,--wrap (besides SPDK's mock list)
+# A test's objects and binary are rebuilt when its fragment changes.
 #
-# Include paths: module/, test/unit/, SPDK's include/ (spdk_internal/mock.h,
-# spdk_internal/cunit.h), build/include, test/common/lib and test/ (for
-# "common/lib/test_env.c" as ut_multithread.c includes it), lib/.
+# Include paths: mirror/module/, mirror/test/unit/, SPDK's include/
+# (spdk_internal/mock.h, spdk_internal/cunit.h), build/include,
+# test/common/lib and test/ (for "common/lib/test_env.c" as
+# ut_multithread.c includes it), lib/.
 
-DNV_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
+DNV_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../../..)
+ifneq ($(words $(DNV_ROOT)),1)
+$(error the folder path '$(DNV_ROOT)' contains a blank; SPDK cannot be built there: move the repository to a path without blanks)
+endif
+ifeq ($(wildcard $(DNV_ROOT)/mk/dnv.mk),)
+$(error this Makefile does not find its folder ('$(DNV_ROOT)' has no mk/dnv.mk); does the folder path contain a blank? SPDK cannot be built in such a path)
+endif
 include $(DNV_ROOT)/mk/dnv.mk
 
 .DEFAULT_GOAL := all
 
-UT_SRC_DIR := $(DNV_ROOT)/test/unit
-MODULE_DIR := $(DNV_ROOT)/module
+UT_SRC_DIR := $(DNV_ROOT)/mirror/test/unit
+MODULE_DIR := $(DNV_ROOT)/mirror/module
 UT_FLAGS_DIR := $(BUILD_DIR)/.flags
 
 UT_ALL_NAMES := $(basename $(notdir $(sort $(wildcard $(UT_SRC_DIR)/*_ut.c))))
@@ -74,7 +83,7 @@ saved_maps_ut_SRCS := dnv_mirror_format.c
 layout_ut_SRCS := dnv_mirror_format.c
 # dnv_bitmap.h is header-only.
 bitmap_ut_SRCS :=
-# concurrency_ut (TEST_PLAN.md 3, DESIGN.md 14): the real IO path and owner
+# concurrency_ut (mirror/design/TEST_PLAN.md 3, DESIGN.md 14): the real IO path and owner
 # code together on SPDK's simulated threads (ut_multithread.c, which brings
 # SPDK's test env); the leg bdevs and the core.c/fill.c functions they call
 # are stubbed in the test. Default packages (spdk_ut, spdk_ut_mock,
@@ -96,6 +105,8 @@ ut_pkgs = $(call dnv_existing_pkgs,$(if $(filter undefined,$(origin $(1)_PKGS)),
 ut_wrap_flags = $(if $(filter spdk_ut_mock,$(2)),$(addprefix -Wl$(comma)--wrap$(comma),$(UT_MOCK_SYMBOLS))) \
 	$(addprefix -Wl$(comma)--wrap$(comma),$($(1)_WRAP))
 comma := ,
+# The test's own fragment, if it has one (a prerequisite of its objects and binary).
+ut_fragment = $(wildcard $(UT_SRC_DIR)/$(1).mk)
 
 $(eval $(call dnv_flags_rule,$(UT_FLAGS_DIR)/unit.cflags,$(CC) $(UT_CFLAGS)))
 $(eval $(call dnv_flags_rule,$(UT_FLAGS_DIR)/unit.ldflags,$(CC) $(DNV_LDFLAGS) $(SPDK_DIR)))
@@ -105,28 +116,28 @@ $(eval $(call dnv_flags_rule,$(UT_FLAGS_DIR)/unit.ldflags,$(CC) $(DNV_LDFLAGS) $
 .PHONY: all run clean list
 
 all: $(UT_BINS)
-	@if [ -z "$(UT_NAMES)" ]; then echo "  no unit tests (test/unit/*_ut.c)"; fi
+	@if [ -z "$(UT_NAMES)" ]; then echo "  no unit tests (mirror/test/unit/*_ut.c)"; fi
 
 define UT_RULES
 $(1)_EFF_SRCS := $$(call ut_srcs,$(1))
 $(1)_EFF_PKGS := $$(call ut_pkgs,$(1))
 $(1)_OBJS := $(UT_DIR)/obj/$(1)/$(1).o $$(patsubst %.c,$(UT_DIR)/obj/$(1)/module/%.o,$$($(1)_EFF_SRCS))
 
-$(UT_DIR)/obj/$(1)/$(1).o: $(UT_SRC_DIR)/$(1).c $(UT_FLAGS_DIR)/unit.cflags
+$(UT_DIR)/obj/$(1)/$(1).o: $(UT_SRC_DIR)/$(1).c $(UT_FLAGS_DIR)/unit.cflags $(call ut_fragment,$(1))
 	@mkdir -p $$(@D)
-	@echo "  CC      test/unit/$(1).c"
+	@echo "  CC      mirror/test/unit/$(1).c"
 	$$(Q)$$(CC) $$(UT_CFLAGS) $$($(1)_CFLAGS) $$(DNV_DEP_FLAGS) -c $$< -o $$@
 
-$(UT_DIR)/obj/$(1)/module/%.o: $(MODULE_DIR)/%.c $(UT_FLAGS_DIR)/unit.cflags
+$(UT_DIR)/obj/$(1)/module/%.o: $(MODULE_DIR)/%.c $(UT_FLAGS_DIR)/unit.cflags $(call ut_fragment,$(1))
 	@mkdir -p $$(@D)
-	@echo "  CC      module/$$*.c (for $(1))"
+	@echo "  CC      mirror/module/$$*.c (for $(1))"
 	$$(Q)$$(CC) $$(UT_CFLAGS) $$($(1)_CFLAGS) $$(DNV_DEP_FLAGS) -c $$< -o $$@
 
-$(UT_DIR)/$(1): $$($(1)_OBJS) $(UT_FLAGS_DIR)/unit.ldflags
+$(UT_DIR)/$(1): $$($(1)_OBJS) $(UT_FLAGS_DIR)/unit.ldflags $(call ut_fragment,$(1))
 	$$(dnv_check_spdk)
-	@echo "  LINK    build/unit/$(1)"
-	$$(Q)$$(CC) $$(DNV_LDFLAGS) -o $$@ $$($(1)_OBJS) $$(call ut_wrap_flags,$(1),$$($(1)_EFF_PKGS)) \
-		-Wl,-Bstatic $$(shell $$(PKGCONF) --libs $$($(1)_EFF_PKGS)) -Wl,-Bdynamic \
+	@echo "  LINK    $$(call dnv_rel,$(UT_DIR))/$(1)"
+	$$(Q)$$(DNV_LINK_LOCK) $$(CC) $$(DNV_LDFLAGS) -o $$@ $$($(1)_OBJS) $$(call ut_wrap_flags,$(1),$$($(1)_EFF_PKGS)) \
+		-Wl,-Bstatic $$(if $$($(1)_EFF_PKGS),$$(shell $$(PKGCONF) --libs $$($(1)_EFF_PKGS))) -Wl,-Bdynamic \
 		$$($(1)_LDLIBS) -lcunit $$(UT_SYS_LIBS)
 
 -include $$($(1)_OBJS:.o=.d)
@@ -149,4 +160,6 @@ list:
 	@$(foreach t,$(UT_NAMES),echo "$(t): srcs=[$($(t)_EFF_SRCS)] pkgs=[$($(t)_EFF_PKGS)]";)
 
 clean:
+	@if [ -e '$(BUILD_DIR)' ] && [ ! -f '$(DNV_BUILD_MARKER)' ]; then \
+		echo "refusing to clean BUILD_DIR=$(BUILD_DIR): it has no .dnv-build-dir (see make clean)"; exit 1; fi
 	rm -rf $(UT_DIR)

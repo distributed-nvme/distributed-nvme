@@ -5,7 +5,7 @@
  * (module/dnv_mirror_format.c; DESIGN 3, 7.2, 7.4; TEST_PLAN 3).
  *
  * The start-rule table turns the situations of the design's model
- * (mirror-design/model/sbmodel.py: exclusions, partial superblock writes,
+ * (mirror/design/model/sbmodel.py: exclusions, partial superblock writes,
  * takeovers, the no-anchor and start-retry traces, replace and remove)
  * into rows, plus the refusals of DESIGN 7.2 step 2 and DESIGN_ISSUES 2, 3.
  */
