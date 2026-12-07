@@ -1,0 +1,393 @@
+{
+ "fixes": [
+  {
+   "key": "owner-io",
+   "result": {
+    "fixed": [
+     {
+      "id": "detach-zeroes-n_reads-assert-abort",
+      "what": "io.c dnv_ch_leg_finish_detach: removed `cl->n_reads = 0` and added a comment on why the count balances itself. A detach can finish before the last read's callback runs: dnv_legio_done calls detach_check before cb, and the io_wait and submit-error paths deliver cb by message. The reset made that callback's decrement underflow, which aborts a debug build. Added io_ut test_detach_read_inflight (read succeeds, or fails and is retried on the other leg, while its leg detaches) and test_detach_read_io_wait (read waiting in io_wait while its leg detaches, then retried on the other leg). On the original io.c both abort with `dnv_rpiece_leg_done: Assertion 'cl->n_reads > 0' failed`."
+     },
+     {
+      "id": "reset-from-above-completes-with-io-in-flight-when-frozen",
+      "what": "io.c dnv_reset_can_complete now returns only pieces_inflight == 0, in every run state (DESIGN 5.5). The comment explains why the wait is bounded and cannot deadlock with teardown. dnv_park_poll now uses dnv_writes_forbidden(m), so parked IO is failed at once in every write-forbidden state, STOPPED included. That keeps the reset wait bounded; nothing can actually be parked in STOPPED. Added io_ut test_reset_waits_when_frozen: (a) FROZEN with a write's leg IO in flight, (b) DELETING with one parked write and one write in flight. The reset completes only after pieces_inflight reaches 0. On the original io.c it fails 4 asserts."
+     },
+     {
+      "id": "leg-desc-published-without-release",
+      "what": "io.c side: new helper dnv_leg_desc() loads leg->desc with ACQUIRE. Every channel-side read of desc now goes through it: dnv_legio_issue, the ENOMEM io_wait setup in dnv_legio_start, the Unmap support check in dnv_wpiece_try, and dnv_ch_leg_take, whose comment now says desc is published by its own RELEASE store. The core side is already done: core.c dnv_leg_install and dnv_leg_close now store desc with RELEASE (lines 955 and 983), which pairs with these loads. Added io_ut test_leg_take_new_slot: a slot whose ch_detaching was never set takes its leg channel once desc is published."
+     },
+     {
+      "id": "stopped-state-not-write-forbidden",
+      "what": "owner.c owner_handle_deadline calls dnv_owner_fail_leg only when sbw_ready and the run state is RUNNING or STOPPING. In every other state it only records the failure for status. owner_start_reset still runs in every state, so the stuck IO ends and teardown can finish. Added owner_ut test_deadline_run_states covering STOPPING (leg excluded), and STOPPED, FROZEN, DELETING and STARTING (leg stays healthy, nothing written, reset still issued). It fails on the original owner.c."
+     },
+     {
+      "id": "stopped-not-write-forbidden",
+      "what": "owner.c parts: owner_mark_dirty, dnv_sbw_request, sbw_maybe_start, dnv_sbw_write_orderly, owner_report_msg and the ignore branch of sbw_write_done all go through dnv_writes_forbidden, which now includes STOPPED. So in STOPPED the writer never starts, never marks itself dirty, and ignores the result of a write still in flight. Added assert(!dnv_writes_forbidden(m)) in sbw_start and updated the comments. Added owner_ut test_stopped_writes_nothing. It also passes on the original owner.c, because the header change does the work; it stays as a regression test."
+     },
+     {
+      "id": "DESIGN_ISSUES-11-tombstone",
+      "what": "owner.c: the remove superblock now goes to H - X only. sbw_derive no longer adds a REMOVED leg to targets (targets = healthy), and the per-leg own-copy encoding was removed from sbw_start. When it is durable, owner_finish_removed calls new owner_write_tombstone. That function makes a one-shot write to X only, with the durable superblock's generation and contents, X's slot REMOVED and X's leg uuid, at slot gen%2, through owner_ch. It uses its own tomb_lio[slot], tracked in priv->tomb_inflight and priv->refs. Its callback owner_tombstone_done ignores the result, then detaches and closes X as before (REMOVED becomes EMPTY after the close). If X is not attached or has no uuid, it is closed at once. owner_close_progress waits for tomb_inflight before closing a descriptor. dnv_sbw_idle counts tomb_inflight, so stop and teardown wait for it. A later durable superblock while the copy is in flight does nothing more. Todo paths re-checked: fill.c remove_begin already takes X's todo away before the remove superblock, owner_release_todo still frees by epoch drain, and the copy never touches a todo. Rewrote owner_ut test_remove: nothing reaches X's buffer or IO list before durable, the copy matches the durable superblock, and X is detached only after the copy ends, with its failure ignored. Added test_remove_retry_no_tombstone: (a) one leg of H - X fails and the retry happens with no copy until it is durable, (b) every leg of H - X fails, the writer is stuck and retried, and the copy comes only after durable, (c) a freeze before durable means no copy ever. Added test_remove_tombstone_close_order: a REMOVE event while the copy is in flight, and a second durable superblock. All three fail on the original owner.c."
+     },
+     {
+      "id": "sbw.busy_since",
+      "what": "owner.c sbw_start sets m->sbw.busy_since = spdk_get_ticks() next to busy = true, so every retry restarts it. core.c's new lease check dnv_sb_busy_ticks already reads it. Added owner_ut test_busy_since (first write and a retry). It fails on the original owner.c."
+     }
+    ],
+    "not_fixed": [],
+    "files": [
+     "/home/yupeng/tasks/dnv/mirror/module/dnv_mirror_owner.c",
+     "/home/yupeng/tasks/dnv/mirror/module/dnv_mirror_io.c",
+     "/home/yupeng/tasks/dnv/mirror/test/unit/io_ut.c",
+     "/home/yupeng/tasks/dnv/mirror/test/unit/owner_ut.c"
+    ],
+    "tests_added": [
+     "io_ut: test_detach_read_inflight",
+     "io_ut: test_detach_read_io_wait",
+     "io_ut: test_reset_waits_when_frozen",
+     "io_ut: test_leg_take_new_slot",
+     "owner_ut: test_remove (rewritten for the tombstone ordering)",
+     "owner_ut: test_remove_retry_no_tombstone",
+     "owner_ut: test_remove_tombstone_close_order",
+     "owner_ut: test_deadline_run_states",
+     "owner_ut: test_stopped_writes_nothing",
+     "owner_ut: test_busy_since",
+     "owner_ut: setup() now sets run_state = DNV_RUN_RUNNING (the deadline path checks it)"
+    ],
+    "build_ok": true,
+    "header_changes_needed": [
+     "Comment only, dnv_legio_submit: 'op is not READ and the mirror's run state is FROZEN or DELETING' should read 'dnv_writes_forbidden(m) (FROZEN, DELETING or STOPPED)'.",
+     "Comment only, dnv_owner_report_deadline: the owner now fails the leg only when the writer is initialized AND the run state is RUNNING or STOPPING. Otherwise it records the failure for status and only resets the leg.",
+     "Comment only, dnv_sbw_idle: also false while a removed leg's own 'removed' copy is being written (DESIGN_ISSUES.md 11), because its callback closes the leg.",
+     "Comment only, enum dnv_leg_state DNV_LEG_REMOVED 'becomes EMPTY when durable': it becomes EMPTY after the remove superblock is durable, its own copy was attempted, and it was closed."
+    ],
+    "notes": "Build status: my files compile with zero warnings using the per-file flags from INTEGRATION_NOTES.md, and also at -O2 -DNDEBUG. In the official tree, `make -k module` builds dnv_mirror_owner.o and dnv_mirror_io.o cleanly. The full `make -j8 module app` and `make unit` currently fail only because of other engineers' in-progress files: module/dnv_mirror_fill.c:298 ('replace_try_remove' declared static but never defined), and app/dnv_tgt/dnvtest.c plus test/unit/dnvtest_ut.c (dnvtest_classify / dnvtest_note_read signature changes). build/unit/io_ut (16 tests, 480 asserts) and build/unit/owner_ut (19 groups) built in the official build dir and pass. format_ut also still passes. fill_ut does not link owner.c or io.c.\n\nChecked against the originals (backups in /tmp/claude-1000/s/496649923770/scratchpad/ownerio_orig/): every new test fails on the original code except test_stopped_writes_nothing, which passes because of the header change alone.\n\nNotes for other owners, whose files I could not edit:\n- ARCHITECTURE.md 'Owner' section: 'Targets = N, plus the removed leg if it is attached' should become 'Targets = N; after it is durable the removed leg gets its own REMOVED copy as a separate one-shot write (failure ignored), then it is detached and closed'. The same applies to the 'Membership' sentence on remove.\n- ARCHITECTURE.md 'Reset from above': drop '(or the mirror froze)'.\n- DESIGN_ISSUES.md item 11 'fix pending' is now implemented, and INTEGRATION_NOTES doubt 1 is resolved.\n- Harness t08: the leg leaves the status (becomes EMPTY) only after its own copy was attempted and the descriptor closed. Waiting for that before checking the removed copy, for example with readd's 'its superblock says so' message, is enough.\n\nThe tombstone write deliberately does not set sbw.busy, because it holds no host write."
+   }
+  },
+  {
+   "key": "fill",
+   "result": {
+    "fixed": [
+     {
+      "id": "equalize-before-source-change-durable",
+      "what": "New helper eq_restart_agrees(m, healthy) in fill.c. It is true only when durable_gen (ACQUIRE) >= DNV_LS_GEN(legset). While a resync is active, the source the equalize uses (eq_source) must also equal sbw.durable.resync_source or the lowest healthy slot of the durable superblock. It is checked in three places, which cover the resync walk, on-demand equalize, scrub repair and a fill's equalize-first: (1) loop_raise, before raising an EQUALIZE barrier, waiting DNV_FILL_WAIT_MS without holding a barrier; (2) rop_piece_begin, before every equalize piece and before the one-healthy-leg shortcut, waiting with the barrier held; (3) region_done, before equalize_finish clears the bits, keeping the barrier and re-checking on a timer, since the region is already equal on the remaining legs and is not redone. A freeze aborts these waits with ROP_ABORT_FORBIDDEN and a stop with ROP_ABORT_STOP (new helper loop_must_quit, same rule as loop_raise). After an abort the bits stay set, and parked reads stay parked until the region is equalized. Start sets the leg-set generation equal to the durable generation (core.c:2104), so there is no spurious wait."
+     },
+     {
+      "id": "replace-step2-refused-when-old-failing",
+      "what": "New replace_try_remove, called from replace_remove_old and retried from fill_poll through replace_check_remove at rp->retry_tick (new remove_started and retry_tick fields in struct dnv_replace). If X is FAILING, busy, or its fill loop is still active, it waits. If X is FILLING, it stops X's fill with fill_leg_down(DNV_FAIL_RPC), then waits. It retries on -ENOMEM. It removes X with remove_begin(RM_REPLACE) only while Y is HEALTHY. The replace ends with an explicit ERRLOG reason only in terminal cases: writes forbidden or mirror stopping (also checked from dnv_fill_stop_all), Y no longer healthy, or a non-transient refusal. When X is already gone it ends as success. A re-add of X is refused with -EBUSY while the replace is removing it (probe path and attached path). Per DESIGN 9.6, a Y that goes down right after its add superblock is durable is now dropped: fill_promote_success sends it to LS_F_RB_BEGIN, which waits for the exclusion, then calls remove_begin(RM_ROLLBACK). Before, Y was left as an OUT member."
+     },
+     {
+      "id": "scrub-mismatch-on-unverified-region",
+      "what": "scrub_region now re-checks region_unverified (unverified|failmark) under the drained SCRUB barrier for a plain scrub (not a repair). If either bit is set, the region counts as done, the barrier is lowered and the loop goes back to LS_PICK. No mismatch is recorded."
+     },
+     {
+      "id": "rollback-close-during-reset",
+      "what": "LS_F_RB_DETACHED waits on a DNV_FILL_WAIT_MS timer while m->legs[slot].resetting is set before it calls dnv_leg_close, as owner_close_progress does. fill_rb_final also waits on the flag before slot_reset_empty, which covers the paths where the descriptor was already closed. A slot is never emptied with a stale resetting flag."
+     },
+     {
+      "id": "saved-map-trusted-after-foreign-lineage",
+      "what": "Re-add side, in mop_probed: if the slot's todo_known map exists, leg->map_bound.set is true and the probed superblock key (term, generation) is not below map_bound, the map is discarded with a WARNLOG. todo_known becomes false, so the fill is a COMPARE and asks for the data bitmap; the old map bits stay in the todo and the data bitmap is ORed in. fill.c clears map_bound.set when the saved map is used up or the slot changes owner: at promotion, remove_begin, slot_reset_empty, and the install of a new leg."
+     },
+     {
+      "id": "forced-start-reused-term-outranked",
+      "what": "Re-add side, in mop_probed: after the existing term check, a re-add is refused with -ESTALE (message names both keys) when dnv_sb_key_cmp(&p->sb, &m->sbw.durable) >= 0."
+     }
+    ],
+    "not_fixed": [],
+    "files": [
+     "/home/yupeng/tasks/dnv/mirror/module/dnv_mirror_fill.c",
+     "/home/yupeng/tasks/dnv/mirror/test/unit/fill_ut.c"
+    ],
+    "tests_added": [
+     "t_eq_waits_source_change: 2 legs; source X fails; an equalize request arrives before the source-change superblock is durable; R stays unverified, no barrier is held, and R is cleared only after it is durable (one-leg shortcut)",
+     "t_eq_waits_source_change3: same with 3 legs (A and B compared and equal, still not cleared until durable; nothing written)",
+     "t_eq_finish_waits: the source fails during the last piece's reads; R is equalized but not cleared, the barrier is held, R is cleared after durability without being redone",
+     "t_eq_wait_then_freeze: freeze while an equalize waits with its barrier held; the stop completes, barriers are lowered, R stays unverified",
+     "t_eq_waits_remove: remove_leg of the healthy source; no equalize clears R before the remove superblock is durable",
+     "t_scrub_failmark_during_drain: failmark set while the scrub barrier drains; no mismatch recorded",
+     "t_rollback_waits_reset: replace rollback does not close Y or empty its slot while resetting is set",
+     "t_replace_old_failing: X FAILING when Y's add superblock lands; the replace waits, then removes X; a later add is accepted",
+     "t_replace_old_filling: X re-added during the replace; its fill is stopped, a second re-add is refused (-EBUSY), X is removed",
+     "t_replace_y_down_at_promotion: Y goes down as its add superblock lands; Y is removed (slot empty), X stays",
+     "t_readd_key_not_older: probed key equal to, a newer generation than, or a newer term than the durable key gives -ESTALE; an older key is accepted",
+     "t_readd_map_bound: probed key >= map_bound gives COMPARE with the data bitmap requested; a key below the bound gives CATCHUP; map_bound is cleared at promotion"
+    ],
+    "build_ok": true,
+    "header_changes_needed": [
+     "Optional, not required: a replace state/result field in struct dnv_mirror_status, so the agent can see how a replace ended. Right now the result is only logged, because the RPC answers when the fill starts."
+    ],
+    "notes": "Build and test results:\n- `dnv_mirror_fill.c` compiles with zero warnings under the strict per-file flags from INTEGRATION_NOTES (-O0 ASan/UBSan -Werror) and also at -O2.\n- `make -j8 module app` succeeds.\n- `make unit` fails, but not because of my files: another engineer's in-progress `test/unit/dnvtest_ut.c` has \"too few arguments to function dnvtest_classify\".\n- I ran `make unit-run UT=\"format_ut io_ut owner_ut fill_ut\"` instead: all 4 pass. fill_ut now has 39 scenarios (27 old + 12 new), with no ASan/UBSan errors or leaks.\n- Mutation check: I built fill_ut against copies of fill.c with each fix disabled, kept in the scratchpad (`/tmp/claude-1000/s/496649923770/scratchpad/mut/run.py`). Each copy fails the scenario written for that fix. With only the finish check left on, R is still not cleared (it fails only the \"waits without a barrier\" assertion).\n\nfill_ut fake changes:\n- The durable superblock now has term 5, generation 3, and a member table that `sb_complete` keeps in step with the leg states, as owner.c does.\n- Added fakes `dnv_sb_healthy_mask` and `dnv_sb_key_cmp` (format.c is not linked into fill_ut).\n- Added a `g_io_hook` called just before each leg IO completes.\n\nDependencies on other files:\n1. `eq_restart_agrees` relies on owner.c raising the decided generation whenever the healthy mask shrinks. It does today, in `dnv_owner_publish_legset`.\n2. map_bound: core.c must set it at a clean start. fill.c only reads it at a probed re-add and clears it.\n   - The attached-path re-add (no probe) does not check it, and doesn't need to: a leg given at the start with a key at or above the saved-map key either becomes S or is refused as a fork.\n   - fill.c also clears map_bound at promotion, removal, emptying a slot, and installing a new leg. If core.c clears it elsewhere too, nothing conflicts.\n\nNotes on finding 1:\n- Equalizes now also wait (reads stay parked) while any exclusion is not durable, or while the superblock writer is stuck. A stuck writer ends in a lease freeze, which aborts the wait.\n- The source clause in `eq_restart_agrees` is redundant once the durability check holds; it only fails in short windows. I kept it because the task asked for it.\n\nBehavior changes in replace:\n- When the mirror stops or freezes while X is still waiting to be removed, the replace ends with an ERRLOG and both legs stay members; the agent has to remove X.\n- If Y goes down after step 2 has started, X is not removed (that would lose redundancy). The replace ends as failed and both legs stay members."
+   }
+  },
+  {
+   "key": "core",
+   "result": {
+    "fixed": [
+     {
+      "id": "forced-start-reused-term-outranked",
+      "what": "format.c dnv_start_decide: a forced start is now refused with DNV_START_REFUSE_TERM (-ESTALE, bad_leg = the leg with the newest term) unless its term is strictly larger than every term on the given legs (in->term < max_term || (in->force && in->term == max_term)). The REFUSE_TERM verdict string now also says a forced start needs a fresh term. core.c dnv_start_refused: a refused forced start gets 'start refused: a forced start needs a fresh term, larger than every term on its legs (and taken from etcd, larger than any term ever used): term N given, leg X holds term M'. The forced start's success reply now begins 'forced start at fresh term N (a forced start always needs a fresh term, larger than every term on its legs): ...' and keeps the existing warning about writes that may be lost. format_ut: 5 new start-table rows. A forced start with an equal term is refused and one with term+1 is accepted, in two layouts: one leg, and two legs of different terms; one more row refuses an equal-term force with every leg given. The 'fork, also when forced' row now uses term 4 so it still tests the fork check. New test test_forced_fresh_term_outranks replays the review's 3-step sequence: equal-term force refused; term+1 force accepted; a later start takes the forced lineage as S and leaves B out."
+     },
+     {
+      "id": "saved-map-trusted-after-foreign-lineage",
+      "what": "core.c dnv_start_maps_done: when a clean start loads a saved missed map for an out leg, it sets leg->map_bound = {set, S.saved.term, S.saved.generation} (the read key mr->key, which dnv_start_after_sb already checked equals S's key) before publishing todo. Extra check, new dnv_start_given_not_older: for a leg given to this start, which is attached and re-added without a new probe, the map is dropped (history unknown, so a compare) if its own superblock key is not below the bound. The start rule makes that impossible; it is defence in depth. I checked the reasoning in the task (see notes): it is wrong, but the only effect is speed, never safety, and fill.c's current code already clears the bound at promotion."
+     },
+     {
+      "id": "sbw-wedge-no-freeze",
+      "what": "core.c: new helpers dnv_sb_busy_ticks and dnv_sb_held_ticks, with tracking fields in the private struct dnv_core. dnv_sb_busy_ticks times the superblock write in flight from m->sbw.busy_since. owner.c now sets that field; if it is 0, the write is timed from the first check that saw it, keyed by sbw.writes. dnv_sb_held_ticks times how long the leg-set word's decided generation stays above durable_gen with no superblock becoming durable meanwhile. dnv_lease_poll calls dnv_lease_lose when a write has been in flight for lease + deadline, or writes have been held that way for a whole lease. dnv_mirror_status_fill: sb_stuck = sbw.stuck, or either condition has lasted longer than the deadline. It stays true after the freeze, so the status shows why."
+     },
+     {
+      "id": "start-vs-lease-loss-race",
+      "what": "core.c: dnv_registry_add now reads the lease flag under g_registry_mutex and returns -EPERM without inserting. dnv_lease_lose and dnv_api_freeze set the flag before taking that mutex, so the race window is closed. dnv_cs_begin then frees the mirror, which was never in the registry, and fails with -EPERM. Owner side, new dnv_cs_lease_held fails the create/start with -EPERM ('the lease of group G term T was lost during the create/start; a ... needs a new term'). It runs: before the create's slot-A zero write; in dnv_create_zero_done (before the generation-1 write); in dnv_start_write_sb; in dnv_start_sb_done; in dnv_cs_written; and in dnv_cs_go_running before RUNNING. It runs ahead of the existing run-state checks, so the result is -EPERM even if the freeze message arrived first. dnv_cs_register_app (app thread) also refuses with -EPERM and tears down if the flag is set. After RUNNING, the freeze message and the lease poll handle it."
+     },
+     {
+      "id": "clean-resume-ignores-recorded-source",
+      "what": "core.c: new dnv_start_saved_source. A clean start that resumes a resync uses the source in the positions block (if resync_active), else the orderly superblock's S.resync_source, as long as that slot is HEALTHY; otherwise the lowest healthy slot. The same applies when the maps were ignored and the resync starts over, except the positions block is not trusted there, so S.resync_source is used. dnv_start_running then records the source (the start superblock has 255). The old comment saying a clean start records no source is fixed."
+     },
+     {
+      "id": "stopped-not-write-forbidden",
+      "what": "core.c side; covers stopped-state-not-write-forbidden and both stopped-not-write-forbidden entries. With STOPPED now write-forbidden in the header, dnv_stop_finish sets STOPPED before dnv_sbw_cancel_all. A request from a cancelled callback is then refused, a write still in flight after an early non-orderly finish has its result ignored, and a later deadline exclusion records nothing. I checked: core.c writes nothing after STOPPED, since only the unregister and the teardown follow. The lease check and probes already stop at STOPPED (dnv_lease_poll returns at once; dnv_lease_probe_done ignores results); comments updated. dnv_mirror_freeze_owner's early return for STOPPED is now correct as written."
+     },
+     {
+      "id": "status-contact-times-not-in-lease",
+      "what": "rpc.c rpc_write_status: the 'lease' object gains 'legs', an array of {\"slot\", \"ms_since_contact\"} for each healthy leg. ms_since_contact is null when the leg has no open descriptor, and slot is the snapshot index. The per-leg legs[].ms_since_contact field is kept. python/dnv_rpc.py needed no change."
+     },
+     {
+      "id": "leg-desc-published-without-release",
+      "what": "core.c dnv_leg_install: leg->desc is now published last, after bdev, sb_buf and evctx, with __atomic_store_n(RELEASE), followed by the existing RELEASE store of ch_detaching. This pairs with the ACQUIRE load in io.c dnv_ch_leg_take. dnv_leg_close clears desc with a RELEASE store of NULL before spdk_bdev_close on a saved copy."
+     }
+    ],
+    "not_fixed": [
+     {
+      "id": "forced-start-reused-term-outranked (re-add part)",
+      "why": "The re-add half of this finding is in module/dnv_mirror_fill.c (mop_probed refuses only p->sb.term > m->term; the review suggests refusing when dnv_sb_key_cmp(&p->sb, &m->sbw.durable) >= 0). That file is not mine. I fixed only the format.c start rule, the core.c messages and format_ut."
+     }
+    ],
+    "files": [
+     "/home/yupeng/tasks/dnv/mirror/module/dnv_mirror_format.c",
+     "/home/yupeng/tasks/dnv/mirror/module/dnv_mirror_core.c",
+     "/home/yupeng/tasks/dnv/mirror/module/dnv_mirror_rpc.c",
+     "/home/yupeng/tasks/dnv/mirror/test/unit/format_ut.c"
+    ],
+    "tests_added": [
+     "format_ut start-table row: forced start with an equal term is refused (it needs a fresh term) -> REFUSE_TERM, bad_leg 0",
+     "format_ut start-table row: forced start with term + 1 is accepted -> OK, start sb HO..",
+     "format_ut start-table row: forced start with every leg given and an equal term is refused",
+     "format_ut start-table row: forced start with an equal term, newest term on the second leg given -> REFUSE_TERM, bad_leg 1",
+     "format_ut start-table row: forced start with term + 1 over legs of two terms is accepted",
+     "format_ut start-table row changed: 'fork, also when forced' now uses term 4 (still FORK)",
+     "format_ut test_forced_fresh_term_outranks: the review's 3-step scenario (equal-term force refused with -ESTALE; term+1 accepted with the FORCED record; a later {A,B} start takes A's forced lineage as S and keeps B out)"
+    ],
+    "build_ok": true,
+    "header_changes_needed": [
+     "module/dnv_mirror_format.h (comment only): the DNV_START_REFUSE_TERM comment says 'given term < newest term on the legs'. It should add 'or, for a forced start, not larger than it (a forced start needs a fresh term)'. The dnv_start_decide doc block could say the same.",
+     "module/dnv_mirror_internal.h (comment only, optional): the map_bound comment could add that fill.c clears it when the leg is promoted, removed or added as new. Then nobody reads the bound as covering an in-instance missed map.",
+     "NOT a header, but needed: test/harness/test_module.py t11_refused_and_forced_start calls x.start(MIRROR, [legs[0]], force=True) with the default term=1, the same term as the create. It will now be refused with -ESTALE. It must pass a fresh term, e.g. x.start(MIRROR, [legs[0]], term=2, force=True). I am not allowed to edit that file.",
+     "NOT a header (design docs are read-only for me): CONTRACTS.md 5 and DESIGN.md 7.4 should say a forced start must take a fresh term from etcd. DESIGN_ISSUES.md / INTEGRATION_NOTES.md / python/README.md should record the new status member lease.legs and the wider meaning of sb_stuck (writer stuck, or no progress past the deadline)."
+    ],
+    "notes": "BUILD: dnv_mirror_core.c, dnv_mirror_format.c and dnv_mirror_rpc.c each pass the per-file compile command from INTEGRATION_NOTES.md (debug + ASan/UBSan, -Werror) with zero warnings, and also compile cleanly at -O2. 'make -j8 module' now builds the whole of build/lib/libdnv_mirror.a with zero warnings. 'make -j8 module app' and 'make unit' still fail, only because of another engineer's in-progress app/dnv_tgt/dnvtest.c and test/unit/dnvtest_ut.c (dnvtest_classify / dnvtest_note_read argument changes, unused functions). Unit tests run with 'make -f test/unit/Makefile run UT=\"format_ut owner_ut io_ut fill_ut\"': all pass. format_ut: 22 tests, 2913 asserts. owner_ut links format.c and passes. No SPDK process was run.\n\nVERIFYING THE map_bound REASONING (finding 2): the claim 'harmless because an in-instance re-add probes a superblock older than the bound' is WRONG in one case. Once the leg is promoted in this instance, its own superblock carries this instance's key (term >= S.term, generation > S.generation), which is not older than the bound. Without a clear, a later exclusion (fresh in-instance todo), a detach and a probed re-add would throw away a valid in-instance map and do a full compare instead of a catch-up. That costs time only, never safety: a compare is always safe, and the bound only ever makes the fill more careful. fill.c's current code already clears map_bound at promotion (~l.2087), at remove_begin, and for new adds. One leftover with the same cost: an abandoned promotion whose add superblock reached the leg itself puts the leg back to OUT with its start map, and a later probed re-add would compare. To remove that too, fill.c can clear map_bound once mop_probed's check has used it. No header or owner.c change is needed.\n\nOTHER POINTS: (1) The forced-start term check can only see the given legs. Being larger than terms on left-out legs relies on the agent taking a fresh etcd term; the messages and comments say so. (2) The sbw-wedge check relies on m->sbw.busy_since. owner.c now stamps it in sbw_start (l.1018) and owner_ut has test_busy_since; core.c falls back to its own timing if it is 0. (3) The held-writes check resets whenever durable_gen moves, so a chain of superblocks that keeps landing never trips it. Writes parked for a durable generation do not hold epoch counts (io.c drops them when the leg IO ends), so a removal's epoch drain cannot keep writes held past the deadline unless something is wedged, which is the case to catch. (4) python/dnv_rpc.py is unchanged."
+   }
+  },
+  {
+   "key": "dnvtest",
+   "result": {
+    "fixed": [
+     {
+      "id": "verify-cannot-detect-post-crash-back-in-time",
+      "what": "dnvtest_verify gains optional \"record\" (default false). When true, after checking each chunk it appends one \"V <lba> <value>\" line per block read, in one write(2) per chunk on an O_WRONLY|O_APPEND fd. It reports \"recorded\" and \"journal_errors\". The checker now works with versions (seeds). Each block keeps a fixed floor (blk->floor), and a global open-addressing set holds the failed seeds (\"F\" lines). dnvtest_classify finds every version that can explain the value read: the acked state, content from before the journal, or an IO issued after the ack. The read is OK only if some explanation is at or above the floor. If explanations exist but are all below the floor, the result is back_in_time. This check comes before the ok cases, so reading s1 == acked after floor s2 > s1 is back_in_time. A read raises the floor to the smallest admissible version unless that version is undefined content (Unmap) or, for an R line, a failed seed. So: R reads of failed seeds stay indeterminate (DESIGN_ISSUES 8); a seed pending at the crash (I with no W/Z/U/F) that was read is fixed (F2); V lines and the verify's own reads are fixed even for failed seeds, as the spec says. The old LAST_READ_ACKED flag is gone. The live load uses the same code: failed=NULL means every seed issued after the ack counts as failed."
+     },
+     {
+      "id": "crash-test-drops-p1-live-violations",
+      "what": "dnvtest side: during the replay, every R line in the range is classified against the journal state at that line, with the failed-seed set built so far. Violations are counted in \"journal_violations\", with up to 100 entries in \"journal_violation_samples\". Each sample carries its journal \"line\" plus lba, kind, seed, acked, last_read and floor. The first 10 are also logged as ERRLOG. V lines are not counted again; the verify that read them already reported them. The harness parts (load.status() before the kill, verifying twice with record) belong to the harness engineer."
+     },
+     {
+      "id": "no-write-zeroes-unmap-coverage",
+      "what": "Load side: dnvtest_load_start gains optional \"wz_pct\" and \"unmap_pct\" (default 0, taken out of write_pct; wz_pct + unmap_pct must be <= write_pct, else INVALID_PARAMS). The bdev must support each op used, else -ENOTSUP. Each such IO uses the next seed. Journal: \"I <lba> <n> <seed> z\" or \"... u\", then \"Z <lba> <n> <seed>\" or \"U ...\" on success instead of \"W\", or \"F\" on failure. Rules, applied by the live checker and by verify: after Z, zeros are the version seed (a pattern bearing the Z's seed is unexpected). After U, anything except a seed at or above the Unmap's is accepted until the next acked write or Write Zeroes, and such reads are never a floor. A Write Zeroes in flight, cut off by a crash or failed allows zeros; an Unmap in the same state allows anything older. New load stats: \"write_zeroes\" and \"unmaps\" (both also counted in \"writes\")."
+     },
+     {
+      "id": "journal-partial-last-line",
+      "what": "dnvtest_verify_replay keeps getline's length. A last line without a newline is never parsed and sets \"journal_partial_tail\": true (NOTICE log, not a bad line). For record mode: if the journal ends in a cut line, the verify first appends \"!\\n\", so the fragment stays one line marked as cut and the V lines start on their own. Later replays skip lines ending in '!' and count them in \"journal_torn_lines\". The comments on the writer side are corrected: a SIGKILL can cut the last line, never lose an earlier one."
+     },
+     {
+      "id": "verify-unknown-acked-hides-garbage",
+      "what": "The early 'acked == 0 -> OK' is gone. Garbage (-1) is always a violation unless an Unmap explains it. On a block with nothing known (no ack, no assume_zero), only zeros or a seed older than the journal's seeds are accepted as earlier content (live: <= seed_base; verify: below the smallest journal seed). Seeds in (0, issued_max] count as issued writes; anything else is unexpected. With the new load option \"assume_zero\", blocks start as zeros with version 0, so garbage or any unissued seed there is a violation. The load writes \"A <offset> <num>\" first so verify applies the same rule, and an A line resets earlier journal state for those blocks."
+     },
+     {
+      "id": "journal-appended-across-runs",
+      "what": "Load side: dnvtest_load_start opens the journal with O_TRUNC unless the new optional \"append\" (default false) is true."
+     },
+     {
+      "id": "interface-e-dnvtest_read_raw",
+      "what": "New RPC dnvtest_read_raw {bdev, offset_blocks, num_blocks 1..16, optional timeout_ms (default 60000)} returns {\"status\":\"success\"|\"failed\", nvme_sct, nvme_sc[, errno], \"data\": base64 of the raw blocks}, or {\"status\":\"timeout\"}. It goes through the cached descriptor rules (opened read-only if none is cached) and is answered at shutdown like a sync dnvtest_io. It shares a new helper, dnvtest_io_start_sync, with dnvtest_io. Like every dnvtest RPC it requires 4096-byte blocks."
+     }
+    ],
+    "not_fixed": [
+     {
+      "id": "crash-test-drops-p1-live-violations (harness part)",
+      "why": "test/harness/test_nvmf.py is not mine. Before the kill, nv_primary_crash should check load.status() for violations == 0 and journal_errors == 0, and assert_verify_clean should fail on journal_violations > 0 (the dnvtest side now reports it)."
+     },
+     {
+      "id": "verify-cannot-detect-post-crash-back-in-time (harness part)",
+      "why": "The harness must call dnvtest_verify with record=true twice on the same journal (once while the resync is still running, with a slow rate, and once after wait_resync_done) for the test to catch F2. That is in test_nvmf.py, not mine."
+     },
+     {
+      "id": "no-write-zeroes-unmap-coverage (module test part)",
+      "why": "The module test that sends Write Zeroes/Unmap across region boundaries is in test_module.py/checker.py (the harness engineer's files). The load side, its journal format and the checker rules are done."
+     }
+    ],
+    "files": [
+     "/home/yupeng/tasks/dnv/mirror/app/dnv_tgt/dnvtest.c",
+     "/home/yupeng/tasks/dnv/mirror/app/dnv_tgt/dnvtest.h",
+     "/home/yupeng/tasks/dnv/mirror/test/unit/dnvtest_ut.c"
+    ],
+    "tests_added": [
+     "dnvtest_ut test_raw: dnvtest_read_raw base64 encoding round-trips",
+     "dnvtest_ut test_seedset: failed-seed hash set (add/has/grow/clear)",
+     "dnvtest_ut test_classify (rewritten): unknown block (zeros or older seeds ok, garbage is GARBAGE), acked/failed seeds, min_seed, floor from an acked read (older value is back_in_time), live read of a failed seed leaves the floor, a violation leaves the floor, floor from earlier content",
+     "dnvtest_ut test_classify_zero_unmap: assume_zero, Write Zeroes in flight/failed/acked, Unmap acked/failed (anything older, never a floor), the next ack ends the undefined state",
+     "dnvtest_ut test_replay (updated): the old journal under the new rules; 'R 104 -1' is now an offline GARBAGE violation with line 10; blocks never named; missing file gives -ENOENT",
+     "dnvtest_ut test_replay_floor: crash-pending write read by V, then the acked value is back_in_time (F2); V of a failed seed is fixed; R of a failed seed stays indeterminate; crash-pending Write Zeroes read as zeros, then older is back_in_time; write cut off after an Unmap then read, then undefined content is back_in_time; a later appended load; an A line resets state",
+     "dnvtest_ut test_replay_r_lines: offline R checks find back_in_time/lost/garbage/unexpected with line numbers; failed seed seen then lost is ok; reads after Unmap and Z",
+     "dnvtest_ut test_replay_partial: an unterminated last line (whole-looking or cut in a number) is ignored with journal_partial_tail; a '!'-closed torn line is skipped; empty journal",
+     "dnvtest_ut test_replay_bad_lines: I-line kind suffix parsing and malformed A/Z/U/V/R/X lines",
+     "dnvtest_ut test_record: dnvtest_verify_open_record closes a cut tail with '!', check_chunk appends exact V lines, the next replay skips the torn line and uses the V values as floors"
+    ],
+    "build_ok": true,
+    "header_changes_needed": [],
+    "notes": "Build and test results:\n- `make -j8 module app` and `make unit` build with zero warnings (debug + ASan/UBSan, -Werror).\n- `make unit-run`: all 6 unit tests pass; dnvtest_ut has 12 tests and 3253 asserts.\n- dnvtest.c also compiles cleanly at -O2 with -Werror, with and without sanitizers.\n- `make check-app` is ok and rpc_dnvtest_read_raw is registered.\n- No SPDK process was run.\n\nAdditions beyond the spec text, all documented in dnvtest.h:\n1. Write Zeroes and Unmap \"I\" lines carry a \" z\" or \" u\" suffix; plain writes keep the exact old format. Without it, verify cannot know that a failed or crash-pending IO was a Write Zeroes (zeros allowed) or an Unmap (anything allowed), and would report false lost/garbage. The harness never parses the journal.\n2. assume_zero writes an \"A <offset> <num>\" line so verify applies the zero rule. dnvtest_verify got no assume_zero parameter.\n3. A recording verify closes a cut last line with \"!\\n\" before appending. Otherwise its first V line would merge with the fragment into a bad line, and the second verify in nv_primary_crash would fail on journal_bad_lines. Replays skip such lines and count them in \"journal_torn_lines\".\n4. Extra response keys:\n   - verify: journal_partial_tail, journal_torn_lines, failed_seeds, journal_violations, journal_violation_samples, recorded, journal_errors.\n   - all samples gain \"floor\"; journal samples also carry \"line\".\n   - load stats gain write_zeroes and unmaps (both included in writes).\n   - dnvtest_read_raw also takes an optional timeout_ms and can answer \"timeout\".\n\nBehaviour changes the harness may see:\n- Garbage on a block the journal knows nothing about is now a violation even without assume_zero, as the verifier advised. Fresh malloc/aio ranges read as zeros, so tests should pass.\n- An unexplained value below the floor is reported as back_in_time before lost, as the old code did.\n- A load's read of a failed seed no longer clears the floor, so some cases are now back_in_time instead of lost. Both are violations.\n- V lines and verify reads are fixed floors even for failed seeds, as the spec says. Use record only when no writer is running.\n- Per-block checker state grows from 32 to 56 bytes.\n\nFollow-ups in files I do not own:\n- The Makefile's CHECK_APP_RPCS could add rpc_dnvtest_read_raw.\n- The dnvtest_ut counts in INTEGRATION_NOTES.md are out of date (now 12 tests, 3253 asserts).\n- The checker.py docstring should list the new parameters and keys.\n\nBackups of the original three files are in /tmp/claude-1000/s/496649923770/scratchpad/ (dnvtest.c.orig, dnvtest.h.orig, dnvtest_ut.c.orig)."
+   }
+  },
+  {
+   "key": "harness",
+   "result": {
+    "fixed": [
+     {
+      "id": "verify-cannot-detect-post-crash-back-in-time",
+      "what": "checker.verify_journal(record=True) sends dnvtest_verify's 'record' (V lines = fixed floors). nv_primary_crash runs a recording verify while p2's resync is still running and a second recording verify after the resync; nv_deposed_primary also runs two recording verifies (after the gate, after resync/re-add). assert_verify_clean fails on lost, back_in_time, garbage, unexpected, journal_violations (and a missing journal_violations key) and on journal_errors (V lines not written)."
+     },
+     {
+      "id": "crash-test-reads-only-after-resync",
+      "what": "nv_primary_crash starts p2 with mirror_opts(rate_mib_s=1) and data_regions=range(nreg). Before the first verify it asserts resync active and unverified > 0 (the verify runs before the gate, in p2's own process). After it, it asserts equalized_regions grew and unverified == 0 (every load region was read, so each must have been equalized before its read, DESIGN 8.3). Then set_options rate 0, wait_resync_done, second recording verify, legs equal."
+     },
+     {
+      "id": "crash-test-drops-p1-live-violations",
+      "what": "Before p1 is SIGKILLed, checker.assert_load_clean(load.status()) checks violations == 0, journal_errors == 0 and no failures. assert_verify_clean requires journal_violations (the offline check of the load's R lines) present and == 0, so every verify of a crashed or deposed load checks it; violation samples (any '*sample*' key) are put in the failure message."
+     },
+     {
+      "id": "t13-no-write-check-after-lease-freeze",
+      "what": "t13: at the freeze, snapshot sb_writes of mA and mB (fresh status) and the write counts of mB's legs + malloc bases; check mB's counts unchanged before resume. After clear+resume+io_wait, settle 0.5 s, baseline write_counts of legs[0:4] + bases, sleep lease+0.5 s, assert unchanged (stuck-writer path); assert sb_writes unchanged since the freeze; assert the delete of the frozen mirrors writes nothing."
+     },
+     {
+      "id": "t01-ack-before-exclusion-undetectable",
+      "what": "t01 (and t04): right after the write that failed (or was held) on one leg returns success, the next RPC reads the surviving leg's superblock slots with dnvtest_read_raw (sbdecode) and asserts its newest superblock is newer than gen0, names only the surviving slot healthy and marks the failed slot OUT; the failed leg's newest is not newer than gen0 (DESIGN 6.3, written to H - F). Remaining race with malloc legs documented in README."
+     },
+     {
+      "id": "t08-removed-copy-unchecked",
+      "what": "t08: after the remove, the remaining legs' newest superblock (same generation on both) marks the removed slot EMPTY and no longer lists its UUID; the removed leg's newest (waited up to 10 s) marks its own slot REMOVED with its own leg UUID, generation >= the remove superblock, and if equal it matches it except its own slot (DESIGN 3.2, 9.5)."
+     },
+     {
+      "id": "t09-source-change-check-vacuous",
+      "what": "t09: before the source loss all three legs' newest superblock (the unclean start superblock, generation = durable) records resync source slot 0. After fail_leg(source), wait until legs[1] records the new source, then legs[1] and legs[2] newest = durable generation, healthy {1,2}, slot 0 OUT, resync_source = new source; the failed source keeps the start superblock."
+     },
+     {
+      "id": "journal-appended-across-runs",
+      "what": "checker.Load.start() removes the journal file unless append=True; 'append' is sent only when True (dnvtest_load_start truncates by default too)."
+     },
+     {
+      "id": "no-write-zeroes-unmap-coverage",
+      "what": "checker.Load takes wz_pct, unmap_pct, assume_zero, append (sent only when not default). Module test 15 load uses wz_pct 5, unmap_pct 5, assume_zero; NVMe-oF replace_across_dns load uses wz_pct 5, unmap_pct 5; every NVMe-oF load on a fresh mirror passes assume_zero (fresh malloc legs; malloc zeroes on Unmap, so leg comparisons stay valid)."
+     }
+    ],
+    "not_fixed": [],
+    "files": [
+     "/home/yupeng/tasks/dnv/mirror/test/harness/sbdecode.py",
+     "/home/yupeng/tasks/dnv/mirror/test/harness/checker.py",
+     "/home/yupeng/tasks/dnv/mirror/test/harness/test_module.py",
+     "/home/yupeng/tasks/dnv/mirror/test/harness/test_nvmf.py",
+     "/home/yupeng/tasks/dnv/mirror/test/harness/README.md"
+    ],
+    "tests_added": [
+     "module test 16 start_superblock_failure (F14): inject write failure x1 on EE_M1, start fails, no bdev m0 (bdev_get_bdevs), EE_M0 got the failed start superblock (step 7 reached), EE_M1 keeps its older superblock (same key and instance), retried start passes at generation S+1 with both legs healthy, data verified, legs equal",
+     "module test 17 anchor_rule (F13): lease 2 s; fail EE_M1, persistent write failure on EE_M0, re-add EE_M1 (empty catch-up, promotion fails on EE_M0); every poll checks EE_M1 never healthy, no valid slot on EE_M1 names only EE_M1 healthy, EE_M0 superblock unchanged; requires freeze and lease lost; delete, clear; start [EE_M1] term 2 refused naming exactly EE_M0's UUID; start [EE_M0, EE_M1] term 2 makes exactly the healthy set of S (newer of the two decoded superblocks) healthy; re-add if needed, verify data, legs equal",
+     "module test 18 superblock_targets: decodes every leg after create (gen 1, matches status uuid, term, instance, geometry, same on every leg), exclusion (H - F; excluded leg unchanged), add/promotion (H + X, identical copies), unclean start (S healthy set, gen S+1, source lowest slot, term and instance), resync-source change (H only, new source, old source unchanged), add after the resync (source 255), remove (H - X marks the slot EMPTY; while the remove superblock write to legs[0] is held with error-bdev 'pending', the removed leg gets no REMOVED copy and the remove RPC does not return; after the release the tombstone appears), second exclusion, orderly stop (H only, ORDERLY_STOP|SAVED_MAPS, saved key = own term/gen/instance, maps include the out slot, out and removed legs untouched), clean start (start superblock only on S's healthy set); every superblock checked to sit in slot gen mod 2",
+     "sbdecode.py --selftest (CRC32C check value, encode/decode round trip, picks, fork, no valid slot, larger major, removed-copy equality); cross-checked byte for byte against the module's dnv_sb_encode with a scratch C program in the scratchpad (not in the repo)"
+    ],
+    "build_ok": true,
+    "header_changes_needed": [],
+    "notes": "Nothing was run on the VM or in SPDK (not allowed here). Checks done: every harness .py parses, an AST name check passes, test_module.py and test_nvmf.py import and --list, the sbdecode self-test passes, and the sbdecode output matches dnv_sb_encode byte for byte. 'make -j8 module app' and 'make -j8 unit' both exit 0. No C files and no unit tests were touched.\n\nThings to know when running on the VM:\n1. t11 changed although no finding asked for it. A forced start now needs a strictly larger term (DESIGN_ISSUES 15), so t11 asserts a term-1 forced start is refused and then forces with term 2. Without this t11 would fail.\n2. t18(f) checks the order of the remove change (DESIGN_ISSUES 11). It sets deadline_ms to 8000 and holds the remove superblock write to legs[0] with error-bdev 'pending' x1 for about 1.2 s. The remove RPC is called from a thread on its own client, because it answers only once its superblock is durable. Against code that writes the tombstone in the same batch, this step fails, which is the intended check.\n3. t17 freezes the (gA, term 1) lease group for good, so the restarts use term 2.\n4. The first-verify check in nv_primary_crash (unverified == 0) relies on the token-0 data bitmap narrowing the resync to the load regions.\n5. t13's sb_writes check relies on the counter being bumped only in sbw_start, which is gated by dnv_writes_forbidden.\n6. t18(a) asserts the create superblock is generation 1 and carries the status instance and term.\n7. The t01/t04 read follows the acknowledgement by one RPC. With malloc legs a slightly early acknowledgement could still pass; a delay bdev would close that gap (noted in the README).\n\ndnvtest interface: I checked app/dnv_tgt/dnvtest.h and dnvtest.c after the parallel change landed. The names match: dnvtest_read_raw, record, wz_pct, unmap_pct, assume_zero, append, journal_violations, journal_partial_tail, journal_errors, recorded. Write Zeroes plus Unmap shares must not exceed write_pct (5+5 against 60 and 70 here). The C verify closes a cut last line itself, so I dropped my harness-side truncation and the journal is left as written. Options left at their defaults are not sent."
+   }
+  },
+  {
+   "key": "unit",
+   "result": {
+    "fixed": [
+     {
+      "id": "concurrency-unit-test (TEST_PLAN.md 3, DESIGN 14)",
+      "what": "New CUnit test test/unit/concurrency_ut.c. It links the real module/dnv_mirror_io.c, dnv_mirror_owner.c and dnv_mirror_format.c and runs them on SPDK's simulated threads (ut_multithread.c/test_env.c): thread 0 is the owner thread and also holds the owner's own channel, through which superblocks are written; threads 1 and 2 are channel threads. Leg bdev IO is mocked: every leg IO is queued and the test chooses when it completes and with which status (spdk_bdev_readv/writev_blocks, get_io_channel, free_io, io_get_nvme_status, io_complete, reset and so on). The core.c/fill.c functions that io.c and owner.c call are stubs: dnv_owner_send, dnv_ms_to_ticks, dnv_fail_reason_str, dnv_leg_close, dnv_fill_leg_failed, dnv_resync_source_lost, dnv_equalize_request, dnv_lowest_healthy, plus defensive freeze/lease stubs. Where a fill.c step matters (start filling, promotion, remove_begin), the test does it on the owner thread the way fill.c does."
+     },
+     {
+      "id": "concurrency-unit-test: global invariants",
+      "what": "Every acknowledged write is checked in the spdk_bdev_io_complete mock. (1) Every leg the durable superblock calls healthy took the write (DESIGN 5.2). (2) Every FAILING/OUT leg with a known missed map has the write's region set (5.2 step 4, 14 rule 3). The completion must also come on the submitting thread, exactly once. Every superblock copy is decoded when sent and must satisfy: owner thread, slot = gen mod 2, leg/array uuid, term, instance, gen >= durable gen, never while writes are forbidden, and rule 6 (all copies in flight have one generation, never two copies in flight to one leg). Per generation at teardown: the same contents on every leg (dnv_sb_same), every leg it names healthy is a target (6.3), and it shares a leg with the durable healthy set (anchor rule 6.4). Bucket and epoch counts and pieces_inflight must all be 0 at teardown."
+     },
+     {
+      "id": "concurrency-unit-test: Makefile",
+      "what": "test/unit/Makefile: added concurrency_ut_SRCS := dnv_mirror_io.c dnv_mirror_owner.c dnv_mirror_format.c (default packages), with a comment."
+     }
+    ],
+    "not_fixed": [
+     {
+      "id": "instruction-level-interleavings",
+      "why": "Simulated SPDK threads run one at a time on one OS thread, so the test cannot stop a side between two atomics of the same function. Examples: a write's bucket fetch_add and its barrier load (rule 1); its epoch load, count and re-read (rule 2); the owner's todo store and legset publish (rule 3); the owner's durable_gen store and the channel visit (rule 4). These rules are tested where a side can be stopped: between whole steps, and between a host IO's leg-set read/barrier check and its leg submit, where the submit mock runs owner code (barrier raise, filling bit plus epoch flip, leg failure). Memory-ordering bugs inside a single function need a real multi-threaded or model-checking harness."
+     }
+    ],
+    "files": [
+     "/home/yupeng/tasks/dnv/mirror/test/unit/concurrency_ut.c",
+     "/home/yupeng/tasks/dnv/mirror/test/unit/Makefile"
+    ],
+    "tests_added": [
+     "concurrency_ut: test_barrier_handshake (write counted then barrier raised: owner waits; barrier first: write parks with no counts held; lower+re-raise before the retry: parks again; read under EQUALIZE parks, COPY drain ignores reads; barrier raised inside the write/read window: the IO goes on and the drain waits for it)",
+     "concurrency_ut: test_epoch_drain (filling bit plus flip inside W1's window: W1 used the old set and marked the out leg's todo; the drain completes only after W1 ended, not held by W2 of the new epoch or by W3 parked on a barrier; W3 retried reads the new set; a partly failed old-epoch write holds its epoch count until the owner's reply)",
+     "concurrency_ut: test_bitmap_before_mask (a write that sees the leg out has its region in the todo before it is sent; a write already in flight that succeeded on the leg needs no mark; one that failed on it gets the owner's mark and waits for the exclusion)",
+     "concurrency_ut: test_durable_before_release (partly failed W1 on thread 1 and W2 on thread 2 that saw the leg out are released only once the exclusion superblock is on both of its legs, not after one; durable_gen is stored before the release; exclusion sb goes to H - F, never to the excluded leg)",
+     "concurrency_ut: test_partial_failure (2 legs, one fails: acked only after the exclusion is durable on the other; last healthy leg fails: fails upward, failmark, no_orderly, leg stays healthy, no sb; both legs fail at once: same; two-thread race: leg 0 excluded for W1, W2 then gets REFUSED and fails upward with failmark, W1 acked after the sb on leg 1)",
+     "concurrency_ut: test_read_failure (read error: report, leg excluded with the region in its missed map, read retried on the other leg; last healthy leg: stays healthy, read fails)",
+     "concurrency_ut: test_sb_exclusion_merge (two exclusions merge into one sb to the leg left; the last healthy leg is REFUSED)",
+     "concurrency_ut: test_sb_exclusion_during_write (exclusion decided while gen 6 is in flight waits for gen 7; gen 6 still names the leg healthy and does not release the write)",
+     "concurrency_ut: test_sb_add_promotion (add sb targets H + X; not durable until X has it; leg published healthy only from the durable callback; parked writes then go to all three legs)",
+     "concurrency_ut: test_sb_add_fails_on_new_leg (X fails its add write: retry gen 7 in the other slot to H only, X written EMPTY, request gets -EIO, writes wait for gen 7)",
+     "concurrency_ut: test_sb_anchor_rule (add sb fails on every leg of H: writer stuck, X never promoted, nothing dropped, no retry before DNV_SB_RETRY_MS; retries use new generations, alternating slots, never X alone; promotion only when a retry lands on a leg of H)",
+     "concurrency_ut: test_sb_retry_partial (exclusion sb fails on one of its legs: that leg fails with SB_WRITE, gen 7 to the rest in the other slot, write parked for gen 6 released at gen 7)",
+     "concurrency_ut: test_sb_remove (remove sb to H - X first, X EMPTY in those copies, nothing to X until durable; a write that failed only on X waits for it; then X's own copy with its slot REMOVED; X closed only after that copy ends; its failure is ignored; an exclusion during that copy goes to leg 0 only)"
+    ],
+    "build_ok": true,
+    "header_changes_needed": [],
+    "notes": "Results:\n- `make -j8 module app` and `make unit` both succeed with no warnings (-Werror, ASan+UBSan).\n- `make unit-run` passes all 6 unit tests. concurrency_ut: 13 tests, 2037 assertions, no sanitizer or leak reports.\n- This was run against the io.c (05:45) and owner.c (05:44) that other engineers are editing in parallel.\n\nNo real defect found in io.c or owner.c. Every TEST_PLAN 3 concurrency item and superblock-change item I wrote passes:\n- barrier handshake (both orders);\n- epoch drain;\n- bitmap before mask;\n- durable before release;\n- writes parked until a generation is durable;\n- partial and total failure, with failmark and no_orderly;\n- exclusion, add and promotion targets;\n- the anchor rule;\n- retry in the other slot;\n- remove.\n\n**Remove test vs. the owner.c change:** owner.c already has the change that writes X's \"removed\" copy only after H \u2212 X is durable (DESIGN_ISSUES 11), so test_sb_remove passes. Against the old behavior it fails: a mutant that sends the removed leg a copy in the same write is caught by test_sb_remove (19 failed assertions).\n\n**Mutation check.** I built the test against 18 deliberately broken copies of io.c/owner.c in the scratchpad (the module files were not touched). Every mutant was caught:\n- io.c: no barrier check; no todo mark for out legs; no durable wait; reply gen ignored; counts dropped before the owner's reply; filling leg not a target; no failmark; no read retry.\n- owner.c: wrong epoch parity drained; exclusion sb also sent to the failing leg; removed leg's copy in the same write; no anchor rule; durable on any leg; last healthy leg failed; REMOVED answer gen 0; EXCLUDING answer gen 0; step-8 status-only reports failing legs; planned gen equal to the in-flight gen.\n- The script is /tmp/claude-1000/s/496649923770/scratchpad/mut/run_mutants.py (temporary).\n\n**Observation (not a defect).** owner.c starts the next superblock generation while the removed leg's own copy is still in flight. I confirmed it: gen 7 to leg 0 was in flight at the same time as X's copy to leg 2. Taken literally, DESIGN 14 rule 6 says one superblock write at a time per mirror. I see no harm, because the two writes never share a leg and X is no target of any later generation. The test allows this overlap only for the removed leg's own copy and still forbids two copies in flight to one leg. You may want DESIGN_ISSUES 11 to say this explicitly.\n\n**For whoever extends the test.**\n- In ut_multithread.c, poll_thread() sets g_ut_thread_id to INVALID while it polls. The test therefore finds the current thread with spdk_get_thread() and saves/restores both g_ut_thread_id and the SPDK thread around owner hooks and completions.\n- The leg deadline poller is off (deadline_ticks = 0). No leg reset is expected; spdk_bdev_reset fails the test if called.\n- Set CONCURRENCY_UT_LOG=1 to see the module's log output."
+   }
+  }
+ ],
+ "integrate": {
+  "build_ok": true,
+  "unit_tests_ok": true,
+  "unit_summary": "`make unit-run` passes all 6 unit tests under ASan/UBSan with no sanitizer or leak reports:\n- concurrency_ut (new): 13 tests, 2037 asserts\n- dnvtest_ut: 12 tests, 3253 asserts\n- fill_ut: 39 scenarios\n- format_ut: 22 tests, 2913 asserts\n- io_ut: 16 tests, 480 asserts\n- owner_ut: 19 groups\n\nBuild checks, all with zero warnings:\n- `make -j8` (module, app, unit) with -Werror\n- a clean build from scratch with WERROR=0 (grepped for warnings)\n- the module at -O2 (DEBUG=0 SAN=0), and the app's two files compiled at -O2\n- the strict per-file compile check on all 6 module/*.c files\n\n`make check-app` is ok: 214 RPC registrations, `dnvtest_read_raw` among them, 14 of them dnv_mirror's. Harness: every .py parses, `test_module.py --list` (18 tests) and `test_nvmf.py --list` (7 tests) import, and `sbdecode.py --selftest` passes. No SPDK process was run.",
+  "changes": [
+   "module/dnv_mirror_internal.h (comments only): the header changes the owner-io and core engineers asked for. DNV_RUN_STOPPED and dnv_legio_submit now say STOPPED writes nothing (dnv_writes_forbidden: FROZEN, DELETING or STOPPED). DNV_LEG_REMOVED now says when it becomes EMPTY (after the remove superblock is durable on H - X, X's own copy was attempted and X was closed). dnv_owner_report_deadline now gives the run-state rule (fail the leg only when the writer is set up and the state is RUNNING or STOPPING; otherwise record the failure and reset the leg). dnv_sbw_idle also counts the removed leg's own copy in flight. The leg->desc field and dnv_leg_install describe the RELEASE/ACQUIRE publication. map_bound says fill.c clears it at promotion, remove, slot reset and new-leg install. sb_stuck gets its wider meaning. dnv_api_create/dnv_api_start note -EPERM when the lease is lost and that a forced start needs a fresh term.",
+   "module/dnv_mirror_format.h (comments only): DNV_START_REFUSE_TERM and the dnv_start_decide doc block now say a forced start is refused (-ESTALE) unless its term is strictly larger than every term on the given legs.",
+   "module/dnv_mirror_fill.c (comment only): remove_drained_cb still said the remove superblock is also written to the removed leg. It now says the superblock goes to H - X only, and owner.c writes X's own copy after it is durable, so the slot may still be REMOVED when ticket_cb runs.",
+   "python/README.md: new bullets on the forced-start fresh-term rule (-ESTALE, also used for a re-add whose leg holds a superblock not older than the mirror's), the new status member lease.legs [{slot, ms_since_contact}], and the wider sb_stuck.",
+   "python/dnv_rpc.py: the dnv_mirror_start docstring says a forced start needs a fresh term.",
+   "INTEGRATION_NOTES.md: appended the section 'Fix round 1' (status and test counts, changes by finding id for module, test app, harness and unit tests, the integrator's own changes, the cross-file checks and their results, doubts and follow-ups).",
+   "No module code change was needed. The new concurrency_ut found no defect, and every cross-file check below held."
+  ],
+  "module_defects_found": [],
+  "doubts": [
+   "DESIGN 14 rule 6 ('one superblock write at a time'): owner.c can start the next generation, written to H - X, while X's own copy of the durable generation is still in flight. Two superblock writes are then in flight at once, but they never share a leg, and X is never a target of a later generation. concurrency_ut allows exactly this overlap and still forbids two copies in flight to one leg. I kept it: serializing would hold exclusions, and so host writes, for up to a deadline behind a write whose result is ignored. DESIGN_ISSUES.md 11 should say this explicitly.",
+   "Some files need updates I may not make. ARCHITECTURE.md 'Owner' and 'Membership': the remove superblock goes to N only, then X gets a one-shot REMOVED copy. ARCHITECTURE.md 'Reset from above': drop '(or the mirror froze)'. DESIGN_ISSUES.md 11: implemented, no longer 'fix pending'. CONTRACTS.md 5 and DESIGN.md 7.4: a forced start takes a fresh term from etcd. Top-level Makefile: add rpc_dnvtest_read_raw to CHECK_APP_RPCS (nm confirms it is registered).",
+   "Replace behaviour change (fill.c): if the mirror stops or freezes, or Y goes down, while X is waiting to be removed, the replace ends with an ERRLOG and both legs stay members, so the agent must remove X itself. The result is only logged; the optional replace-state field in the status was not added.",
+   "Equalizes now wait until every exclusion or source change is durable, and reads of unverified regions stay parked meanwhile. That is normally one superblock write; if the writer is stuck it lasts until the lease runs out and the freeze aborts the wait. I checked that every place that raises the decided generation, and every in-memory source change, leads to a superblock request, so the wait cannot hang while the mirror runs.",
+   "sb_stuck stays true after a freeze that happened while writes were held. This is status only.",
+   "A tombstone IO that never ends (its leg reset never completes) holds stop and teardown. It is the same reliance on bdev_nvme as the earlier doubt 3. It holds no host write and does not trip the lease check, because it does not set sbw.busy.",
+   "map_bound is not cleared after a successful re-add check. An abandoned promotion whose add superblock reached the leg therefore makes a later probed re-add do a compare instead of a catch-up. That costs speed only, never safety. Not changed (optional).",
+   "concurrency_ut runs simulated threads on one OS thread, so interleavings between two atomics inside one function are not covered.",
+   "Nothing has run on the VM with this build. The new harness tests t16, t17 and t18, and the reworked t01, t04, t08, t09, t11, t13 and primary-crash tests, may need first-run fixes."
+  ],
+  "summary": "The six engineers' changes fit together. The build has zero warnings, all 6 unit tests pass under ASan/UBSan (including the new concurrency_ut), and no module defect turned up, so no module code changed. My edits are comments only: the requested header comments in module/dnv_mirror_internal.h and module/dnv_mirror_format.h, and one out-of-date comment in module/dnv_mirror_fill.c. I also updated the docs in python/README.md and python/dnv_rpc.py, and appended 'Fix round 1' to /home/yupeng/tasks/dnv/mirror/INTEGRATION_NOTES.md.\n\nCross-file checks:\n- **Tombstone after durable.** fill.c's remove ticket is answered when H - X is durable. X stays REMOVED until its own copy was attempted and it was closed, so no add can reuse the slot. Re-adds of X are refused, and its todo and map_bound were already cleared by remove_begin. A second durable superblock does nothing, and the close is idempotent. The copy does not set sbw.busy or sbw.writes. core.c's stop and teardown wait for dnv_sbw_idle, which now counts the copy. An orderly superblock gets -EAGAIN if any write started after the idle point, so it never overlaps a copy. The harness waits until X leaves the status.\n- **map_bound.** core.c sets it only for OUT members that load a saved map at a clean start. fill.c checks it in mop_probed before the install, the install of a re-added leg keeps it, and it is cleared at promotion, remove and slot reset.\n- **Lease wedge check.** owner.c stamps sbw.busy_since in sbw_start on every attempt, using the same clock core.c reads, and busy is cleared on every path.\n- **Equalize durability wait.** Every place that raises the decided generation leads to a superblock that brings durable_gen up to it, so the wait always ends or the lease freeze aborts it. A waiting equalize holds only its own drained bucket, so it cannot deadlock a remove's epoch drain or a promotion.\n- **Re-add -ESTALE key check.** It cannot refuse a legitimate re-add.\n- **dnvtest vs harness.** RPC names, parameters and result keys match exactly, and every status key the harness reads is written by rpc.c.\n\nThe main open point is that X's own copy may be in flight while the next generation is written to H - X. That is a literal overlap with DESIGN 14 rule 6. It is harmless (no shared leg, no new generation on X), so I documented it rather than serialize it. Updates to ARCHITECTURE.md, DESIGN_ISSUES.md, CONTRACTS.md and the top-level Makefile are listed as follow-ups, since I may not edit those files."
+ }
+}
