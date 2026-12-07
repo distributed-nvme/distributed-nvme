@@ -1,0 +1,331 @@
+{
+ "corrections": {
+  "target": "/home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation/CORRECTIONS.md",
+  "items_considered": 84,
+  "already_covered": 30,
+  "added_or_changed": [
+   {
+    "where": "top of file",
+    "what": "First paragraph now says 'a later check changed' instead of 'a later round'. The guide sentence on part F now says the re-checks 'and a few later checks'. The short-names paragraph defines 'the check of the briefs' (raw/record_making/check_briefs_result.json; a point is listed only after it was read again in the evidence or the SPDK tree).",
+    "source": "needed so the guide stays true for rows B20-B22 and the R2.4 line"
+   },
+   {
+    "where": "Part A, A11 (extended)",
+    "what": "First-said cell now names ticket-safety all-paths-drop ('Linux then queues I/O while a controller is reconnecting', from memory) and ticket-liveness TL-07 with its notes section 8 (the owner-loss rule assumes hosts wait quietly while every path is ANA inaccessible). Corrected-to adds: TL-07's rule holds on 7.0 and 7.3, not under the 7.4-rc5 rule (C17); all-paths-drop's reconnecting case counts on 7.0 while fast_io_fail_tmo is off, its default. Linux 7.3 was already there.",
+    "source": "items 07-5, 03-11, 04-10; re-check linux-host-multipath.md M3; round 4 S3; ticket-safety all-paths-drop; ticket-liveness TL-07; raw/reader_notes/round1/ticket-liveness.md section 8"
+   },
+   {
+    "where": "Part A, A13 (extended)",
+    "what": "First said now also names round 3 attack_spdk-integration-skeptic.md lts-pin, which repeats 'only January releases are' without the 2025 exception",
+    "source": "item 02-16; lts-pin; re-check P9"
+   },
+   {
+    "where": "Part A, A15 (extended)",
+    "what": "First said now names lvol-features Q11c, X1 and the summary",
+    "source": "item 02-10; lvol-features summary item 4, X1; re-check T1.4"
+   },
+   {
+    "where": "Part A, A17 (extended)",
+    "what": "Added: IO is not held during a reset (default reconnect_delay_sec 0)",
+    "source": "item 04-1; re-check spdk_bdev-nvme.md other findings"
+   },
+   {
+    "where": "Part A, A22 (extended)",
+    "what": "D2: the term must change in etcd before the cut, so the old owner's shrink of the in-sync set fails. D3: safe on two conditions: on a term change a relay replaces its last-seen value instead of taking the larger one, and start tickets are invalidated too.",
+    "source": "item 07-2; ticket-design-breaker.md D2, D3"
+   },
+   {
+    "where": "Part A, A23 (new)",
+    "what": "Ticket spec section 3 ('bdev_nvme resends failed I/O after reconnect by default (verified)'), repeated in prior-art d2. This holds only under conditions: only path errors and aborts from an unexpected disconnect are re-queued; bdev_nvme's own resets fail IO with DNR; with reconnect_delay_sec 0 a single-path write is re-sent only if the reconnect has ended; a retry count of 0 sends nothing again.",
+    "source": "item 07-4; re-check spdk_bdev-nvme.md B1.2 and other findings"
+   },
+   {
+    "where": "Part A, A24 (new)",
+    "what": "Ticket spec section 17 'set enable_flush on B, C and D'. In the plan's stack the setting changes nothing: no Flush passes an lvol; hosts see no write cache; bdev_nvme sends FLUSH only if the remote reports a cache; decision 2 leaves flush out.",
+    "source": "item 07-3; ticket-safety flush-stops-at-lvol; lvol-features Q11c; re-check spdk_ticket-plumbing.md other findings; spdk_lvol-write-path.md L1.4"
+   },
+   {
+    "where": "Part A, A25 (new)",
+    "what": "ops-engineering OPS-10 (and its claim check 1) said a thin lvol 'closes dm-thin's commit window'. Not fully: a second write into a new cluster can be acknowledged before the mapping is durable (issue 2144, review 29556), and error paths can acknowledge with no mapping (A3).",
+    "source": "item 06-7; re-check L1.1, L1.2; facts_blobstore-patches.md C9-allocation-window"
+   },
+   {
+    "where": "Part A, A26 (new)",
+    "what": "prior-art g1 and its recommendations proposed the external-snapshot clone plus inflate and left the skipping of unwritten ranges to check; dnv-arch 11 only named the RPCs to check. Answer: nothing can be skipped (holes copied, lvol ends thick, no throttle, cancel or progress).",
+    "source": "item 06-8; re-check spdk_lvol-load-growth-snapshot.md L2.4; lvol-features Q4-inflate-decouple, Q7-dm-clone-comparison"
+   },
+   {
+    "where": "Part A, A27 (new)",
+    "what": "lvol-features Q11e said the cluster is 'later given to a second volume'; the layering skeptic's schedule said the whole load ends. In 26.09 the blob's open fails and the load skips that blob, so the store loads without that lvol. Two owners arise only after later writes and a later load. The resync-before-load rule stands.",
+    "source": "item 02-7; re-check L2 other findings (first); attack_mirror-protocol-breaker.md schedule 9; checked in the SPDK tree: lib/blob/blobstore.c 864-867 and 9407-9431 (bs_iter_cpl skips a blob that fails to open)"
+   },
+   {
+    "where": "Part B heading",
+    "what": "Now 'Earlier statements corrected by round 3, round 4 or the check of the briefs'",
+    "source": "task rule that part B holds round 3 and 4 corrections, plus the new brief-check rows"
+   },
+   {
+    "where": "Part B, B1 (extended)",
+    "what": "The 0.2 to 0.3 ms per read assumption is now attributed to prior-art f2",
+    "source": "item 06-10; prior-art f2"
+   },
+   {
+    "where": "Part B, B4 (extended)",
+    "what": "Second first-said place: raid1-io Q4 and its work list (the agent sets bdev_nvme timeouts on every leg, timeout_us and an action among them)",
+    "source": "item 01-1; raid1-io Q4, work list"
+   },
+   {
+    "where": "Part B, B6 (extended)",
+    "what": "First said adds facts_module-api-and-suspend.md Q3-drain ('the module's own spdk_bdev_set_timeout plus abort or reset of the base')",
+    "source": "item 04-7; Q3-drain; facts_mirror-needs Q2-abort, Q2-reset; re-check B1.6"
+   },
+   {
+    "where": "Part B, B12 (extended)",
+    "what": "First said adds lvol-core Q9a (store unloaded on hot-remove, failed writes tolerated). Corrected-to adds that only -EIO is tolerated and other errors leave the store loaded. Where adds facts_blobstore-patches.md C7.",
+    "source": "item 02-8; facts_blobstore-patches C7; teardown-dirty-blob"
+   },
+   {
+    "where": "Part B, B14 (extended)",
+    "what": "Added: the md-llbitmap.c comment (lines 409-411) that Q2-fastpath-clean quotes marks a whole block only when its bits change within barrier_idle",
+    "source": "item 05-4; facts_kernel-raid-designs.md Q2-fastpath-clean evidence"
+   },
+   {
+    "where": "Part B, B17 (new)",
+    "what": "bdev-nvme X1-global-options, Q5-hostid-rpc and the work list called for bdev_nvme patches (per-controller retry count and timeout action; a Host ID in the attach RPC). None is forced: under decision 1 every controller on a CN is a leg, and spdk_bdev_nvme_create() takes a Host ID and an admin timeout.",
+    "source": "items 03-5, 04-6; facts_mirror-needs.md Q2-settings; attack_spdk-integration-skeptic.md could-not-break and corrected list; re-check B1.5"
+   },
+   {
+    "where": "Part B, B18 (new)",
+    "what": "module-api advice and Q5-lvstore said stopping host IO at the top idles every layer below. True for host IO; a clone copier, the lvol store's unload and the mirror's own writes keep running (C16, C13).",
+    "source": "item 04-8; snapshot-vs-clone-writer, demotion-still-writes, could-not-break"
+   },
+   {
+    "where": "Part B, B19 (new)",
+    "what": "facts_mirror-needs Q1-errors said a removed store is 'left unclean'. That holds only if the base fails the unload's writes; a writable base gets the bitmaps and clean=1; a dirty blob blocks the unload (B12).",
+    "source": "item 02-9; facts_blobstore-patches C7; demotion-still-writes; teardown-dirty-blob"
+   },
+   {
+    "where": "Part B, B20 (new)",
+    "what": "raid0-shared's risk list said a strip-crossing IO is undefined behaviour in a release build. raid0 logs and fails it; the assert is debug-only; Q3a of the same report says so. The bdev layer splits at strips first.",
+    "source": "items 01-11, 07-8; raid0-shared Q3a; checked in the SPDK tree: module/bdev/raid/raid0.c lines 95-99 (raid0_submit_rw_request)"
+   },
+   {
+    "where": "Part B, B21 (new)",
+    "what": "dnv-scope's summary said the three open section-5 defects with no dnv-side fix are all kernel pieces. A fourth, a Kubernetes entry at scope.md 861-862, also has 'no way to fix it is known'.",
+    "source": "item 06-11; dnv-scope 18; raw/reader_notes/round1/dnv-scope.md section 2"
+   },
+   {
+    "where": "Part B, B22 (new)",
+    "what": "Layering skeptic L14's 'Mayastor's documentation' quotes are DataCore Puls8 pages, which the readers took as Mayastor's product docs (prior-art a5 does too). No evidence file quotes an OpenEBS page for these points.",
+    "source": "item 08-7; L14 evidence URLs; raw/reader_notes/round1/prior-art.md lines 206-207"
+   },
+   {
+    "where": "Part C, C1 (extended)",
+    "what": "Pointer added: the layering skeptic counts the voters another way (part E)",
+    "source": "item 08-6"
+   },
+   {
+    "where": "Part C, C14 (extended)",
+    "what": "Where adds facts_blobstore-patches.md C1-cost-and-interactions (the place that shows the skip unsafe)",
+    "source": "item 02-1"
+   },
+   {
+    "where": "Part C, C21 (extended)",
+    "what": "First cell adds facts_module-api-and-suspend.md Q1-stability ('Pin an LTS release if point-release ABI stability matters')",
+    "source": "item 04-4"
+   },
+   {
+    "where": "Part D, D1 (extended)",
+    "what": "Names prior-art f2 (0.2 to 0.3 ms per read; 50 to 80 s for a 1 TiB slice)",
+    "source": "item 06-10"
+   },
+   {
+    "where": "Part D, D14 (new)",
+    "what": "Opinion 2's 'SPDK patches: Two, on the DN' is the readers' count, not a worked list. L15 says 'two or three'. Nobody examined whether the DN also needs the allocation-window fix or the close fix.",
+    "source": "item 08-4; layering L14, L15; DECISIONS.md O1"
+   },
+   {
+    "where": "Part D, D15 (new)",
+    "what": "Opinion 2's '(Mayastor, Longhorn)' label for thin under the mirror. Confirmed for Mayastor (P1). For Longhorn only raid1 over NVMe-oF replica lvols is confirmed (P5), plus per-disk lvol stores and snapshot-based rebuilds (prior-art a1, g1); thin replicas were not read.",
+    "source": "item 08-8; re-check P1, P5; prior-art a1, g1"
+   },
+   {
+    "where": "Part E (two changes)",
+    "what": "The takeover-time item names prior-art f2. New item: which legs count toward a start while a fourth leg exists (protocol skeptic: n-m+1 fenced over configured legs; layering skeptic: only committed in-sync voters, two of old and two of new; nobody combined them).",
+    "source": "items 06-10, 08-6; attack_mirror-protocol-breaker.md changes; attack_layering-and-shape-skeptic.md L11"
+   },
+   {
+    "where": "Part F intro",
+    "what": "Says each line names the round 1 first-said place where one is known, and that one detail (R2.4) comes from the check of the briefs",
+    "source": "needed for the extended lines"
+   },
+   {
+    "where": "Part F, R1.1-R1.6, R2.3, R2.5 (extended)",
+    "what": "Round 1 first-said places added: raid1-io Q1, Q2-crash, X-rebuild-error-path, Q9-one-rebuild, Q6-thresholds; raid-assembly-rebuild Q4-ack-before-record, Q4, X-sb-write-fail-hang, Q7-grow-replace, X-raid0-member-loss. R1.4 adds: the superblock write is the only IO during the quiesce, and early -ENOMEM/-EINVAL errors take the same path. R1.5 adds: the handler may run on garbage; the rebuild target and the second part of a split write are included.",
+    "source": "items 01-2 to 01-8, 01-10; re-check spdk_raid1-durability.md R1.1-R1.6, spdk_raid-assembly.md R2.3, R2.5"
+   },
+   {
+    "where": "Part F, R2.4 (extended)",
+    "what": "First said raid-assembly-rebuild Q10-ownership. Caveat: bdev_examine pulls in by UUID only members already registered; a later member is examined only if a bdev_examine call names it.",
+    "source": "item 01-9; checked in the SPDK tree: module/bdev/raid/bdev_raid.c 3784-3824, 3915-3921; lib/bdev/bdev.c 714-729, 837-871; integration skeptic could-not-break (allowlist)"
+   },
+   {
+    "where": "Part F, L1.4 (extended, the reviewer's text kept)",
+    "what": "Adds: in the plan's stack no Flush reaches the media; ops-engineering OPS-01 quotes the stale comment as evidence",
+    "source": "items 04-2, 06-6; re-check L1.4"
+   },
+   {
+    "where": "Part F, L2.1 and L2.3 (extended)",
+    "what": "L2.1: first said lvol-core Q4a and lvol-features Q8c with its summary; a failover is an unclean load unless the store was loaded clean and unchanged since. L2.3: first said lvol-features Q2a; adds the external-snapshot clone, and 'two IO threads, or a write and an unmap'.",
+    "source": "items 02-5, 02-6, 02-11; re-check L2.1, L2.3"
+   },
+   {
+    "where": "Part F, N1.3 and B1.5 (extended)",
+    "what": "N1.3: first said nvmf-target Q3-ns-masking; new connects wait too; a drain longer than KATO can disconnect every host; the leg is hot-removed. B1.5: first-said places bdev-nvme Q5-hostid-rpc and its work list, ticket-map A-n, ticket-safety leg-single-writer (and its summary); see B17.",
+    "source": "items 03-7, 03-4, 07-6; re-check N1.3 and other findings; B1.5"
+   },
+   {
+    "where": "Part F, M1, P3, P4, P5, P6, P10 (extended)",
+    "what": "First-said places ticket-liveness TL-12, prior-art a4, a2/a5, a1, c1, summary item 1. Details: a non-shared nexus is trusted with all healthy replicas; the dirty map is kept per core, lost on re-creation, then only a full rebuild; the 2023 design allows a local lvol; the two code paths that skip the Ceph wait; ceph-nvmeof 1.0.0 made HA optional.",
+    "source": "items 07-7, 06-1 to 06-5; re-check M1, P3-P6, P10"
+   }
+  ],
+  "rejected": [
+   {
+    "item": "04-3 (ops-engineering OPS-04 and claim check 3: the plan needs a fork; 'a branch is still needed only if an lvol store sits on the mirror')",
+    "why": "Not a correction. OPS-04's conclusion, that a branch is needed, still holds. Only its reasons changed, and the author's decisions changed them, not a later check. The item's 'only if an lvol store sits on the mirror' is not supported: DECISIONS.md row 6, drawn from opinion 2's table and layering L14/L15, needs two patches on the DN for thin under the mirror too. G1, G6 and DECISIONS.md row 6 already carry the rest."
+   },
+   {
+    "item": "06-9 (dnv-arch 7 snapshot and delete rules from memory, read in source by lvol-features Q1a and Q1c)",
+    "why": "A confirmation, not a correction. lvol-features (same round) read the rules in source and they agree with dnv-arch 7's memory note. Nothing changed; the checker itself calls it 'a confirmation in detail rather than a reversal'."
+   },
+   {
+    "item": "08-5 (model run grant_not_renewed shows no violation, yet the protocol skeptic requires renewing the grant every term)",
+    "why": "It rests only on raw/mirror_label_model (results.txt line 28, model.py CONFIGS), not on an evidence file. The evidence file cites only base3_deep and final_rules. It is one reader's bounded model against the same reader's rule, not two readers disagreeing. A bounded run (depth 9, four terms, without the single-leg rule) that finds no violation does not settle the rule either way."
+   }
+  ],
+  "remaining_problems": [
+   "README.md, section 'Unfinished: the checking of the briefs', still says CORRECTIONS.md has only parts A to E and that the refinements live only in the briefs. METHOD.md says the checker completed parts A to F; part G is not mentioned. Both files are outside this task.",
+   "The briefs do not yet carry the new rows: topics/01 (B20, the R2.4 caveat), topics/02 (A27, B19, the L2.1 consequence), topics/03 (A23, B17), topics/06 (B21, B22, D15), topics/07 (A11 for TL-07, A22, A23, A24), topics/08 (B18, D14, D15, the new part E item).",
+   "Item 08-5 (the model finds no violation without renewing the grant) is recorded nowhere outside raw/. It could go to TO_MEASURE.md or DECISIONS.md as a point for the state-machine check the reviewer advises.",
+   "G6 says a branch is 'not reachable if an lvol store sits on the mirror'. A reader could take that to mean thin under the mirror needs no branch, but DECISIONS.md row 6 and the new D14 say two DN patches are still needed. G's content was kept as instructed; its pointers (and those of G1-G9) check out against the evidence.",
+   "raid0-shared's risk line also names 'adding a member to an offline raid0' as assert-only. That was not read again in the SPDK tree; Q5b marks it inferred. B20 covers only the strip-crossing IO.",
+   "A11 states all-paths-drop's reconnecting case for 7.0 only. M3 quotes only the LIVE case of the 7.4-rc5 code, so whether a reconnecting controller still counts there is not shown by the evidence.",
+   "Some checker items were slightly inaccurate, and the rows were written to the evidence instead: 01-10 (raid0-shared Q5b already said the offline raid0 keeps its claims, so only X-raid0-member-loss is named); 02-3 (lvol-core's summary does not mention growth room; B8 is unchanged); 04-2 (OPS-01 quotes the stale comment as evidence but does not say it in its own words); 06-8 (dnv-arch 11 only named the RPCs to check)."
+  ]
+ },
+ "briefs": {
+  "target": "topics/01_spdk_raid.md, topics/03_spdk_nvmf_target_and_bdev_nvme.md, topics/05_linux_host_and_kernel_raid_designs.md, topics/08_custom_mirror_gate_and_layering.md (under /home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation/)",
+  "items_considered": 13,
+  "already_covered": 4,
+  "added_or_changed": [
+   {
+    "where": "topics/01_spdk_raid.md, 'Facts that matter only for what is set aside', bullet 2 (line 172)",
+    "what": "WAS: 'Brief 07 also has the admission module that the raid0 reader sketched, one identity exported by several nodes, and the move of a slice by a second bdev_nvme path (raid0-shared Q5c, Q6, Q8).' Brief 01's own checker had already moved the [checked] tag and repointed it to Q7a, Q7b, Q7d and T1.1 to T1.3, but this part was left with a pointer and no tag. NOW: three sentences, each with its own tag. 'The ticket admission could be a module of its own on top of each slice lvol, used by the local raid0 and by the export. [inferred] (raid0-shared Q8)'. 'Several nodes can export one identity, but only because the control plane passes every value. [read] (raid0-shared Q6)'. 'A slice can move to another node by a second bdev_nvme path while its raid0 stays as it is; this works only for members that are bdev_nvme bdevs. [inferred] (raid0-shared Q5c; the second path itself: bdev-nvme-recheck B1.3)'. I left out the word 'passthru' on purpose: the header says the brief names the stock passthru module only once.",
+    "source": "evidence/round1_spdk_source/raid0-shared.md: Q8 (inferred_from_source, medium), Q6 (verified_in_source, no round 2 re-check found), Q5c (inferred_from_source, medium); evidence/round2_verification/spdk_bdev-nvme.md B1.3 (confirmed: second path, bdev kept, raid not disturbed)"
+   },
+   {
+    "where": "topics/01_spdk_raid.md, 'Maturity and tests', bullet 2 (line 130)",
+    "what": "WAS: one [checked] tag (raid1-io Q10-tests; raid1-recheck, other findings) over the whole bullet. That included the list of what the tests cover, the issue 3703 origin, and 'a member that never answers' and 'overlapping writes'. No re-check states those. NOW split. (a) What the tests cover, plus 'a member that never answers' and 'overlapping writes' as not covered: [read] (raid1-io Q10-tests). (b) The NVMe/TCP test passes if the target does not crash; no test kills and compares, fails a superblock write, injects a rebuild error or brings two members back; the unit-test stand-ins, now worded exactly ('superblock write always succeeds, quiesce calls back at once, member lookup stubbed'): [checked] (raid1-io Q10-tests; raid1-recheck, other findings). (c) Added to reproduce a use-after-free (issue 3703): [read] (raid1-io Q10-tests).",
+    "source": "evidence/round1_spdk_source/raid1-io.md Q10-tests; evidence/round2_verification/spdk_raid1-durability.md, other findings, last bullet; R1.5 (lookup stub)"
+   },
+   {
+    "where": "topics/01_spdk_raid.md, 'raid1: timeouts', bullet 2 (line 68)",
+    "what": "WAS: 'The limit must come from bdev_nvme.' sat under [checked] (raid1-io Q4; bdev-nvme-recheck B1.1). B1.1 confirms only the default-settings facts. NOW: 'The limit must come from bdev_nvme. [inferred] (raid1-io Q4)'. The rest keeps [checked] (raid1-io Q4; bdev-nvme-recheck B1.1).",
+    "source": "raid1-io Q4 ('The bound must come from the base bdev'); spdk_bdev-nvme.md B1.1"
+   },
+   {
+    "where": "topics/01_spdk_raid.md, raid0, bullet on member errors (line 147)",
+    "what": "WAS: pointer (raid0-shared Q5a; fence-recheck N1.4; plumbing-recheck T1.3; host-mechanics H3, H7; module-api Q6-error-mode). It named no re-check that confirms 'stays online. It never removes a member.' NOW: the pointer adds 'raid-assembly-recheck R2.5 for the first two sentences'.",
+    "source": "evidence/round2_verification/spdk_raid-assembly.md R2.5 (confirmed; its tested claim includes 'raid0 does not drop a member on IO errors alone')"
+   },
+   {
+    "where": "topics/05_linux_host_and_kernel_raid_designs.md, 'Not checked', the bullet on the Linux 7.3 tree (line 378)",
+    "what": "WAS: 'Two round-3 readers used it for a few files. ... (mirror-needs questions; module-api Q3-drain; spot checks S2, S3)'. NOW: 'Three round-3 readers used it for a few files: the reader of what a mirror needs (block/fops.c, dm-raid1.c and md-llbitmap.c), the module API reader (dm.c) and the layering attack (two device-mapper documents). ... (mirror-needs questions; module-api Q3-drain, Q7-custom-module; layering L1; spot checks S2, S3)'.",
+    "source": "facts_mirror-needs.md lines 16 and 875 (questions list; also evidence lines 510, 554, 724); facts_module-api-and-suspend.md line 323 (Q3-drain, linux-7.3 dm.c 3042-3044) and line 775 (Q7-custom-module, dm.c 669-675); attack_layering-and-shape-skeptic.md L1, lines 47 and 53 (linux-7.3 Documentation/admin-guide/device-mapper persistent-data.rst and thin-provisioning.rst)"
+   },
+   {
+    "where": "topics/05_linux_host_and_kernel_raid_designs.md, 'Where the evidence is'",
+    "what": "WAS: no short name for the layering skeptic. NOW: added 'layering = evidence/round3_custom_modules/attack_layering-and-shape-skeptic.md (objection L1)', so the new pointer resolves.",
+    "source": "pointer rule of the task"
+   },
+   {
+    "where": "topics/08_custom_mirror_gate_and_layering.md, section 2 'Threads and controllers', 'Not settled (readers differ)' bullet (line 164)",
+    "what": "WAS: '... Two skeptics ask for one controller for each pair of CN and DN. Nobody fitted the rule to that. The duplicate-host policy compares only the Host ID and the listener. [checked] (fence-recheck N1.2)'. So the [checked] tag also covered the schedule 4 statement and the claim about the skeptics. NOW: 'the rule of schedule 4 was written with one listener for each leg, which goes with one controller for each leg. [inferred] (breaker O2, schedule 4)'. 'The integration skeptic asks for one controller for each pair of CN and DN, and the mirror reader advises the same. The layering skeptic does not choose: one controller for each DN with a fence for each side (a gate keyed by the term, or namespace masking), or one for each leg with smaller queues. [inferred] (integration channels-and-connections; mirror-needs Q6-threads; layering L5)'. Then N1.2 [checked] on its own. Then 'Nobody fitted the rule to that...' [inferred].",
+    "source": "attack_spdk-integration-skeptic.md channels-and-connections (proposed change); facts_mirror-needs.md Q6-threads ('Use one controller per disk node'); attack_layering-and-shape-skeptic.md L5 (proposed change: decide the granularity); attack_mirror-protocol-breaker.md O2 and schedule 4 ('one listener per leg'); spdk_nvmf-fence-and-errors.md N1.2"
+   },
+   {
+    "where": "topics/08_custom_mirror_gate_and_layering.md, 'Open questions', the (readers differ) item on schedule 4 (line 413)",
+    "what": "WAS: 'Two skeptics want one controller for each pair of CN and DN ...'. NOW: 'The integration skeptic and the mirror reader want one controller for each pair of CN and DN, where the duplicate-host policy acts on all legs of a DN at once; the layering skeptic leaves the choice open.' The pointer adds mirror-needs Q6-threads.",
+    "source": "same as above"
+   },
+   {
+    "where": "topics/08_custom_mirror_gate_and_layering.md, Corrections table, R5 row (host NQN per side)",
+    "what": "WAS: '...: one controller for each pair of CN and DN, with namespace masking, instead.' That read as the agreed fix of all the cited readers, layering L5 included. NOW: 'The integration skeptic proposes one controller for each pair of CN and DN, with namespace masking, instead; the layering skeptic leaves that choice open.'",
+    "source": "integration channels-and-connections; layering L5; matches CORRECTIONS.md C10 ('avoids that') and DECISIONS.md O4 (open)"
+   },
+   {
+    "where": "topics/08_custom_mirror_gate_and_layering.md, section 3, the DN gate bullet (line 205)",
+    "what": "ADDED after the host-identity sentence: 'The integration skeptic therefore puts the fence for each CN in the target's host list or in namespace masking, not in a gate. [inferred] (integration module-limits)'. Section 3 now states all three positions of CORRECTIONS.md part E: mirror-needs advises the gate; module-limits says the fence must be the host list or masking; module-api says a gate for each CN is possible with keyed shared claims that no in-tree module uses.",
+    "source": "attack_spdk-integration-skeptic.md module-limits ('must be the target's host list or namespace masking, not dnv_switch'); facts_mirror-needs.md advice; facts_module-api-and-suspend.md Q2-facilities-1; CORRECTIONS.md part E, first item"
+   },
+   {
+    "where": "topics/08_custom_mirror_gate_and_layering.md, Corrections, 'Earlier statements' table",
+    "what": "REMOVED the row 'mirror-needs advice: the gate before each side on the DN is the fence for each CN. | A gate cannot see which host sent an IO; both ways stay open. | integration module-limits; module-api Q2-missing'. It listed an open disagreement as a correction. The point is now open in every place: section 3, Open questions (readers differ), and 'Needed only for some choices'.",
+    "source": "CORRECTIONS.md part E (treats it as open, not decided)"
+   },
+   {
+    "where": "topics/08_custom_mirror_gate_and_layering.md, section 6, patch 3 row",
+    "what": "ORIGINAL: '(metadata pages for 100 clusters, fixed at creation)' and 'Growth by eight ... eight times longer' [checked] (L2.2). Brief 08's own checker had made it: 'bitmap pages reserved at creation for a stated largest size | In stock code the room to grow comes from the metadata ratio, so growing eightfold needs ratio 800 and an eightfold scan. [checked] for the rule (lvol-load-recheck L2.2); the eightfold figure is [inferred] (blob-patches C8; integration scan-sum-on-app-thread)'. NOW, Patch cell: 'a creation option that reserves bitmap pages for a stated largest size'. NOW, Why cell: 'The metadata ratio sets the size of the metadata region when the store is created: that many pages for each 100 clusters, so the default of 100 gives one page for each cluster. The region never grows. A store can grow only as far as the bitmap pages reserved at creation reach. Their number follows from the size of the metadata region or from the number of clusters at creation, whichever is larger. [checked] (lvol-load-recheck L2.1, L2.2)'. Then: 'So a store that must grow to eight times its first size needs ratio 800, and that makes the metadata region and the unclean scan eight times larger. [inferred] (blob-patches C8-growth; layering L10; integration scan-sum-on-app-thread)'. This keeps the definition the old note was reaching for, ends the mixed two-tag form, and adds L10.",
+    "source": "spdk_lvol-load-growth-snapshot.md L2.1 (claim confirmed: region sized at creation as clusters x ratio / 100, default 100 = one page per cluster) and L2.2 (claim and correction confirmed: limit fixed at creation by the reserved mask; M = max(f(md_len), f(C0)); region never grows); facts_blobstore-patches.md C8-growth (creation option that reserves bitmap pages for a stated maximum, 60 to 70 lines; ratio 800 makes the region and scan eight times larger); layering L10; integration scan-sum-on-app-thread"
+   },
+   {
+    "where": "topics/08_custom_mirror_gate_and_layering.md, section 6, the bullet on upstream reviews (line 270)",
+    "what": "Brief 08's checker had already fixed the date. But it said 'The three reviews' where the section names four review numbers. WAS: 'The three reviews were open (status NEW, last changed between 2026-11-17 and 2026-12-02) when the reader read them on 2026-12-04 through a web tool that summarises pages.' NOW: 'The state of the upstream reviews named in this section (29556, 29555, and 29524 with 29525) was read on the web on 2026-12-04, by one reader, through a tool that summarises pages. All were open, with status NEW. Their last update was between 2026-11-17 and 2026-12-02.' Still [web].",
+    "source": "facts_blobstore-patches.md UPSTREAM-open-changes ('Three exist as open ... 29555 ..., 29556 ..., and 29524 ... with 29525 for lvol'; status NEW, last updated 2026-11-17 to 2026-12-02, read that day through a summarising tool); integration patch-list-incomplete (the state was read by the earlier reader, not by the skeptic)"
+   },
+   {
+    "where": "topics/08_custom_mirror_gate_and_layering.md, 'Not checked', the 'Not combined' bullet (line 402)",
+    "what": "ADDED at the end: '..., so the designer must take one count or write a rule that combines them.' The two different fenced-leg counts are now stated as a choice. No new (readers differ) mark was added, so the In-short count of eleven still holds (7 + 4, recounted).",
+    "source": "attack_mirror-protocol-breaker.md O1 and changes (n-m+1 fenced legs of n configured); attack_layering-and-shape-skeptic.md L11 and changes (only committed in-sync legs count)"
+   }
+  ],
+  "rejected": [
+   {
+    "item": "ALREADY FIXED, brief 03: 'Not checked' still saying that nobody read whether the duplicate-host refusal carries the DNR bit",
+    "why": "Brief 03's checker (change 78) already rewrote line 285 from spot check S2: Internal Device Error with DNR clear over NVMe/TCP, and Linux 7.3 keeps reconnecting. Lines 27, 59, 88 and 190 agree. Checked against reviewer_spot_checks.md S2. No edit."
+   },
+   {
+    "item": "ALREADY FIXED, brief 03: memory per NVMe/TCP connection must read the same everywhere",
+    "why": "Facts 6 (line 100), the Corrections row (line 262), 'Not checked' (line 281) and Facts 9 (line 131) all say: an estimate of 0.65 to 0.9 MiB per queue pair, the 1.5 MiB counts two queue pairs, not measured. Checked against nvmf-target Q11-limits-memory (about 0.9 MiB), ops OPS-08 (1.5 MiB per leg connection), raw/reader_notes/round1/ops-engineering.md section 1 (0.75 to 0.9 MiB per queue pair; the leg connection is admin plus one IO queue), layering L5 (20 GiB) and integration channels-and-connections (27 GiB) for 30,720 connections. No edit."
+   },
+   {
+    "item": "ALREADY FIXED, brief 05: 'Not checked' still saying that nobody read whether the duplicate-host refusal carries DNR",
+    "why": "Brief 05's checker (change 64) already rewrote line 383 from spot check S2. Line 384 is about a different path: the Connect of a host removed by nvmf_subsystem_remove_host. S2 does not settle it, so it rightly stays open. No edit."
+   },
+   {
+    "item": "ALREADY FIXED, brief 08: the eleven '(readers differ)' marks",
+    "why": "Brief 08's checker (changes 0 and 28) added them. I recounted: 7 under Open questions and 4 under Not checked, matching the In-short line. Each Facts bullet marked '(readers differ)' has a matching choice. The writer's ten unresolved contradictions plus the membership-truth point are all present, and so are all eight items of CORRECTIONS.md part E."
+   },
+   {
+    "item": "Adding the fenced-leg count (configured legs vs committed in-sync legs) as a twelfth '(readers differ)' point",
+    "why": "The two skeptics propose different counts, but neither file says the other is wrong. The brief already states both rules and that nobody combined them. Calling it a contradiction would rest on my own reasoning. I stated it as a choice in 'Not checked' instead and left the In-short count at eleven. The reviewer may decide otherwise."
+   },
+   {
+    "item": "Splitting brief 01 line 34 ('completes when all have answered ... as slow as the slowest member') away from its [checked] tag",
+    "why": "R1.1's verdict text does not restate it. But R1.1 quotes the code that decides it: raid1.c 286-288 sets base_bdev_io_remaining to num_base_bdevs, and 297-299 counts a missing slot as a failed part. The second reader read the same code, so I left it."
+   },
+   {
+    "item": "Re-tagging brief 01 line 109 ('no owner, host, lock or epoch') and line 71 ('which every bdev on that controller shares')",
+    "why": "R2.4 confirms that nothing in the superblock records an owner. T1.4 confirms that a raid sends a reset to every member and that bdev_nvme resets its controllers. raid0-shared X5-reset says the controller is shared by every volume behind it. I judged both within what the re-checks confirm and left them."
+   }
+  ],
+  "remaining_problems": [
+   "Brief 01 line 172: the slice-move point rests on raid0-shared Q5c (inferred, medium). Only the bdev_nvme second-path mechanism was re-checked (B1.3), so the move itself is still one reader's reasoning.",
+   "Brief 08: the fenced-leg count is still left to the designer. The protocol skeptic counts configured legs; the layering skeptic counts only committed in-sync legs. Whether this counts as a '(readers differ)' point is a judgement call for the reviewer.",
+   "Brief 03 line 100 says the 20 GiB total is 'about 0.65' MiB per queue pair. The exact quotient is 20 GiB / 30,720 = 0.67 MiB. This rounding was left as the brief's checker wrote it; it is within the stated 0.65 to 0.9 range.",
+   "Brief 08 section 6 header still points to 'blob-patches LIST, C1, C4, C7, C8, C9' with short item names. C9 matches two headings (C9-allocation-window and C9-other). I did not touch this pointer.",
+   "Nothing was built or run. Every change above is a reading of the evidence files. One extra point was read in the SPDK tree: module/bdev/raid/bdev_raid.c lines 3389-3416 and 3851-3856. It confirms that a superblock with the raid's own UUID is refused when the raid has no superblock. This supports brief 01 line 141 as it stands; no text was changed for it."
+  ]
+ }
+}

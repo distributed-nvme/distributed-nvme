@@ -1,0 +1,30 @@
+# results of model.py (final version), one line per rule variant; written by the mirror-protocol-breaker reviewer
+# violations = schedules found where a start source lacks an acknowledged write (I2) or an in-sync leg is stale (I3)
+=== base3: states=233662 violations=0 ambiguous-equal-keys=0
+=== base3_ackc: states=186985 violations=0 ambiguous-equal-keys=0
+=== base3_deep: states=1367165 violations=0 ambiguous-equal-keys=0
+=== base3_ackc_deep: states=1058558 violations=0 ambiguous-equal-keys=0
+=== literal3: states=289223 violations=324 ambiguous-equal-keys=0
+=== literal3_ackc: states=219485 violations=0 ambiguous-equal-keys=0
+=== literal_ackc_deep: states=1130578 violations=1908 ambiguous-equal-keys=0
+=== literal_ackc_nosingle: states=981676 violations=0 ambiguous-equal-keys=0
+=== fixed_ackc_nosingle: states=880252 violations=0 ambiguous-equal-keys=0
+=== no_label_on_rb: states=337921 violations=456 ambiguous-equal-keys=0
+=== no_label_on_rb_ackc: states=252448 violations=0 ambiguous-equal-keys=0
+=== naive_promo: states=125244 violations=3042 ambiguous-equal-keys=0
+=== rb_fail_ignored: states=150038 violations=576 ambiguous-equal-keys=0
+=== four_legs_rmin2: states=303421 violations=276 ambiguous-equal-keys=0
+=== four_legs_rmin3: states=157479 violations=0 ambiguous-equal-keys=0
+=== four_legs_min3: states=106344 violations=0 ambiguous-equal-keys=0
+=== grant_not_in_start: states=764770 violations=5160 ambiguous-equal-keys=0
+=== literal_grant: states=847382 violations=18036 ambiguous-equal-keys=0
+=== grant_in_start: states=932548 violations=0 ambiguous-equal-keys=0
+=== base3_recreate: states=2279575 violations=0 ambiguous-equal-keys=0
+=== recreate_reuse_gen: states=2283932 violations=5688 ambiguous-equal-keys=105960
+=== recommended_all: states=1530744 violations=0 ambiguous-equal-keys=0
+=== recommended_all_norecreate_deep: states=4192533 violations=0 ambiguous-equal-keys=0
+=== grant_record_absolute: states=897442 violations=324 ambiguous-equal-keys=0
+=== literal_ackc_nosingle_grant: states=2183226 violations=0 ambiguous-equal-keys=0
+=== grant_not_renewed: states=2754103 violations=0 ambiguous-equal-keys=0
+=== final_rules: states=1430937 violations=0 ambiguous-equal-keys=0
+=== final_rules_norecreate_deep: states=3713395 violations=0 ambiguous-equal-keys=0
