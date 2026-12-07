@@ -1,0 +1,9 @@
+# Anchored patterns only: the fork has a directory changelog.d/ and directories named like C files.
+/spdk-26.09
+/spdk-26.09-rel
+/build
+/build-rel
+/results
+/local.env
+__pycache__/
+*.pyc
