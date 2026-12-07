@@ -1,5 +1,9 @@
 # ticket-liveness: working notes
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
 Area: what the ticket design and the multi-active layout cost in refusals, retries,
 latency and throughput, and how a Linux host behaves (3 controller nodes, all ANA
 optimized, round robin).
@@ -9,19 +13,19 @@ Basis tags used below:
 - [I] inferred_from_source: follows from what I read, with a reasoning step.
 - [M] from_memory_unverified: my own knowledge of Linux, not checked here.
 - [SIM] result of my own small model (not a measurement). Scripts:
-  /tmp/claude-1000/s/625228619672/scratchpad/ticket-liveness-sim/{sim.py,more.py,age.py,sched.py}
+  <scratch>/ticket-liveness-sim/{sim.py,more.py,age.py,sched.py} (session scratch, not kept)
 
 Paths:
-- spec = /home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md
-- SPDK = /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 (VERSION 26.09.0)
-- dnv  = /home/yupeng/tasks/distributed-nvme
+- spec = docs/investigation/context/ticket-admission-spec.md
+- SPDK = spdk-26.09 (VERSION 26.09.0)
+- dnv  = <main-checkout>
 - kernel headers only = /usr/src/linux-hwe-7.0-headers-7.0.0-44
 
 ## 0. What could and could not be checked
 
 - There is NO Linux kernel source tree on this machine. /usr/src holds only header
   packages (6.14, 7.0); no drivers/nvme/host/*.c, no block/*.c, no lib/sbitmap.c;
-  nothing under /home/yupeng/tasks either. So every statement about nvme multipath,
+  nothing under <home>/tasks either. So every statement about nvme multipath,
   blk-mq requeue and the tag allocator is [M], except these pieces:
   - include/linux/sbitmap.h:311-316 [V]: "This one is special, since it doesn't
     actually clear the bit, rather it sets the corresponding bit in the ->cleared mask

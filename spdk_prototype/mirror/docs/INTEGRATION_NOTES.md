@@ -1,8 +1,12 @@
 # Integration notes (dnv_mirror)
 
+> Carried 2026-12-06 from the mirror's worktree; paths rewritten mechanically to this folder's
+> layout, nothing else changed (labels: the note atop [ARCHITECTURE.md](ARCHITECTURE.md)). SPDK paths
+> without a prefix mean SPDK's own tree. Superseded by README.md: "Build commands" (marked).
+
 The integration of the parallel implementation (format, io, owner, core,
 fill, rpc, build system and test app, VM harness), 2026-12-06. The design
-(`mirror-design/`), `ARCHITECTURE.md` and `DESIGN_ISSUES.md` stay the
+(`mirror/design/`), `ARCHITECTURE.md` and `DESIGN_ISSUES.md` stay the
 authority. No design safety rule was weakened: superblock targets, the
 start rule, the anchor rule, start all or nothing, exclusion before
 acknowledgement, and the frozen write guard. One change makes exclusion
@@ -12,7 +16,7 @@ before acknowledgement stricter (item 1 below).
 
 - `make -j8` (module, app, unit tests): builds with zero warnings
   (debug + ASan + UBSan, `-Werror`). The module also compiles cleanly at
-  `-O2` (`DEBUG=0 SAN=0`, compile only). Every `module/*.c` file passes the
+  `-O2` (`DEBUG=0 SAN=0`, compile only). Every `mirror/module/*.c` file passes the
   task's per-file compile check with zero warnings.
 - `make check-app`: ok. dnv_tgt has 213 RPC registrations, 14 of them
   dnv_mirror's, plus `dnv_mirror_lease_flag`. `make app WITH_MIRROR=0` also
@@ -32,24 +36,26 @@ before acknowledgement stricter (item 1 below).
 
 ## Build commands
 
-From `/home/yupeng/tasks/dnv/mirror`:
+Superseded by README.md (this section describes the layout before the repackaging).
+
+From `<mirror-worktree>`:
 
 ```
 make -j8                 # module + app + unit tests
 make -j8 module app      # libdnv_mirror.a and build/bin/dnv_tgt
 make check-app           # dnv_tgt carries the expected RPCs
-make unit-run            # build and run test/unit/*_ut.c (TMPDIR for dnvtest_ut's journal file)
+make unit-run            # build and run mirror/test/unit/*_ut.c (TMPDIR for dnvtest_ut's journal file)
 make app WITH_MIRROR=0   # dnv_tgt without the module
 ```
 
-The task's per-file compile check, for each `module/<f>.c`:
+The task's per-file compile check, for each `mirror/module/<f>.c`:
 
 ```
 gcc -std=gnu11 -g -O0 -DDEBUG -Wall -Wextra -Wno-unused-parameter \
   -Wno-missing-field-initializers -Wmissing-declarations -fno-strict-aliasing \
   -Wformat -Wformat-security -D_GNU_SOURCE -fno-common -Werror \
   -fsanitize=address,undefined -fno-omit-frame-pointer -I module \
-  -I spdk/build/include -c module/<f>.c -o <obj>/<f>.o
+  -I spdk-26.09/build/include -c mirror/module/<f>.c -o <obj>/<f>.o
 ```
 
 ## Before the integration
@@ -147,11 +153,11 @@ compiler cannot check.
    - A read decodes the block at LBA L as the pattern of L - lba_offset
      (runs keyed by the read LBA). A write stamps L - lba_offset.
    - Refused when larger than `offset_blocks`.
-   - `test/harness/checker.py` detects the parameter by itself. Its
+   - `mirror/test/harness/checker.py` detects the parameter by itself. Its
      "HEADER-NEEDED" comment is now out of date; that file is not mine to
      edit.
    - Covered by `test_lba_offset` in dnvtest_ut.
-10. **Unit tests moved into `test/unit`.** The other agents' self-checking
+10. **Unit tests moved into `mirror/test/unit`.** The other agents' self-checking
     scratch tests lived only in the scratchpad, which a reboot clears. They
     are now `io_ut.c`, `owner_ut.c`, `fill_ut.c` and `dnvtest_ut.c`, with
     fragments `owner_ut.mk`, `fill_ut.mk` and `dnvtest_ut.mk`.
@@ -161,7 +167,7 @@ compiler cannot check.
       journal path.
     - The rpc agent's harness only prints responses (no self-check), so it
       stays a scratch tool at
-      `/tmp/claude-1000/s/496649923770/scratchpad/rpctest/harness.c`.
+      `<scratch>/rpctest/harness.c` (session scratch, not kept).
 11. **Header comments**: `dnv_leg_install` / `dnv_leg_close` (an installed
     leg may be taken by any channel once the io_device exists, so close it
     only after a detach or the unregister callback); `dnv_sbw_request`
@@ -169,7 +175,7 @@ compiler cannot check.
     `promoting` is set); `dnv_sbw_idle`; `dnv_owner_send` (sending never
     fails in SPDK 26.09).
 
-## Header changes applied (`module/dnv_mirror_internal.h`, `module/include/dnv_mirror.h`)
+## Header changes applied (`mirror/module/dnv_mirror_internal.h`, `mirror/module/include/dnv_mirror.h`)
 
 - `struct dnv_fail_report`: added `bool no_exclude` (false from `dnv_fail_report_alloc`).
 - `dnv_leg_read_sb(struct dnv_mirror *m, uint8_t slot, void *buf8k, dnv_leg_read_sb_cb cb, void *arg)`.
@@ -263,7 +269,7 @@ compiler cannot check.
      - `async_fini`;
      - the RPC shutdown hook;
      - the partly written remove (doubt 1).
-   - `test/harness/checker.py`: its HEADER-NEEDED comment is now satisfied.
+   - `mirror/test/harness/checker.py`: its HEADER-NEEDED comment is now satisfied.
 3. **Hangs that rely on bdev_nvme.** A leg reset that never completes holds
    a probe (and so a create, start or re-add) and the teardown, and with
    `async_fini` also the application's shutdown. This relies on bdev_nvme's
@@ -273,14 +279,14 @@ compiler cannot check.
    by name cannot reach them; freeze by group can. They finish or fail on
    their own (probe deadlines).
 5. **Nothing has run in a real SPDK process.** The module tests on the VM
-   (test/harness) are the next step. Expect first-run fixes.
+   (mirror/test/harness) are the next step. Expect first-run fixes.
 6. **Mocked unit tests.** owner_ut and fill_ut mock the other files and
    SPDK, so they check each file against its contract, not the files
    together. io_ut uses SPDK's simulated threads with fake legs.
 
 # Fix round 1 (2026-12-06)
 
-Six engineers fixed the 27 confirmed findings of `review/review1.json` in
+Six engineers fixed the 27 confirmed findings of `mirror/docs/review/review1.json` in
 parallel (owner-io, fill, core, dnvtest, harness, unit), then an integrator
 reconciled them. No design safety rule was weakened. Two rules are now
 stricter: STOPPED writes nothing, and a forced start needs a fresh term.
@@ -291,7 +297,7 @@ Nothing was run in an SPDK process. The VM runs are the next step.
 - `make -j8` (module, app, unit) builds with zero warnings: debug + ASan +
   UBSan with `-Werror`, a clean build from scratch, `-O2` (`DEBUG=0 SAN=0`)
   for the module and app, and the per-file check above for every
-  `module/*.c`.
+  `mirror/module/*.c`.
 - `make check-app`: ok. 214 RPC registrations (the new `dnvtest_read_raw`
   among them), 14 of them dnv_mirror's.
 - `make unit-run`: all 6 unit tests pass under ASan/UBSan, with no leaks:
@@ -430,7 +436,7 @@ findings (see their reports).
 
 ## Integrator changes
 
-- `module/dnv_mirror_internal.h`, comments only:
+- `mirror/module/dnv_mirror_internal.h`, comments only:
   - `DNV_RUN_STOPPED` and `dnv_legio_submit`: STOPPED writes nothing.
   - `DNV_LEG_REMOVED`: when it becomes EMPTY.
   - `desc` and `dnv_leg_install`: the RELEASE/ACQUIRE publication.
@@ -441,9 +447,9 @@ findings (see their reports).
     written.
   - `dnv_api_create`/`dnv_api_start`: -EPERM on a lost lease, and a forced
     start needs a fresh term.
-- `module/dnv_mirror_format.h`, comments only: `DNV_START_REFUSE_TERM` and
+- `mirror/module/dnv_mirror_format.h`, comments only: `DNV_START_REFUSE_TERM` and
   the `dnv_start_decide` doc block cover the forced-start term rule.
-- `module/dnv_mirror_fill.c`: the comment in `remove_drained_cb` still said
+- `mirror/module/dnv_mirror_fill.c`: the comment in `remove_drained_cb` still said
   the removed leg is a target of the remove superblock; it is corrected.
   Comment only.
 - `python/README.md` and the `dnv_mirror_start` docstring in

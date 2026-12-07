@@ -1,5 +1,9 @@
 # dnv-arch — working notes
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
 Area: the mechanisms and guarantees dnv's current design builds from kernel
 pieces, as a checklist of what an SPDK-based design must provide again.
 
@@ -10,9 +14,9 @@ Basis tags used below:
 - [N] not_found — looked, not found.
 
 Paths:
-- dnv repo: /home/yupeng/tasks/distributed-nvme (docs under doc/llm and doc/human)
-- spec: /home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md
-- SPDK: /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 (VERSION says 26.09.0)
+- dnv repo: <main-checkout> (docs under doc/llm and doc/human)
+- spec: docs/investigation/context/ticket-admission-spec.md
+- SPDK: spdk-26.09 (VERSION says 26.09.0)
 
 Read fully or in the relevant parts: doc/llm/README.md; architecture.md
 (System overview, object model, Cardinality limits, Data-plane device stacks,
@@ -700,7 +704,7 @@ cnagent.md CN12 (md groups) alone runs from line 1683 to 3230; Known limits
 of architecture.md from 9665 to 11390, most of them kernel md/dm/nvmet/nvme
 host behaviour read in kernel source or measured in the lab.
 
-The plan's own directory, /home/yupeng/tasks/dnv/distributed-nvme, is a
+The plan's own directory, <project-root>, is a
 fresh git repository: one commit "Initial commit" (LICENSE), with
 schema.proto (1 byte), the spec and the SPDK tree untracked [V].
 

@@ -1,5 +1,8 @@
 # Requirements for the mirror
 
+> Carried 2026-12-06 with `mirror/design/` (see the note atop [README.md](README.md)); only
+> references that left that folder were rewritten (mechanically), nothing else changed.
+
 This file says what the mirror must do for dnv, in its own words, so that
 the design can be read without any other document. `DECISIONS.md` records
 who decided what. `DESIGN.md` says how the mirror meets each requirement.

@@ -1,5 +1,9 @@
 # The custom mirror, the suspend (gate) module, clone, and where thin provisioning lives: design conclusions
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../README.md).
+
 | | |
 |---|---|
 | Covers | The design for the path the author chose on 2026-12-04: custom mirror, suspend (gate) module, clone, the place of thin provisioning, SPDK patches, procedures, sizing. It is the reviewer's draft "R" (items R1 to R10) as three skeptics corrected it. |
@@ -443,7 +447,7 @@ Other open questions:
 
 ## Where the evidence is
 
-Paths are relative to `move_to_spdk_investigation/`. In a pointer, "could-not-break", "changes", "verdict", "advice", "risks", "questions" and "other findings" name the lists at the end of a file. `CORRECTIONS.md` collects the corrections of the whole folder, those above included. Open decisions are in `DECISIONS.md`, and things to measure in `TO_MEASURE.md`.
+Paths are relative to `docs/investigation/`. In a pointer, "could-not-break", "changes", "verdict", "advice", "risks", "questions" and "other findings" name the lists at the end of a file. `CORRECTIONS.md` collects the corrections of the whole folder, those above included. Open decisions are in `DECISIONS.md`, and things to measure in `TO_MEASURE.md`.
 
 - author = `context/author_messages.md`
 - opinion-2 = `opinions/opinion_2_custom_modules.md`

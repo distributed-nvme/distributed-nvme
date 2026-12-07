@@ -1,11 +1,15 @@
 # Patch 13: Gerrit 29523 PS2, strict checks during unclean recovery (plan 6.14)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-wt`, branch `dnv/wip`. Commit `994fb37a2` "blob: validate metadata during dirty recovery"
 (author David Cheng, Signed-off-by and Change-Id kept). It sits on top of `46b409cb9` (P12c).
 
 ## Apply
 
-`git am -3 research/upstream/29523-ps2.patch`:
+`git am -3 blobstore/docs/upstream/29523-ps2.patch`:
 - `lib/blob/blobstore.c`: the 3-way merge was clean. The diff it made has the same +/- lines as the upstream
   patch (checked line by line). The dnv patches touch nothing in the `bs_load_*` replay functions that 29523
   changes. P9a's `ctx->mask = NULL` in `bs_load_grow_used_clusters_write_cpl` already fits the new
@@ -28,7 +32,7 @@ Not applicable: this is a carried upstream patch (plan 6.14).
 
 ## Green
 
-Full `make -j28` passed with no warnings. Output of `unit4.sh` after the commit (`final/summary.txt`):
+Full `make -j28` passed with no warnings. Output of `unit4.sh` after the commit (`final/summary.txt` (local only, not in the repo)):
 
     blob_ut rc=0 tests: 785/785 ran, 785 passed, 0 failed
     lvol_ut rc=0 tests: 50/50 ran, 50 passed, 0 failed
@@ -49,7 +53,7 @@ loads: the half-deleted blob fails its CRC on open and the iterator skips it. Wi
 invalid page referenced by a live chain", so **the whole store load fails with -EILSEQ**. force_recover does not
 help, because it uses the same replay.
 
-A throwaway experiment, not committed (`exp_delete_crash_test.c`, inserted with `exp_insert.py` before
+A throwaway experiment, not committed (`exp_delete_crash_test.c` (local only, not in the repo), inserted with `exp_insert.py` (local only, not in the repo) before
 `blob_flags`, suite `blob_bs_nocopy_extent`), does the following. It builds a blob with a 2-page chain (one
 large xattr, as in `blob_dirty_recovery_corrupt_chain`). It deletes the blob with
 `write_zero_threshold = 2`, so the chain page's Write Zeroes lands and the root's does not. Then it runs a dirty load.
@@ -90,14 +94,14 @@ rejects. Extent pages of a deleted blob are zeroed only after the root and chain
 ## Fixer pass (after the three reviews)
 
 Commit `994fb37a2` is **unchanged**: it stays identical to upstream 29523 PS2. Nothing was committed. The worktree
-is clean. After `make -j28` (no-op), `unit4.sh` exits 0 (`fixer-unit4/summary.txt`): blob_ut 785/785, lvol_ut 50/50,
+is clean. After `make -j28` (no-op), `unit4.sh` exits 0 (`fixer-unit4/summary.txt` (local only, not in the repo)): blob_ut 785/785, lvol_ut 50/50,
 vbdev_lvol_ut 41/41, blob_bdev_ut 8/8.
 
 ### Major (all three reviews): an interrupted delete makes the dirty load fail. Confirmed; needs the user
 
 Confirmed by reading the code and with a new unit test. `blob_persist_zero_pages()` puts the chain-page Write Zeroes
 and the root-page Write Zeroes in one batch, and the UT device applies them in submission order: chain pages
-first, root last. The instrumented run (`fixer/red-parent/thresholds_nocopy_noextent.txt`, a blob with 3 md pages)
+first, root last. The instrumented run (`fixer/red-parent/thresholds_nocopy_noextent.txt` (local only, not in the repo), a blob with 3 md pages)
 shows the half-deleted states: general_threshold 5 and 6 leave the root valid with chain page 1 (or pages 1 and 2)
 zeroed. 29523 rejects that state with -EILSEQ, and `force_recover` only forces the same replay
 (`blobstore.c` `ctx->force_recover` in the "replay?" test). Fixing it needs a new patch, so the patch list changes
@@ -117,13 +121,13 @@ To make the decision concrete, a draft fix was prepared. It is not committed any
   deleted with general_threshold 1, 2, ... until the delete succeeds, with a dirty load each time. Each load must
   succeed, and the blob must be either whole (4 clusters and the xattr, only when the delete failed) or gone
   (-ENOENT, 0 md pages claimed, all clusters free).
-  - Red on HEAD `994fb37a2` (`fixer/red-head/`): all 5 configs fail in `ut_bs_dirty_load` (load fails, bs NULL).
-  - Red on HEAD~1 `46b409cb9`, without 29523 (`fixer/red-parent/`): all 5 configs fail. The half-deleted blob opens
+  - Red on HEAD `994fb37a2` (`fixer/red-head/` (local only, not in the repo)): all 5 configs fail in `ut_bs_dirty_load` (load fails, bs NULL).
+  - Red on HEAD~1 `46b409cb9`, without 29523 (`fixer/red-parent/` (local only, not in the repo)): all 5 configs fail. The half-deleted blob opens
     with -EINVAL, and its root md page stays claimed: stock leaks the page and blob id for good. So the test is red
     without 29523 too, and 13a can go before 29523.
-  - Green with the fix on HEAD and on HEAD~1, in all 5 configs (`fixer/green-fix-on-*`). The full overlay blob_ut
+  - Green with the fix on HEAD and on HEAD~1, in all 5 configs (`fixer/green-fix-on-*` (local only, not in the repo)). The full overlay blob_ut
     passes: 790/790 on HEAD (785 + 5) and 750/750 on HEAD~1, with no ASAN or UBSAN reports.
-  - The overlay builds compile blob_ut against scratch copies of lib/blob (`fixer/build_dir.sh`, linking the
+  - The overlay builds compile blob_ut against scratch copies of lib/blob (`fixer/build_dir.sh` (local only, not in the repo), linking the
     worktree's other libs). The worktree was not modified.
 
 ### Minor (tests review): blob_dirty_recovery_multiple_extent_pages is coverage only. Confirmed; no change
@@ -143,7 +147,7 @@ identical in `dnv/p4fix` (diffed), and the draft applies there.
 
 ### Nit (tests review): the other new -EILSEQ branches are untested. Verified by experiment; not committed
 
-`fixer/exp_chain_checks.c` (not committed; output in `fixer/exp-chain-checks/`) corrupts a 2+-page chain in 5 ways,
+`fixer/exp_chain_checks.c` (local only, not in the repo) (not committed; output in `fixer/exp-chain-checks/` (local only, not in the repo)) corrupts a 2+-page chain in 5 ways,
 recomputing the CRC each time: chain page id from another blob, wrong sequence_num, root `next` >= md_len, root
 `next` pointing at an already-claimed page (itself), and extent-table page_idx >= md_len (extent configs only).
 Every case gives a dirty load with rc=-84, bs NULL and no writes, in all 5 configs. These tests were not added to

@@ -1,5 +1,8 @@
 # Test plan
 
+> Carried 2026-12-06 with `mirror/design/` (see the note atop [README.md](README.md)); only
+> references that left that folder were rewritten (mechanically), nothing else changed.
+
 What must be tested before the mirror is trusted, and how. A first
 implementation was tested against this plan on one VM (2026-12-06) and
 passed everything it ran. It did not test a multipath leg (5.7) or the full

@@ -1,5 +1,9 @@
 # Patch 4 rework: split 1eef2e2df, fix the two core-persist findings, correct the caller audit
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-rv`, branch `dnv/p4fix`. Input: the second review
 (`../20261205-p4-second-review.md`) and the orchestrator's decisions.
 
@@ -13,8 +17,8 @@ Tree: `spdk-dnv-rv`, branch `dnv/p4fix`. Input: the second review
 | f0fa99b57 | **88b854bda** | lib/lvol: put the old name back when a rename fails (cherry-pick, same patch) |
 
 `dnv/p4fix` now points at 88b854bda, is checked out and built, and the tree is clean. The old
-commits (1eef2e2df, f0fa99b57) are reachable only through the reflog. Patch files: `patches/`.
-`git diff f0fa99b57 88b854bda` (in `diff-old-head-f0fa99b57-to-new-head.diff`) holds only the two
+commits (1eef2e2df, f0fa99b57) are reachable only through the reflog. Patch files: `patches/` (local only, not in the repo).
+`git diff f0fa99b57 88b854bda` (in `diff-old-head-f0fa99b57-to-new-head.diff` (local only, not in the repo)) holds only the two
 fixes: lib/blob/blobstore.c +26/-20, blob_ut.c +195/-78.
 
 ## 1. The split (what moved where)
@@ -51,7 +55,7 @@ shared with (b)'s tests, and it moved into (a). At 3dc6599f2: blob_ut 590/590, i
 configs.
 
 Red for (a)'s tests against stock code: 87b21f300's blobstore.c with (a)'s blob_ut.c. Logs are in
-`red-a-tests-on-87b21f300/` (summary.txt):
+`red-a-tests-on-87b21f300/` (local only, not in the repo) (summary.txt):
 
 - origblob_sync_fails: 13 failed asserts in the no-extent configs (parent, xattr, clone list, thin
   flag, snapshot kept after reload, clusters shared); in the extent configs the recovery assert
@@ -99,7 +103,7 @@ Tests:
   active.num_pages unchanged. A close then writes the blob with the md page count unchanged, and the
   blob and its xattr are there after a reload.
 
-Red: the lib is exactly 1eef2e2df's, with the final blob_ut.c. Logs are in `red-new-tests/`
+Red: the lib is exactly 1eef2e2df's, with the final blob_ut.c. Logs are in `red-new-tests/` (local only, not in the repo)
 (summary.txt):
 
 - unmap_free: 13 failed asserts per extent config.
@@ -173,4 +177,4 @@ blob_ut went from 635 at f0fa99b57 to 640: the new serialize test x 5 configs.
 After the reviews of this split, comments and messages were corrected (no code change):
 3dc6599f2 -> 9f5c814de, 0d4e98f67 -> 859b06366, 88b854bda -> 9831c2171. See
 `../20261205-2039-p4-persist-errors/notes.md` ("Second rework-fix round") and
-`../20261205-2327-p4-rework-fix2/`.
+`results/20261205-2327-p4-rework-fix2/` (local only, not in the repo).

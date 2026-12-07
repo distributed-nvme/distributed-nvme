@@ -4,8 +4,8 @@ export const meta = {
   phases: [{ title: 'Check', detail: 'eight brief checkers and one checker for the top-level files' }],
 }
 
-const FOLDER = '/home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation'
-const SPDK = '/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09'
+const FOLDER = 'docs/investigation'
+const SPDK = 'spdk-26.09'
 
 const COMMON = `
 You are an independent checker for a permanent investigation record in the folder ${FOLDER}.

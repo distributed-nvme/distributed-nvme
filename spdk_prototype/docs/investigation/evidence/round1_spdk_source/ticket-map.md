@@ -1,5 +1,9 @@
 # The ticket spec's SPDK code map checked against 26.09, and the plumbing the plan would need
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 1: SPDK 26.09 source facts |
@@ -725,7 +729,7 @@ The design can be built, but as a fork: about 18 existing SPDK files in four lib
 
 **Evidence.**
 
-- `../ticket-admission-spec.md` lines 154
+- `docs/investigation/context/ticket-admission-spec.md` lines 154
 
   ~~~
   The counter is B-wide, not per namespace, because one queue can carry commands for several namespaces and a slot holds a single ticket.

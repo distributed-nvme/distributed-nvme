@@ -1,5 +1,9 @@
 # Re-check: Linux native NVMe multipath and connection handling
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 2: second verification (Linux host source, design attack, prior art) |
@@ -15,7 +19,7 @@ Verdict words: `confirmed` = the code establishes the claim as worded; `partly_c
 
 ## What this reader read
 
-Linux mainline tag v7.0 (its Makefile says 7.0.0). The WebFetch tool refused to return verbatim code, so I downloaded the same raw URLs (raw.githubusercontent.com/torvalds/linux/v7.0/...) with curl into /tmp/claude-1000/s/625228619672/scratchpad/review/verify-mpath-v7.0/ and read them there: drivers/nvme/host/{core.c, multipath.c, nvme.h, tcp.c, fabrics.c, fabrics.h, sysfs.c, Makefile}, include/linux/{nvme.h, blkdev.h, blk_types.h}, block/{blk-core.c, blk-flush.c, blk-mq.c, blk-mq.h, blk-settings.c, blk-sysfs.c, blk-merge.c, elevator.c, fops.c}, Documentation/admin-guide/nvme-multipath.rst. These files are byte-identical to the copies the earlier analysts left in the review folder. Cross-checks: (1) stable branch linux-7.0.y at 7.0.14 (gregkh/linux): multipath.c, fabrics.c, nvme.h identical to v7.0; core.c and tcp.c differ by one unrelated line each (/tmp/claude-1000/s/625228619672/scratchpad/review/verify-mpath-stable70/). (2) torvalds master, which is v7.4-rc5 today (/tmp/claude-1000/s/625228619672/scratchpad/review/verify-mpath-master/). (3) The nvme-core module installed on this machine (kernel 7.0.0-44-generic): its /sys/module/nvme_core/parameters, its strings, and objdump of three functions on a copy in /tmp/claude-1000/s/625228619672/scratchpad/review/verify-mpath-ubuntu/. (4) libnvme master src/nvme/fabrics.c. I also read the ticket spec in full. Nothing was built or run from the trees; no git, VM or libvirt state was touched.
+Linux mainline tag v7.0 (its Makefile says 7.0.0). The WebFetch tool refused to return verbatim code, so I downloaded the same raw URLs (raw.githubusercontent.com/torvalds/linux/v7.0/...) with curl into <scratch>/review/verify-mpath-v7.0/ (session scratch, not kept) and read them there: drivers/nvme/host/{core.c, multipath.c, nvme.h, tcp.c, fabrics.c, fabrics.h, sysfs.c, Makefile}, include/linux/{nvme.h, blkdev.h, blk_types.h}, block/{blk-core.c, blk-flush.c, blk-mq.c, blk-mq.h, blk-settings.c, blk-sysfs.c, blk-merge.c, elevator.c, fops.c}, Documentation/admin-guide/nvme-multipath.rst. These files are byte-identical to the copies the earlier analysts left in the review folder. Cross-checks: (1) stable branch linux-7.0.y at 7.0.14 (gregkh/linux): multipath.c, fabrics.c, nvme.h identical to v7.0; core.c and tcp.c differ by one unrelated line each (<scratch>/review/verify-mpath-stable70/ (session scratch, not kept)). (2) torvalds master, which is v7.4-rc5 today (<scratch>/review/verify-mpath-master/ (session scratch, not kept)). (3) The nvme-core module installed on this machine (kernel 7.0.0-44-generic): its /sys/module/nvme_core/parameters, its strings, and objdump of three functions on a copy in <scratch>/review/verify-mpath-ubuntu/ (session scratch, not kept). (4) libnvme master src/nvme/fabrics.c. I also read the ticket spec in full. Nothing was built or run from the trees; no git, VM or libvirt state was touched.
 
 ## Verdicts
 

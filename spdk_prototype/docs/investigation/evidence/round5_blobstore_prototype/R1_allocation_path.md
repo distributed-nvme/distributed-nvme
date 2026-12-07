@@ -1,13 +1,17 @@
 # R1: SPDK 26.09 allocation path, mapped for patches P1, P2, P3, P4, P8
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
-| Tree read | `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09` (VERSION `26.09.0`). All paths below are relative to it unless they start with `linux-7.3/` (the Linux 7.3 tree in the same repo). |
+| Tree read | `spdk-26.09` (VERSION `26.09.0`). All paths below are relative to it unless they start with `linux-7.3:` (the Linux 7.3 tree in the same repo). |
 | Method | Code reading only. Nothing was built, run or modified. |
-| Inputs checked against | `move_to_spdk_investigation/topics/02_spdk_lvol_blobstore.md` and `evidence/round3_custom_modules/facts_blobstore-patches.md` (C1, C4, C8, C9, C9-other). |
+| Inputs checked against | `docs/investigation/topics/02_spdk_lvol_blobstore.md` and `evidence/round3_custom_modules/facts_blobstore-patches.md` (C1, C4, C8, C9, C9-other). |
 | Tags | **[src]** = read in source at the cited lines. **[inf]** = inferred from code that was read (a reasoning step; not run). Suggested identifiers (new field or function names) are proposals, not in the tree. |
 | Date | 2026-12-05 |
-| Upstream 29556 | Another agent fetched it (`research/upstream/29556-ps3.patch`). This file does not read it. It maps the stock code, so the two can be cross-checked. |
+| Upstream 29556 | Another agent fetched it (`blobstore/docs/upstream/29556-ps3.patch`). This file does not read it. It maps the stock code, so the two can be cross-checked. |
 
 ---
 
@@ -262,7 +266,7 @@ if (!success) {
 
 **(c) DNR.** [src] A bdev module **cannot** set DNR. The error union has only cdw0, sct and sc (`bdev_module.h:1055-1062`). `grep dnr lib/bdev include/spdk/bdev*.h` finds nothing. The target sets only sc and sct from a bdev completion (`ctrlr_bdev.c:98-100`), and the transports zero the response first (`lib/nvmf/tcp.c:459`, `lib/nvmf/rdma.c:1969`). Expectation confirmed.
 
-**Host behaviour** [src, `linux-7.3/`]. Linux maps `NVME_SC_CAP_EXCEEDED` to `BLK_STS_NOSPC` (`drivers/nvme/host/core.c:286-292`). Without DNR, `nvme_decide_disposition` returns RETRY until `nvme_max_retries` (default 5, `core.c:72`, `:408-431`). It is not a path error, because `nvme_is_path_error` checks SCT 3 (`drivers/nvme/host/nvme.h:812-816`). So the host retries up to 5 times on the same path, spaced by CRDT1 if ACRE is on, and then fails with no-space. [src] SPDK's own NVMe initiator does not retry it: `CAPACITY_EXCEEDED` is in the no-retry list (`lib/nvme/nvme_qpair.c:590-604`). [src] For SCSI consumers (iSCSI, vhost-scsi), NVME_ERROR goes through `spdk_scsi_nvme_translate`, which maps Capacity Exceeded to CHECK CONDITION / MEDIUM ERROR (`lib/bdev/scsi_nvme.c:38-43`). Today FAILED gives ABORTED COMMAND (`bdev.c:8249-8254`). That is a behaviour change for them.
+**Host behaviour** [src, `linux-7.3:`]. Linux maps `NVME_SC_CAP_EXCEEDED` to `BLK_STS_NOSPC` (`drivers/nvme/host/core.c:286-292`). Without DNR, `nvme_decide_disposition` returns RETRY until `nvme_max_retries` (default 5, `core.c:72`, `:408-431`). It is not a path error, because `nvme_is_path_error` checks SCT 3 (`drivers/nvme/host/nvme.h:812-816`). So the host retries up to 5 times on the same path, spaced by CRDT1 if ACRE is on, and then fails with no-space. [src] SPDK's own NVMe initiator does not retry it: `CAPACITY_EXCEEDED` is in the no-retry list (`lib/nvme/nvme_qpair.c:590-604`). [src] For SCSI consumers (iSCSI, vhost-scsi), NVME_ERROR goes through `spdk_scsi_nvme_translate`, which maps Capacity Exceeded to CHECK CONDITION / MEDIUM ERROR (`lib/bdev/scsi_nvme.c:38-43`). Today FAILED gives ABORTED COMMAND (`bdev.c:8249-8254`). That is a behaviour change for them.
 
 ### P2.4 Every FAILED completion in vbdev_lvol.c
 
@@ -508,7 +512,7 @@ Between t1 and t2, a write to n from **any** thread, including T itself (it no l
 3. **Metadata-page exhaustion is not always "the same no-space error".** C2/C4 and topic 02 say running out of md pages "returns the same no-space error as a full store". That holds only for a **new extent page** (`bs_allocate_cluster`, `:197-204`). When a blob's md **chain** needs another page, the code returns `-ENOMEM` (`:2425-2429`), and that is reported to the waiter as **success** (`:1889`). Blob creation with no free page returns `-ENOMEM` (`:6399-6403`). A host write can therefore succeed while the blob's metadata silently stays unsaved.
 4. **The missing release is worse than stated (C1).** Confirmed: `blob_write_copy_cpl` does not release (`:2826-2830`). Not stated: the same leak exists on the CoW read failure (`:2843-2846`). The md page claimed for a new extent page leaks when `bs_sequence_start_blob` fails (`:2963-2972`). And any allocation failure aborts **every** op queued on that thread's channel, including writes to other lvols of the store (`:2693-2701`). The leak survives clean restarts, because unload writes the in-memory bit pool (`:4131-4133`).
 5. **The revert after a failed md write is worse than "frees the cluster bit but leaves the mapping" (topic 02, C3).** For a new extent page, `blob_insert_new_ep_cb` publishes the page index without checking the write result (`:8986-8996`). A later failure makes the revert release that md page (`:2751-2753`) while `active.extent_pages[i]` still points at it. The next allocation in that range writes an extent page into a free md page; debug builds assert at `:9097` (P3.7).
-6. **"Capacity Exceeded, which Linux maps to its no-space error" (C4) is true only after retries.** The status cannot carry DNR from a bdev module (P2.3c), so a Linux 7.3 host retries it up to `nvme_max_retries` (5) times on the same path before it returns `BLK_STS_NOSPC` (`linux-7.3/drivers/nvme/host/core.c:72`, `:286-292`, `:408-431`). A further side effect not mentioned: SCSI consumers of the lvol change from ABORTED COMMAND to MEDIUM ERROR sense (`lib/bdev/scsi_nvme.c:38-43`).
+6. **"Capacity Exceeded, which Linux maps to its no-space error" (C4) is true only after retries.** The status cannot carry DNR from a bdev module (P2.3c), so a Linux 7.3 host retries it up to `nvme_max_retries` (5) times on the same path before it returns `BLK_STS_NOSPC` (`linux-7.3:drivers/nvme/host/core.c:72`, `:286-292`, `:408-431`). A further side effect not mentioned: SCSI consumers of the lvol change from ABORTED COMMAND to MEDIUM ERROR sense (`lib/bdev/scsi_nvme.c:38-43`).
 7. **`setup_lvs_opts` reads the caller's raw options.** C9-other cites `lvol.c:663-670` for the 32-bit product. That line is confirmed. But `spdk_lvs_init` passes the unvalidated `o` instead of its `opts_size`-checked copy `lvs_opts` (`:717`), so any new `spdk_lvs_opts` field read there must come from `lvs_opts`. Also, `spdk_lvs_opts_init` has no size parameter and memsets the whole struct (`:618`), so growing `spdk_lvs_opts` is an ABI break for old callers despite the `opts_size` field.
 8. **Additional facts, no conflict:**
    - The write-zeroes double zeroing (topic 02) is confirmed (`:3237-3274`).

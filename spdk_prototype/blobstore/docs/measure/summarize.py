@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Carried 2026-12-06 (historical, not ported): paths rewritten mechanically, nothing else changed; labels and old names: the note atop blobstore/docs/blobstore_prototype_result.md.
 # Desktop-side: parse the M2/M3 run directories (run.sh output dirs) and print markdown tables.
 # Usage: summarize.py --m3 RUNDIR [--m3 RUNDIR ...] --m2 RUNDIR [--m2 RUNDIR ...]
 # Several --m2 dirs = repeated rounds of the same matrix: the tables show the median and, in

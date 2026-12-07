@@ -1,5 +1,9 @@
 # Corrections: statements that later checks changed
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](README.md).
+
 The evidence files under `evidence/` are a record of what each reader said on a day. They are
 not edited. This file lists every statement that a later check changed, so that nobody builds
 on the first version. The briefs under `topics/` are meant to state the corrected facts; where
@@ -499,9 +503,9 @@ that change nothing the record said are in the same README, under "New findings"
 
 Parts A to H rest on reading: nothing was built or run for them. The rows of this part, added
 on 2026-12-06, rest on tests that the blobstore prototype ran on 2026-12-05 and 2026-12-06. Its
-plan is `/home/yupeng/tasks/dnv/distributed-nvme/blobstore_prototype_plan.md`; its status file
+plan is `blobstore/docs/blobstore_prototype_plan.md`; its status file
 `PROGRESS.md` and its result folders `results/` are in
-`/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/`, and the folders named below are
+`blobstore-prototype/`, and the folders named below are
 under that `results/`. Every row of this part rests on CUnit unit tests (`blob_ut`, on SPDK's
 simulated device) that ran on the desktop, on SPDK v26.09 with some of the prototype's patches,
 as each row says; where a row adds something only read or computed, it says so. None rests on a

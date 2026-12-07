@@ -1,7 +1,11 @@
 # lvol-core: working notes
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
 Area: blobstore and lvol thin provisioning as a replacement for dm-thin.
-Tree: /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 (VERSION 26.09.0). Read-only work; SPDK was not built or run.
+Tree: spdk-26.09 (VERSION 26.09.0). Read-only work; SPDK was not built or run.
 All paths below are relative to the SPDK root. Line numbers are as in this tree.
 
 Files read in full: doc/blob.md, doc/lvol.md, lib/blob/blobstore.h, lib/blob/request.c, lib/blob/zeroes.c,
@@ -14,7 +18,7 @@ Cross-checks outside my area (only what an answer needed): lib/nvmf/ctrlr_bdev.c
 (vwc, ns claim), lib/bdev/bdev.c (flush, write zeroes, examine, claims), module/bdev/nvme/bdev_nvme.c (flush),
 module/bdev/raid/{bdev_raid.c,raid1.c,concat.c} (io types, resize, claim), lib/util/bit_array.c, lib/init/rpc.c.
 
-dnv context used (from /home/yupeng/tasks/distributed-nvme/doc):
+dnv context used (from main:doc):
 - human/scope.md:100-107: the promise rests on dm-thin zeroing: "dm-thin zeroes a block before the first partial
   write lands on it. So the old bytes of a freed extent never reach a host through a volume."
 - human/introduction.md:566: the promise is per volume ("Only what was written to that volume ... Every other block

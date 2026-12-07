@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Carried 2026-12-06 with the investigation record (see the note atop docs/investigation/README.md): paths rewritten mechanically, nothing else changed.
 """Render the investigation's structured results into markdown, one file per reader report.
 
 Nothing is reworded: every field of every result is written out as returned by the reader.
@@ -11,10 +12,10 @@ import sys
 
 SCRATCH, SCRIPTS, TARGET = sys.argv[1], sys.argv[2], sys.argv[3]
 
-DNV_OLD = '/home/yupeng/tasks/distributed-nvme/'
-DNV_NEW = '/home/yupeng/tasks/dnv/distributed-nvme/'
+DNV_OLD = '<main-checkout>/'
+DNV_NEW = '<project-root>/'
 SPDK_ROOT = DNV_NEW + 'spdk-26.09/'
-SCRATCH_PREFIX = '/tmp/claude-1000/s/625228619672/scratchpad/'
+SCRATCH_PREFIX = '<scratch>/'
 
 
 def short_path(p):

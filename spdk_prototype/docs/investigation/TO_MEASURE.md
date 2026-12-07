@@ -1,5 +1,9 @@
 # What must be measured or tested
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](README.md).
+
 Nothing in this investigation was built or run. Every time, rate and size in this folder is
 computed from code; only the figures quoted from dnv's own documents and from other projects'
 pages were measured, by them, earlier. This file lists what the readers said must be measured
@@ -37,9 +41,9 @@ the earlier stock runs of that day used drafts of the same scripts, whose checks
 places, on the same v26.09 code. Patched is the branch `dnv/blobstore-prototype` at 6b7449242
 (fb2ae0a83 and 29 patch commits on v26.09), run on 2026-12-06. Debug build unless a bullet says
 release. No real drive, mirror or gate was involved. Folders are under
-`/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/`. The prototype's plan is
-`blobstore_prototype_plan.md` (its section 5 describes the tests F0 to F13) and its status file
-is `blobstore-prototype/PROGRESS.md`, both in `/home/yupeng/tasks/dnv/distributed-nvme/`.
+`results/` (local only, not in the repo). The prototype's plan is
+`blobstore/docs/blobstore_prototype_plan.md` (its section 5 describes the tests F0 to F13) and its status file
+is `blobstore/docs/PROGRESS.md`, both in `spdk_prototype/`.
 
 - Item 2 (tear down a deposed primary under faults), answered in part. F4
   `failing_base_teardown.sh` runs in the CN process alone, with the store on an error bdev that
@@ -86,7 +90,7 @@ VM, aio or malloc bases, no real drive, mirror or gate; stock SPDK v26.09 (0bbb7
 on 2026-12-05 (the `stock-final` runs with the scripts of the test commit fb2ae0a83, the
 earlier ones with drafts of them); patched `dnv/blobstore-prototype` at 6b7449242, run on
 2026-12-06; debug build unless a bullet says release; folders under
-`/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/`.
+`results/` (local only, not in the repo).
 
 - Item 4 (old bytes in a new cluster), answered in part. F1 `zero_on_alloc.sh`, case
   `old_bytes`, runs in the CN process alone, on a CN-local aio base of 256 MiB (`--fallocate`)
@@ -213,7 +217,7 @@ VM, aio or malloc bases, no real drive, mirror or gate; stock SPDK v26.09 (0bbb7
 on 2026-12-05 (the `stock-final` runs with the scripts of the test commit fb2ae0a83, the
 earlier ones with drafts of them); patched `dnv/blobstore-prototype` at 6b7449242, run on
 2026-12-06; debug build unless a bullet says release; folders under
-`/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/`.
+`results/` (local only, not in the repo).
 
 - Item 14 (snapshot race under random writes, debug build), answered in part. F3
   `snapshot_md0_race.sh` wraps the reproducer posted on SPDK issue 3113: one bdevperf process

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Carried 2026-12-06 (historical, not ported): paths rewritten mechanically, nothing else changed; labels and old names: the note atop blobstore/docs/blobstore_prototype_result.md.
 # VM checks for the P14 review-2 fix at bed4732ab (debug tree B).
 set -uo pipefail
 source "$(dirname "$0")/../env.sh"

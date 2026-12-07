@@ -1,5 +1,9 @@
 # dnv today (what the kernel data plane gives and costs), and how comparable systems are built
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../README.md).
+
 | | |
 |---|---|
 | Covers | Part A: the limits that dnv records today, how many of them the kernel data plane causes, and the mechanisms that dnv builds from kernel pieces and that an SPDK design must provide again. Part B: how Mayastor, Longhorn v2, the Ceph NVMe-oF gateway and others are built, the "ghost write" problem, and public reports on SPDK raid1 and lvol. |
@@ -270,7 +274,7 @@ Round 1 read the web on 2026-12-03 and 2026-12-04; its notes date most fetches 2
 
 ## Where the evidence is
 
-Paths are relative to `move_to_spdk_investigation/`. The item after a short name is a heading in that file. Some items are short for a section title: "summary" is "The reader's summary"; "stay-list" is "Limits that would stay with any data plane"; "kernel-changes" is "Kernel changes dnv waits for or works around"; "code-size" is "How much of dnv is tied to the kernel data plane"; "not-mentioned" is "Things the plan of 2026-12-03 did not mention". "questions", "claim checks", "recommendations" and "other findings" are the sections with those words in their titles.
+Paths are relative to `docs/investigation/`. The item after a short name is a heading in that file. Some items are short for a section title: "summary" is "The reader's summary"; "stay-list" is "Limits that would stay with any data plane"; "kernel-changes" is "Kernel changes dnv waits for or works around"; "code-size" is "How much of dnv is tied to the kernel data plane"; "not-mentioned" is "Things the plan of 2026-12-03 did not mention". "questions", "claim checks", "recommendations" and "other findings" are the sections with those words in their titles.
 
 - dnv-scope = `evidence/round1_context/dnv-scope.md`
 - dnv-arch = `evidence/round1_context/dnv-arch.md`
@@ -300,4 +304,4 @@ Paths are relative to `move_to_spdk_investigation/`. The item after a short name
 - prior-notes = `raw/reader_notes/round1/prior-art.md` (sections 0 and a to f, and "Late additions")
 - CORRECTIONS = `CORRECTIONS.md` (row numbers)
 - opinion 1 = `opinions/opinion_1_original_plan.md`; the second opinion = `opinions/opinion_2_custom_modules.md`
-- dnv's own docs, for the quotes: `/home/yupeng/tasks/distributed-nvme/doc/human/scope.md`, `doc/human/introduction.md`, `doc/llm/architecture.md`, `doc/llm/cnagent.md`, `doc/llm/csi.md`
+- dnv's own docs, for the quotes: `main:doc/human/scope.md`, `doc/human/introduction.md`, `doc/llm/architecture.md`, `doc/llm/cnagent.md`, `doc/llm/csi.md`

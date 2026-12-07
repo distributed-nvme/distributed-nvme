@@ -1,3 +1,7 @@
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 ### M3 bdevperf QD1 write_zeroes, -t 15 per cell, 3 runs: median [min-max] (VM-only, emulated devices, prototype)
 
 | Base | Size | runs | WZ/s | MiB/s zeroed | p50 (us) | p99 (us) | p99.9 (us) | max (us) | runtime (s) | base writes per WZ | data bytes per zeroed byte: wire / base | sync+flush before the cell (s) | aio fallocate / wz_supported / host view |

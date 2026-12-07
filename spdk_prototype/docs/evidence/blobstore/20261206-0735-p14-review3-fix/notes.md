@@ -1,5 +1,9 @@
 # Patch 14: fixes after review round 3 (lenses A and B)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-rv`, branch `dnv/rebased`. I worked on the desktop only. The only things I ran
 were unit-test binaries, `genrpc.py`, `rpc.py <method> --help` and `bash -n`; no SPDK
 application was started. I did not touch `spdk-dnv-wt` or `spdk-dnv`, and I did not run
@@ -43,12 +47,12 @@ The temporary refs are deleted. The intermediate objects are not referenced any 
 - e101783b2: the first order.
 
 Files in this folder:
-- `patches/`: format-patch of cb8696ecf..6b7449242.
-- `range-diff.txt`: `git range-diff f3976ebd8..bed4732ab f3976ebd8..dnv/rebased`.
-- `delta-bed4732ab-to-top.diff`: the total change of this pass.
-- `14b-old-to-new.diff`: what left 14b (the create tracking).
-- `red/`: `mutants.py`, plus the logs and summary under `red/top/`.
-- `unit_each/`, `unit_each.out`, `unit_each_final*`, `lint.txt`.
+- `patches/` (local only, not in the repo): format-patch of cb8696ecf..6b7449242.
+- `range-diff.txt` (local only, not in the repo): `git range-diff f3976ebd8..bed4732ab f3976ebd8..dnv/rebased`.
+- `delta-bed4732ab-to-top.diff` (local only, not in the repo): the total change of this pass.
+- `14b-old-to-new.diff` (local only, not in the repo): what left 14b (the create tracking).
+- `red/` (local only, not in the repo): `mutants.py`, plus the logs and summary under `red/top/` (local only, not in the repo).
+- `unit_each/` (local only, not in the repo), `unit_each.out` (local only, not in the repo), `unit_each_final*`, `lint.txt` (local only, not in the repo).
 
 ## Review issues: verdict and what was done
 
@@ -191,7 +195,7 @@ UT open stub models REMOVING (`g_bdev_removing`: still found by name, the open r
 
 ### B nit 5: inventory of stock-visible changes. RECORDED (below), updated for this pass.
 
-## Mutation run (red/top/summary.txt)
+## Mutation run (red/top/summary.txt (local only, not in the repo))
 
 Each mutant was applied to the final module, built, run with the whole binary, and the file was
 restored. All 9 are killed:
@@ -221,10 +225,10 @@ fc95aaff3 14b      :: blob_ut 805/805; lvol_ut 55/55; vbdev_lvol_ut 52/52; blob_
 c13ed2159 creates  :: blob_ut 805/805; lvol_ut 55/55; vbdev_lvol_ut 58/58; blob_bdev_ut 8/8
 FAILS=0
 ```
-After the comment re-wrap, the last commit is 6b7449242. `unit_each_final.out` re-runs it: 58/58,
+After the comment re-wrap, the last commit is 6b7449242. `unit_each_final.out` (local only, not in the repo) re-runs it: 58/58,
 FAILS=0.
 
-`lint.txt`, per commit with that commit checked out: `genrpc.py -s` and `genrpc.py -s -d` pass;
+`lint.txt` (local only, not in the repo), per commit with that commit checked out: `genrpc.py -s` and `genrpc.py -s -d` pass;
 `rpc.py --help` works for create, and for load and unload where present; `bash -n` passes on the
 F9/F10 scripts. The F9/F10 scripts are byte-identical to bed4732ab. No new line is longer than 100
 columns. astyle is not installed, so `check_format.sh` was not run.

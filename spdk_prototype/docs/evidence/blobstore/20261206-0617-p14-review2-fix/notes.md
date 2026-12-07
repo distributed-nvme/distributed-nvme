@@ -1,5 +1,9 @@
 # Patch 14 port: fixes after review round 2 (lenses A and B)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-rv`, branch `dnv/rebased`. I worked on the desktop only and started no SPDK
 application (only unit-test binaries, `genrpc.py --schema` and `bash -n`). `spdk-dnv-wt` and
 `spdk-dnv` were not touched, and I did not run `git clean`.
@@ -26,13 +30,13 @@ Method:
 | bed4732ab | 707d89abe | bdev/lvol: add bdev_lvol_unload_lvstore (14d) |
 
 Files in this folder:
-- `patches/`: format-patch of the 3 new commits.
-- `range-diff.txt`: `git range-diff cb8696ecf..707d89abe cb8696ecf..bed4732ab`.
-- `delta-707-to-top.diff`: `git diff 707d89abe bed4732ab`.
-- `red/`: `mutants.py`, `run_mutants.sh`, and the logs under `red/top/` (summary in
-  `red/top/summary.txt`).
-- `unit_each/` and `unit_each.out`.
-- `lint.txt`: genrpc and `bash -n` at each commit.
+- `patches/` (local only, not in the repo): format-patch of the 3 new commits.
+- `range-diff.txt` (local only, not in the repo): `git range-diff cb8696ecf..707d89abe cb8696ecf..bed4732ab`.
+- `delta-707-to-top.diff` (local only, not in the repo): `git diff 707d89abe bed4732ab`.
+- `red/` (local only, not in the repo): `mutants.py`, `run_mutants.sh`, and the logs under `red/top/` (local only, not in the repo) (summary in
+  `red/top/summary.txt` (local only, not in the repo)).
+- `unit_each/` (local only, not in the repo) and `unit_each.out` (local only, not in the repo).
+- `lint.txt` (local only, not in the repo): genrpc and `bash -n` at each commit.
 
 ## Review issues: verdict and what was done
 
@@ -221,7 +225,7 @@ descriptor leaks and its unregister hangs."
 - Also done (optional part): `g_create_bs_dev_count`. The tests now assert that each -EBUSY, and
   each waiting create, comes before any open.
 
-## Mutation runs (red/top/summary.txt)
+## Mutation runs (red/top/summary.txt (local only, not in the repo))
 
 Each mutant was applied to the final module (on top of the fixup stack), built, and run with the
 whole binary. The file was restored with `git checkout` afterwards. All 12 are killed:
@@ -247,7 +251,7 @@ turns the earlier use after free into a plain assertion failure.
 
 ## Green
 
-`unit_each.sh /home/yupeng/tasks/dnv/distributed-nvme/spdk-dnv-rv cb8696ecf..dnv/rebased` (each
+`unit_each.sh spdk-dnv-rv cb8696ecf..dnv/rebased` (each
 commit built with `make -j24` and run under ASan/UBSan):
 
 ```
@@ -260,7 +264,7 @@ FAILS=0
 The test counts are unchanged from 707d89abe: the create test was replaced, and the other new
 checks went into existing tests.
 
-`lint.txt`: at each of the 3 commits, all pass:
+`lint.txt` (local only, not in the repo): at each of the 3 commits, all pass:
 - `genrpc.py --schema` and `genrpc.py -d` (the create description renders);
 - `bash -n` on the F9/F10 scripts present;
 - `rpc.py --help` for `bdev_lvol_create_lvstore` and, where present, the load and unload RPCs.

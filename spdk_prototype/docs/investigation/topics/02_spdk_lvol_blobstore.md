@@ -1,5 +1,9 @@
 # SPDK lvol and blobstore: thin provisioning, snapshots, recovery, growth, and the patches needed
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../README.md).
+
 | | |
 |---|---|
 | Covers | SPDK's lvol store where dnv would use it: thin lvols in place of dm-thin (the kernel thin pool that dnv uses today) and thick lvols as sides. An lvol store is SPDK's pool of logical volumes (lvols). It is built on the blobstore, SPDK's block allocator. The brief also writes "store" for an lvol store. |
@@ -325,7 +329,7 @@ The list is for an lvol store on the CN above the mirror. It follows the integra
 - For thin lvols on DNs one skeptic names two patches, both on the DN: zero-on-allocate and the no-space status; in another place the same skeptic writes "two or three". Opinion 2 counts two. [inferred] (layering L14, L15; opinion 2)
 - Round 5 changed this list. Review 29556 is built on review 29555: alone it does not apply to 26.09, and on top of 29555 it applies with no offsets. So the second-write patch brings the guard for the snapshot race with it. [read] (round5 R3 Summary, 2.2; round5 grilling Q13)
 - The author settled the three conditions above on 2026-12-05: acknowledged means durable, a process restart is not an acceptable way to drop one store, and the growth reserve is taken (`DECISIONS.md` part 1, rows 8 to 10). [read] (round5 grilling Q2, Q3, Q4, Q25)
-- The blobstore prototype planned in round 5 does not carry the table above as it stands. It is built layout-neutral: it carries every patch that an lvol store above the mirror needs, each new behaviour is off unless it is turned on (opt-in), and each bug fix is always on. Its fourteen patches, in order: [read] (round5 grilling, the summary after Q35; the plan for it is `/home/yupeng/tasks/dnv/distributed-nvme/blobstore_prototype_plan.md`)
+- The blobstore prototype planned in round 5 does not carry the table above as it stands. It is built layout-neutral: it carries every patch that an lvol store above the mirror needs, each new behaviour is off unless it is turned on (opt-in), and each bug fix is always on. Its fourteen patches, in order: [read] (round5 grilling, the summary after Q35; the plan for it is `blobstore/docs/blobstore_prototype_plan.md`)
   1. Review 29522: a metadata batch reports the error it gathered, not the status of its last IO (always on).
   2. Review 29555, the guard for the snapshot race (always on).
   3. Review 29556, the second-write patch (always on). 3a, only if a unit test shows the gap: 29555's freeze also waits for unmap frees in flight.
@@ -448,7 +452,7 @@ The codes in parentheses name the open points of `DECISIONS.md` part 2.
 
 ## Where the evidence is
 
-Paths are relative to `move_to_spdk_investigation/`. In a pointer, "other 3" means the third bullet under "Other findings of this reader". "could-not-break" means the section "What the skeptic tried to break and could not". A schedule is named by the first words of its title. A short item id such as "patches C1" covers every item whose id starts that way.
+Paths are relative to `docs/investigation/`. In a pointer, "other 3" means the third bullet under "Other findings of this reader". "could-not-break" means the section "What the skeptic tried to break and could not". A schedule is named by the first words of its title. A short item id such as "patches C1" covers every item whose id starts that way.
 
 - lvol-core = `evidence/round1_spdk_source/lvol-core.md` (items Q1a to Q10, X1, X2, summary, work list, risks)
 - lvol-features = `evidence/round1_spdk_source/lvol-features.md` (items Q1a to Q12, X1, summary, work list)
@@ -478,4 +482,4 @@ Paths are relative to `move_to_spdk_investigation/`. In a pointer, "other 3" mea
 - author message 2 = `context/author_messages.md`
 - The longer traces of the write path and of the load are in `raw/reader_notes/round1/lvol-core.md` and `raw/reader_notes/round3/blobstore-patches_answers.txt`.
 - Related briefs: `topics/01_spdk_raid.md` (SPDK's own raid1), `topics/03_spdk_nvmf_target_and_bdev_nvme.md` (the target, ANA and the conditional target patch), `topics/04_spdk_modules_quiesce_and_operations.md` (own modules, quiesce and the bdev IO pool), `topics/05_linux_host_and_kernel_raid_designs.md` (the Linux host), `topics/06_dnv_today_and_prior_art.md` (Mayastor and Longhorn), `topics/08_custom_mirror_gate_and_layering.md` (the custom mirror, the pass-through and the choice of layout).
-- The SPDK tree that was read is `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09`. Where this brief says it was read for this brief, the lines named were read again on 2026-12-04 to settle a point.
+- The SPDK tree that was read is `spdk-26.09`. Where this brief says it was read for this brief, the lines named were read again on 2026-12-04 to settle a point.

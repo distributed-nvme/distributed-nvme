@@ -1,5 +1,9 @@
 # Attack on the draft mirror and takeover protocol (R4, R5)
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 3: the custom mirror and suspend-module proposal (single active cntlr) |
@@ -452,7 +456,7 @@ None of this speaks against a custom mirror. It speaks for writing the state mac
 
 ## What the skeptic tried to break and could not
 
-- The core write rule with three legs: region marked dirty on every in-sync leg before data; a failed leg recorded on the remaining legs before the acknowledgement; no acknowledgement on one leg. A crash at any single step leaves every acknowledged write on every leg of the newest recorded set. My model found no violation (variants base3_deep and final_rules in /tmp/claude-1000/s/625228619672/scratchpad/review2/mirror-protocol-breaker/results.txt). The model covers label and in-sync-set rules only: one block, perfect fencing, no bitmap, no timing, bounded depth.
+- The core write rule with three legs: region marked dirty on every in-sync leg before data; a failed leg recorded on the remaining legs before the acknowledgement; no acknowledgement on one leg. A crash at any single step leaves every acknowledged write on every leg of the newest recorded set. My model found no violation (variants base3_deep and final_rules in <scratch>/review2/mirror-protocol-breaker/results.txt (session scratch, not kept)). The model covers label and in-sync-set rules only: one block, perfect fencing, no bitmap, no timing, bounded depth.
 - The intersection argument once restated: with exactly three configured legs, unique label keys, array labels of two or more legs only, and record-then-acknowledge for both shrinking and growing the set, any two fenced legs contain a leg that holds every acknowledged write, and R4's own source rule then works (variant literal_ackc_nosingle, no violation).
 - Labels ordered by term first: a label written by a deposed primary under an older term never outranks its successor's. A deposed primary left with one leg can neither acknowledge nor record a new set.
 - The fence primitive. I read that nvmf_subsystem_remove_host answers true only when no controller of that host NQN is left, that a controller is freed only after the outstanding IO of all its queues has ended, and that a Connect is checked against the host list under the subsystem lock. A confirmed fence therefore means no write of the old term is in flight or can still arrive on that leg.
@@ -479,7 +483,7 @@ None of this speaks against a custom mirror. It speaks for writing the state mac
 - Lease: one verdict per primary. When any slice's mirror has had no successful probe of two legs within the lease, every top switch completes all IO with a path status and the path goes inaccessible. The new primary always waits one lease after its last fence confirmation. Contact is the send time of a probe that succeeded; the check is made when a read completes.
 - Membership change as one RPC inside the mirror (quiesce its own bdev, write the label, swap the leg table, resume, roll back on failure), not destroy and create under an outside hold. Roles passed by the agent may only demote a leg; the mirror checks them against the labels.
 - Blobstore: drop R6's whole-cluster skip or do it in dm-thin's order (data first, mapping after); add the allocation-window change (upstream review 29556) to R7's list.
-- Before code, write these rules as a state machine and check them. My model at /tmp/claude-1000/s/625228619672/scratchpad/review2/mirror-protocol-breaker/model.py reproduces schedules 1, 2, 3 and 6 and the two promotion faults; it is a starting point, not a proof.
+- Before code, write these rules as a state machine and check them. My model at <scratch>/review2/mirror-protocol-breaker/model.py (session scratch, not kept) reproduces schedules 1, 2, 3 and 6 and the two promotion faults; it is a starting point, not a proof.
 
 ## Questions the skeptic could not settle
 

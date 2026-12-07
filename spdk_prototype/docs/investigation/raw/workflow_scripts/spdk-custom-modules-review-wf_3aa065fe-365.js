@@ -7,10 +7,10 @@ export const meta = {
   ],
 }
 
-const SPDK = '/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09'
-const DNV = '/home/yupeng/tasks/distributed-nvme'
-const DIGEST = '/tmp/claude-1000/s/625228619672/scratchpad/digest'
-const NOTES = '/tmp/claude-1000/s/625228619672/scratchpad/review2'
+const SPDK = 'spdk-26.09'
+const DNV = '<main-checkout>'
+const DIGEST = '<scratch>/digest'
+const NOTES = '<scratch>/review2'
 
 const SITUATION = `
 SITUATION

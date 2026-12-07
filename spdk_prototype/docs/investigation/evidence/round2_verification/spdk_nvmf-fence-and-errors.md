@@ -1,5 +1,9 @@
 # Re-check: NVMe-oF target fence and error claims
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 2: adversarial re-check of round 1 claims against SPDK 26.09 source |
@@ -513,7 +517,7 @@ Verdict words: `confirmed` = the code establishes the claim as worded; `partly_c
 
 ## Other findings of this reader
 
-- N1.1 (paths in these notes are under /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09): the RPC cannot be repeated. After a timeout or a lost reply, a second call fails at once with -32603 "Internal error" (NQN no longer on the list) and starts no disconnect or wait (lib/nvmf/nvmf_rpc.c:1695-1701). The caller must poll nvmf_subsystem_get_controllers, which shows hostnqn.
+- N1.1 (paths in these notes are under spdk-26.09): the RPC cannot be repeated. After a timeout or a lost reply, a second call fails at once with -32603 "Internal error" (NQN no longer on the list) and starts no disconnect or wait (lib/nvmf/nvmf_rpc.c:1695-1701). The caller must poll nvmf_subsystem_get_controllers, which shows hostnqn.
 - N1.1, N1.3: "not in flight" is local to one SPDK process. When its connection is torn down, the SPDK TCP initiator completes its outstanding requests itself as aborted (lib/nvme/nvme_tcp.c:475, 1268-1286), while the remote target only drains what its bdev already has. A fence on a controller node can succeed while a write it passed on still runs on a disk node.
 - N1.3: Keep Alive is queued with all admin commands during the pause (lib/nvmf/ctrlr.c:5629-5632), and only an executed Keep Alive refreshes the timer (lib/nvmf/ctrlr.c:4499), so a drain longer than KATO can disconnect every host of the subsystem. After the hide an SPDK initiator unregisters the bdev (module/bdev/nvme/bdev_nvme.c:5325-5327): a raid member is hot-removed, not only failed.
 - Identity: the two fence RPCs match the host NQN, dup_host_policy the Host ID. bdev_nvme's default host NQN comes from the same per-process random UUID (lib/nvme/nvme.c:1689-1690), so fencing by NQN needs an explicit hostnqn on every attach. An IO-queue CONNECT's host NQN is checked against the allow list but not against the controller it joins, which is found by CNTLID alone (lib/nvmf/ctrlr.c:899).

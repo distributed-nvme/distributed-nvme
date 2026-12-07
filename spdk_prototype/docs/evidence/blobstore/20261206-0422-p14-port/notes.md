@@ -1,5 +1,9 @@
 # Patch 14 ported onto dnv/rebased (final patch 12) - plan 6.15
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 > **Correction after reviews A and B** (fixer pass:
 > `../20261206-0514-p14-port-fix/notes.md`). The commit hashes below are superseded:
 > 14b = a455c722c, 14c = 8b153123a, 14d = 707d89abe. 14a cb8696ecf is unchanged. Backup of
@@ -39,9 +43,9 @@ did not touch `spdk-dnv-wt` or `spdk-dnv`.
 | aac83f904 | ad9cbd9df | bdev/lvol: add bdev_lvol_load_lvstore (14c) | test-file conflict, only with the tests the port added to 14b; content identical |
 | 4c4775b77 | 783aebfdb | bdev/lvol: add bdev_lvol_unload_lvstore (14d, includes F10) | clean, identical (range-diff `=`) |
 
-Files: `patches/` (git format-patch), `range-diff.txt` (`git range-diff 994fb37a2..783aebfdb
-f3976ebd8..4c4775b77`), `14b-red.log`, `unit_each/` and `unit_each.out` (green per commit),
-`green-cli.log`.
+Files: `patches/` (local only, not in the repo) (git format-patch), `range-diff.txt` (local only, not in the repo) (`git range-diff 994fb37a2..783aebfdb
+f3976ebd8..4c4775b77`), `14b-red.log` (local only, not in the repo), `unit_each/` (local only, not in the repo) and `unit_each.out` (local only, not in the repo) (green per commit),
+`green-cli.log` (local only, not in the repo).
 
 ## Conflicts
 
@@ -176,7 +180,7 @@ Function by function, against the review-2 shape of 12c (`_vbdev_lvs_remove_stor
    - the final 12's extra wait for lvol bdev unregisters that others started only delays the answer;
      it does not change the answer's meaning.
 
-## Red (`14b-red.log`)
+## Red (`14b-red.log` (local only, not in the repo))
 
 The port's new tests, run against the merged module (staged auto-merge, without the hot-remove fix),
 each run alone:
@@ -191,7 +195,7 @@ each run alone:
 - `ut_lvs_rename_during_lvol_open` and the held-bdev iteration pass on the merged module (coverage, as
   described above).
 
-## Green per commit (`unit_each/summary.txt`; checkout, full make, unit4)
+## Green per commit (`unit_each/summary.txt` (local only, not in the repo); checkout, full make, unit4)
 
 ```
 cb8696ecf 14a :: rc=0 :: blob_ut 805/805 0;lvol_ut 55/55 0;vbdev_lvol_ut 44/44 0;blob_bdev_ut 8/8 0;
@@ -205,7 +209,7 @@ FAILS=0
   56 (14c) and 57 (14d).
 - At the top: `python3 scripts/genrpc.py --schema schema/schema.yaml` passes; `rpc.py
   bdev_lvol_load_lvstore --help` and `rpc.py bdev_lvol_unload_lvstore --help` work; `bash -n
-  test/lvol/dnv/load_unload_rpc.sh` passes (`green-cli.log`).
+  test/lvol/dnv/load_unload_rpc.sh` passes (`green-cli.log` (local only, not in the repo)).
 - unit_each.sh builds with its own `make -j24`. My interactive builds used `make -j16`.
 
 ## Known gaps (unchanged, not port-related)

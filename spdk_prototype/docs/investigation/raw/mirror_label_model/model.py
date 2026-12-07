@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Carried 2026-12-06 with the investigation record (see the note atop docs/investigation/README.md): paths rewritten mechanically, nothing else changed.
 """
 Small explicit-state model of the label / in-sync-set / start rules of draft R4+R5.
 Written by the mirror-protocol-breaker reviewer. It is a model, not a test of any code.

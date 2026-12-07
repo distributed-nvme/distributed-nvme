@@ -1,8 +1,12 @@
 # Patch 4: metadata persist errors reach every waiter (plan 6.5)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Committed `86daac8a0 lib/blob: report metadata persist errors to every waiter` in `spdk-dnv-wt`
 (branch `dnv/wip`), on top of af66ff063 (P3a). Patch file:
-`0001-lib-blob-report-metadata-persist-errors-to-every-wai.patch` (this folder). The commit message
+`0001-lib-blob-report-metadata-persist-errors-to-every-wai.patch` (local only, not in the repo) (this folder). The commit message
 holds the full description and the caller audit.
 
 ## What changed (lib/blob/blobstore.c, blobstore.h)
@@ -31,7 +35,7 @@ configs), `blob_create_failure_releases`. Tests limited to the extent configs re
 others, as existing tests do. Every test resets the fake device right after the injected failure,
 before any unload/reload.
 
-## Red (before the fix, HEAD af66ff063; logs in `red/`, `red/summary.txt`)
+## Red (before the fix, HEAD af66ff063; logs in `red/` (local only, not in the repo), `red/summary.txt` (local only, not in the repo))
 
 | test | stock result |
 |---|---|
@@ -43,7 +47,7 @@ before any unload/reload.
 | blob_create_failure_releases | failed create leaked root md page, blob id, 4 clusters (and the extent page) |
 | blob_close_frees_on_io_error_keeps_on_enomem | passes on stock (guard of the unchanged close semantics; see mutations) |
 
-## Mutation checks (logs in `mutations/`)
+## Mutation checks (logs in `mutations/` (local only, not in the repo))
 
 Each part of the fix removed alone; the named test fails:
 
@@ -59,7 +63,7 @@ Each part of the fix removed alone; the named test fails:
 | free path releases regardless | unmap_free: cluster released and unmapped |
 | create keeps thick claims always / releases always | create test, first / second half |
 
-## Green (after the fix; `green/`)
+## Green (after the fix; `green/` (local only, not in the repo))
 
 `make -j28` OK (no warnings). unit4.sh: blob_ut 605/605, lvol_ut 37/37, vbdev_lvol_ut 23/23,
 blob_bdev_ut 8/8 passed; exit 0.
@@ -88,8 +92,8 @@ Patch 4 is now two commits on `dnv/wip` (spdk-dnv-wt):
 - `846c17cca lib/blob: report metadata persist errors to every waiter` (86daac8a0 amended)
 - `93d8e6a0f lib/lvol: put the old name back when a rename fails` (new, one commit per layer, plan 0.5)
 
-Patch files: `fix-patches/`. Each commit was built (`make -j28`, no warnings) and run with unit4.sh on
-its own: `fix-green-846c17cca/`, `fix-green-93d8e6a0f/` (blob_ut 635/635, lvol_ut 37/37,
+Patch files: `fix-patches/` (local only, not in the repo). Each commit was built (`make -j28`, no warnings) and run with unit4.sh on
+its own: `fix-green-846c17cca/` (local only, not in the repo), `fix-green-93d8e6a0f/` (local only, not in the repo) (blob_ut 635/635, lvol_ut 37/37,
 vbdev_lvol_ut 23/23, blob_bdev_ut 8/8, exit 0 both).
 
 ## What changed, by review issue
@@ -121,7 +125,7 @@ vbdev_lvol_ut 23/23, blob_bdev_ut 8/8, exit 0 both).
   failed allocation also fails the other allocations queued on its channel)
 - lvol_ut `lvol_rename`, `lvs_rename`: a failing md sync (`g_blob_sync_md_rc` in the stub)
 
-## Red evidence (`fix-red/`)
+## Red evidence (`fix-red/` (local only, not in the repo))
 
 - Against 86daac8a0 (before this round): `blob_snapshot_origblob_sync_fails` 22-25 failed asserts per
   config (parent/xattr/thin wrong in memory and after reload, snapshot kept by the load, every cluster
@@ -173,7 +177,7 @@ vbdev_lvol_ut 23/23, blob_bdev_ut 8/8, exit 0 both).
 
 # Second rework-fix round (2026-12-05 23:27, after the reviews of the split 3dc6599f2 / 0d4e98f67 / 88b854bda)
 
-Tree `spdk-dnv-rv`, branch `dnv/p4fix`. Results: `../20261205-2327-p4-rework-fix2/` (messages in
+Tree `spdk-dnv-rv`, branch `dnv/p4fix`. Results: `results/20261205-2327-p4-rework-fix2/` (local only, not in the repo) (messages in
 `msgs/`, patches in `patches/`, scratch tests and logs in `scratch/`, per-commit build and unit logs in
 `make-<sha>.log`, `green-<sha>/`, `green-summary.txt`). The split itself is described in
 `../20261205-2232-p4-rework/notes.md`; its commit ids are superseded:

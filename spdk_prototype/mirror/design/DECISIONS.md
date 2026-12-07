@@ -1,5 +1,8 @@
 # Decisions
 
+> Carried 2026-12-06 with `mirror/design/` (see the note atop [README.md](README.md)); only
+> references that left that folder were rewritten (mechanically), nothing else changed.
+
 The design was settled with dnv's author in four rounds of questions on
 2026-12-05 and 2026-12-06. Each question came with a recommended answer;
 "Agree" accepts it. The author's answers are quoted word for word. The last

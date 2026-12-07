@@ -1,9 +1,9 @@
 # suite p14old tree=B src=783aebfdb501 bdev/lvol: add bdev_lvol_unload_lvstore + tests:783aebfdb
-## smoke exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-041230-B-p14old-smoke
+## smoke exit=0 dir=results/20261206-041230-B-p14old-smoke (local only, not in the repo)
 DNV-RESULT smoke.smoke PASS recovery-ran(expected) 
-## hotremove_during_load exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-041239-B-p14old-hotremove_during_load
+## hotremove_during_load exit=0 dir=results/20261206-041239-B-p14old-hotremove_during_load (local only, not in the repo)
 DNV-RESULT hotremove_during_load.hotremove_during_load PASS delete-answered-in-3.273s clean=0(ok) [z0-claimed=false hotremove-unload-logged=0 load-rc=1 delete-at=0.439s load-end=3.712s reads=72] reload-ok(recovery)
-## load_unload_rpc exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-041249-B-p14old-load_unload_rpc
+## load_unload_rpc exit=0 dir=results/20261206-041249-B-p14old-load_unload_rpc (local only, not in the repo)
 DNV-RESULT load_unload_rpc.unload PASS unload_rc=0 answer=true claimed=false lvstores=0 lvol_bdev=gone second_unload_rc=1 code=-19
 DNV-RESULT load_unload_rpc.load PASS load_rc=0 uuid=486050cc-9c39-4fc7-bd37-ed36618a1a78(created:486050cc-9c39-4fc7-bd37-ed36618a1a78) name=lvs10 base_bdev=DN1n1 found=1 opened=1 pattern=ok
 DNV-RESULT load_unload_rpc.refusals PASS load_again: rc=1 code=-17 (want -17); missing_bdev: rc=1 code=-19 (want -19); store_still_loaded=yes
@@ -11,6 +11,6 @@ DNV-RESULT load_unload_rpc.abandon PASS unload_rc=0 answer=true iostat(write unm
 DNV-RESULT load_unload_rpc.force_recover PASS clean_after_unload=1 load_rc=0 opened=1 recovery_lines=1->2 pattern=ok
 DNV-RESULT load_unload_rpc.failing_base PASS unload_rc=1 answered=error(-5) in 0s claimed=false lvstores=0
 DNV-RESULT load_unload_rpc.auto_examine PASS rc=1 code=-1 (want -1) message_mentions_auto_examine=yes
-## recovery_validation exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-041306-B-p14old-recovery_validation
+## recovery_validation exit=0 dir=results/20261206-041306-B-p14old-recovery_validation (local only, not in the repo)
 DNV-RESULT recovery_validation.sanity PASS store, keep13 (3 blocks) and chain13 (300 blocks, md chain of 2 pages) intact after kill -9 and reload; recovery-ran 
 DNV-RESULT recovery_validation.bad_chain_page PASS bdev_lvol_load_lvstore failed with -EILSEQ; no store listed

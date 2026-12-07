@@ -1,5 +1,9 @@
 # Patch 11: abandon mode (plan 6.12)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-wt`, branch `dnv/wip`, on top of P10 `81c56c510` (old patch-4 base, `dnv/p4-old`).
 Desktop only, debug+ASAN+UBSAN build.
 
@@ -11,8 +15,8 @@ Desktop only, debug+ASAN+UBSAN build.
 
 (After the review fixes below. The first version was `c6dc966cf` / `5c7065bfd` / `212b40aae`.)
 
-Commit messages as committed: `commit-11a.txt`, `commit-11b.txt`, `commit-11c.txt`. The three
-commits as one mbox: `p11.patch`.
+Commit messages as committed: `commit-11a.txt` (local only, not in the repo), `commit-11b.txt` (local only, not in the repo), `commit-11c.txt` (local only, not in the repo). The three
+commits as one mbox: `p11.patch` (local only, not in the repo).
 
 ## 11a lib/blob
 
@@ -43,7 +47,7 @@ review fixes). 745 tests = 720 + 25 (740 before the review fixes). Together they
 (sequence write: md + CoW read/write; writev; sequence Write Zeroes: zero-on-allocate; copy: CoW in
 the copy configs; batch write; batch unmap: thick unmap + thin cluster free; batch Write Zeroes).
 
-Red (`red-11a-blob_ut.log`): API declared, setter sets the flag, nothing reads it.
+Red (`red-11a-blob_ut.log` (local only, not in the repo)): API declared, setter sets the flag, nothing reads it.
 bs_abandon_no_writes failed 24 (nocopy_noextent, nocopy_extent_16k_phys) / 25 (copy_extent)
 asserts: close behind the in-flight sync returned 0 instead of -EIO, every write/writev/Write
 Zeroes/unmap/allocating write/CoW returned 0, the free cluster count changed, the unload read and
@@ -51,11 +55,11 @@ wrote (device buffer differs, clean=1), the abandoned unload after the dirty loa
 the reload saw the dirty blob's resize and the CoW data. bs_abandon_unload_busy failed 2 (the
 unload's read/write bytes), blob_esnap_abandon_close 3, in each config run.
 `bs_abandon_zero_on_alloc` was added afterwards (first version of the commit lacked it); its red
-(`red-11a-zero_on_alloc-guard-off.log`) was taken with the guard disabled
+(`red-11a-zero_on_alloc-guard-off.log` (local only, not in the repo)) was taken with the guard disabled
 (`if (true || ...)` in bs_request_set_abandoned(), blob_ut rebuilt, request.c restored after):
 5 failed asserts in each of 3 configs (write succeeded, cluster allocated, zeros + md written).
 
-Green: `green-11a/summary.txt` (blob_ut 740/740, lvol_ut 42/42, vbdev_lvol_ut 26/26,
+Green: `green-11a/summary.txt` (local only, not in the repo) (blob_ut 740/740, lvol_ut 42/42, vbdev_lvol_ut 26/26,
 blob_bdev_ut 8/8), on the committed 11a tree after `make -j28`.
 
 ## 11b lib/lvol
@@ -71,13 +75,13 @@ Tests (lvol_ut): fake `spdk_bs_set_abandoned`, `spdk_bs_unload` counts calls / a
 `lvs_load_failure_abandons` (9 failure paths incl. -EEXIST name collision, plus "bs load fails ->
 no unload" and "success -> not abandoned"), `lvs_set_abandoned`. 44 tests.
 
-Red (`red-11b-lvol_ut.log`): the red tree already had the new `spdk_lvs_set_abandoned()` (lvol.c
+Red (`red-11b-lvol_ut.log` (local only, not in the repo)): the red tree already had the new `spdk_lvs_set_abandoned()` (lvol.c
 and lvol.h; a new API, which cannot be red: `lvs_set_abandoned` passed there) and the five
 load-failure unloads unchanged (the ERRLOG line numbers in the log match the parent's lvol.c).
 lvs_load_failure_abandons failed 18 asserts = the 2 abandon checks in each of the 9 failure
 paths; errnos and "unloaded once" held, so each path is reached.
 
-Green: `green-11b/summary.txt` (blob_ut 740/740, lvol_ut 44/44, vbdev_lvol_ut 26/26,
+Green: `green-11b/summary.txt` (local only, not in the repo) (blob_ut 740/740, lvol_ut 44/44, vbdev_lvol_ut 26/26,
 blob_bdev_ut 8/8), on the committed 11b tree.
 
 ## 11c bdev/lvol
@@ -96,11 +100,11 @@ unloads the last abandoned store. `ut_lvs_unload_abandon`, `ut_lvol_examine_fail
 (claim failure via the deferred-load trick; calloc failure via MOCK_SET(calloc, NULL) around the
 deferred completion; lib/lvol failure and success abandon nothing). 28 tests.
 
-Red (`red-11c-vbdev_lvol_ut.log`): vbdev_lvs_unload_ext() mutated to ignore abandon, examine
+Red (`red-11c-vbdev_lvol_ut.log` (local only, not in the repo)): vbdev_lvs_unload_ext() mutated to ignore abandon, examine
 unchanged: ut_lvs_unload_abandon 2 failed asserts, ut_lvol_examine_failure_abandons 4 (abandon
 checks of both failure paths).
 
-Green: `green-11c/summary.txt` (blob_ut 740/740, lvol_ut 44/44, vbdev_lvol_ut 28/28,
+Green: `green-11c/summary.txt` (local only, not in the repo) (blob_ut 740/740, lvol_ut 44/44, vbdev_lvol_ut 28/28,
 blob_bdev_ut 8/8), on the committed 11c tree (HEAD of dnv/wip).
 
 ## VM (not run here)
@@ -133,7 +137,7 @@ rewritten; the tree of the result is identical to the fixup chain's):
   the channel release back to back with no poll in between (as lvol store unload does it). The
   unload is deferred (`esnap_unload_cb_fn` set, no callback yet), then both return 0, with no
   device read, write or copy, and super->clean still 0. This pins the plan's order (abandoned
-  shortcut after the esnap deferral). Red by mutation (`fix-red-11a-esnap-deferred-unload-mutation.log`):
+  shortcut after the esnap deferral). Red by mutation (`fix-red-11a-esnap-deferred-unload-mutation.log` (local only, not in the repo)):
   shortcut moved above the deferral -> ASAN heap-use-after-free in bs_request_set_complete (the
   close's request set, freed with the md channel by the early bs_free()), in both configs run.
   blobstore.c restored afterwards. Commit message: test listed, red added.
@@ -146,7 +150,7 @@ rewritten; the tree of the result is identical to the fixup chain's):
   `ut_lvs_unload_abandon`: the fake `spdk_lvol_close()` records whether the lvol's store was
   already abandoned; the test asserts the abandon came before the lvol close (abandon=true) and
   not at all otherwise; new case: a store with `removal_in_progress` gets -ENODEV and is not
-  abandoned. Red by mutation (`fix-red-11c-abandon-order-mutation.log`): abandon moved to just
+  abandoned. Red by mutation (`fix-red-11c-abandon-order-mutation.log` (local only, not in the repo)): abandon moved to just
   before `spdk_lvs_unload()` in `_vbdev_lvs_remove_bdev_unregistered_cb()` -> exactly the new
   assert fails (1 of 1182); every old assert passes (the old test could not see the order).
   vbdev_lvol.c restored afterwards.
@@ -164,9 +168,9 @@ it), or the abandoned shortcut could wait for the md channel's request sets to d
 should also document that an abandon during a running normal unload is refused with -ENODEV.
 
 Green after the fixes, each commit built with `make -j28` and run with unit4.sh on its own tree:
-- 11a `94a7f3e67`: `fix-green-11a/` blob_ut 745/745, lvol_ut 42/42, vbdev_lvol_ut 26/26,
+- 11a `94a7f3e67`: `fix-green-11a/` (local only, not in the repo) blob_ut 745/745, lvol_ut 42/42, vbdev_lvol_ut 26/26,
   blob_bdev_ut 8/8;
-- 11b `55e98b4fe`: `fix-green-11b/` 745, 44, 26, 8;
-- 11c `c149afb21` (HEAD of dnv/wip): `fix-green-11c/` 745, 44, 28, 8.
-`p11.patch` and `commit-11{a,b,c}.txt` regenerated from the new commits. The tree is left built at
+- 11b `55e98b4fe`: `fix-green-11b/` (local only, not in the repo) 745, 44, 26, 8;
+- 11c `c149afb21` (HEAD of dnv/wip): `fix-green-11c/` (local only, not in the repo) 745, 44, 28, 8.
+`p11.patch` (local only, not in the repo) and `commit-11{a,b,c}.txt` regenerated from the new commits. The tree is left built at
 HEAD. VM step (F8 green) still for the orchestrator.

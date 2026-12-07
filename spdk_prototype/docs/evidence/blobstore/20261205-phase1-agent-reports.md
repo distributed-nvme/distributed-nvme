@@ -1,5 +1,9 @@
 # Phase 1 agent reports (writer + reviewer per test), extracted from workflow wf_c75c3f0b-022
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 ## WRITER F6 — RED_AS_PREDICTED
 
 ### dnv_results
@@ -43,8 +47,8 @@ Helper local to the script: f6_dmesg_since_marker. It prints the nvme kernel log
 No edits were made to common.sh, smoke.sh or any other file.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200254-B-f6-nospace
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200215-B-f6-nospace
+- results/20261205-200254-B-f6-nospace (local only, not in the repo)
+- results/20261205-200215-B-f6-nospace (local only, not in the repo)
 
 ## WRITER F5 — RED_AS_PREDICTED
 
@@ -105,7 +109,7 @@ Side observations:
 The script deletes its stores, aio bdevs and images. dnv_finish removes the work dir.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200412-B-f5-growth
+- results/20261205-200412-B-f5-growth (local only, not in the repo)
 
 ## WRITER F3 — RED_AS_PREDICTED
 
@@ -156,12 +160,12 @@ Practical notes for whoever reruns it:
 - On release, the reload log shows the blob_parse error twice, about 7 s apart, in one spdk_tgt run. I did not investigate this; the store still ends up not loaded (bdev_lvol_get_lvstores = []).
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200259-B-f3-md0race
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200423-B-f3-md0race-2
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200547-B-f3-md0race-3
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200327-C-f3-md0race
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200435-C-f3-md0race-2
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200737-C-f3-md0race-3
+- results/20261205-200259-B-f3-md0race (local only, not in the repo)
+- results/20261205-200423-B-f3-md0race-2 (local only, not in the repo)
+- results/20261205-200547-B-f3-md0race-3 (local only, not in the repo)
+- results/20261205-200327-C-f3-md0race (local only, not in the repo)
+- results/20261205-200435-C-f3-md0race-2 (local only, not in the repo)
+- results/20261205-200737-C-f3-md0race-3 (local only, not in the repo)
 
 ## REVIEW F5 — RED_AS_PREDICTED
 
@@ -213,8 +217,8 @@ Arithmetic, verified by hand against the code for the patched branch:
 - gr_super reads page 0 while the store is loaded. That is fine here: the CN and dd both use O_DIRECT, and only layout fields and fields the live grow rewrites are used. It is not a general replacement for the plan's 'unload before bsinspect' rule.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200822-B-f5-review
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200412-B-f5-growth
+- results/20261205-200822-B-f5-review (local only, not in the repo)
+- results/20261205-200412-B-f5-growth (local only, not in the repo)
 
 ## WRITER F1 zero_on_alloc.sh — RED_AS_PREDICTED
 
@@ -255,7 +259,7 @@ Write Zeroes path (code plus run):
 
 ### common_sh_issues
 - common.sh:96 (dnv_cleanup): `wait "$DNV_CN_PID" &> /dev/null` has no `|| true`. After kill -9 it returns 137, and the ERR trap fires even under `set +e` (errtrace is on). Every run, including smoke.sh, prints a spurious print_backtrace after dnv_finish and removes the ERR trap. Results are not affected, but it looks like a harness failure in the logs. The same applies to the DN `wait` at :102. Fix: `wait ... || true`, as dnv_kill_cn already does.
-- Not common.sh but the runner: vm/run.sh passes `$*` through ssh, so the suggested `run.sh B diag-x bash -c '<cmd>'` loses its quoting and runs only the first word (`bash -c uname -r` printed 'Linux'). Workaround: quote the whole command as one argument, e.g. run.sh B diag-x "bash -c 'uname -r'". run.sh also prints a harmless 'sudo: preserving the entire environment is not supported, -E is ignored'.
+- Not common.sh but the runner: vm/run.sh (old script, local only, not in the repo) passes `$*` through ssh, so the suggested `run.sh B diag-x bash -c '<cmd>'` loses its quoting and runs only the first word (`bash -c uname -r` printed 'Linux'). Workaround: quote the whole command as one argument, e.g. run.sh B diag-x "bash -c 'uname -r'". run.sh also prints a harmless 'sudo: preserving the entire environment is not supported, -E is ignored'.
 
 ### notes
 On stock all three cases come out exactly as plan 4.2 predicts: old_bytes FAIL, wz_noop FAIL, wz_allocated PASS. The script sets DNV_LVOL_OPTS=--zero-on-allocate before dnv_start_cn; common.sh applies it only if bdev_lvol_set_options exists. The script reports zoa=1 or zoa=0 in every DNV-RESULT line, so the same script runs the fix on the patched branch.
@@ -272,9 +276,9 @@ Two findings for the record:
 Only zero_on_alloc.sh was edited. No SPDK rebuilds and no commits.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200814-B-f1-zoa
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200549-B-f1-zoa
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200427-B-diag-f1-env
+- results/20261205-200814-B-f1-zoa (local only, not in the repo)
+- results/20261205-200549-B-f1-zoa (local only, not in the repo)
+- results/20261205-200427-B-diag-f1-env (local only, not in the repo)
 
 ## REVIEW F6 — RED_AS_PREDICTED
 
@@ -317,9 +321,9 @@ Code checks:
 - common.sh issues: none found that affect F6. Note: dnv_lvs_field returns empty output with exit 0 when the CN does not answer, because there is no pipefail. Callers that do arithmetic on its result should validate it. F6 now does.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200822-B-f6-nospace-review
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200254-B-f6-nospace
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200215-B-f6-nospace
+- results/20261205-200822-B-f6-nospace-review (local only, not in the repo)
+- results/20261205-200254-B-f6-nospace (local only, not in the repo)
+- results/20261205-200215-B-f6-nospace (local only, not in the repo)
 
 ## WRITER bsinspect — TOOL_DONE
 
@@ -359,7 +363,7 @@ Using the tool from other scripts (F7, F8, F9, F13). bsinspect returns non-zero 
 - run.sh prints 'sudo: preserving the entire environment is not supported, -E is ignored'. This is harmless, and is in run.sh, not common.sh.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200815-B-bsinspect
+- results/20261205-200815-B-bsinspect (local only, not in the repo)
 
 ## WRITER F2 — RED_AS_PREDICTED
 
@@ -405,9 +409,9 @@ F2 never sets DNV_LVOL_OPTS, so zero-on-allocate stays off and no zeroing write 
 Run 1 used a parser that matched the plain bdev name, so the held IO was not identified there. The outcome was otherwise the same. Run 3 used the final script, which has not changed since.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200958-B-f2-alloc-window
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200823-B-f2-alloc-window
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200656-B-f2-alloc-window
+- results/20261205-200958-B-f2-alloc-window (local only, not in the repo)
+- results/20261205-200823-B-f2-alloc-window (local only, not in the repo)
+- results/20261205-200656-B-f2-alloc-window (local only, not in the repo)
 
 ## REVIEW F1 zero_on_alloc.sh (independent review) — RED_AS_PREDICTED
 
@@ -451,15 +455,15 @@ Flakiness: all IO is synchronous O_DIRECT dd or nvme passthrough, and free_clust
 
 ### remaining_concerns
 - common.sh:96 and :102: `wait $PID` after kill -9 returns 137 without `|| true`, so the ERR trap prints a spurious print_backtrace after dnv_finish in every test (seen once per F1 run). Not a result issue; fix belongs in common.sh, owned by another agent.
-- vm/run.sh passes its arguments through ssh as `$*`, so `run.sh B diag-x bash -c '<cmd>'` loses its quoting. In the 20261205-200427-B-diag-f1-env log, `bash -c uname -r` printed 'Linux'. Workaround: pass the whole command as one quoted argument.
+- vm/run.sh (old script, local only, not in the repo) passes its arguments through ssh as `$*`, so `run.sh B diag-x bash -c '<cmd>'` loses its quoting. In the 20261205-200427-B-diag-f1-env log, `bash -c uname -r` printed 'Linux'. Workaround: pass the whole command as one quoted argument.
 - On the patched branch, zoa=1 only means bdev_lvol_set_options exists. The script does not read the option back (F11 covers save_config). This is acceptable: dnv_start_cn aborts if the RPC fails, and an option that did not take effect would show as an old_bytes FAIL.
 - Hypothetical patched-branch bug only: if a broken Write Zeroes shortcut never completed the IO, nvme write-zeroes would fail after the kernel's 30 s I/O timeout, but the later nvmf_delete_subsystem could then block on the leaked IO. This cannot happen on stock and is not worth guarding now.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201448-B-f1-zoa-review
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200814-B-f1-zoa
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200549-B-f1-zoa
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200427-B-diag-f1-env
+- results/20261205-201448-B-f1-zoa-review (local only, not in the repo)
+- results/20261205-200814-B-f1-zoa (local only, not in the repo)
+- results/20261205-200549-B-f1-zoa (local only, not in the repo)
+- results/20261205-200427-B-diag-f1-env (local only, not in the repo)
 
 ## WRITER F8 — RED_AS_PREDICTED
 
@@ -503,8 +507,8 @@ F8 uses bdev_examine on every build, because patch 11 alone has to turn it green
 bsinspect.py super worked as documented (key=value output, exit 0). bsinspect used-md was also useful once clean=1.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201353-B-f8
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201511-B-f8-rerun
+- results/20261205-201353-B-f8 (local only, not in the repo)
+- results/20261205-201511-B-f8-rerun (local only, not in the repo)
 
 ## WRITER F4 — RED_AS_PREDICTED
 
@@ -566,9 +570,9 @@ Findings beyond the plan:
 Runtime is about 2.5 min on stock, mostly the two 60 s timeouts. common.sh worked as written for this test; I found no issues in it. bsinspect.py did not exist when I ran, so f4_show_super uses a local dd+od reader of the clean flag at byte 16, and calls bsinspect only if the file is present. I did not edit PROGRESS.md: that is the orchestrator's job.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201238-B-f4-teardown
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200825-B-f4-teardown
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200452-B-f4-teardown
+- results/20261205-201238-B-f4-teardown (local only, not in the repo)
+- results/20261205-200825-B-f4-teardown (local only, not in the repo)
+- results/20261205-200452-B-f4-teardown (local only, not in the repo)
 
 ## REVIEW F2 — RED_AS_PREDICTED
 
@@ -616,10 +620,10 @@ From the review run (20261205-201725-B-f2-review, out.log and logs/alloc_window/
 - The patched-branch path (B not acknowledged, PASS) cannot run on stock. Its correctness rests on reading the 29556 code: the extent page is rewritten in place, and other channels serialize on `cluster_op_queue`. It should be confirmed when patch 3 lands.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201725-B-f2-review
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200958-B-f2-alloc-window
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200823-B-f2-alloc-window
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200656-B-f2-alloc-window
+- results/20261205-201725-B-f2-review (local only, not in the repo)
+- results/20261205-200958-B-f2-alloc-window (local only, not in the repo)
+- results/20261205-200823-B-f2-alloc-window (local only, not in the repo)
+- results/20261205-200656-B-f2-alloc-window (local only, not in the repo)
 
 ## REVIEW bsinspect — TOOL_DONE
 
@@ -662,9 +666,9 @@ The block-device check 20261205-201759-B-diag-bsi-blkdev attached the synthetic 
 - For other agents using diagnostics: run.sh joins its arguments into one string that the remote shell parses again, so single-quoted `bash -c '...'` scripts lose their quoting, and `$vars` and `$(...)` get expanded too early. A working pattern is `run.sh B diag-x bash -c "'echo <base64> | base64 -d | bash'"`. The issue is in run.sh, not in common.sh or bsinspect.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201550-B-bsinspect-review
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201759-B-diag-bsi-blkdev
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200815-B-bsinspect
+- results/20261205-201550-B-bsinspect-review (local only, not in the repo)
+- results/20261205-201759-B-diag-bsi-blkdev (local only, not in the repo)
+- results/20261205-200815-B-bsinspect (local only, not in the repo)
 
 ## REVIEW F3 — RED_AS_PREDICTED
 
@@ -714,12 +718,12 @@ No run printed 'script FAIL aborted'.
 - common.sh issues: none found for F3.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201637-B-f3rev-full
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201755-C-f3rev-full
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201550-C-f3rev-timeout
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201614-C-f3rev-passpath
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200259-B-f3-md0race
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200327-C-f3-md0race
+- results/20261205-201637-B-f3rev-full (local only, not in the repo)
+- results/20261205-201755-C-f3rev-full (local only, not in the repo)
+- results/20261205-201550-C-f3rev-timeout (local only, not in the repo)
+- results/20261205-201614-C-f3rev-passpath (local only, not in the repo)
+- results/20261205-200259-B-f3-md0race (local only, not in the repo)
+- results/20261205-200327-C-f3-md0race (local only, not in the repo)
 
 ## WRITER F13 — RED_AS_PREDICTED
 
@@ -786,8 +790,8 @@ Expected on the patched branch (not run; no rebuild was allowed): sanity stays P
 The script edits no shared file and uses only common.sh helpers, plus local f13_* helpers.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201741-B-f13-recovery
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201904-B-f13-recovery
+- results/20261205-201741-B-f13-recovery (local only, not in the repo)
+- results/20261205-201904-B-f13-recovery (local only, not in the repo)
 
 ## REVIEW F8 — RED_AS_PREDICTED
 
@@ -832,9 +836,9 @@ Expected on the patched branch with patch 11, unchanged by my edit: clean_flag P
 - The masks written by the failed load's recovery are not checked. They are identical on stock and on the patched build (recovery writes them before any abandon), so they cannot tell the two apart. Only page 0 is a meaningful check, and the plan asks only for clean=0.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-202026-B-f8-review
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201353-B-f8
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201511-B-f8-rerun
+- results/20261205-202026-B-f8-review (local only, not in the repo)
+- results/20261205-201353-B-f8 (local only, not in the repo)
+- results/20261205-201511-B-f8-rerun (local only, not in the repo)
 
 ## WRITER F9 — RED_AS_PREDICTED
 
@@ -901,9 +905,9 @@ The test does not cover the second window of patch 14b, a removal while the lvol
 Runtime on stock is about 65 s, mostly the 60 s delete timeout. On the patched branch it should be about 10 s. Knobs: F9_READ_US, F9_SLEEP, F9_DELETE_TMO, F9_MARGIN.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201618-B-f9-hotremove
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201842-B-f9-hotremove
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-202031-B-f9-control-late-delete
+- results/20261205-201618-B-f9-hotremove (local only, not in the repo)
+- results/20261205-201842-B-f9-hotremove (local only, not in the repo)
+- results/20261205-202031-B-f9-control-late-delete (local only, not in the repo)
 
 ## REVIEW F4 — RED_AS_PREDICTED
 
@@ -937,7 +941,7 @@ The author's side finding 2 is confirmed in the code. vbdev_lvol_rename (vbdev_l
 - No other defects. Verified against the code and the logs: (1) PASS/FAIL is not inverted. On stock, the close of the dirty blob fails, so lvol_close_blob_cb (lvol.c:983-1002) keeps ref_count, _vbdev_lvs_are_lvols_closed stays false, spdk_lvs_unload never runs and the bs descriptor stays open, so bdev_error_delete never answers. (2) Both cases leave the blob DIRTY. resize_dirty: bs->clean is 0 after spdk_bs_init (calloc'd and never set), so the resize's only IO is the extent-page write (blob_persist_start, resize-up branch), and blob_persist_complete does not mark the blob clean on error. takeover_dirty: bs_mark_dirty's super read fails, which goes to blob_persist_start(err) and then blob_persist_complete(err). In both, the close's persist fails again, blob_persist_complete_cb hands 0 to blob_close_cpl (so the blob is freed) and -EIO reaches the lvol layer: a dangling lvol->blob. (3) The patched PASS path is sound and race-free. bs_dev_destroy calls bs->dev->destroy() and then bs_call_cpl(unload_cpl) synchronously, so the lvstore leaves g_spdk_lvol_pairs before the async bdev unregister completes and the RPC answers. bdev_part_free_cb releases the claim on M0/A0 before spdk_bdev_destruct_done, so bdev_malloc_delete M0 / bdev_aio_delete A0 are valid PASS checks. bs_unload_finish treats -EIO as a release. (4) set -e: every step that may fail is in if/||. autotest_common has no pipefail, so a failed rpc in x=$(rpc|jq) gives an empty value, which ends in FAIL in the PASS branch (the safe direction). (5) No background IO, sleeps or held (pending) IOs. Error injection uses 'failure' only, so nothing must be resumed before the delete. (6) bsinspect.py now exists, and `bsinspect super --img F` matches its CLI (ran OK, crc_ok=1).
 
 ### changes_made
-- /home/yupeng/tasks/dnv/distributed-nvme/spdk-dnv/test/lvol/dnv/failing_base_teardown.sh: added f4_no_answer (grep 'Timeout while waiting for response' in $F4_OUT) and f4_write_ops BDEV (num_write_ops from bdev_get_iostat, ERR if unreadable).
+- blobstore/spdk/test/lvol/dnv/failing_base_teardown.sh: added f4_no_answer (grep 'Timeout while waiting for response' in $F4_OUT) and f4_write_ops BDEV (num_write_ops from bdev_get_iostat, ERR if unreadable).
 - resize_dirty: the precondition is now `if f4_rpc_try bdev_lvol_resize lvs4/T 64 || f4_no_answer; then INCONCLUSIVE`, so the resize must fail with an error reply.
 - takeover_dirty: if the setup dd write or readback fails, the case unexports, kills the CN and reports INCONCLUSIVE.
 - takeover_dirty: after the load, it reports INCONCLUSIVE unless recovery=no and EE_A0 num_write_ops == 0. bs->clean only drops to 0 after a successful super write (bs_mark_dirty_write_cpl), so 0 writes proves bs->clean == 1. The detail now reads loaded(recovery=no,writes=0).
@@ -952,10 +956,10 @@ The author's side finding 2 is confirmed in the code. vbdev_lvol_rename (vbdev_l
 - The UAF in bdev_lvol_get_lvols on a stuck store (CN segfault) is a real extra hazard for an agent that polls during teardown. It should be recorded in section 7. Patch 12a (lvol->blob = NULL, ref_count--) plus 12c item 7 should cover it, but nothing in F4 checks that by default, because the probe is opt-in.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-202051-B-f4-review
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201238-B-f4-teardown
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200825-B-f4-teardown
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-200452-B-f4-teardown
+- results/20261205-202051-B-f4-review (local only, not in the repo)
+- results/20261205-201238-B-f4-teardown (local only, not in the repo)
+- results/20261205-200825-B-f4-teardown (local only, not in the repo)
+- results/20261205-200452-B-f4-teardown (local only, not in the repo)
 
 ## WRITER F7 md_exhaustion.sh (+ F12 md page counter checks, guarded) — RED_AS_PREDICTED
 
@@ -1008,10 +1012,10 @@ Side observation for the patch 4 audit, read in the v26.09 code and not tested:
 I edited only md_exhaustion.sh. Nothing was committed.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-202142-B-f7-mdx-final
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201827-B-f7-mdx
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201946-B-f7-mdx-extra484
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-202049-B-f7-mdx-extra486
+- results/20261205-202142-B-f7-mdx-final (local only, not in the repo)
+- results/20261205-201827-B-f7-mdx (local only, not in the repo)
+- results/20261205-201946-B-f7-mdx-extra484 (local only, not in the repo)
+- results/20261205-202049-B-f7-mdx-extra486 (local only, not in the repo)
 
 ## REVIEW F13 — RED_AS_PREDICTED
 
@@ -1075,9 +1079,9 @@ If a later blob existed, the 244 extent pages from the root would be replayed wi
 - common.sh issue: in dnv_cleanup, `wait $DNV_CN_PID` after kill -9 fires the ERR trap (print_backtrace at common.sh@96) in every run. It is noise only; `|| true` would silence it. The author's other note is slightly off: dnv_examine is not unbounded. rpc.py's default 60 s timeout applies to bdev_wait_for_examine, which then fails; F13 wraps it in both cases now.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-202650-B-f13-review
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201904-B-f13-recovery
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201741-B-f13-recovery
+- results/20261205-202650-B-f13-review (local only, not in the repo)
+- results/20261205-201904-B-f13-recovery (local only, not in the repo)
+- results/20261205-201741-B-f13-recovery (local only, not in the repo)
 
 ## REVIEW F9 — RED_AS_PREDICTED
 
@@ -1126,7 +1130,7 @@ The result matches the plan's 4.2 prediction: the delete hangs and the store sta
 - No other real issues. I checked the PASS/FAIL logic, sizes, flags, set -e and ERR-trap hazards, timing margins and cleanup. Details are in the evidence field.
 
 ### changes_made
-- /home/yupeng/tasks/dnv/distributed-nvme/spdk-dnv/test/lvol/dnv/hotremove_during_load.sh: the sanity reload now runs `if ! dnv_examine z0; then ok=0 detail+="reload:examine-rpc-failed(cn-alive=0|1) "; fi`. A CN crash or RPC failure there now becomes a FAIL detail, and the main case's DNV-RESULT line is still printed. Nothing else changed.
+- blobstore/spdk/test/lvol/dnv/hotremove_during_load.sh: the sanity reload now runs `if ! dnv_examine z0; then ok=0 detail+="reload:examine-rpc-failed(cn-alive=0|1) "; fi`. A CN crash or RPC failure there now becomes a FAIL detail, and the main case's DNV-RESULT line is still printed. Nothing else changed.
 
 ### remaining_concerns
 - The overlap check starts the delete's clock (t_del) before rpc.py launches, so the measured margin is about 0.25 s larger than the real one. With the default knobs this does not matter (3.36 s against the 0.5 s threshold). It would matter only if F9_SLEEP were tuned close to the end of the load (about 3.3 s).
@@ -1135,10 +1139,10 @@ The result matches the plan's 4.2 prediction: the delete hangs and the store sta
 - Runtime on stock is about 65 s, mostly the 60 s delete timeout.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-202700-B-f9-review
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201842-B-f9-hotremove
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201618-B-f9-hotremove
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-202031-B-f9-control-late-delete
+- results/20261205-202700-B-f9-review (local only, not in the repo)
+- results/20261205-201842-B-f9-hotremove (local only, not in the repo)
+- results/20261205-201618-B-f9-hotremove (local only, not in the repo)
+- results/20261205-202031-B-f9-control-late-delete (local only, not in the repo)
 
 ## REVIEW F7 md_exhaustion.sh (independent review; includes the guarded F12 md page counter checks) — RED_AS_PREDICTED
 
@@ -1191,9 +1195,9 @@ The new CN-alive, timeout and free-page branches are not reached on stock (by de
 - common.sh's dnv_cleanup still prints a spurious ERR-trap backtrace on every run (common.sh@96). It needs a fix by whoever owns common.sh.
 
 ### result_dirs
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-203221-B-f7-review-final
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-203115-B-f7-review
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-202142-B-f7-mdx-final
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-201946-B-f7-mdx-extra484
-- /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-202049-B-f7-mdx-extra486
+- results/20261205-203221-B-f7-review-final (local only, not in the repo)
+- results/20261205-203115-B-f7-review (local only, not in the repo)
+- results/20261205-202142-B-f7-mdx-final (local only, not in the repo)
+- results/20261205-201946-B-f7-mdx-extra484 (local only, not in the repo)
+- results/20261205-202049-B-f7-mdx-extra486 (local only, not in the repo)
 

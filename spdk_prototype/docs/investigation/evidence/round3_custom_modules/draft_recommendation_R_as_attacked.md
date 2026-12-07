@@ -1,5 +1,9 @@
 # The draft recommendation "R" that the three skeptics attacked
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 **This draft is NOT the advice that was given.** The reviewer wrote it on 2026-12-04, before answering the author's follow-up message, and handed it to three skeptics to break. They broke several parts of it. The corrected design is in `topics/08_custom_mirror_gate_and_layering.md`; the list of what changed is in `CORRECTIONS.md`. The draft is kept because the attack reports quote its item numbers (R1 to R10).
 
 ---

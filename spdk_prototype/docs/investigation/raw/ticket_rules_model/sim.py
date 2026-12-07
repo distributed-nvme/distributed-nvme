@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Carried 2026-12-06 with the investigation record (see the note atop docs/investigation/README.md): paths rewritten mechanically, nothing else changed.
 """
 Discrete-event model of the ticket-admission spec in the plan's topology:
 3 controller nodes (CN0..CN2), all ANA optimized, Linux host with native

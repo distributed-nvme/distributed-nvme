@@ -4,8 +4,8 @@ export const meta = {
   phases: [{ title: 'Reconcile', detail: 'one agent on CORRECTIONS.md, one on four briefs' }],
 }
 
-const FOLDER = '/home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation'
-const SPDK = '/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09'
+const FOLDER = 'docs/investigation'
+const SPDK = 'spdk-26.09'
 
 const COMMON = `
 You work on a permanent investigation record in ${FOLDER}. It holds everything found on 2026-12-03 and 2026-12-04 about rebuilding the data plane of dnv (a distributed NVMe-oF storage system) on SPDK. Read ${FOLDER}/README.md and ${FOLDER}/METHOD.md first: they explain the layers (evidence/ is the ground truth and is never edited; topics/ holds eight briefs; CORRECTIONS.md lists every statement that a later check changed) and the tags ([checked], [read], [inferred], [estimate], [web], [memory]).

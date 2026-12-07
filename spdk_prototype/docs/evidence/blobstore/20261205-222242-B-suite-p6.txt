@@ -1,36 +1,36 @@
 # suite p6 tree=B src=4f2834e5925b lib/lvol: pass the validated options copy to setup_lvs_opts + tests:dnv/blobstore-prototype
-## smoke exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-222242-B-p6-smoke
+## smoke exit=0 dir=results/20261205-222242-B-p6-smoke (local only, not in the repo)
 DNV-RESULT smoke.smoke PASS recovery-ran(expected) 
-## bsinspect_selftest exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-222257-B-p6-bsinspect_selftest
+## bsinspect_selftest exit=0 dir=results/20261205-222257-B-p6-bsinspect_selftest (local only, not in the repo)
 DNV-RESULT bsinspect_selftest.offline PASS crc32c vectors and synthetic image ok
 DNV-RESULT bsinspect_selftest.clean_image PASS md_start=4 used_md=7 bsilv=page:3 root_used=209 crc=spdk-match
 DNV-RESULT bsinspect_selftest.dirty_image PASS clean=0 after kill -9; used-md refused
 DNV-RESULT bsinspect_selftest.corrupt PASS md page 3: bsinspect crc_ok=0, find/root-free/chain exit 3, SPDK logs crc mismatch
-## zero_on_alloc exit=1 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-222307-B-p6-zero_on_alloc
+## zero_on_alloc exit=1 dir=results/20261205-222307-B-p6-zero_on_alloc (local only, not in the repo)
 DNV-RESULT zero_on_alloc.old_bytes FAIL zoa=0 t1_write_rc=0 pattern_ok=1 alloc=1 rest_of_cluster: nonzero=1044480 a5=1044480 of 1044480 (old bytes of the deleted lvol visible in the new thin cluster)
 DNV-RESULT zero_on_alloc.wz_noop FAIL zoa=0 oncs=301 bdev_wz=true dlfeat=0 wz_rc=0/0 alloc_whole=1 alloc_4k=1 lvol_write_ops_delta=0 debug_allocs=2 c0_nonzero=0 c2_nonzero=1044480 c2_a5=1044480 info_kernel_zeroout(rc=0 alloc=1) (Write Zeroes reached the lvol natively and allocated clusters) (4 KiB Write Zeroes exposed old bytes in the rest of its new cluster)
 DNV-RESULT zero_on_alloc.wz_allocated PASS zoa=0 write_rc=0 wz_rc=0 alloc=0 block0_ok=1 block1_nonzero=0 block2_ok=1
-## alloc_window exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-222317-B-p6-alloc_window
+## alloc_window exit=0 dir=results/20261205-222317-B-p6-alloc_window (local only, not in the repo)
 DNV-RESULT alloc_window.alloc_window PASS held=extent-page-write@lba6 A@core2,B@core2 B-not-acked(rc=1) 
-## snapshot_md0_race exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-222334-B-p6-snapshot_md0_race
+## snapshot_md0_race exit=0 dir=results/20261205-222334-B-p6-snapshot_md0_race (local only, not in the repo)
 DNV-RESULT snapshot_md0_race.md0_race PASS not reproduced in 5 rounds of 20s; snapshots per round: 38 61 61 58 57 (211s)
-## failing_base_teardown exit=1 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-222707-B-p6-failing_base_teardown
+## failing_base_teardown exit=1 dir=results/20261205-222707-B-p6-failing_base_teardown (local only, not in the repo)
 DNV-RESULT failing_base_teardown.resize_dirty FAIL resize-failed(precondition-ok) bdev_error_delete-no-answer-in-60s CN-alive,lvstores-listed=1,M0-claimed=true log:'Could not close blob on lvol' 
 DNV-RESULT failing_base_teardown.takeover_dirty FAIL disk-clean=1-after-stop loaded(recovery=no,writes=0) rename-failed(precondition-ok) bdev_error_delete-no-answer-in-60s CN-alive,lvstores-listed=1,A0-claimed=true log:'Could not close blob on lvol' 
-## growth_reserve exit=1 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-222918-B-p6-growth_reserve
+## growth_reserve exit=1 dir=results/20261205-222918-B-p6-growth_reserve (local only, not in the repo)
 DNV-RESULT growth_reserve.grow_past_one_page FAIL no-reserve-param(stock) gap=1(calc 1) N_max=32728 grow-to-40GiB(C1=40960)-failed:'No space left on device' total_data_clusters=2047 
 DNV-RESULT growth_reserve.reported_max FAIL gap=3(calc 3) reported_max_growable_size=32728MiB(expected 98264MiB) (below-store-size-65536MiB) grow-95GiB-ok grow-to-N_max=98264-ok grow-past-N_max-ENOSPC-ok 
-## no_space_status exit=1 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-222925-B-p6-no_space_status
+## no_space_status exit=1 dir=results/20261205-222925-B-p6-no_space_status (local only, not in the repo)
 DNV-RESULT no_space_status.dd_errno FAIL dd at chunk 254 (store full, free0=254) failed in 0.01s without ENOSPC: 'dd: error writing '/dev/nvme0n1': Input/output error'
 DNV-RESULT no_space_status.nvme_status FAIL nvme write to unallocated LBA 196608: exit=1 'NVMe status: Internal Error: The command was not completed successfully due to an internal error(0x6)' (want Capacity Exceeded, sc 0x81)
 DNV-RESULT no_space_status.readback PASS all 254 MiB written before the store filled read back
-## md_exhaustion exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-222934-B-p6-md_exhaustion
+## md_exhaustion exit=0 dir=results/20261205-222934-B-p6-md_exhaustion (local only, not in the repo)
 DNV-RESULT md_exhaustion.acked_writes_durable PASS E=485 (auto 485): trigger write at range 486 failed (dd 1: dd: error writing '/dev/nvme0n1': Input/output error), after recovery it reads zero; ranges 0..485 intact
-## failed_load_clean_flag exit=1 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-222949-B-p6-failed_load_clean_flag
+## failed_load_clean_flag exit=1 dir=results/20261205-222949-B-p6-failed_load_clean_flag (local only, not in the repo)
 DNV-RESULT failed_load_clean_flag.clean_flag FAIL failed load (name collision, -EEXIST) marked dirty Y clean: clean 0->1; super changed: clean:0->1 crc:0xa80cac15->0xd03a31a7 crc_calc:0xa80cac15->0xd03a31a7 ; failed-load-ran-recovery log:EEXIST y0-released 
 DNV-RESULT failed_load_clean_flag.sanity_reload PASS lvol-dup/t-loaded no-recovery (Y was marked clean by the failed load) 
-## hotremove_during_load exit=1 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-222956-B-p6-hotremove_during_load
+## hotremove_during_load exit=1 dir=results/20261205-222956-B-p6-hotremove_during_load (local only, not in the repo)
 DNV-RESULT hotremove_during_load.hotremove_during_load FAIL delete-no-answer-in-60s lvstores-left=1 lvol-bdevs-left=1 clean=0(ok) [z0-claimed=true hotremove-unload-logged=0 load-rc=0 delete-at=0.433s load-end=3.794s reads=76] reload-ok(recovery)
-## recovery_validation exit=1 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-223103-B-p6-recovery_validation
+## recovery_validation exit=1 dir=results/20261205-223103-B-p6-recovery_validation (local only, not in the repo)
 DNV-RESULT recovery_validation.sanity PASS store, keep13 (3 blocks) and chain13 (300 blocks, md chain of 2 pages) intact after kill -9 and reload; recovery-ran 
 DNV-RESULT recovery_validation.bad_chain_page FAIL store loaded despite a bad page in chain13's md chain (md page 305, byte 100 flipped): stores=1 lvols=[keep13] (chain13 missing); only 'Metadata page 305 crc mismatch for blobid 0x100000003' logged (2 time(s)); free_clusters=16025 vs 15725 after the intact recovery

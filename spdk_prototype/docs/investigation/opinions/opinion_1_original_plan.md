@@ -1,5 +1,9 @@
 # Opinion 1: the original plan (given 2026-12-04)
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../README.md).
+
 This is the answer that was given to the plan of 2026-12-03 (`context/author_messages.md`,
 message 1), copied word for word. It was written when the plan still had several active cntlrs.
 The author's follow-up set multi-active aside and chose a custom mirror, so parts of this opinion
@@ -81,7 +85,7 @@ Questions that would change this opinion:
 - Do the DN drives have power-loss protection?
 - Does the CSI model stay one pool with one slice per volume?
 
-The readers' notes, with file and line for every claim, are in `/tmp/claude-1000/s/625228619672/scratchpad/review`, which is temporary. I can save them somewhere durable or turn this into a page if you want.
+The readers' notes, with file and line for every claim, are in `<scratch>/review` (session scratch, not kept), which is temporary. I can save them somewhere durable or turn this into a page if you want.
 
 ---
 

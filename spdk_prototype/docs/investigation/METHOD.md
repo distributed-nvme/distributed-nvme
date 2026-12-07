@@ -1,5 +1,9 @@
 # How this investigation was done, and how far to trust it
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](README.md).
+
 ## What was done
 
 A reviewer (an AI session working for dnv's author) ran three rounds on 2026-12-03 and
@@ -129,10 +133,10 @@ of round 3 corrected the reviewer's draft, and round 4 settled three loose ends.
 
 | Source | Version, and where it was read |
 |---|---|
-| SPDK | 26.09.0, the tree at `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09` (unpacked from `v26.09.tar.gz`; its submodule folders such as `dpdk/` are empty, so it cannot be built as it is) |
-| dnv | The kernel-data-plane repository at `/home/yupeng/tasks/distributed-nvme`, branch `main` at commit `cd4e841`; mainly `doc/human/scope.md`, `doc/llm/architecture.md`, `doc/human/introduction.md`, `doc/llm/cnagent.md`, `doc/llm/csi.md`, `doc/human/operations.md` and `doc/llm/dnagent.md`. One reader also counted the lines of dnv's Go code, tests and suites |
-| The ticket spec | `/home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md`, as of 2026-12-02; a byte-for-byte copy is in `context/` |
-| Linux kernel | Mainline v7.0 (host driver, block layer, md, dm), stable 7.0.14 and master at 7.4-rc5 for comparison, fetched from the web on 2026-12-04. The prior-art readers read master on 2026-12-03 and 2026-12-04 (7.4-rc5). The reader who attacked the ticket design read a few host functions at v6.12 and on master. Three round 3 readers (what a mirror needs, the module API, the layering skeptic) used a few files of the author's local tree `/home/yupeng/tasks/dnv/distributed-nvme/linux-7.3` (its Makefile says 7.3.0), and so did spot checks S2 and S3 |
+| SPDK | 26.09.0, the tree at `spdk-26.09` (unpacked from `v26.09.tar.gz`; its submodule folders such as `dpdk/` are empty, so it cannot be built as it is) |
+| dnv | The kernel-data-plane repository at `<main-checkout>`, branch `main` at commit `cd4e841`; mainly `doc/human/scope.md`, `doc/llm/architecture.md`, `doc/human/introduction.md`, `doc/llm/cnagent.md`, `doc/llm/csi.md`, `doc/human/operations.md` and `doc/llm/dnagent.md`. One reader also counted the lines of dnv's Go code, tests and suites |
+| The ticket spec | `docs/investigation/context/ticket-admission-spec.md`, as of 2026-12-02; a byte-for-byte copy is in `context/` |
+| Linux kernel | Mainline v7.0 (host driver, block layer, md, dm), stable 7.0.14 and master at 7.4-rc5 for comparison, fetched from the web on 2026-12-04. The prior-art readers read master on 2026-12-03 and 2026-12-04 (7.4-rc5). The reader who attacked the ticket design read a few host functions at v6.12 and on master. Three round 3 readers (what a mirror needs, the module API, the layering skeptic) used a few files of the author's local tree `linux-7.3` (its Makefile says 7.3.0), and so did spot checks S2 and S3 |
 | mdadm | The `main` branch of md-raid-utilities/mdadm, read on the web (not the lab's mdadm 4.5 build) |
 | Other projects | OpenEBS Mayastor (develop branches), Longhorn (master, and its SPDK fork), Ceph and ceph-nvmeof, simplyblock: docs and source read on the web. URLs are in the evidence lines |
 | NVMe | nvmexpress.org pages for the 2.1 and 2.3 base specifications and the ratified technical proposals. Base specification 2.4 (ratified 2026-07-31) was not read |

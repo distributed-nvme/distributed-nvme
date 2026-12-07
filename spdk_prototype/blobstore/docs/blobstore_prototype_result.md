@@ -1,10 +1,24 @@
 # Blobstore prototype: results
 
+> **Carried document** (2026-12-06). This file is the entry to `blobstore/docs/`, a set copied from
+> the original desktop whose layout changed: every path in it, absolute or relative, was rewritten
+> mechanically to a path inside `spdk_prototype/` or to a label; nothing else changed. Labels:
+> `spdk-26.09/` upstream SPDK v26.09 (the clone the bootstrap makes), `blobstore/spdk/` the fork,
+> `main:` a file on branch main, `linux-7.3:` Linux v7.3 source (not in the repo), `<test-vm>`,
+> `<user>`, `<scratch>` (a session folder, not kept), "(local only, not in the repo)" for what stayed
+> on that desktop, `<project-root>` and `<main-checkout>` its two checkouts of this repository.
+> Retired names: `spdk-dnv` was the patched SPDK clone (its commit ids stay; `docs/HISTORY.md` maps
+> them to the replayed commits), `spdk-dnv-vm` and `spdk-dnv-rel` its VM debug and release builds,
+> `spdk-dnv-rv` and `spdk-dnv-wt` two work trees of it, `blobstore-prototype/` the working folder.
+> SPDK paths without a prefix (`lib/blob/blobstore.c`, `scripts/rpc.py`) mean SPDK's own tree.
+> Superseded by README.md: sections 11.1-11.3 and the old helper scripts named throughout (`vm/*.sh`,
+> `unit_each.sh`, `verify_commit.sh`, `p16_release.sh`, ...), which were not carried.
+
 Plan: `blobstore_prototype_plan.md` (this folder). Work done from the evening of 2026-12-05 to
-2026-12-06 10:15, on the desktop and in the VM `yupeng@192.168.122.238` (libvirt
-`ubuntu2604-d-general`).
+2026-12-06 10:15, on the desktop and in the VM `<test-vm>` (libvirt
+`<test-vm>`).
 Day-by-day status, with every commit id and result folder, is in
-`blobstore-prototype/PROGRESS.md`. This file is the summary: what was done, what was found, what
+`blobstore/docs/PROGRESS.md`. This file is the summary: what was done, what was found, what
 you still have to decide, and how to pick the work up again.
 
 Nothing was pushed or posted anywhere. All commits are local, in `spdk-dnv` only. Nothing was
@@ -59,7 +73,7 @@ committed in the distributed-nvme repository.
 - **Options:**
   - **A (recommended).** Add patch "13a lib/blob: zero a deleted blob's root md page before its
     other md pages", placed BEFORE 29523, so that no commit in the series has the regression.
-    It also fixes the stock leak. Draft: `blobstore-prototype/results/20261206-0234-p13-29523/fixer/draft_13a.diff`
+    It also fixes the stock leak. Draft: `docs/evidence/blobstore/20261206-0234-p13-29523/fixer/draft_13a.diff`
     and `draft_13a_msg.txt` (about 30 lines of code plus a power-failure-loop test).
     - It was red and green on the old base: it fails on stock and on 29523, and passes with the
       fix.
@@ -112,8 +126,8 @@ committed in the distributed-nvme repository.
      row; stock needed one.
 
   Options: leave them recorded (current choice), or add a "snapshot failure paths" patch to the
-  series. Scratch reproducers: `blobstore-prototype/results/20261205-2200-p4-revert-review/` and
-  `.../20261205-p4rv-scope-alt/`. The full list, with code references, is in the `750ae8e42`
+  series. Scratch reproducers: `docs/evidence/blobstore/20261205-2200-p4-revert-review/` and
+  `results/20261205-p4rv-scope-alt/` (local only, not in the repo). The full list, with code references, is in the `750ae8e42`
   commit message ("Not fixed").
 
 ### D3. The create-tracking commit `6b7449242` (changes the patch list)
@@ -164,7 +178,7 @@ committed in the distributed-nvme repository.
     failed create and a failed unmap free ("a leak is safe, a double use is not"). This needs a
     keep-claim signal from the md thread to the revert. The cost: the cluster or page leaks across
     clean restarts until a dirty load. It would be a follow-up commit.
-- Details: `blobstore-prototype/results/20261205-2153-p5-alloc-release/notes.md`.
+- Details: `docs/evidence/blobstore/20261205-2153-p5-alloc-release/notes.md`.
 
 ### D5. A stock lib/lvol leak on create failure (needs a new commit if wanted)
 
@@ -178,13 +192,13 @@ committed in the distributed-nvme repository.
   IO, such as a lost NVMe-oF path. After it, the base's unregister never completes.
 - **Fix design** (not implemented), in the spirit of patch 12b: close the super blob first, call
   back only after the destroy completes, and abandon and unload if the destroy fails. See
-  `blobstore-prototype/results/20261206-0617-p14-review2-fix/notes.md`, section A2.
+  `docs/evidence/blobstore/20261206-0617-p14-review2-fix/notes.md`, section A2.
 - **Options:** add a lib/lvol commit, or record it in Appendix C.
 
 ### D6. The investigation record's briefs
 
 - Results were only ADDED to the record (section 8).
-- The record's own `METHOD.md` also asks to fix the estimates in the `topics/` briefs once an
+- The record's own `METHOD.md` also asks to fix the estimates in the `docs/investigation/topics/` briefs once an
   item is measured, and `CORRECTIONS.md` says the briefs should state corrected facts. Examples:
   `topics/02` on crash repair of an unfinished snapshot, R2 3.8's proposed fix, and 29523.
 - That is more than adding results (plan 0.2 rule 7), so it was not done. Do you want the briefs
@@ -210,7 +224,7 @@ posted.
 
 | Item | Value |
 |---|---|
-| Repository | `/home/yupeng/tasks/dnv/distributed-nvme/spdk-dnv` (SPDK_A; desktop debug+ASAN+UBSAN build, built at the top) |
+| Repository | `spdk-dnv` (SPDK_A; desktop debug+ASAN+UBSAN build, built at the top) |
 | Branch | `dnv/blobstore-prototype`, top `6b7449242` |
 | Base | v26.09, `0bbb7fe4dccf` |
 | Size | 58 files, +22,536 / -1,306 lines; outside `test/`: 37 files, +4,213 / -401 |
@@ -259,7 +273,7 @@ approval.
 ### 3.3 Checks on the commits
 
 - **Carried patches are upstream's code.** Each upstream patch file
-  (`blobstore-prototype/research/upstream/*.patch`) was applied to the parent of its commit in a
+  (`blobstore/docs/upstream/*.patch`) was applied to the parent of its commit in a
   temporary index. The resulting files are byte-identical to the commit's, for all four.
   - 29523 needed reduced context (`-C1`), because the series' own tests sit around its
     `blob_ut.c` hunks.
@@ -502,7 +516,7 @@ D numbers are the plan's (section 1.2).
   - shutdown waits for a load in flight;
   - creates behave as in D3 of section 2.
 - The inventory for patch 14 and the creates commit is in
-  `blobstore-prototype/results/20261206-0735-p14-review3-fix/notes.md`, "Stock-visible
+  `docs/evidence/blobstore/20261206-0735-p14-review3-fix/notes.md`, "Stock-visible
   behaviour".
 
 ### 5.4 Docs
@@ -527,10 +541,10 @@ D numbers are the plan's (section 1.2).
 | blob_bdev_ut | 8 | 8 |
 | `./test/unit/unittest.sh` | (not run at phase 0) | 97 binaries, 2036/2036, "All unit tests passed" |
 
-Result folders: `results/20261205-phase0-unit-baseline/` (stock) and
-`results/20261206-0737-p16-desktop/` (final).
+Result folders: `results/20261205-phase0-unit-baseline/` (local only, not in the repo) (stock) and
+`results/20261206-0737-p16-desktop/` (local only, not in the repo) (final).
 
-### 6.2 VM functional tests (`spdk-dnv/test/lvol/dnv/`, committed in `fb2ae0a83` and the patch commits)
+### 6.2 VM functional tests (`blobstore/spdk/test/lvol/dnv/`, committed in `fb2ae0a83` and the patch commits)
 
 **Topology.**
 - One CN `spdk_tgt` (cores 0xF, `/var/tmp/cn.sock`, NVMe/TCP port 4420) holds the store.
@@ -585,7 +599,7 @@ on-disk inspector with a guarded byte flip for F13), and `bsinspect_selftest.sh`
 | `test/blobstore/blobstore_grow/max_growable.sh` | pass | pass | pass |
 | `NET_TYPE=virt test/nvmf/target/nvmf_lvs_grow.sh --transport=tcp` | pass | pass | pass |
 
-### 6.4 Ad hoc checks of the create tracking (`blobstore-prototype/vm/adhoc/adhoc_create_wait.sh`, not committed)
+### 6.4 Ad hoc checks of the create tracking (`blobstore/docs/adhoc/adhoc_create_wait.sh`, not committed)
 
 All run with auto examine on, at `6b7449242`, debug build. All PASS:
 - (a) `bdev_malloc_create` and `bdev_lvol_create_lvstore` in one `rpc.py --batch-mode` batch:
@@ -594,7 +608,7 @@ All run with auto examine on, at `6b7449242`, debug build. All PASS:
   the loaded store and its lvol stay intact.
 - (c) A create sent during the lvol opens fails at once with code -1 (0.1 s), as on stock.
 
-### 6.5 Result summaries (in `blobstore-prototype/results/`)
+### 6.5 Result summaries (in `docs/evidence/blobstore/`)
 
 | What | File or folder |
 |---|---|
@@ -616,8 +630,8 @@ All run with auto examine on, at `6b7449242`, debug build. All PASS:
 **Setup.**
 - One QEMU VM with a PIIX3 IDE disk (queue depth 1) on qcow2; no NVMe.
 - aio bases on ext4 files; release build at `6b7449242`.
-- Folder: `blobstore-prototype/results/20261206-0752-m2m3/` (`summary.md`, `tables.md`,
-  `compact.md`, `runs/`, `scripts/`).
+- Folder: `docs/evidence/blobstore/20261206-0752-m2m3/` (`summary.md`, `tables.md`,
+  `compact.md`, `runs/` (local only, not in the repo), `scripts/` (local only, not in the repo)).
 - Version v2 after a methodology review: 3 runs per cell, exact percentiles from per-IO logs.
 - **These numbers say nothing about real drives.**
 
@@ -660,7 +674,7 @@ All run with auto examine on, at `6b7449242`, debug build. All PASS:
 
 ---
 
-## 8. The investigation record (`/home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation/`)
+## 8. The investigation record (`docs/investigation/`)
 
 **Additions only (plan 7.2).** Verified after both passes:
 - the live files differ from the originals only by inserted lines (difflib: insert operations
@@ -668,7 +682,7 @@ All run with auto examine on, at `6b7449242`, debug build. All PASS:
 - no other record file changed.
 
 Originals, diffs, the builder script, the checker and notes are in
-`blobstore-prototype/results/20261206-inv-record/`.
+`docs/evidence/blobstore/20261206-inv-record/`.
 
 **`TO_MEASURE.md`** (262 lines inserted):
 - A status line under "Status of every item on 2026-12-04".
@@ -689,7 +703,7 @@ parts A to H:
 - **I4:** a crash in the middle of a snapshot of an lvol that already has a snapshot is NOT
   repaired at load: recovery asserts in a debug build, a NULL dereference in release by reading.
 
-**Not done** (needs you, D6): fixing the estimates in the `topics/` briefs.
+**Not done** (needs you, D6): fixing the estimates in the `docs/investigation/topics/` briefs.
 
 **No matching item.** Results without a matching TO_MEASURE item (F7 with F12, F8, F9, F10, F11,
 F13) stay in `PROGRESS.md` and this file.
@@ -832,23 +846,27 @@ The plan's own Appendix C rows still hold. New:
 
 ### 11.1 Paths
 
+Superseded by README.md (this section describes the layout before the repackaging).
+
 | Name | Path |
 |---|---|
-| REPO | `/home/yupeng/tasks/dnv/distributed-nvme` |
-| PROTO | `$REPO/blobstore-prototype` (PROGRESS.md, results/, vm/, research/, workflows/, STATUS.md and grilling_rounds.md with the Q1-Q35 decisions) |
+| REPO | `<project-root>` |
+| PROTO | `$REPO/blobstore-prototype` (blobstore/docs/PROGRESS.md, results/ (local only, not in the repo), vm/ (old scripts, local only, not in the repo), docs/investigation/evidence/round5_blobstore_prototype/, workflows/ (local only, not in the repo), blobstore/docs/STATUS.md and docs/investigation/evidence/round5_blobstore_prototype/grilling_rounds.md with the Q1-Q35 decisions) |
 | SPDK_A | `$REPO/spdk-dnv`: the clone; branch `dnv/blobstore-prototype`; desktop ASAN build; unit tests only |
 | SPDK_B | `$REPO/spdk-dnv-vm`: VM debug tree, same path in the VM |
 | SPDK_C | `$REPO/spdk-dnv-rel`: VM release tree, same path in the VM |
 | Reference | `$REPO/spdk-26.09`: untouched v26.09 |
-| INV | `/home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation` |
+| INV | `docs/investigation` |
 
 ### 11.2 Scripts in `$PROTO/vm/`
+
+Superseded by README.md (this section describes the layout before the repackaging).
 
 | Script | Use |
 |---|---|
 | `env.sh` | paths, `VM`, `SSH`, `COMMON_CFG` (configure flags) |
-| `run.sh B\|C <name> <cmd...>` | run one command as root in the VM tree. It holds a flock on `.vm.lock` (exit 75 if busy; `DNV_LOCK_WAIT` seconds), runs `vm_clean.sh` first, and collects logs into `results/<date>-<T>-<name>/` |
-| `run_all.sh B\|C <tag> [tests...]` | run dnv tests one by one (default: all); environment via `DNV_ENV="ROUNDS=10 ..."`; summary in `results/<date>-<T>-suite-<tag>.txt` |
+| `run.sh B\|C <name> <cmd...>` | run one command as root in the VM tree. It holds a flock on `.vm.lock` (exit 75 if busy; `DNV_LOCK_WAIT` seconds), runs `vm_clean.sh` first, and collects logs into `results/<date>-<T>-<name>/` (local only, not in the repo) |
+| `run_all.sh B\|C <tag> [tests...]` | run dnv tests one by one (default: all); environment via `DNV_ENV="ROUNDS=10 ..."`; summary in `results/<date>-<T>-suite-<tag>.txt` (local only, not in the repo) |
 | `export_commit.sh <commit> <dest> [tests-from]` | `git archive` a commit into a build tree (rsync by checksum, so make stays incremental) |
 | `verify_commit.sh <commit> B\|C <tag> [tests...]` | export, `make -j28`, deploy, run_all. Set `TESTS_FROM=<commit>` to take that commit's tests |
 | `deploy.sh B\|C` | rsync a built tree to the VM |
@@ -859,15 +877,17 @@ The plan's own Appendix C rows still hold. New:
 | `unit_each.sh <tree> <range> <dir>` | for each commit: checkout, make, unit4; restores the branch (desktop) |
 | `vm_clean.sh` | in the VM before each test: kills SPDK apps by path, keeps 4096 hugepages, loads nvme-tcp |
 | `vm_prepare.sh` | one-time VM setup (done) |
-| `adhoc/adhoc_create_wait.sh`, `adhoc/run_r2fix.sh` | the create-tracking checks of 6.4 |
-| `measure/*` | M2/M3 scripts (`sync_measure.sh` copies them into SPDK_C) |
+| `blobstore/docs/adhoc/adhoc_create_wait.sh`, `blobstore/docs/adhoc/run_r2fix.sh` | the create-tracking checks of 6.4 |
+| `blobstore/docs/measure/*` | M2/M3 scripts (`sync_measure.sh` copies them into SPDK_C) |
 
 ### 11.3 Typical commands
 
+Superseded by README.md (this section describes the layout before the repackaging).
+
 ```bash
-cd /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/vm
+cd vm
 # desktop: unit tests of every commit in a range (checks out each commit in spdk-dnv)
-./unit_each.sh /home/yupeng/tasks/dnv/distributed-nvme/spdk-dnv 0bbb7fe4dccf..dnv/blobstore-prototype ../results/<date>-unit
+./unit_each.sh spdk-dnv 0bbb7fe4dccf..dnv/blobstore-prototype results/<date>-unit
 # VM debug: build a commit and run every dnv test
 TESTS_FROM=<commit> DNV_ENV="ROUNDS=10" ./verify_commit.sh <commit> B <tag>
 ./stock_regress.sh B <tag>
@@ -881,11 +901,11 @@ DNV_ENV="F10_QUIESCED_ABANDON=0" ./run_all.sh B <tag> load_unload_rpc
 
 - **D1 = A (add 13a before 29523):**
   ```bash
-  cd /home/yupeng/tasks/dnv/distributed-nvme/spdk-dnv
+  cd spdk-dnv
   git branch dnv/before-13a dnv/blobstore-prototype          # backup
   git checkout -b dnv/with-13a a77fba51d
-  git apply --index ../blobstore-prototype/results/20261206-0234-p13-29523/fixer/draft_13a.diff
-  git commit -F ../blobstore-prototype/results/20261206-0234-p13-29523/fixer/draft_13a_msg.txt
+  git apply --index docs/evidence/blobstore/20261206-0234-p13-29523/fixer/draft_13a.diff
+  git commit -F docs/evidence/blobstore/20261206-0234-p13-29523/fixer/draft_13a_msg.txt
   git cherry-pick f3976ebd8^..6b7449242                      # 29523, patch 14, creates
   ```
   Then run `unit_each.sh` over `a77fba51d..HEAD`, and `verify_commit.sh` and `p16_release.sh` on
@@ -923,26 +943,26 @@ DNV_ENV="F10_QUIESCED_ABANDON=0" ./run_all.sh B <tag> load_unload_rpc
 
 ### 11.6 Where to find details
 
-| Topic | Folder or file (under `blobstore-prototype/`) |
+| Topic | Folder or file (under `spdk_prototype/`) |
 |---|---|
-| Status, all commit ids, every run | `PROGRESS.md` |
-| Phase 0 / phase 1 | `results/20261205-phase0-unit-baseline/`, `results/20261205-phase1-agent-reports.md` |
-| Patch 3a | `results/20261205-2007-p3a-freeze-unmap-free/` |
-| Patch 4 | `results/20261205-2039-p4-persist-errors/`, `-2232-p4-rework/`, `-2348-p4-uaf-fix/`, `results/20261205-p4-second-review.md`, `-2200-p4-revert-review/`, `-p4rv-scope-alt/` |
-| Patch 5 | `results/20261205-2153-p5-alloc-release/` |
-| Patch 6 | `results/20261205-2218-p6-lvs-opts-copy/` |
-| Patch 7 | `results/20261205-2230-p7-zero-on-alloc/`, `-2330-p7-fix-review/` |
-| Patch 8 | `results/20261205-2315-p8-enospc-status/` |
-| Patch 9 | `results/20261205-2333-p9-growth-reserve/` |
-| Patch 10 | `results/20261206-0034-p10-md-pages/` |
-| Patch 11 | `results/20261206-0058-p11-abandon/` |
-| Patch 12 | `results/20261206-0147-p12-tolerant-close/`, `-0405-p12-second-fix/` |
-| Patch 13 and the 13a draft | `results/20261206-0234-p13-29523/` |
-| Patch 14 | `results/20261206-0314-p14-load-unload/`, `-0422-p14-port/`, `-0514-p14-port-fix/`, `-0617-p14-review2-fix/`, `-0735-p14-review3-fix/` |
-| Rebased unit runs | `results/20261206-rebased-5-10-unit/`, `results/20261206-rebased-11-13-unit/` |
-| Final desktop run | `results/20261206-0737-p16-desktop/` |
-| M2/M3 | `results/20261206-0752-m2m3/` |
-| Record additions | `results/20261206-inv-record/` |
-| Upstream patch files, issue 3113 reproducer | `research/upstream/` |
-| Research reports R1-R4 | `research/` |
-| Agent orchestration scripts | `workflows/` |
+| Status, all commit ids, every run | `blobstore/docs/PROGRESS.md` |
+| Phase 0 / phase 1 | `results/20261205-phase0-unit-baseline/` (local only, not in the repo), `docs/evidence/blobstore/20261205-phase1-agent-reports.md` |
+| Patch 3a | `docs/evidence/blobstore/20261205-2007-p3a-freeze-unmap-free/` |
+| Patch 4 | `docs/evidence/blobstore/20261205-2039-p4-persist-errors/`, `-2232-p4-rework/`, `-2348-p4-uaf-fix/`, `docs/evidence/blobstore/20261205-p4-second-review.md`, `-2200-p4-revert-review/`, `-p4rv-scope-alt/` (local only, not in the repo) |
+| Patch 5 | `docs/evidence/blobstore/20261205-2153-p5-alloc-release/` |
+| Patch 6 | `docs/evidence/blobstore/20261205-2218-p6-lvs-opts-copy/` |
+| Patch 7 | `docs/evidence/blobstore/20261205-2230-p7-zero-on-alloc/`, `-2330-p7-fix-review/` |
+| Patch 8 | `docs/evidence/blobstore/20261205-2315-p8-enospc-status/` |
+| Patch 9 | `docs/evidence/blobstore/20261205-2333-p9-growth-reserve/` |
+| Patch 10 | `docs/evidence/blobstore/20261206-0034-p10-md-pages/` |
+| Patch 11 | `docs/evidence/blobstore/20261206-0058-p11-abandon/` |
+| Patch 12 | `docs/evidence/blobstore/20261206-0147-p12-tolerant-close/`, `-0405-p12-second-fix/` (local only, not in the repo) |
+| Patch 13 and the 13a draft | `docs/evidence/blobstore/20261206-0234-p13-29523/` |
+| Patch 14 | `docs/evidence/blobstore/20261206-0314-p14-load-unload/`, `-0422-p14-port/`, `-0514-p14-port-fix/`, `-0617-p14-review2-fix/`, `-0735-p14-review3-fix/` |
+| Rebased unit runs | `results/20261206-rebased-5-10-unit/` (local only, not in the repo), `results/20261206-rebased-11-13-unit/` (local only, not in the repo) |
+| Final desktop run | `results/20261206-0737-p16-desktop/` (local only, not in the repo) |
+| M2/M3 | `docs/evidence/blobstore/20261206-0752-m2m3/` |
+| Record additions | `docs/evidence/blobstore/20261206-inv-record/` |
+| Upstream patch files, issue 3113 reproducer | `blobstore/docs/upstream/` |
+| Research reports R1-R4 | `docs/investigation/evidence/round5_blobstore_prototype/` |
+| Agent orchestration scripts | `workflows/` (local only, not in the repo) |

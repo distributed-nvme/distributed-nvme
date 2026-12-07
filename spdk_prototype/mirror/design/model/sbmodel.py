@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Carried 2026-12-06 with mirror/design/ (see the note atop its README.md): paths rewritten mechanically, nothing else changed.
 """Exhaustive model of the mirror's superblock and start rules.
 
 It explores every interleaving of a small system: a few legs, a few

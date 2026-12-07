@@ -1,38 +1,38 @@
 # suite p16rel tree=C src=6b74492423ff bdev/lvol: track lvol store creates in progress + tests:6b7449242
-## smoke exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-074120-C-p16rel-smoke
+## smoke exit=0 dir=results/20261206-074120-C-p16rel-smoke (local only, not in the repo)
 DNV-RESULT smoke.smoke PASS recovery-ran(expected) 
-## bsinspect_selftest exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-074140-C-p16rel-bsinspect_selftest
+## bsinspect_selftest exit=0 dir=results/20261206-074140-C-p16rel-bsinspect_selftest (local only, not in the repo)
 DNV-RESULT bsinspect_selftest.offline PASS crc32c vectors and synthetic image ok
 DNV-RESULT bsinspect_selftest.clean_image PASS md_start=4 used_md=7 bsilv=page:3 root_used=209 crc=spdk-match
 DNV-RESULT bsinspect_selftest.dirty_image PASS clean=0 after kill -9; used-md refused
 DNV-RESULT bsinspect_selftest.corrupt PASS md page 3: bsinspect crc_ok=0, find/root-free/chain exit 3, SPDK logs crc mismatch
-## zero_on_alloc exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-074159-C-p16rel-zero_on_alloc
+## zero_on_alloc exit=0 dir=results/20261206-074159-C-p16rel-zero_on_alloc (local only, not in the repo)
 DNV-RESULT zero_on_alloc.old_bytes PASS zoa=1 t1_write_rc=0 pattern_ok=1 alloc=1 rest_of_cluster: nonzero=0 a5=0 of 1044480
 DNV-RESULT zero_on_alloc.wz_noop PASS zoa=1 oncs=301 bdev_wz=true dlfeat=0 wz_rc=0/0 alloc_whole=0 alloc_4k=0 lvol_write_ops_delta=0 debug_allocs=0 c0_nonzero=0 c2_nonzero=0 c2_a5=0 info_kernel_zeroout(rc=0 alloc=0)
 DNV-RESULT zero_on_alloc.wz_allocated PASS zoa=1 write_rc=0 wz_rc=0 alloc=0 block0_ok=1 block1_nonzero=0 block2_ok=1
-## alloc_window exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-074219-C-p16rel-alloc_window
+## alloc_window exit=0 dir=results/20261206-074219-C-p16rel-alloc_window (local only, not in the repo)
 DNV-RESULT alloc_window.alloc_window PASS held=extent-page-write@lba6 A@core2,B@core3 B-not-acked(rc=1) 
-## snapshot_md0_race exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-074255-C-p16rel-snapshot_md0_race
+## snapshot_md0_race exit=0 dir=results/20261206-074255-C-p16rel-snapshot_md0_race (local only, not in the repo)
 DNV-RESULT snapshot_md0_race.md0_race PASS not reproduced in 30 rounds of 20s; snapshots per round: 62 57 60 62 59 60 60 60 61 61 63 60 57 61 58 64 61 59 63 59 57 61 59 62 62 63 61 61 57 59 (1345s)
-## failing_base_teardown exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-080529-C-p16rel-failing_base_teardown
+## failing_base_teardown exit=0 dir=results/20261206-080529-C-p16rel-failing_base_teardown (local only, not in the repo)
 DNV-RESULT failing_base_teardown.resize_dirty PASS resize-failed(precondition-ok) delete-answered-in-0s bdev_malloc_delete-ok 
 DNV-RESULT failing_base_teardown.takeover_dirty PASS disk-clean=1-after-stop loaded(recovery=no,writes=0) rename-failed(precondition-ok) delete-answered-in-0s bdev_aio_delete-ok 
-## growth_reserve exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-080601-C-p16rel-growth_reserve
+## growth_reserve exit=0 dir=results/20261206-080601-C-p16rel-growth_reserve (local only, not in the repo)
 DNV-RESULT growth_reserve.grow_past_one_page PASS reserve=64GiB gap=3(calc 3) N_max=98264 grew-to-40GiB total_data_clusters=40959 
 DNV-RESULT growth_reserve.reported_max PASS gap=3(calc 3) reported=98264MiB-ok grow-95GiB-ok grow-to-N_max=98264-ok grow-past-N_max-ENOSPC-ok 
-## no_space_status exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-080625-C-p16rel-no_space_status
+## no_space_status exit=0 dir=results/20261206-080625-C-p16rel-no_space_status (local only, not in the repo)
 DNV-RESULT no_space_status.dd_errno PASS dd at chunk 254 (store full, free0=254) failed with ENOSPC in 0.01s: 'dd: error writing '/dev/nvme0n1': No space left on device'
 DNV-RESULT no_space_status.nvme_status PASS nvme write to unallocated LBA 196608: NVMe status: Capacity Exceeded: Execution of the command has caused the capacity of the namespace to be exceeded(0x81)
 DNV-RESULT no_space_status.readback PASS all 254 MiB written before the store filled read back
-## md_exhaustion exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-080644-C-p16rel-md_exhaustion
+## md_exhaustion exit=0 dir=results/20261206-080644-C-p16rel-md_exhaustion (local only, not in the repo)
 DNV-RESULT md_exhaustion.acked_writes_durable PASS E=485 (auto 485): trigger write at range 486 failed (dd 1: dd: error writing '/dev/nvme0n1': No space left on device), after recovery it reads zero; ranges 0..485 intact
 DNV-RESULT md_exhaustion.md_counters PASS total_md_pages=655 == md_len 655; +1 per lvol, +1 per new range, -1 per delete
-## failed_load_clean_flag exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-080714-C-p16rel-failed_load_clean_flag
+## failed_load_clean_flag exit=0 dir=results/20261206-080714-C-p16rel-failed_load_clean_flag (local only, not in the repo)
 DNV-RESULT failed_load_clean_flag.clean_flag PASS Y still clean=0 after the failed load (name collision); super changed: none; failed-load-ran-recovery log:EEXIST y0-released 
 DNV-RESULT failed_load_clean_flag.sanity_reload PASS lvol-dup/t-loaded recovery-ran (Y stayed dirty) 
-## hotremove_during_load exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-080739-C-p16rel-hotremove_during_load
+## hotremove_during_load exit=0 dir=results/20261206-080739-C-p16rel-hotremove_during_load (local only, not in the repo)
 DNV-RESULT hotremove_during_load.hotremove_during_load PASS delete-answered-in-3.271s clean=0(ok) load-rpc=-19(ok) [z0-claimed=false hotremove-unload-logged=0 load-rc=1 delete-at=0.420s load-end=3.689s reads=72] reload-ok(recovery)
-## load_unload_rpc exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-080832-C-p16rel-load_unload_rpc
+## load_unload_rpc exit=0 dir=results/20261206-080832-C-p16rel-load_unload_rpc (local only, not in the repo)
 DNV-RESULT load_unload_rpc.unload PASS unload_rc=0 answer=true claimed=false lvstores=0 lvol_bdev=gone second_unload_rc=1 code=-19
 DNV-RESULT load_unload_rpc.load PASS load_rc=0 uuid=10e2a111-b8db-4ca3-9be7-21a90bcf6189(created:10e2a111-b8db-4ca3-9be7-21a90bcf6189) name=lvs10 base_bdev=DN1n1 found=1 opened=1 pattern=ok
 DNV-RESULT load_unload_rpc.refusals PASS load_again: rc=1 code=-17 (want -17); missing_bdev: rc=1 code=-19 (want -19); store_still_loaded=yes
@@ -41,12 +41,12 @@ DNV-RESULT load_unload_rpc.abandon_quiesced PASS unload(--abandon)_rc=0 answer=t
 DNV-RESULT load_unload_rpc.force_recover PASS clean_after_unload=1 load_rc=0 opened=1 recovery_lines=2->3 pattern=ok
 DNV-RESULT load_unload_rpc.failing_base PASS unload_rc=1 answered=error(-5) in 0s claimed=false lvstores=0 clean=1
 DNV-RESULT load_unload_rpc.auto_examine PASS rc=1 code=-1 (want -1) message_mentions_auto_examine=yes
-## options_config exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-081152-C-p16rel-options_config
+## options_config exit=0 dir=results/20261206-081152-C-p16rel-options_config (local only, not in the repo)
 DNV-RESULT options_config.saved PASS saved_zero_on_allocate=[true]
 DNV-RESULT options_config.replayed PASS zero_on_allocate_after_replay=[true]
 DNV-RESULT options_config.old_bytes PASS fill_rc=0 free=254/0/254/253 write_rc=0 pattern_ok=1 rest_of_cluster: nonzero=0 a5=0
 DNV-RESULT options_config.examine_load PASS zero_on_allocate=[true] free=253/252 write_rc=0 pattern_ok=1 rest_of_cluster: nonzero=0 a5=0
 DNV-RESULT options_config.refused_with_store PASS refused=1 ebusy=1 same_value_rc=0 zero_on_allocate=[true]
-## recovery_validation exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-081205-C-p16rel-recovery_validation
+## recovery_validation exit=0 dir=results/20261206-081205-C-p16rel-recovery_validation (local only, not in the repo)
 DNV-RESULT recovery_validation.sanity PASS store, keep13 (3 blocks) and chain13 (300 blocks, md chain of 2 pages) intact after kill -9 and reload; recovery-ran 
 DNV-RESULT recovery_validation.bad_chain_page PASS bdev_lvol_load_lvstore failed with -EILSEQ; no store listed

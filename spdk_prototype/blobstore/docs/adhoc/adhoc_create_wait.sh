@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Carried 2026-12-06 (historical, not ported): paths rewritten mechanically, nothing else changed; labels and old names: the note atop blobstore/docs/blobstore_prototype_result.md.
 # Ad hoc VM check (not committed): with auto examine ON, a bdev_lvol_create_lvstore pipelined right
 # behind the base's create (rpc.py --batch-mode) must behave as stock:
 #  (a) blank malloc base: the create succeeds (707d89abe answered -16), log says it waited for the load;

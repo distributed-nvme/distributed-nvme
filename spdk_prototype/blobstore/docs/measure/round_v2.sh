@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Carried 2026-12-06 (historical, not ported): paths rewritten mechanically, nothing else changed; labels and old names: the note atop blobstore/docs/blobstore_prototype_result.md.
 #  SPDX-License-Identifier: BSD-3-Clause
 #
 # One round of the corrected M2/M3 measurements (v2, after the review of the first runs).

@@ -1,5 +1,20 @@
 # Moving dnv's data plane to SPDK: the investigation record
 
+> **Carried record** (2026-12-06): the whole investigation record (once the folder
+> `move_to_spdk_investigation/`), moved into `docs/investigation/`. It kept its layout: references
+> inside it (`topics/`, `evidence/`, `raw/`, `context/`, `opinions/`) stay relative to this folder;
+> only references that left it were rewritten, mechanically, to paths inside `spdk_prototype/` or to
+> labels (`spdk-26.09/` upstream SPDK v26.09, the clone the bootstrap makes; `main:` a file on branch
+> main; `linux-7.3:` Linux v7.3 source, not in the repo; `<scratch>` a session folder, not kept;
+> `<project-root>` and `<main-checkout>` two checkouts of this repository on the original desktop;
+> `<home>` its home folder; `<test-vm>` a test VM; "(local only, not in the repo)" marks what stayed
+> on that desktop). Nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> `spdk-dnv` was the patched SPDK clone of the blobstore prototype and `blobstore-prototype/` its
+> working folder (its documents are now in `blobstore/docs/`, its kept results in
+> `docs/evidence/blobstore/`). Outdated, left as written: the statements below that the folder is
+> not committed and self-contained and that nothing was built or started; the prototypes in
+> `blobstore/` and `mirror/` were built and tested later.
+
 Made on 2026-12-04 at the request of dnv's author: "put all you found in that folder. In the
 future we can make decisions on top of what you have investigated and don't need to
 investigate them again."
@@ -109,8 +124,8 @@ checked the same day.
 ## Where this folder sits
 
 It was created in the root of the kernel-data-plane repository
-(`/home/yupeng/tasks/distributed-nvme`). It is not committed. The SPDK 26.09.0 tree, the
+(`<main-checkout>`). It is not committed. The SPDK 26.09.0 tree, the
 author's Linux 7.3 tree and the ticket spec that the evidence quotes are in the other
-repository, `/home/yupeng/tasks/dnv/distributed-nvme`. The Linux v7.0 and 7.4-rc5 files that
+repository, `<project-root>`. The Linux v7.0 and 7.4-rc5 files that
 the readers fetched from the web were not kept. The folder is self-contained and can be moved
 there as a whole.

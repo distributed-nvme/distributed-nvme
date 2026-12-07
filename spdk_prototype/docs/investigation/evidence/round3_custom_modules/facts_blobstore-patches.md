@@ -1,5 +1,9 @@
 # Which changes to SPDK's blobstore and lvol code cannot be avoided
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 3: the custom mirror and suspend-module proposal (single active cntlr) |
@@ -13,7 +17,7 @@ Later checks changed some statements. Before you rely on a finding here, look it
 
 ## The reader's summary
 
-I read the blobstore, blob_bdev and lvol sources of the 26.09 tree; nothing was built or run. The author's split holds: most of what the design needs here fits in the two out-of-tree modules, and the core changes left are small and confined to lib/blob/blobstore.c and three lvol files. Four cannot be done outside SPDK: zeroing a new cluster before its mapping exists (about 30 lines; the no-patch alternative is incomplete after crashes and forces zero-filling every side); not acknowledging writes to a new cluster before its mapping is durable (upstream issue 2144, open change 29556); a distinct no-space status (5 lines); a growth reserve independent of the metadata ratio, since CSI pools start at an eighth. Upstream also has open, unmerged changes for the snapshot race (29555) and a batched unclean scan (29524). A pass-through above the volume covers the snapshot race by draining, hold-while-full and status translation; one under the lvstore covers latch-on-error, write-free teardown, load/unload and growth. A chosen metadata thread is not worth a fork. New traps: bdev_examine works once per bdev and reports nothing; a dirty blob can block unload until restart. Evidence paths are relative to /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 and /home/yupeng/tasks/distributed-nvme.
+I read the blobstore, blob_bdev and lvol sources of the 26.09 tree; nothing was built or run. The author's split holds: most of what the design needs here fits in the two out-of-tree modules, and the core changes left are small and confined to lib/blob/blobstore.c and three lvol files. Four cannot be done outside SPDK: zeroing a new cluster before its mapping exists (about 30 lines; the no-patch alternative is incomplete after crashes and forces zero-filling every side); not acknowledging writes to a new cluster before its mapping is durable (upstream issue 2144, open change 29556); a distinct no-space status (5 lines); a growth reserve independent of the metadata ratio, since CSI pools start at an eighth. Upstream also has open, unmerged changes for the snapshot race (29555) and a batched unclean scan (29524). A pass-through above the volume covers the snapshot race by draining, hold-while-full and status translation; one under the lvstore covers latch-on-error, write-free teardown, load/unload and growth. A chosen metadata thread is not worth a fork. New traps: bdev_examine works once per bdev and reports nothing; a dirty blob can block unload until restart. Evidence paths are relative to spdk-26.09 and <main-checkout>.
 
 ## Findings
 

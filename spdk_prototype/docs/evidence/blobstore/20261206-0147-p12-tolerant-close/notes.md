@@ -1,5 +1,9 @@
 # Patch 12: tolerant close and consistent unload error paths (plan 6.13)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-wt`, branch `dnv/wip`, on top of c149afb21 (patch 11c). Desktop only (debug+ASAN+UBSAN).
 
 | Commit | Subject |
@@ -14,13 +18,13 @@ Each commit was built in full (`make -j28`) and passed all four unit binaries be
 
 ## Red (new tests against the code before each fix)
 
-- 12a (`12a-red.log`): `lvol_close` fails (ref_count stays 1, lvol->blob kept, retry gets 0 instead of -EINVAL);
+- 12a (`12a-red.log` (local only, not in the repo)): `lvol_close` fails (ref_count stays 1, lvol->blob kept, retry gets 0 instead of -EINVAL);
   `lvol_close_error_then_unload` fails (lvol still open, `spdk_lvs_unload` -> -EBUSY "Lvols still open").
   `lvol_close_enomem` passes on stock (stock keeps the lvol open on every error; it guards the -ENOMEM exception).
-- 12b (`12b-red.log`): `lvs_unload_lvs_is_null_fail` (no callback), `lvs_unload_enomem` (no callback, lvols already
+- 12b (`12b-red.log` (local only, not in the repo)): `lvs_unload_lvs_is_null_fail` (no callback), `lvs_unload_enomem` (no callback, lvols already
   freed), `lvs_unload_bs_error_abandons` (cb gets -EINVAL, no abandon, one unload), `lvs_unload_bs_busy_retry`
   (cb gets -EBUSY at once, no retry) fail. `lvs_unload_bs_result` (0/-EIO pass-through) passes on stock, as expected.
-- 12c (`12c-red.log`, each test run alone with leak detection off; `12c-red-full.log` is the whole binary, which
+- 12c (`12c-red.log` (local only, not in the repo), each test run alone with leak detection off; `12c-red-full.log` (local only, not in the repo) is the whole binary, which
   cascades after the first crash): 9 of 10 new tests fail on the stock module:
   - `ut_lvs_unload_refused`: lvs_bdev freed on -EBUSY (fatal assert);
   - `ut_lvs_create_claim_fails`: no `spdk_lvs_unload`, bs_dev destroyed directly, lvs passed to the callback;
@@ -34,7 +38,7 @@ Each commit was built in full (`make -j28`) and passed all four unit binaries be
   `ut_lvol_hotremove_close_fails` passes on the stock module (lib/lvol is stubbed; with 12a's close rule the module
   already reaches the unload) - kept as the plan's regression test.
 
-## Green (`12c-unit4/summary.txt`, top of the branch)
+## Green (`12c-unit4/summary.txt` (local only, not in the repo), top of the branch)
 
 ```
 blob_ut rc=0 tests: 745/745 ran, 745 passed, 0 failed
@@ -84,7 +88,7 @@ F4 only counts it on the failing path, so the script needs no change. Everything
 
 ## Review-fix round (2026-12-06, fixer)
 
-Three reviews (correctness, tests, plan compliance). Outputs in `fix/`.
+Three reviews (correctness, tests, plan compliance). Outputs in `fix/` (local only, not in the repo).
 
 ### Fixed in 12c (46b409cb9)
 
@@ -138,7 +142,7 @@ Three reviews (correctness, tests, plan compliance). Outputs in `fix/`.
 - 12a: the fragment `changelog.d/lvol/tolerant_close.md` is new, and the commit message is updated.
   (`changelog.d` matches `.gitignore`'s `*.d`, so the files were added with `git add -f`, like the earlier fragments.)
 
-### Red (`fix/12c-fix-red.log`; new tests built against the committed 65b57c519 module, each run alone)
+### Red (`fix/12c-fix-red.log` (local only, not in the repo); new tests built against the committed 65b57c519 module, each run alone)
 
 - `ut_lvol_destroy_in_progress`: fails. The log shows "close failed (-22) during destroy; deleting it anyway", then
   `g_lvolerrno == -EBUSY` fails and the lvol was deleted (fatal assert).
@@ -151,12 +155,12 @@ Three reviews (correctness, tests, plan compliance). Outputs in `fix/`.
 
 ### Green
 
-- Top (46b409cb9), `fix/unit4-12c/summary.txt`: blob_ut 745/745, lvol_ut 50/50, vbdev_lvol_ut 41/41,
+- Top (46b409cb9), `fix/unit4-12c/summary.txt` (local only, not in the repo): blob_ut 745/745, lvol_ut 50/50, vbdev_lvol_ut 41/41,
   blob_bdev_ut 8/8.
 - Each commit alone (git checkout, `make -j28`, unit4):
-  - c1bac3e1b: 745 / 46 / 28 / 8, all passed (`fix/unit4-12a`);
-  - 9c02d93f4: 745 / 50 / 28 / 8, all passed (`fix/unit4-12b`).
-- Builds: `fix/build-12a.log`, `fix/build-12b.log`, `fix/build-12c.log` (rc 0).
+  - c1bac3e1b: 745 / 46 / 28 / 8, all passed (`fix/unit4-12a` (local only, not in the repo));
+  - 9c02d93f4: 745 / 50 / 28 / 8, all passed (`fix/unit4-12b` (local only, not in the repo)).
+- Builds: `fix/build-12a.log` (local only, not in the repo), `fix/build-12b.log` (local only, not in the repo), `fix/build-12c.log` (local only, not in the repo) (rc 0).
 
 ### Not changed (see the fixer report)
 

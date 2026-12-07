@@ -1,6 +1,6 @@
 # suite p11 tree=B src=f81493ad45c3 bdev/lvol: vbdev_lvs_unload_ext() with abandon + tests:f81493ad4
-## smoke exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-030920-B-p11-smoke
+## smoke exit=0 dir=results/20261206-030920-B-p11-smoke (local only, not in the repo)
 DNV-RESULT smoke.smoke PASS recovery-ran(expected) 
-## failed_load_clean_flag exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-030937-B-p11-failed_load_clean_flag
+## failed_load_clean_flag exit=0 dir=results/20261206-030937-B-p11-failed_load_clean_flag (local only, not in the repo)
 DNV-RESULT failed_load_clean_flag.clean_flag PASS Y still clean=0 after the failed load (name collision); super changed: none; failed-load-ran-recovery log:EEXIST y0-released 
 DNV-RESULT failed_load_clean_flag.sanity_reload PASS lvol-dup/t-loaded recovery-ran (Y stayed dirty) 

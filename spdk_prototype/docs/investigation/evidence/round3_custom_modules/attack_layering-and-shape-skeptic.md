@@ -1,5 +1,9 @@
 # Attack on the draft layering: thin above or under the mirror, slices, growth, clone
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 3: the custom mirror and suspend-module proposal (single active cntlr) |
@@ -539,7 +543,7 @@ Ranking: (1) thin below the mirror with dnv's own mirror and gate, one mirror pe
 
 ## What the skeptic tried to break and could not
 
-- The disk-node half of R2: one lvstore per disk, a thick lvol per side, NVMe-oF export. It matches both peers, has upstream tests (/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09/test/nvmf/target/nvmf_lvol.sh), and with 1 GiB clusters a 4 TiB disk has about 4,096 metadata pages, so a disk node restart is quick.
+- The disk-node half of R2: one lvstore per disk, a thick lvol per side, NVMe-oF export. It matches both peers, has upstream tests (spdk-26.09/test/nvmf/target/nvmf_lvol.sh), and with 1 GiB clusters a 4 TiB disk has about 4,096 metadata pages, so a disk node restart is quick.
 - The real merit of thin above the mirror: legs are plain blocks, so rebuild, migration and scrub need no knowledge of snapshots and also cover data that only a snapshot owns. I could not make that fail.
 - R9's order for a leg move (copy first, switch after): it removes today's window in which a leg needs two disk nodes. It holds once the start rule counts voters only.
 - A separate dnv_clone above the lvstore instead of a clone mode inside the mirror: a copy made under the lvstore would carry the source's lvstore identity; above it this does not arise.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Carried 2026-12-06 (historical, not ported): paths rewritten mechanically, nothing else changed; labels and old names: the note atop blobstore/docs/blobstore_prototype_result.md.
 # Usage: run_measure.sh <name> <command...>
 # run.sh C <name> <command...>, retried while the VM is busy (exit 75). The run directory that
 # run.sh creates is moved into $M2M3_DIR/runs/ if M2M3_DIR is set. Prints the final run directory.

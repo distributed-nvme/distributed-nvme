@@ -1,5 +1,5 @@
 # suite r3fix-red-f10q tree=B src=6b74492423ff bdev/lvol: track lvol store creates in progress + tests:6b7449242
-## load_unload_rpc exit=1 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-080659-B-r3fix-red-f10q-load_unload_rpc
+## load_unload_rpc exit=1 dir=results/20261206-080659-B-r3fix-red-f10q-load_unload_rpc (local only, not in the repo)
 DNV-RESULT load_unload_rpc.unload PASS unload_rc=0 answer=true claimed=false lvstores=0 lvol_bdev=gone second_unload_rc=1 code=-19
 DNV-RESULT load_unload_rpc.load PASS load_rc=0 uuid=fbd38f1f-6763-4559-8fff-e45decd37dca(created:fbd38f1f-6763-4559-8fff-e45decd37dca) name=lvs10 base_bdev=DN1n1 found=1 opened=1 pattern=ok
 DNV-RESULT load_unload_rpc.refusals PASS load_again: rc=1 code=-17 (want -17); missing_bdev: rc=1 code=-19 (want -19); store_still_loaded=yes

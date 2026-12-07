@@ -1,11 +1,15 @@
 # ticket-map: working notes
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
 Area: check the ticket spec's SPDK code map against SPDK 26.09.0, and map the code
 points the plan's topology really needs.
 
-- SPDK tree: `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09` (VERSION = 26.09.0).
+- SPDK tree: `spdk-26.09` (VERSION = 26.09.0).
   All paths below are relative to it. Line numbers are from this tree.
-- Spec: `/home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md` (560 lines,
+- Spec: `docs/investigation/context/ticket-admission-spec.md` (560 lines,
   "Design only. Nothing here has been built or tested.", code map written against
   commit 5e718ba, v27.01-pre).
 - Method: read-only (grep + targeted reads). Nothing was built or run.

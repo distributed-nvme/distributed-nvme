@@ -1,12 +1,16 @@
 # Grilling rounds for the blobstore prototype plan (2026-12-05)
 
-The questions Claude asked and the user's answers, word for word. The user's answers are quoted exactly, spelling included. Decisions are summarized in `STATUS.md`; the plan is `../blobstore_prototype_plan.md`.
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
+The questions Claude asked and the user's answers, word for word. The user's answers are quoted exactly, spelling included. Decisions are summarized in `blobstore/docs/STATUS.md`; the plan is `blobstore/docs/blobstore_prototype_plan.md`.
 
 ## The request
 
 The user invoked `/grill-me` with:
 
-> Review the /home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation , and refer the spdk source code: /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 . Generate a blobstore_prototype_plan.md, explain how to modify the blobstore to let it work on the move_to_spdk_investigation plan. Put enough context to the blobstore_prototype_plan.md, make sure a LLM could read it and implement it correctly. The blobstore_prototype_plan.md should also include a test plan in a local VM. When we implement, I will provide the VM address. The LLM could install any required dependencies to the VM. The LLM could install the build dependencies to the local desktop so it can build the spdk. But don't run the spdk on the local desktop, always run it in the VM.
+> Review the docs/investigation , and refer the spdk source code: spdk-26.09 . Generate a blobstore_prototype_plan.md, explain how to modify the blobstore to let it work on the move_to_spdk_investigation plan. Put enough context to the blobstore_prototype_plan.md, make sure a LLM could read it and implement it correctly. The blobstore_prototype_plan.md should also include a test plan in a local VM. When we implement, I will provide the VM address. The LLM could install any required dependencies to the VM. The LLM could install the build dependencies to the local desktop so it can build the spdk. But don't run the spdk on the local desktop, always run it in the VM.
 
 ## Round 1 (Q1-Q12)
 
@@ -68,7 +72,7 @@ Options:
 
 ❓ **Q6 - SPDK base and branch?** The tarball tree in `spdk-26.09/` has empty submodule folders and can't be built. Proposed:
 - clone upstream at tag `v26.09` with submodules. That is the release the investigation read; it is still the newest 26.09 tag, and 27.01 isn't out;
-- put the clone at `/home/yupeng/tasks/dnv/distributed-nvme/spdk-dnv` (untracked), on branch `dnv/blobstore-prototype`;
+- put the clone at `spdk-dnv` (untracked), on branch `dnv/blobstore-prototype`;
 - leave `spdk-26.09/` untouched as the reference;
 - never push anywhere without asking you.
 
@@ -76,12 +80,12 @@ Options:
 
 ---
 
-❓ **Q7 - VM requirements?** Your `ubuntu2604-d-*` VMs are small: 2 to 8 vCPUs, 4 to 8 GiB of RAM, one disk, no emulated NVMe. The desktop has only 95 GB free, so test images must be sparse. Proposed prerequisites:
+❓ **Q7 - VM requirements?** Your `<test-vm>-*` VMs are small: 2 to 8 vCPUs, 4 to 8 GiB of RAM, one disk, no emulated NVMe. The desktop has only 95 GB free, so test images must be sparse. Proposed prerequisites:
 - Ubuntu 26.04, 8 vCPUs, 16 GiB of RAM (8 GiB for hugepages);
 - SSH key login with passwordless sudo, and internet access for apt;
 - recommended: two QEMU-emulated NVMe disks (QEMU 8.2 here supports them), so the userspace driver and native Write Zeroes and deallocate get exercised.
 
-The plan would add an appendix recipe for building such a VM from `ubuntu2604-d`. The implementer would never create or change VMs unless you ask.
+The plan would add an appendix recipe for building such a VM from `<test-vm>`. The implementer would never create or change VMs unless you ask.
 
 ➡️ Yes.
 
@@ -130,10 +134,10 @@ Numbers from a VM don't represent real hardware and would be labeled as VM-only.
 ---
 
 ❓ **Q12 - Where things go, and the record?**
-- The plan goes at `/home/yupeng/tasks/dnv/distributed-nvme/blobstore_prototype_plan.md`.
+- The plan goes at `blobstore/docs/blobstore_prototype_plan.md`.
 - Working files go next to it in `blobstore-prototype/`: research notes, fetched upstream patches, and later the test scripts and results.
 - Nothing is committed to git unless you ask.
-- Once we agree, I record your answers to O1, O7, O12 and O13 in `move_to_spdk_investigation/DECISIONS.md`, as its README asks.
+- Once we agree, I record your answers to O1, O7, O12 and O13 in `docs/investigation/DECISIONS.md`, as its README asks.
 - The plan tells the implementer to write results into `TO_MEASURE.md`.
 
 ➡️ Yes.
@@ -419,14 +423,14 @@ Proposed, done together with the plan:
 ### Summary of what we agreed (assuming yes to Q33–Q35)
 
 **Deliverable.**
-- One self-contained `blobstore_prototype_plan.md` in `/home/yupeng/tasks/dnv/distributed-nvme/`, written so an LLM can implement it without this conversation.
+- One self-contained `blobstore_prototype_plan.md` in `<project-root>/`, written so an LLM can implement it without this conversation.
 - It covers:
   - the background;
   - each patch's design, with file and line references in v26.09;
   - unit tests and VM tests;
   - build and deploy, and VM setup;
   - phases with pass criteria, and stop points.
-- The research reports and saved upstream patches in `blobstore-prototype/research/` back it up.
+- The research reports and saved upstream patches in `docs/investigation/evidence/round5_blobstore_prototype/` (reports), `blobstore/docs/upstream/` (patches) back it up.
 - It doesn't pick a layout: O1 stays open, and the results feed it.
 
 **Code base.**
@@ -470,7 +474,7 @@ Proposed, done together with the plan:
 - **VM.**
   - Ubuntu 26.04, 8 vCPUs, 16 GiB of RAM (8 GiB of hugepages); two emulated NVMe disks recommended.
   - You give the address. The implementer may install packages there but never creates or changes a VM.
-  - The plan includes a recipe for building one from your `ubuntu2604-d` image, used only if you ask.
+  - The plan includes a recipe for building one from your `<test-vm>` image, used only if you ask.
 - **Builds.** The VM reuses the desktop build, copied to the same path, if `ldd` shows no missing libraries; otherwise it is rebuilt in an `ubuntu:26.04` container. A debug build is used for development, and a release build for the final pass and the measurements.
 
 **Tests.**

@@ -1,6 +1,6 @@
-re-executing under sudo: sudo -E /usr/bin/python3 -B run_mutants.py --only early_ack,equalize_no_todo --repeat 2 --timeout 300 --run-dir /home/yupeng/tasks/dnv/mirror/results/vm/mutants2
+re-executing under sudo: sudo -E /usr/bin/python3 -B run_mutants.py --only early_ack,equalize_no_todo --repeat 2 --timeout 300 --run-dir docs/evidence/mirror/vm/mutants2
 sudo: preserving the entire environment is not supported, '-E' is ignored
-[15:20:54] mutants ['early_ack', 'equalize_no_todo'], repeat 2, results in /home/yupeng/tasks/dnv/mirror/results/vm/mutants2
+[15:20:54] mutants ['early_ack', 'equalize_no_todo'], repeat 2, results in docs/evidence/mirror/vm/mutants2
 [15:20:54] === mutant early_ack (DNV_MUTANT_EARLY_ACK): module.ack_waits_for_exclusion, module.write_failure_one_leg, nvmf.deposed_primary
     RESULT module.ack_waits_for_exclusion rep 1 FAIL (2.0 s): the write completed after 0.404 s, less than 1.8 x the 400 ms write latency of the surviving leg DL_M0: it was acknowledged before the exclusion superblock, written to DL_M0 after the data write, was durable (DESIGN 5.2 step 7; data write then superblock write is at least 800 ms)
 [15:20:57]   early_ack module.ack_waits_for_exclusion r1: FAIL (2 s): the write completed after 0.404 s, less than 1.8 x the 400 ms write latency of the surviving leg DL_M0: it was acknowledged before the exclusion superblock, written to DL_M0 after the data write, was 
@@ -36,4 +36,4 @@ equalize_no_todo: CAUGHT
 
 2 caught, 0 missed (0 of them expected equivalent), 0 error, 2 mutants
 
-summary: /home/yupeng/tasks/dnv/mirror/results/vm/mutants2/summary.json
+summary: docs/evidence/mirror/vm/mutants2/summary.json

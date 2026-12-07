@@ -1,8 +1,12 @@
 # Patch 14: load and unload RPCs, force_recover, hot-remove-during-load fix (plan 6.15)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-wt`, branch `dnv/wip`, on top of 994fb37a2 (Gerrit 29523, carried). Desktop only
 (debug+ASAN+UBSAN). Each commit was built in full (`make -j28`) and passed all four unit binaries
-before it was committed (`14?-unit4/summary.txt`). Patches: `patches/`.
+before it was committed (`14?-unit4/summary.txt`). Patches: `patches/` (local only, not in the repo).
 
 | Commit | Subject |
 |---|---|
@@ -14,15 +18,15 @@ before it was committed (`14?-unit4/summary.txt`). Patches: `patches/`.
 Hashes after the review fix round (section "Fix round" at the end). Before it: eaf35e0f0,
 d8211c2d1, 8b25983e4 (14a 1ee42658c unchanged).
 
-`history.txt`: the first round ended at 22d8ce186; a self-review then folded two fixes into 14b and
+`history.txt` (local only, not in the repo): the first round ended at 22d8ce186; a self-review then folded two fixes into 14b and
 14c (no names logged from a store or bdev that may be freed; abandon before the end-of-load unload so
 its retries write nothing) and the four commits were rebuilt and retested (hashes above are final).
 
 ## Red
 
-- 14a (`14a-red-build.log`): `lvs_load_force_recover` does not build: `struct spdk_lvs_opts` has no
+- 14a (`14a-red-build.log` (local only, not in the repo)): `lvs_load_force_recover` does not build: `struct spdk_lvs_opts` has no
   member `force_recover` (new field; no behavioral red possible).
-- 14b (`14b-red.log`, each new test run alone, leak detection off), all 4 fail on the module before
+- 14b (`14b-red.log` (local only, not in the repo), each new test run alone, leak detection off), all 4 fail on the module before
   the fix:
   - `ut_lvol_hotremove_during_lvs_load`: the hot-remove during the lib/lvol load is dropped; the load
     then claims the base, opens the lvol, registers its bdev (no abandon, no unload, lvs_bdev listed).
@@ -32,13 +36,13 @@ its retries write nothing) and the four commits were rebuilt and retested (hashe
     (`g_lvs_load_count == 2`) and examine was not done at once.
   - `ut_lvs_remove_during_lvol_open`: fatal assert `g_lvserrno == -EBUSY`: an unload during the lvol
     opens went ahead.
-- 14c (`14c-red-build.log`): the new tests do not link (no `vbdev_lvs_load_bdev`).
-- 14d (`14d-red-cli.log`): `rpc.py bdev_lvol_unload_lvstore --help` -> invalid choice. The unit test
+- 14c (`14c-red-build.log` (local only, not in the repo)): the new tests do not link (no `vbdev_lvs_load_bdev`).
+- 14d (`14d-red-cli.log` (local only, not in the repo)): `rpc.py bdev_lvol_unload_lvstore --help` -> invalid choice. The unit test
   `ut_lvs_unload_rpc_path` covers the module path the RPC uses (it passes on 14c; its -ENOMEM-with-
   abandon step would have failed before 14b). The RPC handler file has no unit harness; F10 is the
   functional red (stock: every case FAIL).
 
-## Green (`14d-unit4/summary.txt`, top of the branch)
+## Green (`14d-unit4/summary.txt` (local only, not in the repo), top of the branch)
 
 ```
 blob_ut rc=0 tests: 785/785 ran, 785 passed, 0 failed
@@ -48,7 +52,7 @@ blob_bdev_ut rc=0 tests: 8/8 ran, 8 passed, 0 failed
 ```
 (lvol_ut 50 -> 51 with 14a; vbdev_lvol_ut 41 -> 45 (14b) -> 48 (14c) -> 49 (14d).)
 `python3 scripts/genrpc.py --schema schema/schema.yaml` passes; `rpc.py bdev_lvol_load_lvstore --help`
-and `rpc.py bdev_lvol_unload_lvstore --help` work (`14d-green-cli.log`); `bash -n` on F10 passes.
+and `rpc.py bdev_lvol_unload_lvstore --help` work (`14d-green-cli.log` (local only, not in the repo)); `bash -n` on F10 passes.
 
 ## VM (to be run by the orchestrator)
 
@@ -95,11 +99,11 @@ and `rpc.py bdev_lvol_unload_lvstore --help` work (`14d-green-cli.log`); `bash -
 
 ## Fix round (three reviews, 2026-12-06 ~04:00)
 
-Logs in `fix/`. Method: new tests written first on the original 14b (eaf35e0f0) and run against
-its code (`fix/14b-red.log`), then the module fixed; the series rebuilt commit by commit (amend
+Logs in `fix/` (local only, not in the repo). Method: new tests written first on the original 14b (eaf35e0f0) and run against
+its code (`fix/14b-red.log` (local only, not in the repo)), then the module fixed; the series rebuilt commit by commit (amend
 14b, cherry-pick + amend 14c and 14d), each built in full and passing all four binaries
-(`fix/14b-unit4`, `fix/14c-unit4`, `fix/14d-unit4`), and re-verified from clean checkouts of each
-commit (`fix/verify/summary.txt`).
+(`fix/14b-unit4` (local only, not in the repo), `fix/14c-unit4` (local only, not in the repo), `fix/14d-unit4` (local only, not in the repo)), and re-verified from clean checkouts of each
+commit (`fix/verify/summary.txt` (local only, not in the repo)).
 
 ### Applied (all in 14b unless noted)
 
@@ -136,12 +140,12 @@ commit (`fix/verify/summary.txt`).
 - **Tests review 1:** ut_lvol_hotremove_during_lvol_open has a third iteration with the abandon
   unload refused once at the end of the opens (store listed with base_removed, retried 10 ms
   later, abandoned once). Covered by mutation: with base_removed disabled the iteration fails
-  (`fix/14b-mutation-no-base_removed.log`).
+  (`fix/14b-mutation-no-base_removed.log` (local only, not in the repo)).
 - **Tests review 2:** ut_lvol_examine_load_in_progress's last step now asserts the entry is gone,
   frees the base and checks a new examine loads (g_lvs_load_count 2).
 - **Tests review 3:** see the abandon item (-ENOMEM-with-abandon step in 14b's own test).
 
-Red (`fix/14b-red.log`, on eaf35e0f0's module): ut_lvs_remove_during_lvol_open (not abandoned),
+Red (`fix/14b-red.log` (local only, not in the repo), on eaf35e0f0's module): ut_lvs_remove_during_lvol_open (not abandoned),
 ut_lvol_destroy_during_lvol_open, ut_bdev_finish_during_load, ut_lvol_examine_open_enomem_retry
 fail; ut_lvol_hotremove_during_lvol_open and ut_lvol_examine_load_in_progress pass (coverage
 additions; the first is shown red by the mutation).

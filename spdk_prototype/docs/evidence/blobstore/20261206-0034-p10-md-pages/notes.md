@@ -1,5 +1,9 @@
 # Patch 10: md page counters and the 32-bit md page count (plan 6.11)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-wt`, branch `dnv/wip`, on top of P9 `cbb12c480`. Desktop only, debug+ASAN+UBSAN build.
 
 | Commit | Subject |
@@ -7,7 +11,7 @@ Tree: `spdk-dnv-wt`, branch `dnv/wip`, on top of P9 `cbb12c480`. Desktop only, d
 | `496133b7f` | lib/lvol: compute the md page count in 64 bits (10a, always on) |
 | `81c56c510` | lib/blob, bdev/lvol: report total and used md pages (10b, always on) |
 
-Commit messages: `commit-10a.txt`, `commit-10b.txt` (as committed).
+Commit messages: `commit-10a.txt` (local only, not in the repo), `commit-10b.txt` (local only, not in the repo) (as committed).
 
 ## 10a
 
@@ -22,11 +26,11 @@ Commit messages: `commit-10a.txt`, `commit-10b.txt` (as committed).
   both sides of the old wrap, UINT32_MAX - 1 pages), 6 refused cases (2^32, 2^32+1, 2^40 clusters;
   100 x UINT32_MAX, 800 x 600,000,000, UINT32_MAX x UINT32_MAX) with no callback and the name free.
 
-Red (code before the fix, new test): `red-10a-lvol_ut.log`: 28 failed asserts; ratio 800 with
+Red (code before the fix, new test): `red-10a-lvol_ut.log` (local only, not in the repo): 28 failed asserts; ratio 800 with
 6,000,000 clusters gave 5,050,327 md pages (the plan's predicted value), 5,368,710 clusters gave 7,
 42,949,673 at ratio 100 gave 0; every refused case was accepted (2^32 + 1 clusters -> 1 md page).
 
-Green: `green-10a/summary.txt` (blob_ut 715/715, lvol_ut 42/42, vbdev_lvol_ut 26/26,
+Green: `green-10a/summary.txt` (local only, not in the repo) (blob_ut 715/715, lvol_ut 42/42, vbdev_lvol_ut 26/26,
 blob_bdev_ut 8/8), on exactly the committed 10a tree after `make -j28`.
 
 ## 10b
@@ -45,11 +49,11 @@ blob_bdev_ut 8/8), on exactly the committed 10a tree after `make -j28`.
   `blob_persist_md_exhausted_fails_write` (used == total - 1 after the fill and after the failed
   trigger), the unit form of F7's F12 check.
 
-Red: the API is new. `red-10b-blob_ut-build.log`: blob_ut does not link without it.
-`red-10b-blob_ut-mutation.log`: with the declarations and bodies returning `total_clusters` / `0`,
+Red: the API is new. `red-10b-blob_ut-build.log` (local only, not in the repo): blob_ut does not link without it.
+`red-10b-blob_ut-mutation.log` (local only, not in the repo): with the declarations and bodies returning `total_clusters` / `0`,
 `bs_md_page_counters` fails 17 asserts in each of the 5 configs, the F7 test 3 in the 3 extent configs.
 
-Green: `green-10b/summary.txt` (blob_ut 720/720, lvol_ut 42/42, vbdev_lvol_ut 26/26,
+Green: `green-10b/summary.txt` (local only, not in the repo) (blob_ut 720/720, lvol_ut 42/42, vbdev_lvol_ut 26/26,
 blob_bdev_ut 8/8), on the committed 10b tree after `make -j28` (only the two changelog .md files
 were written after the run).
 

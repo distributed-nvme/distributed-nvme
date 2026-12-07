@@ -1,5 +1,9 @@
 # SPDK's stock raid modules (raid1, raid0, concat): what they do, and why dnv will not use raid1
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../README.md).
+
 | | |
 |---|---|
 | Covers | SPDK's stock raid module: raid1 (mirror), raid0 (stripe) and concat (members joined end to end). How it writes, fails, restarts, rebuilds and changes members. What dnv's own modules can learn from it. |
@@ -269,7 +273,7 @@ Two round 1 statements from memory were confirmed on the web: Mayastor does not 
 
 ## Where the evidence is
 
-Paths are relative to `move_to_spdk_investigation/`. The item after a short name is a heading in that file, for example "Q2-order" or "R1.2". "Other findings", "work list", "advice" and "questions" are the list sections near the end of a file. The two breaker schedules are the headings that begin "raid1's read-error repair write" and "SPDK's raid superblock contest".
+Paths are relative to `docs/investigation/`. The item after a short name is a heading in that file, for example "Q2-order" or "R1.2". "Other findings", "work list", "advice" and "questions" are the list sections near the end of a file. The two breaker schedules are the headings that begin "raid1's read-error repair write" and "SPDK's raid superblock contest".
 
 - raid1-io = `evidence/round1_spdk_source/raid1-io.md`
 - raid-assembly = `evidence/round1_spdk_source/raid-assembly-rebuild.md`
@@ -297,4 +301,4 @@ Paths are relative to `move_to_spdk_investigation/`. The item after a short name
 - draft = `evidence/round3_custom_modules/draft_recommendation_R_as_attacked.md`
 - opinion-2 = `opinions/opinion_2_custom_modules.md`
 - CORRECTIONS.md and DECISIONS.md = the files of that name at the top of the folder
-- bdev_raid.c, raid0.c and concat.c, and lib/bdev/bdev.c (the lines "read while this brief was checked") = the files of those names under `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09/` (`module/bdev/raid/` and `lib/bdev/`). They were read only where evidence files seemed to disagree, or to check a line that a fact cites.
+- bdev_raid.c, raid0.c and concat.c, and lib/bdev/bdev.c (the lines "read while this brief was checked") = the files of those names under `spdk-26.09/` (`module/bdev/raid/` and `lib/bdev/`). They were read only where evidence files seemed to disagree, or to check a line that a fact cites.

@@ -4,10 +4,10 @@ export const meta = {
   phases: [{ title: 'Investigate', detail: 'eight independent source readers, one per area' }],
 }
 
-const SPDK = '/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09'
-const SPEC = '/home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md'
-const DNV = '/home/yupeng/tasks/distributed-nvme'
-const NOTES = '/tmp/claude-1000/s/625228619672/scratchpad/review'
+const SPDK = 'spdk-26.09'
+const SPEC = 'docs/investigation/context/ticket-admission-spec.md'
+const DNV = '<main-checkout>'
+const NOTES = '<scratch>/review'
 
 const PLAN = `
 THE PLAN UNDER REVIEW (the author's words, verbatim):

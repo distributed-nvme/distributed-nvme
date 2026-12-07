@@ -1,5 +1,9 @@
 # What a custom mirror must cope with between an lvol store above and bdev_nvme legs below
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 3: the custom mirror and suspend-module proposal (single active cntlr) |

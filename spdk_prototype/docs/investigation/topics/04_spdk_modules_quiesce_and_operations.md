@@ -1,9 +1,13 @@
 # Building dnv's own SPDK modules and application: the module API, quiesce, and operations
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../README.md).
+
 | | |
 |---|---|
 | What this brief covers | Part 1: how dnv can build its own bdev modules and its own SPDK application outside the SPDK tree. Part 2: what `spdk_bdev_quiesce` does, as the base for the author's suspend module. Part 3: what it takes to run and ship an SPDK process on a dnv node. |
-| What it is based on | The SPDK 26.09.0 source at `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09`. Linux v7.0 and the author's local 7.3 tree for device-mapper suspend. Linux v7.0, the same 7.3 tree and mainline 7.4-rc5 for host behaviour. dnv's own docs. Web sources read on 2026-12-03 and 2026-12-04. The readers worked on those two days. |
+| What it is based on | The SPDK 26.09.0 source at `spdk-26.09`. Linux v7.0 and the author's local 7.3 tree for device-mapper suspend. Linux v7.0, the same 7.3 tree and mainline 7.4-rc5 for host behaviour. dnv's own docs. Web sources read on 2026-12-03 and 2026-12-04. The readers worked on those two days. |
 | How it was checked | Readers read source code and docs. Nothing was built or run. Every time, rate and memory size in this brief is computed or estimated, not measured; line counts and changelog counts were counted in the files. The only measured figures are dnv's own lab figures for today's kernel data plane, copied from dnv's docs. On 2026-12-04 a checker compared each fact of this brief with its evidence files, in a second checking round; the first round was stopped before it finished. Where that checker read the SPDK tree itself, the brief says so with file and line. |
 | SPDK release | Every SPDK fact was read on 26.09.0, which is not a long-term-support (LTS) release. The LTS on 2026-12-04 was 26.01. The readers advise to develop on 26.09 and to pin 27.01 when it is released. By SPDK's written policy 27.01 will be the next LTS. |
 | The author's decisions, as numbered here | 1: no multi-active for now. 2: DN drives have no cache, so no flush path. 3: several slices per volume. 4: a custom mirror module, not SPDK's raid1. 5: a custom suspend module. 6: a custom SPDK branch is acceptable where core code must change. 7: the kernel data plane need not be kept. Source: `context/author_messages.md`, message 2. The numbers are those of `DECISIONS.md`, part 1. |
@@ -379,7 +383,7 @@ These points are the readers' conclusions under the author's decisions. They are
 
 ## Where the evidence is
 
-Paths are relative to `/home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation`. "Upheld item n" means item n of the list "What the skeptic tried to break and could not" in that file. "Changes list" means its list "Changes the skeptic recommends". "Other findings" means the list "Other findings of this reader" at the end of a re-check file.
+Paths are relative to `docs/investigation`. "Upheld item n" means item n of the list "What the skeptic tried to break and could not" in that file. "Changes list" means its list "Changes the skeptic recommends". "Other findings" means the list "Other findings of this reader" at the end of a re-check file.
 
 - api = `evidence/round3_custom_modules/facts_module-api-and-suspend.md`
 - ops = `evidence/round1_context/ops-engineering.md`
@@ -409,7 +413,7 @@ Paths are relative to `/home/yupeng/tasks/distributed-nvme/move_to_spdk_investig
 - re-check M = `evidence/round2_verification/linux-host-multipath.md`
 - re-check H = `evidence/round2_verification/linux-host-mechanics.md`
 - spot check S1, S2, S3 = `evidence/round4_closing_checks/reviewer_spot_checks.md` (round 4, read by the reviewer)
-- "read by the checker in the SPDK tree" = read on 2026-12-04 by the checker of this brief in `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09`, at the file and line named; no evidence file holds it
+- "read by the checker in the SPDK tree" = read on 2026-12-04 by the checker of this brief in `spdk-26.09`, at the file and line named; no evidence file holds it
 - fact list given to round 3 = `raw/workflow_scripts/spdk-custom-modules-review-wf_3aa065fe-365.js`, lines 24 to 32
 - opinion-2 = `opinions/opinion_2_custom_modules.md`
 - author = `context/author_messages.md`

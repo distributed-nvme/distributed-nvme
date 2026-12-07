@@ -1,10 +1,14 @@
 # R4: Build and test infrastructure for SPDK 26.09.0 (blobstore / lvol prototype)
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 Scope: how to build SPDK 26.09.0, deploy it into a libvirt/QEMU VM (Ubuntu 26.04), and test
 blobstore/lvol changes with unit tests, functional scripts and stock fault-injection bdevs.
 
 Method: code and doc reading only, in the read-only tarball tree
-`/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09` (VERSION `26.09.0`). All `file:line` references
+`spdk-26.09` (VERSION `26.09.0`). All `file:line` references
 are relative to that tree unless stated otherwise. Nothing was built, installed or run. The tarball
 has empty submodule folders (dpdk, isa-l, isa-l-crypto, intel-ipsec-mb, libvfio-user, xnvme, ocf), so
 facts about DPDK/ISA-L internals come only from SPDK's makefiles and CHANGELOG. Items marked
@@ -40,7 +44,7 @@ the most robust for ABI and CPU features, and costs VM CPU time.
 
 ```bash
 # (desktop) 1. Source: a real git clone with submodules, in a durable folder (/tmp is wiped on reboot)
-cd /home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype
+cd blobstore-prototype
 git clone --branch v26.09 https://github.com/spdk/spdk.git spdk
 cd spdk && git submodule update --init          # README.md:54-58
 SRC=$PWD
@@ -48,7 +52,7 @@ SRC=$PWD
 # (desktop) 2. Build image. Ubuntu 26.04 matches the VM; ubuntu:24.04 is also present but see 0.3.
 #    The ubuntu:26.04 tag exists on Docker Hub and is already in the local Docker cache (pulled
 #    2026-12-05). Use a small dedicated build context, not /tmp.
-PROTO=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype
+PROTO=blobstore-prototype
 mkdir -p $PROTO/docker
 cat > $PROTO/docker/Dockerfile.spdk-build <<'EOF'
 FROM ubuntu:26.04

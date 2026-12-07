@@ -1,3 +1,4 @@
+# Carried 2026-12-06 (historical, not ported): paths rewritten mechanically, nothing else changed; labels and old names: the note atop blobstore/docs/blobstore_prototype_result.md.
 #  SPDX-License-Identifier: BSD-3-Clause
 #
 # Shared helpers for the dnv measurement scripts M2 and M3 (plan 8.2). Self-contained on purpose:

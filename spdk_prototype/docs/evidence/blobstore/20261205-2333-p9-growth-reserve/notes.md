@@ -1,5 +1,9 @@
 # Patch 9: growth reserve and the reported growth limit (plan 6.10)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-wt`, branch `dnv/wip`, on top of P8 `4397df469`. Desktop only, debug+ASAN+UBSAN build.
 
 | Commit | Subject |
@@ -7,7 +11,7 @@ Tree: `spdk-dnv-wt`, branch `dnv/wip`, on top of P8 `4397df469`. Desktop only, d
 | `2d8cf81c0` | lib/blob: report the real growth limit (9a, always on) |
 | `5329cbdce` | lib/blob, lib/lvol, bdev/lvol: optional growth reserve at lvstore creation (9b, opt-in) |
 
-Commit messages: `commit-9a.txt`, `commit-9b.txt` (as committed).
+Commit messages: `commit-9a.txt` (local only, not in the repo), `commit-9b.txt` (local only, not in the repo) (as committed).
 
 ## 9a
 
@@ -25,14 +29,14 @@ Commit messages: `commit-9a.txt`, `commit-9b.txt` (as committed).
   - `bs_load_grow_used_clusters_write_cpl` freed `ctx->mask` without clearing it: an offline grow
     that `bs_load_grow_continue` then fails (unclean or version 2 store) double-freed it.
 
-Red (stock code, new tests): `red-9a-blob_ut.log`
+Red (stock code, new tests): `red-9a-blob_ut.log` (local only, not in the repo)
 - `bs_max_growable_size_small_md`: 5 failed getter checks in the 4 KiB configs (rc=5); abort on
   the 4 KiB mask assert at the offline grow in the 16 KiB config (rc=134).
 - `bs_max_growable_size_v2`: ASAN double free (stock grew the v2 store live and offline past its
-  mask region, then the offline grow's refusal double-freed). `mutation-9a-v2-without-v2-branch.log`:
+  mask region, then the offline grow's refusal double-freed). `mutation-9a-v2-without-v2-branch.log` (local only, not in the repo):
   with the double free fixed but without the v2 branch, 8 failed checks (live grow past the region
   succeeds, offline grow grows before refusing).
-- `bs_test_grow_unclean`: `red-9a-grow_unclean-without-null.log`, ASAN double free without the
+- `bs_test_grow_unclean`: `red-9a-grow_unclean-without-null.log` (local only, not in the repo), ASAN double free without the
   `ctx->mask = NULL`.
 
 Note on test robustness: on stock the first version of the v2 test shrank the device after an
@@ -40,7 +44,7 @@ unexpectedly successful grow, the unload then failed, the leaked md channel made
 spin forever at exit. The committed tests only grow the device and unload any store created by
 mistake, so a regression fails instead of hanging.
 
-Green: `green-9a/summary.txt` (blob_ut 705/705, lvol_ut 40/40, vbdev_lvol_ut 25/25, blob_bdev_ut 8/8),
+Green: `green-9a/summary.txt` (local only, not in the repo) (blob_ut 705/705, lvol_ut 40/40, vbdev_lvol_ut 25/25, blob_bdev_ut 8/8),
 run on exactly the committed 9a tree (full `make -j28` OK before the commit).
 
 ## 9b
@@ -62,14 +66,14 @@ run on exactly the committed 9a tree (full `make -j28` OK before the commit).
   `python3 scripts/rpc.py bdev_lvol_create_lvstore --help` lists `--max-growable-size`.
 
 Red (mutation runs, the tests need the new fields):
-- `red-9b-blob_ut-gap-not-wired.log`: field in place, gap sizing not wired: `bs_grow_reserve` 14
+- `red-9b-blob_ut-gap-not-wired.log` (local only, not in the repo): field in place, gap sizing not wired: `bs_grow_reserve` 14
   failed checks in the 4 KiB configs, 2 (the -ENOMEM case) in the 16 KiB one (40,000 clusters fit
   one 16 KiB page anyway).
-- `red-9b-lvol_ut-mutations.log`: without the setup_lvs_opts line 5 failed checks; without the
+- `red-9b-lvol_ut-mutations.log` (local only, not in the repo): without the setup_lvs_opts line 5 failed checks; without the
   32-bit check 8.
-- `red-9b-vbdev_lvol_ut-mutation.log`: without `opts.max_growable_size = ...` 1 failed check.
+- `red-9b-vbdev_lvol_ut-mutation.log` (local only, not in the repo): without `opts.max_growable_size = ...` 1 failed check.
 
-Green: `green-9b/summary.txt` (blob_ut 710/710, lvol_ut 41/41, vbdev_lvol_ut 26/26, blob_bdev_ut 8/8)
+Green: `green-9b/summary.txt` (local only, not in the repo) (blob_ut 710/710, lvol_ut 41/41, vbdev_lvol_ut 26/26, blob_bdev_ut 8/8)
 = the committed HEAD tree (full `make -j28` OK).
 
 ## F5 (`test/lvol/dnv/growth_reserve.sh`) check, not run (VM)
@@ -95,8 +99,8 @@ Three review lenses approved; their minor issues and nits were handled as below.
 | `4cf2c4f5d` (was `2d8cf81c0`) | lib/blob: report the real growth limit (9a) |
 | `cbb12c480` (was `5329cbdce`) | lib/blob, lib/lvol, bdev/lvol: optional growth reserve at lvstore creation (9b) |
 
-`commit-9a.txt` / `commit-9b.txt` in this folder now hold the amended messages (as committed). The logs
-are in `review-fix/`.
+`commit-9a.txt` (local only, not in the repo) / `commit-9b.txt` (local only, not in the repo) in this folder now hold the amended messages (as committed). The logs
+are in `review-fix/` (local only, not in the repo).
 
 ### 9a (fixup)
 
@@ -120,9 +124,9 @@ are in `review-fix/`.
   - A read wrapper (`ut_dev_read_in_buffer`) records any read past the fake buffer and fails it with
     -EIO, so a regression in the offline check fails the test instead of aborting it and then hanging
     at exit.
-- Red, `review-fix/red-32bit-cap.log`: the final test against the unfixed blobstore.c aborts on the
+- Red, `review-fix/red-32bit-cap.log` (local only, not in the repo): the final test against the unfixed blobstore.c aborts on the
   bit-pool capacity assert in all 5 configs.
-- Mutations: `review-fix/mutations-32bit-cap.log` and `review-fix/mutation3-32bit-offline-with-wrapper.log`.
+- Mutations: `review-fix/mutations-32bit-cap.log` (local only, not in the repo) and `review-fix/mutation3-32bit-offline-with-wrapper.log` (local only, not in the repo).
   - Without the getter cap: the getter check fails.
   - Without the live cap: the capacity assert aborts.
   - Without the offline cap: `!g_ut_read_past_buffer` fails cleanly with the wrapper. Before the wrapper,
@@ -132,7 +136,7 @@ are in `review-fix/`.
 
 - **bs_grow_reserve (tests nit).** The reserve is now 40,000 clusters per 4 KiB of md page (160,000 with
   16 KiB pages), so the room is 2 pages in every config and the 16k config really tests the reserve.
-  - Mutation without the gap sizing (`review-fix/mutations-9b-review-fix.log`): 14 failed checks in
+  - Mutation without the gap sizing (`review-fix/mutations-9b-review-fix.log` (local only, not in the repo)): 14 failed checks in
     both the 4 KiB and the 16 KiB config. Before this change the 16 KiB config failed only 2.
 - **lvol_ut lvs_init_max_growable_size (tests nit).** The bad[] loop unloads a store created by mistake.
   - Mutation without the 32-bit check (same log): only this test fails, 40/41, and the follow-up
@@ -151,13 +155,13 @@ are in `review-fix/`.
 
 ### Verification
 
-- `4cf2c4f5d` alone (detached checkout): `make -j28` OK; unit4 rc=0 (`review-fix/green-9a/summary.txt`):
+- `4cf2c4f5d` alone (detached checkout): `make -j28` OK; unit4 rc=0 (`review-fix/green-9a/summary.txt` (local only, not in the repo)):
   - blob_ut 710/710
   - lvol_ut 40/40
   - vbdev_lvol_ut 25/25
   - blob_bdev_ut 8/8
-- `cbb12c480` = dnv/wip HEAD: `make -j28` OK; unit4 rc=0 (`review-fix/green-9b/`, and again after
-  returning to the branch, `review-fix/green-head-final/`). No sanitizer output.
+- `cbb12c480` = dnv/wip HEAD: `make -j28` OK; unit4 rc=0 (`review-fix/green-9b/` (local only, not in the repo), and again after
+  returning to the branch, `review-fix/green-head-final/` (local only, not in the repo)). No sanitizer output.
   - blob_ut 715/715
   - lvol_ut 41/41
   - vbdev_lvol_ut 26/26

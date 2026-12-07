@@ -1,5 +1,9 @@
 # Re-check: prior-art facts
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 2: second verification (Linux host source, design attack, prior art) |
@@ -15,7 +19,7 @@ Verdict words: `confirmed` = the code establishes the claim as worded; `partly_c
 
 ## What this reader read
 
-Local tree /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 (VERSION 26.09.0): doc/releases.md, CHANGELOG.md, deprecation.md, module/bdev/raid/*, lib/blob/blobstore.c, lib/lvol/lvol.c, include/spdk/nvme_spec.h, doc/nvmf_multipath_howto.md. Web, read as raw text on 2026-12-04: openebs/mayastor (develop: doc/design/ha-failover.md, lvm.md, io-engine/src/bdev/nexus/*, rebuild/*, lvs/lvs_store.rs; v2.0.0 release notes); openebs/mayastor-control-plane (develop); openebs/website (main, docs/main); longhorn/longhorn (master, enhancements); longhorn/longhorn-spdk-engine (main); longhorn/spdk (branch longhorn-v26.05); spdk/spdk (tag v26.09, master, releases and tags through the GitHub API); spdk.io/doc/releases.html; ceph/ceph (main, reef, squid, tentacle: doc/rbd, src/mon/NVMeofGwMap.cc); ceph/ceph-nvmeof (devel, 1.0.0); torvalds/linux master (head 007722b8211f of 2026-12-03, Makefile 7.4-rc5); lists.infradead.org linux-nvme archive (2025-01 to 2026-12) and lkml.iu.edu; nvmexpress.org (Revision 2.1 changes PDF, ratified-TP archives, Base Specification 2.3 PDF); simplyblock/documentation and simplyblock/sbcli (main). Read only through a fetch tool that summarises pages: Lightbits documentation, one IBM community blog. lore.kernel.org could not be read (bot check). Mayastor facts are from the develop branches, not from a tagged release.
+Local tree spdk-26.09 (VERSION 26.09.0): doc/releases.md, CHANGELOG.md, deprecation.md, module/bdev/raid/*, lib/blob/blobstore.c, lib/lvol/lvol.c, include/spdk/nvme_spec.h, doc/nvmf_multipath_howto.md. Web, read as raw text on 2026-12-04: openebs/mayastor (develop: doc/design/ha-failover.md, lvm.md, io-engine/src/bdev/nexus/*, rebuild/*, lvs/lvs_store.rs; v2.0.0 release notes); openebs/mayastor-control-plane (develop); openebs/website (main, docs/main); longhorn/longhorn (master, enhancements); longhorn/longhorn-spdk-engine (main); longhorn/spdk (branch longhorn-v26.05); spdk/spdk (tag v26.09, master, releases and tags through the GitHub API); spdk.io/doc/releases.html; ceph/ceph (main, reef, squid, tentacle: doc/rbd, src/mon/NVMeofGwMap.cc); ceph/ceph-nvmeof (devel, 1.0.0); torvalds/linux master (head 007722b8211f of 2026-12-03, Makefile 7.4-rc5); lists.infradead.org linux-nvme archive (2025-01 to 2026-12) and lkml.iu.edu; nvmexpress.org (Revision 2.1 changes PDF, ratified-TP archives, Base Specification 2.3 PDF); simplyblock/documentation and simplyblock/sbcli (main). Read only through a fetch tool that summarises pages: Lightbits documentation, one IBM community blog. lore.kernel.org could not be read (bot check). Mayastor facts are from the develop branches, not from a tagged release.
 
 ## Verdicts
 
@@ -463,4 +467,4 @@ Local tree /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 (VERSION 26.09.0):
 - The fault-ordering rule in Mayastor (P3) holds only in the develop branch as read today; I did not check which release first carried the `shared` refinement of the unclean-shutdown test.
 - NVMe Base Specification 2.4 was ratified 2026-07-31 according to the nvmexpress.org specification page. I did not read it, so I cannot say whether it changes the TP4129 or TP8028 text.
 - Two sources were read only through a fetch tool that summarises pages (Lightbits documentation, an IBM community blog on Ceph 8.0 gateway HA); their quotes are as that tool returned them. Everything else was read as raw text. The Ceph past exception in P10 rests on the 1.0.0 gateway code and the Reef-era docs; I did not run it.
-- Process note: I broke the read-only rule once in a small way. One shell command wrote a temporary download to /tmp/claude-1000/s/625228619672/scratchpad/review_fetch.tmp, which is in the scratchpad but outside the review/ folder, and deleted it in the same command. Nothing else was created, changed or deleted, and nothing was built or run from the trees.
+- Process note: I broke the read-only rule once in a small way. One shell command wrote a temporary download to <scratch>/review_fetch.tmp (session scratch, not kept), which is in the scratchpad but outside the review/ folder, and deleted it in the same command. Nothing else was created, changed or deleted, and nothing was built or run from the trees.

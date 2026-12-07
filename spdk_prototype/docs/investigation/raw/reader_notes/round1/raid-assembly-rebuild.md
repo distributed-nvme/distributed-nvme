@@ -1,6 +1,10 @@
 # Working notes: area "raid-assembly-rebuild"
 
-SPDK tree: /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 (VERSION 26.09.0). All paths below are
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
+SPDK tree: spdk-26.09 (VERSION 26.09.0). All paths below are
 relative to that root unless they start with "/". Nothing was built or run. Read-only work.
 
 Files read in full: module/bdev/raid/bdev_raid.c (4147 lines), bdev_raid_sb.c, bdev_raid.h,
@@ -8,7 +12,7 @@ bdev_raid_rpc.c, raid1.c, include/spdk/module/bdev/raid.h. Read in part: test/bd
 schema/schema.yaml (raid and lvol RPCs), doc/bdev.md (RAID section), CHANGELOG.md (raid entries),
 lib/bdev/bdev.c (examine, claims, quiesce, blockcnt change), module/bdev/nvme/bdev_nvme.c (uuid),
 lib/nvmf/subsystem.c (ns uuid default, ns open and claim), module/bdev/lvol/vbdev_lvol.c (io types, examine).
-dnv docs read for comparison: /home/yupeng/tasks/distributed-nvme/doc/llm/glossary.md, architecture.md (Migration).
+dnv docs read for comparison: main:doc/llm/glossary.md, architecture.md (Migration).
 
 Basis tags used: [V] verified in source, [I] inferred from source with a reasoning step,
 [M] from memory, not checked here, [NF] searched, not found.
@@ -240,7 +244,7 @@ CHANGELOG.md raid entries: v24.01 (line 1160-1170) rebuild, superblock, add_base
 (1021-1033) raid1 IO error handling, examine others, re-add starts rebuild; v26.05 (280-284) clear_sb. Nothing else
 between v24.05 and v26.09.
 [M] Longhorn's SPDK fork is said to carry a raid1 delta-bitmap patch set. Unverified.
-dnv today: /home/yupeng/tasks/distributed-nvme/doc/llm/glossary.md:389 "...added back once its leg is available
+dnv today: main:doc/llm/glossary.md:389 "...added back once its leg is available
 and its health probe passes, which md resyncs from its write-intent bitmap".
 
 ---------------------------------------------------------------------------------------------------

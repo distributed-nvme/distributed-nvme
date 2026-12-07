@@ -1,7 +1,7 @@
 # suite p8 tree=B src=4397df469467 bdev/lvol: complete ENOSPC as NVMe Capacity Exceeded + tests:4397df469
-## no_space_status exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-005258-B-p8-no_space_status
+## no_space_status exit=0 dir=results/20261206-005258-B-p8-no_space_status (local only, not in the repo)
 DNV-RESULT no_space_status.dd_errno PASS dd at chunk 254 (store full, free0=254) failed with ENOSPC in 0.01s: 'dd: error writing '/dev/nvme0n1': No space left on device'
 DNV-RESULT no_space_status.nvme_status PASS nvme write to unallocated LBA 196608: NVMe status: Capacity Exceeded: Execution of the command has caused the capacity of the namespace to be exceeded(0x81)
 DNV-RESULT no_space_status.readback PASS all 254 MiB written before the store filled read back
-## md_exhaustion exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-005309-B-p8-md_exhaustion
+## md_exhaustion exit=0 dir=results/20261206-005309-B-p8-md_exhaustion (local only, not in the repo)
 DNV-RESULT md_exhaustion.acked_writes_durable PASS E=485 (auto 485): trigger write at range 486 failed (dd 1: dd: error writing '/dev/nvme0n1': No space left on device), after recovery it reads zero; ranges 0..485 intact

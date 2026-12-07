@@ -1,8 +1,12 @@
 # raid0-shared: working notes
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
 Area: raid0 as the shared front device on several controller nodes, and how per-IO side data
 travels through the bdev stack.
-Tree: /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 (VERSION = 26.09.0). All paths below are
+Tree: spdk-26.09 (VERSION = 26.09.0). All paths below are
 relative to that root. All line numbers are as in this tree. Nothing was built or run.
 
 Legend: [V] verified in source, [I] inferred from source, [M] from memory (not checkable here).

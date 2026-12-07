@@ -1,4 +1,4 @@
 # suite r2fix-adhoc tree=B src=bed4732ab170 bdev/lvol: add bdev_lvol_unload_lvstore + tests:bed4732ab
-## adhoc_create_wait exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-064138-B-r2fix-adhoc-adhoc_create_wait
+## adhoc_create_wait exit=0 dir=results/20261206-064138-B-r2fix-adhoc-adhoc_create_wait (local only, not in the repo)
 DNV-RESULT adhoc_create_wait.case_a PASS rc=0 listed=lvs0 waited_log=1 out=WARNING: Batch mode is experimental. Some RPCs may not work correctly in batch mode. null null "m0" "08e8762c-8fbd-4eea-94eb-3662d58b01cd" 
 DNV-RESULT adhoc_create_wait.case_b PASS rc=1 perm=1 lvsA_on=d1 lvol=lvsA/a waited_log=1

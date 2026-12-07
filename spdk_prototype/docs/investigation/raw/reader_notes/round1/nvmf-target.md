@@ -1,7 +1,11 @@
 # nvmf-target: working notes
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
 Area: the SPDK NVMe-oF target as host front end and as the fence point.
-Tree: /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 (VERSION 26.09.0). All paths below are relative to it.
+Tree: spdk-26.09 (VERSION 26.09.0). All paths below are relative to it.
 Read-only work. Nothing was built or run. Linux-host behaviour is not in this tree; where I state it, it is from memory and marked so.
 
 Files read: lib/nvmf/{nvmf_internal.h, ctrlr.c, subsystem.c, nvmf.c, nvmf_rpc.c, ctrlr_bdev.c, tcp.c, transport.c,

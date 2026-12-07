@@ -1,6 +1,6 @@
 {
  "corrections": {
-  "target": "/home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation/CORRECTIONS.md",
+  "target": "docs/investigation/CORRECTIONS.md",
   "items_considered": 84,
   "already_covered": 30,
   "added_or_changed": [
@@ -215,7 +215,7 @@
   ]
  },
  "briefs": {
-  "target": "topics/01_spdk_raid.md, topics/03_spdk_nvmf_target_and_bdev_nvme.md, topics/05_linux_host_and_kernel_raid_designs.md, topics/08_custom_mirror_gate_and_layering.md (under /home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation/)",
+  "target": "topics/01_spdk_raid.md, topics/03_spdk_nvmf_target_and_bdev_nvme.md, topics/05_linux_host_and_kernel_raid_designs.md, topics/08_custom_mirror_gate_and_layering.md (under docs/investigation/)",
   "items_considered": 13,
   "already_covered": 4,
   "added_or_changed": [

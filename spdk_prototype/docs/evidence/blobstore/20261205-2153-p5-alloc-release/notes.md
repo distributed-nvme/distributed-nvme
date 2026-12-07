@@ -1,10 +1,14 @@
 # Patch 5: release the cluster and md page of a failed allocation (plan 6.6)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Committed `f9816f1ad lib/blob: release the cluster and md page of a failed allocation` in
 `spdk-dnv-wt` (branch `dnv/wip`), on top of 93d8e6a0f (P4). (First version b83ebd478, amended after
 review: see "Review fixes" at the end.) Patch file:
-`0001-lib-blob-release-the-cluster-and-md-page-of-a-failed.patch` (this folder). The full
-description is in the commit message (`commit-msg.txt`).
+`0001-lib-blob-release-the-cluster-and-md-page-of-a-failed.patch` (local only, not in the repo) (this folder). The full
+description is in the commit message (`commit-msg.txt` (local only, not in the repo)).
 
 ## What changed (lib/blob/blobstore.c)
 
@@ -39,20 +43,20 @@ added (the md-thread claim in `blob_insert_cluster_msg`) is released by `blob_in
   write twice. While the second insert's write is held, a blob create claims an md page. Then the
   held write fails.
 
-## Red (before the fix, HEAD 93d8e6a0f + tests; logs in `red/`, `red/summary.txt`)
+## Red (before the fix, HEAD 93d8e6a0f + tests; logs in `red/` (local only, not in the repo), `red/summary.txt` (local only, not in the repo))
 
 | test | stock result |
 |---|---|
 | cow_write_fails_releases | all 5 configs fail: the cluster leaked (free count -1), plus one md page in the extent configs, both still leaked after a clean reload (`blob_ut.c:7195/7196`, `7208/7209`), and the retry's count is off by one (`7222`) |
 | cow_read_fails_releases | the same in the 3 nocopy configs (no md page in nocopy_noextent). The copy configs return at once |
 | no_reqs_releases_md_page | extent configs: md page count +1, also after a reload (`7296`, `7307`). Noextent configs pass, because stock already released the cluster |
-| spare_md_page_released_once | extent configs: the created blob's root page bit was cleared by the second release (`7397`). `red/spare_without_create_assert.nocopy_extent.log` is a temporary variant without the create: it aborts with `bs_release_md_page: Assertion ... == true' failed` |
+| spare_md_page_released_once | extent configs: the created blob's root page bit was cleared by the second release (`7397`). `red/spare_without_create_assert.nocopy_extent.log` (local only, not in the repo) is a temporary variant without the create: it aborts with `bs_release_md_page: Assertion ... == true' failed` |
 
 The first red attempt used `SPDK_CU_ASSERT_FATAL` for the spare check. On stock the test then
 returned with its channels allocated, and blob_ut spun forever in the final thread teardown, so I
 killed it. The test now repairs the mask after a failed check and runs to the end.
 
-## Green (`green-final/summary.txt`, after the final comment edit, `make -j28` OK)
+## Green (`green-final/summary.txt` (local only, not in the repo), after the final comment edit, `make -j28` OK)
 
 ```
 blob_ut rc=0 tests: 655/655 ran, 655 passed, 0 failed
@@ -114,9 +118,9 @@ Three reviews (correctness, tests, plan compliance) approved b83ebd478, with two
      test device), still 0xA5 after a failed read. In the nocopy write case the test device's sticky
      `g_power_failure_rc` makes the clear's unmap complete with -EIO too, so the "clear failed, release
      anyway, report the copy's error" branch runs there; in the copy configs the clear succeeds.
-   - Red (`red-review-clear/`, code of b83ebd478 + the extended test): the write test fails in all 5
+   - Red (`red-review-clear/` (local only, not in the repo), code of b83ebd478 + the extended test): the write test fails in all 5
      configs at `blob_ut.c:7219 - i == bs->cluster_sz` (the cluster kept its 0xA5); the read test
-     passes (expected). Green (`green-review-clear/`): the 10 targeted runs pass, and unit4.sh:
+     passes (expected). Green (`green-review-clear/` (local only, not in the repo)): the 10 targeted runs pass, and unit4.sh:
      ```
      blob_ut rc=0 tests: 655/655 ran, 655 passed, 0 failed
      lvol_ut rc=0 tests: 37/37 ran, 37 passed, 0 failed

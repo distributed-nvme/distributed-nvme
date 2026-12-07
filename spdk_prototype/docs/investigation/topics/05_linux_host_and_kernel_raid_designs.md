@@ -1,5 +1,9 @@
 # Linux as the host, and Linux md and dm as design sources for the custom mirror
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../README.md).
+
 | | |
 |---|---|
 | What this brief covers | Part A: how the NVMe driver of a Linux host treats dnv's CNs over NVMe/TCP: path choice, errors, retries, timeouts, lost paths, ANA, write cache and path identity. Part B: how the kernel's md RAID1, its two bitmaps, the device-mapper mirror, dm-clone and device-mapper suspend work, as design material for dnv's custom mirror and pass-through modules. |
@@ -375,7 +379,7 @@ Statements about the kernel designs.
 - Nothing was run on a host. Round 1 proposed a short host test. First trace command setup and completion at queue depth 1, to see how the tags are used. Then inject a generic status (21h) and a path status. Record the path, queue, tag, retry count and errno of each retry. (ticket-liveness recommendations)
 - The distribution kernel of the readers' machine carries patches that no reader could read. Only three functions of its NVMe module were compared. Where a decision depends on one exact host behaviour, test it on a lab host. (host-multipath other)
 - No reader found out in which kernel release the "no usable path" rule changed. It came after 7.3 and is in mainline at 7.4-rc5 as read on 2026-12-04. What the new `fail_on_ctrl_loss` setting does was not described. That a controller which is resetting or reconnecting still counts on 7.4-rc5 follows only from the remedy that the integration attack proposed. (host-multipath M3; integration ana-kernel-dependent; spot check S3)
-- A Linux 7.3 source tree is on the machine at `/home/yupeng/tasks/dnv/distributed-nvme/linux-7.3`. It was seen while writing this brief; its folder was created on the machine on 2026-12-04, and the round-2 host readers still reported no kernel source on the machine. Three round-3 readers used it for a few files: the reader of what a mirror needs (`block/fops.c`, `dm-raid1.c` and `md-llbitmap.c`), the module API reader (`dm.c`) and the layering attack (two device-mapper documents). Part A was not read against it, except two functions that the reviewer read in round 4: the "no usable path" rule (spot check S3) and the rule for giving up a reconnect (spot check S2). (mirror-needs questions; module-api Q3-drain, Q7-custom-module; layering L1; spot checks S2, S3)
+- A Linux 7.3 source tree is on the machine at `linux-7.3`. It was seen while writing this brief; its folder was created on the machine on 2026-12-04, and the round-2 host readers still reported no kernel source on the machine. Three round-3 readers used it for a few files: the reader of what a mirror needs (`block/fops.c`, `dm-raid1.c` and `md-llbitmap.c`), the module API reader (`dm.c`) and the layering attack (two device-mapper documents). Part A was not read against it, except two functions that the reviewer read in round 4: the "no usable path" rule (spot check S3) and the rule for giving up a reconnect (spot check S2). (mirror-needs questions; module-api Q3-drain, Q7-custom-module; layering L1; spot checks S2, S3)
 - The 5 to 7.5 s to notice a silent CN is computed from the code for default settings. dnv's docs record 6 to 10 s in the lab for today's kernel connections from a CN to a dead DN. No reader related the two numbers. (host-multipath M7; dnv-scope 7)
 - What ext4 and XFS do after a failed journal write is from a reader's memory. (host-mechanics other)
 - The tag distances are worked from the code and a model. The refusal and error rates of the ticket design are model results: round 1 gave 99.97 % of first attempts refused and 2.00 attempts per write for three paths under round robin. Round 1 also said a tag group holds 64 tags for large queue sizes; the re-check worked only the default size. (ticket-liveness TL-01; host-mechanics H2)
@@ -402,7 +406,7 @@ Statements about the kernel designs.
 
 ## Where the evidence is
 
-Paths are relative to `move_to_spdk_investigation/`. An item after a short name is a heading or a verdict in that file. "other", "advice", "risks", "questions", "changes", "could-not-break", "recommendations", "claim checks" and "work the plan needs" name the lists at the end of a file. "What this reader read" (in the two host files) and "Limits that would stay with any data plane" (in dnv-scope) are sections of those names.
+Paths are relative to `docs/investigation/`. An item after a short name is a heading or a verdict in that file. "other", "advice", "risks", "questions", "changes", "could-not-break", "recommendations", "claim checks" and "work the plan needs" name the lists at the end of a file. "What this reader read" (in the two host files) and "Limits that would stay with any data plane" (in dnv-scope) are sections of those names.
 
 - host-mechanics = `evidence/round2_verification/linux-host-mechanics.md` (verdicts H1 to H7)
 - host-multipath = `evidence/round2_verification/linux-host-multipath.md` (verdicts M1 to M8)
@@ -431,5 +435,5 @@ Paths are relative to `move_to_spdk_investigation/`. An item after a short name 
 - spec = `context/ticket-admission-spec.md`
 - author = `context/author_messages.md`
 - tag-model = `raw/linux_tag_allocator_model/sbsim.py`
-- Source trees used while writing: SPDK 26.09.0 at `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09`; dnv's docs at `/home/yupeng/tasks/distributed-nvme/doc`.
+- Source trees used while writing: SPDK 26.09.0 at `spdk-26.09`; dnv's docs at `main:doc`.
 - Related briefs: `topics/03_spdk_nvmf_target_and_bdev_nvme.md` (the target side), `topics/07_multi_active_and_ticket_spec.md` (the set-aside option), `topics/08_custom_mirror_gate_and_layering.md` (the mirror's full rules).

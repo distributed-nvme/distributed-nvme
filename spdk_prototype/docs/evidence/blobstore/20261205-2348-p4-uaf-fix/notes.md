@@ -1,8 +1,12 @@
 # Snapshot family: the :6848 use-after-free and the :8293 delete-snapshot fixes
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 2026-12-05/06. Tree `spdk-dnv-rv`, branch `dnv/p4fix`, debug + ASAN + UBSAN build, unit tests on the desktop only.
 Background: `../20261205-p4-second-review.md` (the issues on `bs_snapshot_newblob_sync_cpl` and
-`delete_snapshot_sync_snapshot_cpl`), `../20261205-2327-p4-rework-fix2/scratch/scr_newblob_md_full.c`.
+`delete_snapshot_sync_snapshot_cpl`), `results/20261205-2327-p4-rework-fix2/scratch/scr_newblob_md_full.c` (local only, not in the repo).
 
 ## Result
 
@@ -14,7 +18,7 @@ Background: `../20261205-p4-second-review.md` (the issues on `bs_snapshot_newblo
 
 - Done with two `amend!` commits on the old HEAD, then `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash 87b21f300`. The rebase had no conflicts.
 - The final tree is identical to the pre-rebase HEAD plus the two amend commits (`0afe3bc6f`).
-- Backup branch `dnv/p4fix-pre-uaf` points at the old head `9831c2171`. Old and new messages are in `msgs/`.
+- Backup branch `dnv/p4fix-pre-uaf` points at the old head `9831c2171`. Old and new messages are in `msgs/` (local only, not in the repo).
 - `dnv/p4fix` is checked out at `cdeec49a4`, built, and clean.
 
 ## The fixes
@@ -79,7 +83,7 @@ If you want (a) instead, the guard above has to come with it.
     - after the reload (a dirty load in case 2): parents, data and md page counts are right, and the deleted snapshot is gone.
   - After a dirty load the free count is not checked: the known dirty-load miscount, "Not fixed" item 7.
 - `blob_snapshot_newblob_md_exhausted`
-  - In `suite_bs` and in `88c63d1ed` (patch 4). This deviates from the task text, which put it in the snapshot-family commit. It needs patch 4: on `b7bebc796` alone it fails with 13 asserts in all 5 configs (the snapshot returns 0, and the clone's data is lost after the reload: stock D4). Evidence in `red/md-test-on-b7bebc796/`.
+  - In `suite_bs` and in `88c63d1ed` (patch 4). This deviates from the task text, which put it in the snapshot-family commit. It needs patch 4: on `b7bebc796` alone it fails with 13 asserts in all 5 configs (the snapshot returns 0, and the clone's data is lost after the reload: stock D4). Evidence in `red/md-test-on-b7bebc796/` (local only, not in the repo).
   - Based on `scr_newblob_md_full.c`, with asserts added: the snapshot returns -ENOSPC, and the clone keeps its parent, clusters and data, also after a reload; md pages and the free count are as before.
   - The filler blobs are deleted before the reload. Otherwise the load's recovery close of the leftover snapshot also needs a fresh md page, and hits the known "Not fixed" `bs_delete_corrupted_close_cb()` use-after-free.
 
@@ -89,12 +93,12 @@ If you want (a) instead, the guard above has to come with it.
 
 | lib code | newblob_sync_fails (thin / esnap) | delete_last_sync_fails case 0 / 1 / 2 | md_exhausted |
 |---|---|---|---|
-| old HEAD `9831c2171` (`red/head-9831c2171-cases/`) | ASAN heap-use-after-free / ASAN heap-use-after-free (esnap device freed by `ut_esnap_dev_free`) | 5 failed asserts / assert `*clone_entry != NULL` / same assert | ASAN heap-use-after-free |
-| `87b21f300`, with the `9f5c814de` test file (`red/lib-87b21f300/`) | UAF / UAF | hangs, killed by `timeout 120`: the clone stays frozen, a bug that `9f5c814de` already fixes / assert / assert | 13 failed asserts (rc 0, data lost after reload) |
-| `9f5c814de` lib, before this fix (`red/lib-9f5c814de/`) | UAF / UAF | 6 failed asserts / assert / assert | 13 failed asserts |
+| old HEAD `9831c2171` (`red/head-9831c2171-cases/` (local only, not in the repo)) | ASAN heap-use-after-free / ASAN heap-use-after-free (esnap device freed by `ut_esnap_dev_free`) | 5 failed asserts / assert `*clone_entry != NULL` / same assert | ASAN heap-use-after-free |
+| `87b21f300`, with the `9f5c814de` test file (`red/lib-87b21f300/` (local only, not in the repo)) | UAF / UAF | hangs, killed by `timeout 120`: the clone stays frozen, a bug that `9f5c814de` already fixes / assert / assert | 13 failed asserts (rc 0, data lost after reload) |
+| `9f5c814de` lib, before this fix (`red/lib-9f5c814de/` (local only, not in the repo)) | UAF / UAF | 6 failed asserts / assert / assert | 13 failed asserts |
 
 - Every row holds in all 5 configs.
-- `red/head-9831c2171/` is the plain run on the old HEAD, all cases in one process.
+- `red/head-9831c2171/` (local only, not in the repo) is the plain run on the old HEAD, all cases in one process.
 - The ASAN stack for the thin clone, on old HEAD:
   - read in `bs_io_unit_to_back_dev_lba` <- `spdk_blob_io_read`;
   - freed in `blob_bs_dev_destroy_cpl` <- `blob_close_cpl` (the snapshot's cleanup close);
@@ -104,7 +108,7 @@ If you want (a) instead, the guard above has to come with it.
 
 The calloc mock cannot fail just one allocation in the middle of the snapshot: the cleanup's own callocs would fail too. So the committed tests have no case for these branches.
 
-To check them, I made a scratch build with hooks: `scratch/scr_hooks.py` makes `bs_create_blob_bs_dev()` return NULL and `blob_set_xattr()` return -ENOMEM on the Nth call. The scratch test is `scratch/scr_alloc_test.c`. It covers, for a thin clone, an esnap clone and a thick blob:
+To check them, I made a scratch build with hooks: `scratch/scr_hooks.py` (local only, not in the repo) makes `bs_create_blob_bs_dev()` return NULL and `blob_set_xattr()` return -ENOMEM on the Nth call. The scratch test is `scratch/scr_alloc_test.c` (local only, not in the repo). It covers, for a thin clone, an esnap clone and a thick blob:
 - `bs_create_blob_bs_dev()` returning NULL;
 - the failed BLOB_SNAPSHOT set on origblob;
 - the freeze_cpl xattr failure (clones only).
@@ -113,14 +117,14 @@ The log line "SCR failing ..." shows which call failed.
 
 | code | result |
 |---|---|
-| fixed code (`scratch/alloc-fail-fixed/`) | passes in all 5 configs, no ASAN; origblob is intact before and after a reload, the snapshot is gone, md pages are as before |
-| old HEAD (`scratch/alloc-fail-9831c2171/`) | clones: assert `blob->back_bs_dev != NULL` (NULL branch) or ASAN UAF (both xattr branches); thick blob, NULL branch: 2 failed asserts (BLOB_SNAPSHOT left at the new id); thick blob, xattr branch: passed |
+| fixed code (`scratch/alloc-fail-fixed/` (local only, not in the repo)) | passes in all 5 configs, no ASAN; origblob is intact before and after a reload, the snapshot is gone, md pages are as before |
+| old HEAD (`scratch/alloc-fail-9831c2171/` (local only, not in the repo)) | clones: assert `blob->back_bs_dev != NULL` (NULL branch) or ASAN UAF (both xattr branches); thick blob, NULL branch: 2 failed asserts (BLOB_SNAPSHOT left at the new id); thick blob, xattr branch: passed |
 
 The hooks were removed afterwards, and the tree is clean.
 
 ## Green evidence
 
-`unit4.sh` at each commit (`green/<sha>/summary.txt`, build logs `green/make-<sha>.log`):
+`unit4.sh` at each commit (`green/<sha>/summary.txt` (local only, not in the repo), build logs `green/make-<sha>.log` (local only, not in the repo)):
 
 | commit | blob_ut | lvol_ut | vbdev_lvol_ut | blob_bdev_ut |
 |---|---|---|---|---|
@@ -133,11 +137,11 @@ The hooks were removed afterwards, and the tree is clean.
 
 ## Files
 
-- `patches/`: `git format-patch 87b21f300..HEAD`.
-- `diff-9831c2171-to-cdeec49a4.diff`: the whole change.
-- `diff-9f5c814de-to-b7bebc796.diff` and `diff-859b06366-to-88c63d1ed.diff`: the change per commit.
-- `msgs/`: the commit messages before (`*.orig`) and after (`*.new`).
-- `scratch/`:
+- `patches/` (local only, not in the repo): `git format-patch 87b21f300..HEAD`.
+- `diff-9831c2171-to-cdeec49a4.diff` (local only, not in the repo): the whole change.
+- `diff-9f5c814de-to-b7bebc796.diff` (local only, not in the repo) and `diff-859b06366-to-88c63d1ed.diff` (local only, not in the repo): the change per commit.
+- `msgs/` (local only, not in the repo): the commit messages before (`*.orig`) and after (`*.new`).
+- `scratch/` (local only, not in the repo):
   - `run_cases.sh`, `variant.py`, `summarize.sh`: per-case runs and summaries;
   - `mk_old_test.py`: inserts the new tests into an older `blob_ut.c`;
   - `md_test.c` and `md_test_insert.py`: the md test source and how it was split out;
@@ -154,4 +158,4 @@ The hooks were removed afterwards, and the tree is clean.
 
 ## Update (2026-12-06): review fixes
 
-After the review in `../20261206-0035-p4-uaf-fix-review/`, the commits are now `750ae8e42` (was `b7bebc796`), `bcad4b429` (was `88c63d1ed`) and `65c71f28f` (was `cdeec49a4`). Only `750ae8e42` changed: two comments and its message. The changes: the double-failure claim of fix 6 is corrected, two "Not fixed" items are added, and so is the sentence on which tests guard fix 4. There is no code change. Details in `../20261206-0040-p4-uaf-fix-review-fix/notes.md`.
+After the review in `results/20261206-0035-p4-uaf-fix-review/` (local only, not in the repo), the commits are now `750ae8e42` (was `b7bebc796`), `bcad4b429` (was `88c63d1ed`) and `65c71f28f` (was `cdeec49a4`). Only `750ae8e42` changed: two comments and its message. The changes: the double-failure claim of fix 6 is corrected, two "Not fixed" items are added, and so is the sentence on which tests guard fix 4. There is no code change. Details in `../20261206-0040-p4-uaf-fix-review-fix/notes.md`.

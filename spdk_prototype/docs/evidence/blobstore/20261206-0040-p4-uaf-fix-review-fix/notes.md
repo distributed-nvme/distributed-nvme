@@ -1,7 +1,11 @@
 # Review fixes for the :6848/:8293 round (comments and commit message only)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 2026-12-06. Tree `spdk-dnv-rv`, branch `dnv/p4fix`, debug + ASAN + UBSAN build, unit tests on the desktop only.
-Input: the review in `../20261206-0035-p4-uaf-fix-review/` of the round in `../20261205-2348-p4-uaf-fix/`.
+Input: the review in `results/20261206-0035-p4-uaf-fix-review/` (local only, not in the repo) of the round in `../20261205-2348-p4-uaf-fix/`.
 
 ## Result
 
@@ -21,16 +25,16 @@ Input: the review in `../20261206-0035-p4-uaf-fix-review/` of the round in `../2
 
 ### 1 (minor): "the next dirty load removes it" is wrong when the clone is deleted first. Verified, wording fixed
 
-The review's scratch test `rv_delete_snapshot_double_failure_then_clone_deleted` (from `rv-scratch.diff`, applied to `cdeec49a4`; copy in `verify/double-failure/rv-scratch.diff.used`). I ran it in **all 5 configs** (the review ran 3) and 3 variants (`verify/double-failure/`):
+The review's scratch test `rv_delete_snapshot_double_failure_then_clone_deleted` (from `rv-scratch.diff`, applied to `cdeec49a4`; copy in `verify/double-failure/rv-scratch.diff.used` (local only, not in the repo)). I ran it in **all 5 configs** (the review ran 3) and 3 variants (`verify/double-failure/` (local only, not in the repo)):
 
 | config | X reuses the clone's id | clone id stays free | clean reload first |
 |---|---|---|---|
 | nocopy_noextent, copy_noextent | snapshot removed | snapshot kept: 1 cluster shared with X, SNAPSHOT_PENDING_REMOVAL still set | same as "stays free"; the clean load does not see the snapshot (-ENOENT) |
 | nocopy_extent, nocopy_extent_16k_phys, copy_extent | dirty load -84 (EILSEQ) | dirty load -84 | dirty load -84 |
 
-The claim of the "before this commit one was enough" text was also checked with my own scratch test `verify/single-failure/rvf_test.c`, inserted with `rvf_apply.py`. It runs the same sequence with env-var variants: `RVF_DOUBLE` (also fail the delete's zeroing), `RVF_PARENT`, `RVF_KEEP_ID_FREE`, `RVF_CLEAN_FIRST`. It does not compare when X takes the snapshot's own id (then nothing is left).
-- On `87b21f300`'s lib and test file (`verify/single-failure/lib-87b21f300/`), with **one** failure (only the last sync): the delete returns -EIO. Then in the extent configs the dirty load gives -84 in every variant. In the no-extent configs the snapshot is kept, sharing 1 cluster with X, and a clean load sees it too. With a parent snapshot, deleting the clone aborts with `*clone_entry != NULL`.
-- On `65c71f28f` (`verify/single-failure/head-65c71f28f/`): one failure leaves nothing behind in any variant (the delete returns 0). Two failures give the review's results: -84 in the extent configs, and a kept snapshot in the no-extent configs unless X reuses the clone's id.
+The claim of the "before this commit one was enough" text was also checked with my own scratch test `verify/single-failure/rvf_test.c` (local only, not in the repo), inserted with `rvf_apply.py`. It runs the same sequence with env-var variants: `RVF_DOUBLE` (also fail the delete's zeroing), `RVF_PARENT`, `RVF_KEEP_ID_FREE`, `RVF_CLEAN_FIRST`. It does not compare when X takes the snapshot's own id (then nothing is left).
+- On `87b21f300`'s lib and test file (`verify/single-failure/lib-87b21f300/` (local only, not in the repo)), with **one** failure (only the last sync): the delete returns -EIO. Then in the extent configs the dirty load gives -84 in every variant. In the no-extent configs the snapshot is kept, sharing 1 cluster with X, and a clean load sees it too. With a parent snapshot, deleting the clone aborts with `*clone_entry != NULL`.
+- On `65c71f28f` (`verify/single-failure/head-65c71f28f/` (local only, not in the repo)): one failure leaves nothing behind in any variant (the delete returns 0). Two failures give the review's results: -84 in the extent configs, and a kept snapshot in the no-extent configs unless X reuses the clone's id.
 
 Text changes (all in `750ae8e42`):
 - Fix item 6 now says that the snapshot's root page may stay on disk with its old map, which names clusters and extent pages the clone now owns, and that the next dirty load removes it only while the clone still exists (see "Not fixed").
@@ -40,7 +44,7 @@ Text changes (all in `750ae8e42`):
 
 ### 2 (nit): fix 4 is not guarded by the last case of `blob_delete_snapshot_last_sync_fails`. Verified, wording fixed
 
-- Scratch: I removed the 5 detach lines from `bs_delete_corrupted_blob()` and ran the three tests in all 5 configs (`verify/nofix4/`, script `remove_fix4.py`).
+- Scratch: I removed the 5 detach lines from `bs_delete_corrupted_blob()` and ran the three tests in all 5 configs (`verify/nofix4/` (local only, not in the repo), script `remove_fix4.py`).
 - `blob_delete_snapshot_last_sync_fails` passes (491 or 553 asserts). `blob_snapshot_origblob_sync_fails` and `blob_snapshot_newblob_sync_fails` abort with `*clone_entry != NULL`.
 - Why: when the parent has no snapshot entry yet, `blob_get_snapshot_and_clone_entries()` returns before the assert and `bs_blob_list_remove()` returns early. In that case the load recovers the snapshot before it lists any clone of the snapshot's parent.
 - The message now says that fix 4 is guarded by the with-parent case of `blob_snapshot_origblob_sync_fails` and the thin clone case of `blob_snapshot_newblob_sync_fails`, and that the last case of `blob_delete_snapshot_last_sync_fails` runs it without depending on it.
@@ -55,7 +59,7 @@ Text changes (all in `750ae8e42`):
 
 ## Green evidence
 
-`green/run_green.sh` checks out each commit, runs `make -j16`, then `unit4.sh`. Logs are in `green/<sha>/`, build logs in `green/make-<sha>.log`, and the summary in `green/summary.txt`.
+`green/run_green.sh` (local only, not in the repo) checks out each commit, runs `make -j16`, then `unit4.sh`. Logs are in `green/<sha>/` (local only, not in the repo), build logs in `green/make-<sha>.log` (local only, not in the repo), and the summary in `green/summary.txt` (local only, not in the repo).
 
 | commit | blob_ut | lvol_ut | vbdev_lvol_ut | blob_bdev_ut | sanitizer reports |
 |---|---|---|---|---|---|
@@ -63,16 +67,16 @@ Text changes (all in `750ae8e42`):
 | `bcad4b429` | 655/655 | 37/37 | 23/23 | 8/8 | 0 |
 | `65c71f28f` | 655/655 | 37/37 | 23/23 | 8/8 | 0 |
 
-After the scratch runs I rebuilt `65c71f28f` and ran `unit4.sh` again (`green/final-65c71f28f/`, `green/make-final.log`): same result.
+After the scratch runs I rebuilt `65c71f28f` and ran `unit4.sh` again (`green/final-65c71f28f/` (local only, not in the repo), `green/make-final.log` (local only, not in the repo)): same result.
 
 ## Files
 
-- `patches/`: `git format-patch 87b21f300..HEAD`.
-- `diff-b7bebc796-to-750ae8e42.diff`: the code change of this round (comments only).
-- `diff-cdeec49a4-to-65c71f28f.diff`: the whole tree change (the same).
-- `msgs/`:
+- `patches/` (local only, not in the repo): `git format-patch 87b21f300..HEAD`.
+- `diff-b7bebc796-to-750ae8e42.diff` (local only, not in the repo): the code change of this round (comments only).
+- `diff-cdeec49a4-to-65c71f28f.diff` (local only, not in the repo): the whole tree change (the same).
+- `msgs/` (local only, not in the repo):
   - `msg_b7b.orig`, `msg_750.actual`, `msg_b7b.diff`: the message before, after, and the diff;
   - `amend_b7b.txt`: the final amend commit's message.
-- `verify/`: the scratch runs above, each with logs and a `summary.txt`. Scratch code was reverted after each run.
+- `verify/` (local only, not in the repo): the scratch runs above, each with logs and a `summary.txt`. Scratch code was reverted after each run.
 
 No SPDK application was run. `spdk-dnv`, `spdk-dnv-wt`, PROGRESS.md and STATUS.md were not touched.

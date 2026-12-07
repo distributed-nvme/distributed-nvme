@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Carried 2026-12-06 (historical, not ported): paths rewritten mechanically, nothing else changed; labels and old names: the note atop blobstore/docs/blobstore_prototype_result.md.
 # Desktop-side summarizer for the v2 M2/M3 runs (round_v2.sh). Each --m3 / --m2 argument is one
 # run.sh output directory holding ONE round. Prints markdown.
 #   summarize_v2.py --m3 R1 --m3 R2 --m3 R3 --m2 R1 --m2 R2 --m2 R3 [--compact]

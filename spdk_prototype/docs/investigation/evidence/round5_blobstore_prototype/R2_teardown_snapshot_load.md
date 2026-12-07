@@ -1,10 +1,14 @@
 # R2: teardown (P5), snapshot race guard (P6), load and unload RPCs (P7): a code map of SPDK 26.09.0
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
-| Tree | `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09` (`VERSION` = 26.09.0). All paths below are relative to it. |
+| Tree | `spdk-26.09` (`VERSION` = 26.09.0). All paths below are relative to it. |
 | Method | Code reading only. Nothing was built or run. No file in the tree was changed. |
-| Tags | **[read]**: read in the tree at the cited lines. **[inferred]**: follows from code that was read, with a reasoning step; not run. **[patch-text]**: from Gerrit 29555 PS3 as fetched by R3 into `research/upstream/29555-ps3.patch`; that change is not in the tree. |
+| Tags | **[read]**: read in the tree at the cited lines. **[inferred]**: follows from code that was read, with a reasoning step; not run. **[patch-text]**: from Gerrit 29555 PS3 as fetched by R3 into `blobstore/docs/upstream/29555-ps3.patch`; that change is not in the tree. |
 | Line numbers | The investigation's line numbers match this tree: blobstore.c 545, 5895-5902, 5937-5939, 6925-6930, 8364-8369, 9122-9129; lvol.c 989-994; vbdev_lvol.c 430-433; blob_ut.c 3448-3458 [read]. |
 | Related reports | R1 (allocation path, options plumbing), R3 (upstream patches incl. 29555), R4 (build, test tooling, error/delay bdevs). |
 

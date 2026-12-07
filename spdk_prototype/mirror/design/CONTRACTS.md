@@ -1,5 +1,8 @@
 # What the parts around the mirror must provide
 
+> Carried 2026-12-06 with `mirror/design/` (see the note atop [README.md](README.md)); only
+> references that left that folder were rewritten (mechanically), nothing else changed.
+
 The mirror is designed in full in `DESIGN.md`. The parts around it are
 specified here only by what they must provide and in which order, not by
 how they are built. Each section says why the mirror needs it, and where

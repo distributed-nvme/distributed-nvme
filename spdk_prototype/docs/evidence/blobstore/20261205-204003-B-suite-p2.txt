@@ -1,12 +1,12 @@
 # suite p2 tree=B src=0638790b0376 lib/blob: never write an extent page over md page 0 + tests:dnv/blobstore-prototype
-## smoke exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-204003-B-p2-smoke
+## smoke exit=0 dir=results/20261205-204003-B-p2-smoke (local only, not in the repo)
 DNV-RESULT smoke.smoke PASS recovery-ran(expected) 
-## bsinspect_selftest exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-204010-B-p2-bsinspect_selftest
+## bsinspect_selftest exit=0 dir=results/20261205-204010-B-p2-bsinspect_selftest (local only, not in the repo)
 DNV-RESULT bsinspect_selftest.offline PASS crc32c vectors and synthetic image ok
 DNV-RESULT bsinspect_selftest.clean_image PASS md_start=4 used_md=7 bsilv=page:3 root_used=209 crc=spdk-match
 DNV-RESULT bsinspect_selftest.dirty_image PASS clean=0 after kill -9; used-md refused
 DNV-RESULT bsinspect_selftest.corrupt PASS md page 3: bsinspect crc_ok=0, find/root-free/chain exit 3, SPDK logs crc mismatch
-## snapshot_md0_race exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-204022-B-p2-snapshot_md0_race
+## snapshot_md0_race exit=0 dir=results/20261205-204022-B-p2-snapshot_md0_race (local only, not in the repo)
 DNV-RESULT snapshot_md0_race.md0_race PASS not reproduced in 10 rounds of 20s; snapshots per round: 53 57 59 61 61 55 57 59 60 63 (437s)
-## alloc_window exit=1 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261205-205449-B-p2-alloc_window
+## alloc_window exit=1 dir=results/20261205-205449-B-p2-alloc_window (local only, not in the repo)
 DNV-RESULT alloc_window.alloc_window FAIL held=extent-page-write@lba6 A@core1,B@core2 B-data-on-disk@lba4609 B-acked(rc=0-while-A-held)-but-reads-zeros-after-kill9+reload 

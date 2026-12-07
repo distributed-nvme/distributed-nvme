@@ -1,6 +1,6 @@
-re-executing under sudo: sudo -E /usr/bin/python3 -B run_mutants.py --repeat 2 --timeout 300 --run-dir /home/yupeng/tasks/dnv/mirror/results/vm/mutants1
+re-executing under sudo: sudo -E /usr/bin/python3 -B run_mutants.py --repeat 2 --timeout 300 --run-dir docs/evidence/mirror/vm/mutants1
 sudo: preserving the entire environment is not supported, '-E' is ignored
-[14:44:50] mutants ['no_equalize', 'early_ack', 'no_anchor', 'start_retry', 'any_start', 'no_todo_mark', 'no_epoch_drain', 'no_freeze_guard', 'no_exclude_sb', 'equalize_no_todo', 'tombstone_first'], repeat 2, results in /home/yupeng/tasks/dnv/mirror/results/vm/mutants1
+[14:44:50] mutants ['no_equalize', 'early_ack', 'no_anchor', 'start_retry', 'any_start', 'no_todo_mark', 'no_epoch_drain', 'no_freeze_guard', 'no_exclude_sb', 'equalize_no_todo', 'tombstone_first'], repeat 2, results in docs/evidence/mirror/vm/mutants1
 [14:44:50] === mutant no_equalize (DNV_MUTANT_NO_EQUALIZE): nvmf.primary_crash, module.unclean_start
     RESULT nvmf.primary_crash rep 1 FAIL (15.8 s): no region was equalized while the first verify read the unverified load regions (equalized_regions 1 -> 1)
 [14:45:07]   no_equalize nvmf.primary_crash r1: FAIL (16 s): no region was equalized while the first verify read the unverified load regions (equalized_regions 1 -> 1)
@@ -146,5 +146,5 @@ tombstone_first: CAUGHT
 
 8 caught, 3 missed, 0 error, 11 mutants
 
-summary: /home/yupeng/tasks/dnv/mirror/results/vm/mutants1/summary.json
+summary: docs/evidence/mirror/vm/mutants1/summary.json
 ALLDONE

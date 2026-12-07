@@ -1,11 +1,15 @@
 # Three spot checks made while this record was put together
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 4: closing checks |
 | Produced | 2026-12-04, by the reviewer (the AI session that ran the investigation), by reading the code directly |
 | Why | The writers of the briefs pointed out three loose ends that a few lines of code could settle |
-| Trees | SPDK 26.09.0 at `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09`; the author's Linux 7.3 tree at `/home/yupeng/tasks/dnv/distributed-nvme/linux-7.3` (its Makefile says 7.3.0) |
+| Trees | SPDK 26.09.0 at `spdk-26.09`; the author's Linux 7.3 tree at `linux-7.3` (its Makefile says 7.3.0) |
 
 Nothing was built or run. Each check is a reading of the lines quoted.
 
@@ -110,7 +114,7 @@ are not on this path.
 On the host side, Linux 7.3 gives up reconnecting only for a status with the bit set, or for
 key errors, or when the reconnect count is used up:
 
-- `linux-7.3/drivers/nvme/host/fabrics.c` lines 590-602
+- `linux-7.3:drivers/nvme/host/fabrics.c` lines 590-602
 
   ~~~
   bool nvmf_should_reconnect(struct nvme_ctrl *ctrl, int status)
@@ -133,7 +137,7 @@ author's local 7.3 tree could tell in which release the rule changed.
 **Answer: 7.3 has the old rule.** A controller that is live, resetting or connecting counts
 as an available path, with no look at the ANA state:
 
-- `linux-7.3/drivers/nvme/host/multipath.c` lines 499-519
+- `linux-7.3:drivers/nvme/host/multipath.c` lines 499-519
 
   ~~~
   static bool nvme_available_path(struct nvme_ns_head *head)

@@ -1,5 +1,5 @@
 # suite r3fix-adhoc tree=B src=6b74492423ff bdev/lvol: track lvol store creates in progress + tests:6b7449242
-## adhoc_create_wait exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-080732-B-r3fix-adhoc-adhoc_create_wait
+## adhoc_create_wait exit=0 dir=results/20261206-080732-B-r3fix-adhoc-adhoc_create_wait (local only, not in the repo)
 DNV-RESULT adhoc_create_wait.case_a PASS rc=0 listed=lvs0 waited_log=1 out=WARNING: Batch mode is experimental. Some RPCs may not work correctly in batch mode. null null "m0" "b9db1dbe-5b71-4fad-bf75-35729d0cd1f8" 
 DNV-RESULT adhoc_create_wait.case_b PASS rc=1 perm=1 lvsA_on=d1 lvol=lvsA/a waited_log=1
 DNV-RESULT adhoc_create_wait.case_c PASS listed=1 lvols_at_send=0 rc=1 code=-1 waited_log=0 answer_s=0.096 lvols_after=8

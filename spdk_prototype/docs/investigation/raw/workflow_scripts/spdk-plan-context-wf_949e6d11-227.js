@@ -4,10 +4,10 @@ export const meta = {
   phases: [{ title: 'Analyze', detail: 'six independent analysts: dnv scope, dnv architecture, ticket safety, ticket liveness, operations, prior art' }],
 }
 
-const SPDK = '/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09'
-const SPEC = '/home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md'
-const DNV = '/home/yupeng/tasks/distributed-nvme'
-const NOTES = '/tmp/claude-1000/s/625228619672/scratchpad/review'
+const SPDK = 'spdk-26.09'
+const SPEC = 'docs/investigation/context/ticket-admission-spec.md'
+const DNV = '<main-checkout>'
+const NOTES = '<scratch>/review'
 
 const PLAN = `
 THE PLAN UNDER REVIEW (the author's words, verbatim):
@@ -220,7 +220,7 @@ Part 3. Claim checks. Give a verdict with reasoning on each:
     key: 'ticket-liveness',
     schema: ISSUES_SCHEMA,
     task: `
-YOUR AREA: what the ticket design and the multi-active layout cost in refusals, retries, latency and throughput, and how a Linux host behaves, in the plan's topology (three controller nodes, all ANA optimized, round robin). Read the whole spec at ${SPEC} first. Check any SPDK behaviour you rely on in the source tree and cite it. Check whether a Linux kernel source tree is on this machine (look under /usr/src and under /home/yupeng/tasks) before you describe kernel behaviour; if there is none, describe it from your own knowledge and mark it from_memory_unverified.
+YOUR AREA: what the ticket design and the multi-active layout cost in refusals, retries, latency and throughput, and how a Linux host behaves, in the plan's topology (three controller nodes, all ANA optimized, round robin). Read the whole spec at ${SPEC} first. Check any SPDK behaviour you rely on in the source tree and cite it. Check whether a Linux kernel source tree is on this machine (look under /usr/src and under <home>/tasks) before you describe kernel behaviour; if there is none, describe it from your own knowledge and mark it from_memory_unverified.
 
 1. Ticket freshness. For a write that arrives at a relay on (queue q, slot k), the ticket is the relay's last_seen value sampled when the previous completion was sent on that same slot of that same queue. Work through these workloads with explicit timelines and estimate how often a good write is refused, under the "standard" and the "linux" slot profiles, without and with the optional sources of section 6.3:
    (i) one thread that rewrites the same block again and again, each write waiting for the previous one (the tail block of a database log, a file system journal or superblock), round robin over 3 paths;

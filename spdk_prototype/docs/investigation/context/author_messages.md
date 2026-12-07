@@ -1,5 +1,9 @@
 # The author's messages, word for word
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../README.md).
+
 These are the three messages from dnv's author that this investigation answers. They are copied
 exactly, spelling included, because the reports quote them and because the second one holds
 decisions.
@@ -8,9 +12,9 @@ decisions.
 
 > Show me your opinion about this plan:
 > Use spdk to replace the linux kernel as the dataplane.
-> Refer this spdk code: /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 .
+> Refer this spdk code: spdk-26.09 .
 > To use multiple active cntlrs, all active cntlrs report optimized path to a host, so a host could send IOs in round-robin to different CNs. On each cntlr, we create the same raid0 device and export to the same host. E.g. we have cntlr0, cntlr1, cntlr2 on CN0, CN1, CN2. the sp has 3 slices, slice0 on CN0, slice1 on CN1, slice2 on CN2. CN0 exports slice0 to CN1 and CN2, CN1 exports slice1 to CN0 and CN2, CN2 exports slice2 to CN0 and CN1. So the cntlr0, cntlr1, cntlr2 could build the same raid0 device.
-> Use this plan to fix the stale write issue in the multiple active cntlrs: /home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md .
+> Use this plan to fix the stale write issue in the multiple active cntlrs: docs/investigation/context/ticket-admission-spec.md .
 > We could provide 1 or more standby cntlrs, if any active cntlrs fails, promote a standby cntlr to active.
 > Use spdk logical volume store and the thin provisoned lvol to replace dm-thinpool.
 > Use spdk logical volume store and the thick provisioned lvol to implement the side on DN.

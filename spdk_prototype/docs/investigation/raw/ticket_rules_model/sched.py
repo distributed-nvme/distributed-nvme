@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
+# Carried 2026-12-06 with the investigation record (see the note atop docs/investigation/README.md): paths rewritten mechanically, nothing else changed.
 """ACRE retry when the path device has an I/O scheduler: the requeue releases
 the driver tag, so the retry takes the next tag of the walk (not the refreshed slot)."""
 import sys, random
-sys.path.insert(0, "/tmp/claude-1000/s/625228619672/scratchpad/ticket-liveness-sim")
+sys.path.insert(0, "<scratch>/ticket-liveness-sim")
 from sim import Sim, Thread, run_case
 
 class SchedSim(Sim):

@@ -1,5 +1,9 @@
 # Set aside: several active cntlrs for one volume, and the ticket spec against stale writes
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../README.md).
+
 > **Notice.** The author set this option aside on 2026-12-04: "Forget the multi-active for now, we will evaluate it later." This is decision 1 in `DECISIONS.md`. One primary serves a pool. This brief keeps what was found, so that it need not be found again when the option is evaluated. The lessons at the end of "What this means for the design" apply today.
 
 | | |
@@ -333,7 +337,7 @@ More detail: Linux hosts in brief 05, comparable systems in brief 06, the mirror
 
 ## Where the evidence is
 
-Paths are relative to `move_to_spdk_investigation/`. Items are headings in the named file. Claims and breaker schedules are numbered in file order. The rules A1 to A11, the verdicts D1 to D5 and the rules (a) to (j) are numbered as in the breaker file. In the reader notes, a number names a section of the file (for example "liveness-notes 2.1").
+Paths are relative to `docs/investigation/`. Items are headings in the named file. Claims and breaker schedules are numbered in file order. The rules A1 to A11, the verdicts D1 to D5 and the rules (a) to (j) are numbered as in the breaker file. In the reader notes, a number names a section of the file (for example "liveness-notes 2.1").
 
 - author = `context/author_messages.md`
 - spec = `context/ticket-admission-spec.md`

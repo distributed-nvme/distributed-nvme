@@ -1,10 +1,16 @@
 # Blobstore prototype plan: patching SPDK 26.09's blobstore and lvol code for dnv
 
+> Carried 2026-12-06 from the original desktop; only paths were rewritten (mechanically), nothing
+> else changed. `spdk-dnv`, `spdk-dnv-vm`, `spdk-dnv-rel` (and `$REPO`, `$PROTO`, `SPDK_A`-`SPDK_C`)
+> name retired local trees and folders; SPDK paths without a prefix mean SPDK's own tree; labels:
+> the note atop [blobstore_prototype_result.md](blobstore_prototype_result.md). Superseded by
+> README.md: the sections on paths, environment, phases and the VM appendix (each marked below).
+
 | | |
 |---|---|
 | Written | 2026-12-05, for an LLM (or a person) who implements it in later sessions |
-| Based on | the investigation in `/home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation/`; SPDK v26.09 source in `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09/`; four research reports and saved upstream patches in `/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/research/` |
-| Decisions | Made by the user on 2026-12-05, in 35 questions. Every question and answer is in `blobstore-prototype/grilling_rounds.md`, and `blobstore-prototype/STATUS.md` summarizes them. This plan follows them; where it adds a detail they did not cover, it says so |
+| Based on | the investigation in `docs/investigation/`; SPDK v26.09 source in `spdk-26.09/`; four research reports and saved upstream patches in `docs/investigation/evidence/round5_blobstore_prototype/` (reports), `blobstore/docs/upstream/` (patches) |
+| Decisions | Made by the user on 2026-12-05, in 35 questions. Every question and answer is in `docs/investigation/evidence/round5_blobstore_prototype/grilling_rounds.md`, and `blobstore/docs/STATUS.md` summarizes them. This plan follows them; where it adds a detail they did not cover, it says so |
 | Status of facts | Nothing in this plan was built or run. File and line references were read in the v26.09 tree. Statements marked **[inferred]** are reasoning from code; expected test outcomes are predictions to confirm |
 
 ---
@@ -31,7 +37,7 @@ You also build the tests that prove each patch, and run them:
 4. **Never create, delete or reconfigure a VM** unless the user asks. Appendix A has a recipe, used only on request.
 5. **Never push or post** anything: no GitHub, no Gerrit, no mailing list. Commits stay local.
 6. Commits happen only in the SPDK clone `spdk-dnv/`. Nothing is committed in the `distributed-nvme` repository that holds this plan.
-7. Do not change the investigation record (`move_to_spdk_investigation/`) beyond adding results (section 7). Ask the user first for anything more.
+7. Do not change the investigation record (`docs/investigation/`) beyond adding results (section 7). Ask the user first for anything more.
 8. If `sudo` on the desktop asks for a password, ask the user to run the one `apt install` command from section 3.1 (they can type `! <command>` in the prompt).
 
 ### 0.3 When to stop and ask the user
@@ -44,15 +50,17 @@ You also build the tests that prove each patch, and run them:
 
 ### 0.4 Paths
 
+Superseded by README.md (this section describes the layout before the repackaging).
+
 | Name used here | Path | What |
 |---|---|---|
-| `REPO` | `/home/yupeng/tasks/dnv/distributed-nvme` | the repository holding this plan (git, branch `dev`; no commits from you) |
+| `REPO` | `<project-root>` | the repository holding this plan (git, branch `dev`; no commits from you) |
 | `PROTO` | `$REPO/blobstore-prototype` | working folder: research, status, runner scripts, results |
 | `REF` | `$REPO/spdk-26.09` | untouched v26.09 tarball tree, the reference for line numbers. **Do not modify it.** It cannot be built (empty submodules) |
 | `SPDK_A` | `$REPO/spdk-dnv` | **the** git clone (upstream tag `v26.09`, branch `dnv/blobstore-prototype`). All edits and commits happen here. It holds the desktop unit-test build (debug, ASAN, UBSAN) |
 | `SPDK_B` | `$REPO/spdk-dnv-vm` | build tree for the VM, debug. An export of `SPDK_A`'s files, not a git repo (section 3.2) |
 | `SPDK_C` | `$REPO/spdk-dnv-rel` | build tree for the VM, release (for the final pass and the measurements) |
-| `INV` | `/home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation` | the investigation record (note: a different parent folder) |
+| `INV` | `docs/investigation` | the investigation record (note: a different parent folder) |
 | upstream patches | `$PROTO/research/upstream/` | `29522-ps1.patch`, `29523-ps2.patch`, `29555-ps3.patch`, `29556-ps3.patch` (carried), `29524-ps2.patch`, `29525-ps2.patch` (not carried), `issue-3113-repro-md0.sh` |
 
 `SPDK_B` and `SPDK_C` are copied into the VM at **the same absolute paths** (the user's decision Q31).
@@ -358,6 +366,8 @@ JSON config replay runs every method registered `SPDK_RPC_STARTUP | SPDK_RPC_RUN
 
 ### 3.1 Desktop: dependencies and the clone
 
+Superseded by README.md (this section describes the layout before the repackaging).
+
 **The desktop.** R4 checked it:
 - AMD Zen 5 with AVX-512, 32 threads, 62 GiB RAM;
 - an Ubuntu 24.04-based distribution with gcc 13.3, Python 3.12;
@@ -376,7 +386,7 @@ None of SPDK's build dependencies were installed.
    If sudo asks for a password, give the user this command to run (0.2 rule 8).
 2. **Clone** (Q6):
    ```bash
-   cd /home/yupeng/tasks/dnv/distributed-nvme
+   cd <project-root>
    git clone --branch v26.09 https://github.com/spdk/spdk.git spdk-dnv
    cd spdk-dnv
    git submodule update --init --recursive
@@ -395,6 +405,8 @@ None of SPDK's build dependencies were installed.
 
 ### 3.2 The three build trees
 
+Superseded by README.md (this section describes the layout before the repackaging).
+
 SPDK builds in place, so each build flavor needs its own tree (Q17):
 
 | Tree | Configure | Runs where | Purpose |
@@ -407,7 +419,7 @@ Common flags (Q31): `--without-nvme-cuse --without-fsdev --without-isal-crypto -
 
 Notes on the flags:
 - `--target-arch=x86-64-v3` keeps DPDK from using the desktop's AVX-512, which can crash in a VM whose CPU model hides it. After the first DPDK build, check that DPDK accepted the value: `grep -o 'march=[^ ]*' dpdk/build-tmp/build.ninja | sort -u` should show `x86-64-v3`.
-- If DPDK rejects it, use `--target-arch=native` instead. That is safe only while the VM keeps `<cpu mode='host-passthrough'/>`, which the user's `ubuntu2604-d` base VM has.
+- If DPDK rejects it, use `--target-arch=native` instead. That is safe only while the VM keeps `<cpu mode='host-passthrough'/>`, which the user's `<test-vm>` base VM has.
 - Never add `--enable-werror`.
 - Do not use `--without-isal` or `--without-fuse`; they do not exist.
 
@@ -418,7 +430,7 @@ Notes on the flags:
 # files of the superproject, tracked files of the submodules) into <dest-dir>, leaving <dest-dir>'s
 # build outputs alone so the next make is incremental.
 set -euo pipefail
-SRC=/home/yupeng/tasks/dnv/distributed-nvme/spdk-dnv
+SRC=spdk-dnv
 DST=${1:?dest}
 mkdir -p "$DST"
 git -C "$SRC" ls-files -z --cached --others --exclude-standard |
@@ -461,6 +473,8 @@ A tree built in the container must be configured and built only in the container
 
 ### 3.3 The VM
 
+Superseded by README.md (this section describes the layout before the repackaging).
+
 The user gives the address (`user@host`). The VM must provide (Q7):
 - Ubuntu 26.04, 8 vCPUs, 16 GiB of RAM;
 - SSH key login with passwordless sudo, and internet access for apt;
@@ -469,7 +483,7 @@ The user gives the address (`user@host`). The VM must provide (Q7):
 Keep the address in `$PROTO/vm/env.sh`:
 ```bash
 export VM=user@host                         # from the user
-export REPO=/home/yupeng/tasks/dnv/distributed-nvme
+export REPO=<project-root>
 export PROTO=$REPO/blobstore-prototype
 export SPDK_A=$REPO/spdk-dnv SPDK_B=$REPO/spdk-dnv-vm SPDK_C=$REPO/spdk-dnv-rel
 export SSH="ssh -o BatchMode=yes $VM"
@@ -512,6 +526,8 @@ Before every functional test, run the cleanup script `$PROTO/vm/vm_clean.sh` in 
 - run `$SPDK_B/scripts/setup.sh cleanup`. Careful: `cleanup` also sets `nr_hugepages=0` (R4 B1), so re-allocate hugepages afterwards, or remove the leftover files by hand instead of calling `cleanup`.
 
 ### 3.4 Phase-0 checks in the VM
+
+Superseded by README.md (this section describes the layout before the repackaging).
 
 1. `ldd $SPDK_B/build/bin/spdk_tgt $SPDK_B/build/examples/bdevperf $SPDK_B/test/lvol/esnap/esnap | grep 'not found'` prints nothing.
 2. `sudo $SPDK_B/build/bin/spdk_tgt -m 0x1 --no-pci -s 512 &` starts. Then `sudo $SPDK_B/scripts/rpc.py spdk_get_version` answers (the socket belongs to root); kill the target.
@@ -623,6 +639,8 @@ A store must be unloaded or its process killed before its image is read.
 
 ### 3.7 Unit tests on the desktop
 
+Superseded by README.md (this section describes the layout before the repackaging).
+
 ```bash
 cd $SPDK_A
 test/unit/lib/blob/blob.c/blob_ut                  # all suites; takes minutes under ASAN
@@ -635,6 +653,8 @@ Each prints a CUnit summary, and the exit code is the number of failures. Save t
 ---
 
 ## 4. Phases
+
+Superseded by README.md (this section describes the layout before the repackaging).
 
 | Phase | What | Section |
 |---|---|---|
@@ -1510,7 +1530,7 @@ Four commits.
 Create it in phase 0 and keep it current. A new session must be able to resume from it alone. Layout:
 ```markdown
 # Blobstore prototype: progress
-Plan: ../blobstore_prototype_plan.md. VM: <user@host>. Last update: <date time>.
+Plan: blobstore/docs/blobstore_prototype_plan.md. VM: <user@host>. Last update: <date time>.
 
 ## Environment
 <desktop packages installed; VM facts from 3.3 step 6; build tree states (DNV_SOURCE of SPDK_B/SPDK_C)>
@@ -1557,6 +1577,8 @@ The record's rules are in `$INV/METHOD.md`, section "How to add to this record".
 ## 8. Phase 16: final regression, release build, measurements
 
 ### 8.1 Final regression
+
+Superseded by README.md (this section describes the layout before the repackaging).
 
 1. **Desktop:** the four unit-test binaries plus `./test/unit/unittest.sh`, on the final branch. All pass.
 2. **VM, debug tree (`SPDK_B`) at the final commit:**
@@ -1605,15 +1627,17 @@ Write the results into `TO_MEASURE.md` items 3, 6 and 17 (7.2), and into `PROGRE
 
 ## Appendix A. Building a VM for this plan (only when the user asks)
 
+Superseded by README.md (this section describes the layout before the repackaging).
+
 The user's existing VMs:
-- `ubuntu2604-d` and its clones `ubuntu2604-d-*`, under `qemu:///system`, network `default` (NAT);
-- the base is i440fx, `<cpu mode='host-passthrough'/>`, 4 vCPUs, 8 GiB, an IDE qcow2 disk `/var/lib/libvirt/images/ubuntu2604-d.qcow2`, and an e1000 NIC.
+- `<test-vm>` and its clones `<test-vm>-*`, under `qemu:///system`, network `default` (NAT);
+- the base is i440fx, `<cpu mode='host-passthrough'/>`, 4 vCPUs, 8 GiB, an IDE qcow2 disk `/var/lib/libvirt/images/<test-vm>.qcow2`, and an e1000 NIC.
 
 None has 16 GiB or emulated NVMe. libvirt 10.0 here has no NVMe disk bus (`virsh domcapabilities` lists only ide, fdc, scsi, virtio, usb and sata), so NVMe disks need `<qemu:commandline>`.
 
 Recipe (verify each step; do it only with the user's go-ahead):
-1. `virt-clone --original ubuntu2604-d --name ubuntu2604-d-spdk --auto-clone` (the base must be shut off).
-2. `virsh setmaxmem ubuntu2604-d-spdk 16G --config; virsh setmem ubuntu2604-d-spdk 16G --config; virsh setvcpus ubuntu2604-d-spdk 8 --config --maximum; virsh setvcpus ubuntu2604-d-spdk 8 --config`.
+1. `virt-clone --original <test-vm> --name <test-vm>-spdk --auto-clone` (the base must be shut off).
+2. `virsh setmaxmem <test-vm>-spdk 16G --config; virsh setmem <test-vm>-spdk 16G --config; virsh setvcpus <test-vm>-spdk 8 --config --maximum; virsh setvcpus <test-vm>-spdk 8 --config`.
 3. Grow the root disk if needed: `qemu-img resize <qcow2> +60G`, then grow the filesystem in the guest. The three SPDK trees and test images need roughly 30-40 GB.
 4. NVMe disks, as sparse raw files on the desktop:
    - `truncate -s 64G nvme-func.img` and `truncate -s 1200G nvme-meas.img`, in a directory libvirt's AppArmor profile allows;

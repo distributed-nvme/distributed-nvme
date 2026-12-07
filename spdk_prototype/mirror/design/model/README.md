@@ -1,5 +1,8 @@
 # The model of the superblock and start rules
 
+> Carried 2026-12-06 with `mirror/design/` (see the note atop [its README.md](../README.md)); only
+> references that left that folder were rewritten (mechanically), nothing else changed.
+
 `sbmodel.py` explores every interleaving of a small system and checks that
 the mirror's superblock and start rules (`../DESIGN.md` sections 6 and 7)
 never lose an acknowledged write and never let a read go back in time. It

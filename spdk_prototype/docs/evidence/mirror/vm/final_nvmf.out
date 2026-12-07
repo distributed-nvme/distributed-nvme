@@ -1,6 +1,6 @@
-re-executing under sudo: sudo -E /usr/bin/python3 -B test_nvmf.py --repeat 2 --run-dir /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf
+re-executing under sudo: sudo -E /usr/bin/python3 -B test_nvmf.py --repeat 2 --run-dir docs/evidence/mirror/vm/final_nvmf
 sudo: preserving the entire environment is not supported, '-E' is ignored
-[   0.21] NVMe-oF scenarios ['primary_crash', 'takeover_dn_down', 'silent_dn', 'stuck_write', 'deposed_primary', 'planned_handover', 'replace_across_dns', 'full_stack_standin'], 2 repeat(s), results in /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf
+[   0.21] NVMe-oF scenarios ['primary_crash', 'takeover_dn_down', 'silent_dn', 'stuck_write', 'deposed_primary', 'planned_handover', 'replace_across_dns', 'full_stack_standin'], 2 repeat(s), results in docs/evidence/mirror/vm/final_nvmf
 [   0.00] === NVMe-oF scenario 1 primary_crash (rep 1): Primary crash during writes: p2 fences, starts with a slow resync and reads every block while regions are still unverified, then again after the resync: every acknowledged write is there and no block reads older than a value read before (journal verify, twice).
 [   0.01] started dn1 pid 13703 (cores 0x2, 640 MB, wait-for-rpc)
 [   0.21] dn1 answers on /var/tmp/dnv_dn1.sock
@@ -14,7 +14,7 @@ sudo: preserving the entire environment is not supported, '-E' is ignored
 [   1.15] p1 attached dn1_m0 -> dn1_m0n1
 [   1.22] p1 attached dn2_m0 -> dn2_m0n1
 [   1.25] p1 created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
-[   1.25] load p1_crash: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 1000, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/1_primary_crash_r1/p1_crash.journal
+[   1.25] load p1_crash: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 1000, range assumed zero, journal results/vm/final_nvmf/1_primary_crash_r1/p1_crash.journal (local only, not in the repo)
 [   6.26] p1 load before the crash: {'name': 'p1_crash', 'bdev': 'm0', 'state': 'running', 'ios': 77018, 'writes': 54110, 'write_zeroes': 0, 'unmaps': 0, 'reads': 22908, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 16, 'last_seed': 55122, 'violations': 0, 'violation_samples': [], 'journal_errors': 0}
 [   6.26] crashing p1 during the load (77018 ios so far)
 [   6.27] killed p1 (SIGKILL), rc -9
@@ -29,11 +29,11 @@ sudo: preserving the entire environment is not supported, '-E' is ignored
 [   8.08] agent: started m0: m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=False | slot0 dn1_m0n1 healthy missed=0; slot1 dn2_m0n1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
 [   8.08] agent: narrowed the resync of m0 to 32 regions (token 0)
 [   8.09] first verify while the resync runs: 31 of 32 load regions unverified, position 0, equalized so far 1
-[   8.21] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/1_primary_crash_r1/p1_crash.journal of m0 [0, 8192) (recording what it read) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
+[   8.21] verify results/vm/final_nvmf/1_primary_crash_r1/p1_crash.journal (local only, not in the repo) of m0 [0, 8192) (recording what it read) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
 [   8.22] after the first verify: equalized 1 -> 32, unverified 0: m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=False | slot0 dn1_m0n1 healthy missed=0; slot1 dn2_m0n1 healthy missed=0 | resync active=False src=-1 unverified=0 total=32 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
 [   8.22] agent: waiting 10.7 s for the gate (lease 10000 ms + 1.0 s after the last fence)
 [  18.91] agent: gate open
-[  19.03] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/1_primary_crash_r1/p1_crash.journal of m0 [0, 8192) (recording what it read) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
+[  19.03] verify results/vm/final_nvmf/1_primary_crash_r1/p1_crash.journal (local only, not in the repo) of m0 [0, 8192) (recording what it read) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
 [  19.54] legs dn1_m0n1,dn2_m0n1 equal over 32 regions (after the resync)
 [  19.97] stopped dn1, rc 0
 [  20.39] stopped dn2, rc 0
@@ -93,14 +93,14 @@ RESULT nvmf.takeover_dn_down rep 1 PASS (15.1 s)
 [   1.30] p1 attached dn1_m0 -> dn1_m0n1
 [   1.36] p1 attached dn2_m0 -> dn2_m0n1
 [   1.38] p1 created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
-[   1.38] load p1_silent: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 100001008, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/3_silent_dn_r1/p1_silent.journal
+[   1.38] load p1_silent: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 100001008, range assumed zero, journal results/vm/final_nvmf/3_silent_dn_r1/p1_silent.journal (local only, not in the repo)
 [   3.39] firewall: dropping every packet of tcp port 4422 (nft)
 [   6.53] leg on dn2 excluded 3.14 s after its packets were dropped (deadline 3000 ms)
 [  10.00] silent leg: reason deadline, resets 0; max RPC latency 0.009 s
 [  10.01] firewall: restored (ports [4422])
 [  32.17] agent: re-adding dn2_m0n1 to m0
 [  32.62] load p1_silent stopped: {'name': 'p1_silent', 'bdev': 'm0', 'state': 'stopped', 'ios': 487664, 'writes': 341127, 'write_zeroes': 0, 'unmaps': 0, 'reads': 146537, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 0, 'last_seed': 100342135, 'violations': 0, 'violation_samples': [], 'journal_errors': 0, 'stuck': False}
-[  32.98] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/3_silent_dn_r1/p1_silent.journal of m0 [0, 8192) took 0.4 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
+[  32.98] verify results/vm/final_nvmf/3_silent_dn_r1/p1_silent.journal (local only, not in the repo) of m0 [0, 8192) took 0.4 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
 [  33.50] legs dn1_m0n1,dn2_m0n1 equal over 32 regions (after the catch-up)
 [  33.92] stopped dn1, rc 0
 [  34.34] stopped dn2, rc 0
@@ -145,7 +145,7 @@ RESULT nvmf.stuck_write rep 1 PASS (10.2 s)
 [   1.09] p1 attached dn1_m0 -> dn1_m0n1
 [   1.17] p1 attached dn2_m0 -> dn2_m0n1
 [   1.19] p1 created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
-[   1.19] load p1_deposed: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 200001018, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/5_deposed_primary_r1/p1_deposed.journal
+[   1.19] load p1_deposed: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 200001018, range assumed zero, journal results/vm/final_nvmf/5_deposed_primary_r1/p1_deposed.journal (local only, not in the repo)
 [   6.20] started p2 pid 13771 (cores 0x1, 768 MB, wait-for-rpc)
 [   6.51] p2 answers on /var/tmp/dnv_p2.sock
 [   6.67] p2 (term 2, host nqn.2026-12.io.dnv:host.p2) ready; bdev_nvme options {'timeout_us': 0, 'action_on_timeout': 'none', 'bdev_retry_count': 0}
@@ -159,11 +159,11 @@ RESULT nvmf.stuck_write rep 1 PASS (10.2 s)
 [  17.99] agent: started m0: m0 state=running term=2 gen=3 durable=3 no_orderly=False forced=False | slot0 dn1_m0n1 out missed=unknown failure=absent_at_start; slot1 dn2_m0n1 healthy missed=0 | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
 [  18.00] agent: narrowed the resync of m0 to 32 regions (token 0)
 [  18.00] agent: gate open
-[  18.24] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/5_deposed_primary_r1/p1_deposed.journal of m0 [0, 8192) (recording what it read) took 0.2 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
+[  18.24] verify results/vm/final_nvmf/5_deposed_primary_r1/p1_deposed.journal (local only, not in the repo) of m0 [0, 8192) (recording what it read) took 0.2 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
 [  18.25] legs out after p2 start (p1 excluded them before its last DN was fenced): ['dn1_m0n1']
 [  18.26] agent: re-adding dn1_m0n1 to m0
 [  18.38] agent: gave m0 data bitmap token 7587669009020743687 (32 of 63 regions); legs [(0, 'dn1_m0n1', 'filling', 'compare'), (1, 'dn2_m0n1', 'healthy', None), (2, None, 'empty', None), (3, None, 'empty', None)]
-[  18.74] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/5_deposed_primary_r1/p1_deposed.journal of m0 [0, 8192) (recording what it read) took 0.2 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
+[  18.74] verify results/vm/final_nvmf/5_deposed_primary_r1/p1_deposed.journal (local only, not in the repo) of m0 [0, 8192) (recording what it read) took 0.2 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
 [  19.50] legs dn1_m0n1,dn2_m0n1 equal over 32 regions
 [  19.92] stopped dn1, rc 0
 [  20.33] stopped dn2, rc 0
@@ -219,11 +219,11 @@ RESULT nvmf.planned_handover rep 1 PASS (14.9 s)
 [   1.59] p1 attached dn2_m0 -> dn2_m0n1
 [   1.66] p1 attached dn3_m0 -> dn3_m0n1
 [   1.69] p1 created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
-[   1.69] load p1_replace: start on m0 blocks [0, 8192) qd 16 write 70% wz 5% unmap 5% io 8 blocks seeds from 300001031, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/7_replace_across_dns_r1/p1_replace.journal
+[   1.69] load p1_replace: start on m0 blocks [0, 8192) qd 16 write 70% wz 5% unmap 5% io 8 blocks seeds from 300001031, range assumed zero, journal results/vm/final_nvmf/7_replace_across_dns_r1/p1_replace.journal (local only, not in the repo)
 [   3.74] agent: gave m0 data bitmap token 12414008443733042661 (32 of 63 regions); legs [(0, 'dn1_m0n1', 'healthy', None), (1, 'dn2_m0n1', 'healthy', None), (2, 'dn3_m0n1', 'filling', 'copy'), (3, None, 'empty', None)]
 [   4.72] replaced: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 dn1_m0n1 healthy missed=0; slot2 dn3_m0n1 healthy missed=0 | resync active=False src=-1 unverified=0 total=32 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
 [   6.73] load p1_replace stopped: {'name': 'p1_replace', 'bdev': 'm0', 'state': 'stopped', 'ios': 85920, 'writes': 60011, 'write_zeroes': 4389, 'unmaps': 4234, 'reads': 25909, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 0, 'last_seed': 300061042, 'violations': 0, 'violation_samples': [], 'journal_errors': 0, 'stuck': False}
-[   6.84] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/7_replace_across_dns_r1/p1_replace.journal of m0 [0, 8192) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
+[   6.84] verify results/vm/final_nvmf/7_replace_across_dns_r1/p1_replace.journal (local only, not in the repo) of m0 [0, 8192) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
 [   7.36] legs dn1_m0n1,dn3_m0n1 equal over 32 regions (after the replace)
 [   7.78] stopped dn1, rc 0
 [   8.20] stopped dn2, rc 0
@@ -246,7 +246,7 @@ RESULT nvmf.replace_across_dns rep 1 PASS (8.8 s)
 [   1.59] p1 created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 511 regions, 130816 blocks, data offset 256)
 [   1.61] p1 created lvol store lvs0 (fa96209a-accd-4f94-b7d7-c2b9a87e3361) on m0: cluster 1048576 bytes, 508 data clusters, 508 free
 [   1.62] p1 created thin lvols lvs0/lv1 = e716699f-4c5a-47cf-8def-59abb17aa898 (64 clusters) and lvs0/lv2 = 6d2131ac-b292-47cb-9e56-7427317e3137 (256 clusters)
-[   1.64] load p1_fs: start on e716699f-4c5a-47cf-8def-59abb17aa898 blocks [0, 16384) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 400001031, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/8_full_stack_standin_r1/p1_fs_lv1.journal
+[   1.64] load p1_fs: start on e716699f-4c5a-47cf-8def-59abb17aa898 blocks [0, 16384) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 400001031, range assumed zero, journal results/vm/final_nvmf/8_full_stack_standin_r1/p1_fs_lv1.journal (local only, not in the repo)
 [   1.71] lv1: all 64 clusters allocated 0.07 s into its load; from here on the load allocates nothing (stock SPDK can acknowledge a second write into a cluster before its mapping is on disk, CONTRACTS 1.3)
 [   6.72] lv2: 100 acknowledged allocating writes (one per fresh cluster) in 5.01 s; the store says 100 clusters
 [   6.73] p1 load on lv1 before the crash: {'name': 'p1_fs', 'bdev': 'e716699f-4c5a-47cf-8def-59abb17aa898', 'state': 'running', 'ios': 80428, 'writes': 56391, 'write_zeroes': 0, 'unmaps': 0, 'reads': 24037, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 16, 'last_seed': 400057434, 'violations': 0, 'violation_samples': [], 'journal_errors': 0}
@@ -266,14 +266,14 @@ RESULT nvmf.replace_across_dns rep 1 PASS (8.8 s)
 [   7.36] TAKEOVER start call -> lvols registered 0.064 s (start + bitmap 0.032 s, bdev_examine -> lvols 0.024 s; fence 0.107 s, kill -> lvols 0.610 s); equalized_regions 0 -> 3 with the walk at region 0 (so at least 2 equalized on demand by the store load), 508 of 511 regions still unverified
 [   7.41] p2 store after the load: lv1 owns 64 clusters, lv2 owns 101 (100 acknowledged + 1 of 8 in flight at the crash); store: 508 data clusters, 343 free
 [   7.41] first verify while the resync runs: 508 of 511 regions unverified, walk at 0
-[   7.60] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/8_full_stack_standin_r1/p1_fs_lv1.journal of e716699f-4c5a-47cf-8def-59abb17aa898 [0, 16384) (recording what it read) took 0.2 s: checked 16384 ok 16384 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 16384
-[   7.73] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/8_full_stack_standin_r1/p1_fs_lv2.journal of 6d2131ac-b292-47cb-9e56-7427317e3137 [0, 65536) (recording what it read) took 0.1 s: checked 65536 ok 65536 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 65536
+[   7.60] verify results/vm/final_nvmf/8_full_stack_standin_r1/p1_fs_lv1.journal (local only, not in the repo) of e716699f-4c5a-47cf-8def-59abb17aa898 [0, 16384) (recording what it read) took 0.2 s: checked 16384 ok 16384 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 16384
+[   7.73] verify results/vm/final_nvmf/8_full_stack_standin_r1/p1_fs_lv2.journal (local only, not in the repo) of 6d2131ac-b292-47cb-9e56-7427317e3137 [0, 65536) (recording what it read) took 0.1 s: checked 65536 ok 65536 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 65536
 [   7.73] after the first verify: equalized_regions 168, m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=False | slot0 dn1_m0n1 healthy missed=0; slot1 dn2_m0n1 healthy missed=0 | resync active=True src=0 unverified=343 total=511 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
 [   7.73] agent: waiting 10.4 s for the gate (lease 10000 ms + 1.0 s after the last fence)
 [  18.15] agent: gate open
 [  18.58] resync done 0.4 s after the rate was raised: m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=False | slot0 dn1_m0n1 healthy missed=0; slot1 dn2_m0n1 healthy missed=0 | resync active=False src=-1 unverified=0 total=511 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
-[  18.74] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/8_full_stack_standin_r1/p1_fs_lv1.journal of e716699f-4c5a-47cf-8def-59abb17aa898 [0, 16384) (recording what it read) took 0.2 s: checked 16384 ok 16384 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 16384
-[  18.81] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/8_full_stack_standin_r1/p1_fs_lv2.journal of 6d2131ac-b292-47cb-9e56-7427317e3137 [0, 65536) (recording what it read) took 0.1 s: checked 65536 ok 65536 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 65536
+[  18.74] verify results/vm/final_nvmf/8_full_stack_standin_r1/p1_fs_lv1.journal (local only, not in the repo) of e716699f-4c5a-47cf-8def-59abb17aa898 [0, 16384) (recording what it read) took 0.2 s: checked 16384 ok 16384 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 16384
+[  18.81] verify results/vm/final_nvmf/8_full_stack_standin_r1/p1_fs_lv2.journal (local only, not in the repo) of 6d2131ac-b292-47cb-9e56-7427317e3137 [0, 65536) (recording what it read) took 0.1 s: checked 65536 ok 65536 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 65536
 [  58.81] raw compare of dn1_m0n1,dn2_m0n1 over 511 regions (511 MiB per leg) took 40.0 s: 0 regions differ
 [  58.81] legs dn1_m0n1,dn2_m0n1 equal byte for byte over all 511 regions
 [  58.81] orderly variant skipped: stock SPDK 26.09 has no RPC that unloads an lvol store without deleting it (only the base bdev's hot-remove and the module fini at shutdown unload one), and dnv_mirror_stop fails new IO before it unregisters m0
@@ -294,7 +294,7 @@ RESULT nvmf.full_stack_standin rep 1 PASS (60.5 s)
 [   1.19] p1 attached dn1_m0 -> dn1_m0n1
 [   1.26] p1 attached dn2_m0 -> dn2_m0n1
 [   1.28] p1 created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
-[   1.28] load p1_crash: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 500001139, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/1_primary_crash_r2/p1_crash.journal
+[   1.28] load p1_crash: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 500001139, range assumed zero, journal results/vm/final_nvmf/1_primary_crash_r2/p1_crash.journal (local only, not in the repo)
 [   6.29] p1 load before the crash: {'name': 'p1_crash', 'bdev': 'm0', 'state': 'running', 'ios': 78641, 'writes': 54901, 'write_zeroes': 0, 'unmaps': 0, 'reads': 23740, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 16, 'last_seed': 500056053, 'violations': 0, 'violation_samples': [], 'journal_errors': 0}
 [   6.29] crashing p1 during the load (78641 ios so far)
 [   6.31] killed p1 (SIGKILL), rc -9
@@ -309,11 +309,11 @@ RESULT nvmf.full_stack_standin rep 1 PASS (60.5 s)
 [   6.98] agent: started m0: m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=False | slot0 dn1_m0n1 healthy missed=0; slot1 dn2_m0n1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
 [   6.99] agent: narrowed the resync of m0 to 32 regions (token 0)
 [   7.00] first verify while the resync runs: 31 of 32 load regions unverified, position 0, equalized so far 1
-[   7.12] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/1_primary_crash_r2/p1_crash.journal of m0 [0, 8192) (recording what it read) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
+[   7.12] verify results/vm/final_nvmf/1_primary_crash_r2/p1_crash.journal (local only, not in the repo) of m0 [0, 8192) (recording what it read) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
 [   7.13] after the first verify: equalized 1 -> 32, unverified 0: m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=False | slot0 dn1_m0n1 healthy missed=0; slot1 dn2_m0n1 healthy missed=0 | resync active=False src=-1 unverified=0 total=32 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
 [   7.13] agent: waiting 10.7 s for the gate (lease 10000 ms + 1.0 s after the last fence)
 [  17.82] agent: gate open
-[  17.95] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/1_primary_crash_r2/p1_crash.journal of m0 [0, 8192) (recording what it read) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
+[  17.95] verify results/vm/final_nvmf/1_primary_crash_r2/p1_crash.journal (local only, not in the repo) of m0 [0, 8192) (recording what it read) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
 [  18.46] legs dn1_m0n1,dn2_m0n1 equal over 32 regions (after the resync)
 [  18.88] stopped dn1, rc 0
 [  19.30] stopped dn2, rc 0
@@ -373,14 +373,14 @@ RESULT nvmf.takeover_dn_down rep 2 PASS (15.3 s)
 [   1.30] p1 attached dn1_m0 -> dn1_m0n1
 [   1.37] p1 attached dn2_m0 -> dn2_m0n1
 [   1.40] p1 created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
-[   1.40] load p1_silent: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 600001147, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/3_silent_dn_r2/p1_silent.journal
+[   1.40] load p1_silent: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 600001147, range assumed zero, journal results/vm/final_nvmf/3_silent_dn_r2/p1_silent.journal (local only, not in the repo)
 [   3.41] firewall: dropping every packet of tcp port 4422 (nft)
 [   6.55] leg on dn2 excluded 3.14 s after its packets were dropped (deadline 3000 ms)
 [  10.02] silent leg: reason deadline, resets 0; max RPC latency 0.009 s
 [  10.03] firewall: restored (ports [4422])
 [  32.20] agent: re-adding dn2_m0n1 to m0
 [  32.65] load p1_silent stopped: {'name': 'p1_silent', 'bdev': 'm0', 'state': 'stopped', 'ios': 516129, 'writes': 361725, 'write_zeroes': 0, 'unmaps': 0, 'reads': 154404, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 0, 'last_seed': 600362872, 'violations': 0, 'violation_samples': [], 'journal_errors': 0, 'stuck': False}
-[  33.02] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/3_silent_dn_r2/p1_silent.journal of m0 [0, 8192) took 0.4 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
+[  33.02] verify results/vm/final_nvmf/3_silent_dn_r2/p1_silent.journal (local only, not in the repo) of m0 [0, 8192) took 0.4 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
 [  33.54] legs dn1_m0n1,dn2_m0n1 equal over 32 regions (after the catch-up)
 [  33.97] stopped dn1, rc 0
 [  34.38] stopped dn2, rc 0
@@ -425,7 +425,7 @@ RESULT nvmf.stuck_write rep 2 PASS (10.3 s)
 [   1.29] p1 attached dn1_m0 -> dn1_m0n1
 [   1.36] p1 attached dn2_m0 -> dn2_m0n1
 [   1.37] p1 created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
-[   1.37] load p1_deposed: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 700001157, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/5_deposed_primary_r2/p1_deposed.journal
+[   1.37] load p1_deposed: start on m0 blocks [0, 8192) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 700001157, range assumed zero, journal results/vm/final_nvmf/5_deposed_primary_r2/p1_deposed.journal (local only, not in the repo)
 [   6.38] started p2 pid 13904 (cores 0x1, 768 MB, wait-for-rpc)
 [   6.69] p2 answers on /var/tmp/dnv_p2.sock
 [   6.87] p2 (term 2, host nqn.2026-12.io.dnv:host.p2) ready; bdev_nvme options {'timeout_us': 0, 'action_on_timeout': 'none', 'bdev_retry_count': 0}
@@ -439,11 +439,11 @@ RESULT nvmf.stuck_write rep 2 PASS (10.3 s)
 [  18.16] agent: started m0: m0 state=running term=2 gen=3 durable=3 no_orderly=False forced=False | slot0 dn1_m0n1 out missed=unknown failure=absent_at_start; slot1 dn2_m0n1 healthy missed=0 | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
 [  18.17] agent: narrowed the resync of m0 to 32 regions (token 0)
 [  18.17] agent: gate open
-[  18.40] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/5_deposed_primary_r2/p1_deposed.journal of m0 [0, 8192) (recording what it read) took 0.2 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
+[  18.40] verify results/vm/final_nvmf/5_deposed_primary_r2/p1_deposed.journal (local only, not in the repo) of m0 [0, 8192) (recording what it read) took 0.2 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
 [  18.41] legs out after p2 start (p1 excluded them before its last DN was fenced): ['dn1_m0n1']
 [  18.42] agent: re-adding dn1_m0n1 to m0
 [  18.54] agent: gave m0 data bitmap token 17676331576210727238 (32 of 63 regions); legs [(0, 'dn1_m0n1', 'filling', 'compare'), (1, 'dn2_m0n1', 'healthy', None), (2, None, 'empty', None), (3, None, 'empty', None)]
-[  18.90] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/5_deposed_primary_r2/p1_deposed.journal of m0 [0, 8192) (recording what it read) took 0.2 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
+[  18.90] verify results/vm/final_nvmf/5_deposed_primary_r2/p1_deposed.journal (local only, not in the repo) of m0 [0, 8192) (recording what it read) took 0.2 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 8192
 [  19.66] legs dn1_m0n1,dn2_m0n1 equal over 32 regions
 [  20.09] stopped dn1, rc 0
 [  20.50] stopped dn2, rc 0
@@ -499,11 +499,11 @@ RESULT nvmf.planned_handover rep 2 PASS (14.7 s)
 [   1.69] p1 attached dn2_m0 -> dn2_m0n1
 [   1.76] p1 attached dn3_m0 -> dn3_m0n1
 [   1.78] p1 created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
-[   1.78] load p1_replace: start on m0 blocks [0, 8192) qd 16 write 70% wz 5% unmap 5% io 8 blocks seeds from 800001170, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/7_replace_across_dns_r2/p1_replace.journal
+[   1.78] load p1_replace: start on m0 blocks [0, 8192) qd 16 write 70% wz 5% unmap 5% io 8 blocks seeds from 800001170, range assumed zero, journal results/vm/final_nvmf/7_replace_across_dns_r2/p1_replace.journal (local only, not in the repo)
 [   3.84] agent: gave m0 data bitmap token 14070587324850123900 (32 of 63 regions); legs [(0, 'dn1_m0n1', 'healthy', None), (1, 'dn2_m0n1', 'healthy', None), (2, 'dn3_m0n1', 'filling', 'copy'), (3, None, 'empty', None)]
 [   4.32] replaced: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 dn1_m0n1 healthy missed=0; slot2 dn3_m0n1 healthy missed=0 | resync active=False src=-1 unverified=0 total=32 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
 [   6.32] load p1_replace stopped: {'name': 'p1_replace', 'bdev': 'm0', 'state': 'stopped', 'ios': 83695, 'writes': 58563, 'write_zeroes': 4119, 'unmaps': 4210, 'reads': 25132, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 0, 'last_seed': 800059733, 'violations': 0, 'violation_samples': [], 'journal_errors': 0, 'stuck': False}
-[   6.43] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/7_replace_across_dns_r2/p1_replace.journal of m0 [0, 8192) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
+[   6.43] verify results/vm/final_nvmf/7_replace_across_dns_r2/p1_replace.journal (local only, not in the repo) of m0 [0, 8192) took 0.1 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
 [   6.95] legs dn1_m0n1,dn3_m0n1 equal over 32 regions (after the replace)
 [   7.38] stopped dn1, rc 0
 [   7.79] stopped dn2, rc 0
@@ -526,7 +526,7 @@ RESULT nvmf.replace_across_dns rep 2 PASS (8.4 s)
 [   1.50] p1 created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 511 regions, 130816 blocks, data offset 256)
 [   1.52] p1 created lvol store lvs0 (e8267867-6a5b-462b-842b-a7d9b48f28ac) on m0: cluster 1048576 bytes, 508 data clusters, 508 free
 [   1.53] p1 created thin lvols lvs0/lv1 = 4c1554f9-9cc7-4fe5-94c0-0e28727481ae (64 clusters) and lvs0/lv2 = e68e46f7-6915-4eb6-91ef-70dd971fd887 (256 clusters)
-[   1.55] load p1_fs: start on 4c1554f9-9cc7-4fe5-94c0-0e28727481ae blocks [0, 16384) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 900001170, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/8_full_stack_standin_r2/p1_fs_lv1.journal
+[   1.55] load p1_fs: start on 4c1554f9-9cc7-4fe5-94c0-0e28727481ae blocks [0, 16384) qd 16 write 70% wz 0% unmap 0% io 8 blocks seeds from 900001170, range assumed zero, journal results/vm/final_nvmf/8_full_stack_standin_r2/p1_fs_lv1.journal (local only, not in the repo)
 [   1.62] lv1: all 64 clusters allocated 0.06 s into its load; from here on the load allocates nothing (stock SPDK can acknowledge a second write into a cluster before its mapping is on disk, CONTRACTS 1.3)
 [   6.63] lv2: 100 acknowledged allocating writes (one per fresh cluster) in 5.01 s; the store says 100 clusters
 [   6.64] p1 load on lv1 before the crash: {'name': 'p1_fs', 'bdev': '4c1554f9-9cc7-4fe5-94c0-0e28727481ae', 'state': 'running', 'ios': 84955, 'writes': 59579, 'write_zeroes': 0, 'unmaps': 0, 'reads': 25376, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 16, 'last_seed': 900060765, 'violations': 0, 'violation_samples': [], 'journal_errors': 0}
@@ -546,14 +546,14 @@ RESULT nvmf.replace_across_dns rep 2 PASS (8.4 s)
 [   7.37] TAKEOVER start call -> lvols registered 0.076 s (start + bitmap 0.044 s, bdev_examine -> lvols 0.024 s; fence 0.102 s, kill -> lvols 0.712 s); equalized_regions 0 -> 3 with the walk at region 0 (so at least 2 equalized on demand by the store load), 508 of 511 regions still unverified
 [   7.42] p2 store after the load: lv1 owns 64 clusters, lv2 owns 103 (100 acknowledged + 3 of 8 in flight at the crash); store: 508 data clusters, 341 free
 [   7.43] first verify while the resync runs: 508 of 511 regions unverified, walk at 0
-[   7.63] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/8_full_stack_standin_r2/p1_fs_lv1.journal of 4c1554f9-9cc7-4fe5-94c0-0e28727481ae [0, 16384) (recording what it read) took 0.2 s: checked 16384 ok 16384 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 16384
-[   7.74] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/8_full_stack_standin_r2/p1_fs_lv2.journal of e68e46f7-6915-4eb6-91ef-70dd971fd887 [0, 65536) (recording what it read) took 0.1 s: checked 65536 ok 65536 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 65536
+[   7.63] verify results/vm/final_nvmf/8_full_stack_standin_r2/p1_fs_lv1.journal (local only, not in the repo) of 4c1554f9-9cc7-4fe5-94c0-0e28727481ae [0, 16384) (recording what it read) took 0.2 s: checked 16384 ok 16384 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 16384
+[   7.74] verify results/vm/final_nvmf/8_full_stack_standin_r2/p1_fs_lv2.journal (local only, not in the repo) of e68e46f7-6915-4eb6-91ef-70dd971fd887 [0, 65536) (recording what it read) took 0.1 s: checked 65536 ok 65536 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 65536
 [   7.75] after the first verify: equalized_regions 170, m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=False | slot0 dn1_m0n1 healthy missed=0; slot1 dn2_m0n1 healthy missed=0 | resync active=True src=0 unverified=341 total=511 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
 [   7.75] agent: waiting 10.4 s for the gate (lease 10000 ms + 1.0 s after the last fence)
 [  18.16] agent: gate open
 [  18.59] resync done 0.4 s after the rate was raised: m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=False | slot0 dn1_m0n1 healthy missed=0; slot1 dn2_m0n1 healthy missed=0 | resync active=False src=-1 unverified=0 total=511 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
-[  18.75] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/8_full_stack_standin_r2/p1_fs_lv1.journal of 4c1554f9-9cc7-4fe5-94c0-0e28727481ae [0, 16384) (recording what it read) took 0.2 s: checked 16384 ok 16384 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 16384
-[  18.81] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_nvmf/8_full_stack_standin_r2/p1_fs_lv2.journal of e68e46f7-6915-4eb6-91ef-70dd971fd887 [0, 65536) (recording what it read) took 0.1 s: checked 65536 ok 65536 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 65536
+[  18.75] verify results/vm/final_nvmf/8_full_stack_standin_r2/p1_fs_lv1.journal (local only, not in the repo) of 4c1554f9-9cc7-4fe5-94c0-0e28727481ae [0, 16384) (recording what it read) took 0.2 s: checked 16384 ok 16384 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 16384
+[  18.81] verify results/vm/final_nvmf/8_full_stack_standin_r2/p1_fs_lv2.journal (local only, not in the repo) of e68e46f7-6915-4eb6-91ef-70dd971fd887 [0, 65536) (recording what it read) took 0.1 s: checked 65536 ok 65536 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0 recorded 65536
 [  59.23] raw compare of dn1_m0n1,dn2_m0n1 over 511 regions (511 MiB per leg) took 40.4 s: 0 regions differ
 [  59.23] legs dn1_m0n1,dn2_m0n1 equal byte for byte over all 511 regions
 [  59.23] orderly variant skipped: stock SPDK 26.09 has no RPC that unloads an lvol store without deleting it (only the base bdev's hot-remove and the module fini at shutdown unload one), and dnv_mirror_stop fails new IO before it unregisters m0

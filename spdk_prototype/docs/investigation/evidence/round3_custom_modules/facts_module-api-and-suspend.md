@@ -1,5 +1,9 @@
 # Out-of-tree bdev modules, and suspend/resume built on SPDK's quiesce
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 3: the custom mirror and suspend-module proposal (single active cntlr) |
@@ -19,7 +23,7 @@ The pass-through can be built as described: stock raid already quiesces, drops b
 
 Opinion: hold at the top of a volume, swap below while idle. Under an lvstore a hold can only wait, never fail, so the author's offline mirror replacement should be one in-process operation with a deadline well under the host's 30 s timeout. Nothing here forces a fork.
 
-SPDK paths are relative to /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09.
+SPDK paths are relative to spdk-26.09.
 
 ## Findings
 
@@ -320,7 +324,7 @@ SPDK paths are relative to /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09.
   			return -EINVAL;
   ~~~
 
-- `linux-7.3/drivers/md/dm.c` lines 3042-3044
+- `linux-7.3:drivers/md/dm.c` lines 3042-3044
 
   ~~~
   /* were we interrupted ? */
@@ -772,7 +776,7 @@ SPDK paths are relative to /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09.
   return spdk_bdev_quiesce(&base_info->raid_bdev->bdev, &g_raid_if,
   ~~~
 
-- `linux-7.3/drivers/md/dm.c` lines 669-675
+- `linux-7.3:drivers/md/dm.c` lines 669-675
 
   ~~~
   bio_list_add(&md->deferred, bio);

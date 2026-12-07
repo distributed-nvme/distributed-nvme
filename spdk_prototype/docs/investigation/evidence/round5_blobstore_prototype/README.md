@@ -1,12 +1,16 @@
 # Round 5: the blobstore prototype
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 5, for the blobstore prototype |
 | Produced | 2026-12-05 |
-| Trees | SPDK 26.09.0 at `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09`, the tree that rounds 1 to 4 read. For the Linux host, R1 also read the author's 7.3 tree at `/home/yupeng/tasks/dnv/distributed-nvme/linux-7.3` |
+| Trees | SPDK 26.09.0 at `spdk-26.09`, the tree that rounds 1 to 4 read. For the Linux host, R1 also read the author's 7.3 tree at `linux-7.3` |
 | Web | R3 read upstream SPDK reviews on review.spdk.io, the six named below in full, and GitHub issues on 2026-12-05, between 18:33 and 18:46 UTC, through the sites' own APIs, not through a tool that summarises pages |
-| The plan | `/home/yupeng/tasks/dnv/distributed-nvme/blobstore_prototype_plan.md`, outside this folder |
+| The plan | `blobstore/docs/blobstore_prototype_plan.md`, outside this folder |
 
 ## What this round did
 
@@ -37,10 +41,10 @@ data is a reading of the code, not something seen.
 | `grilling_rounds.md` | The 35 questions the main session put to the author, each in full, and the author's four answers, word for word |
 
 The five files are byte-for-byte copies of the working files in
-`/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/` (the four reports are in its
+`blobstore-prototype/` (the four reports are in its
 `research/` folder), as they were on 2026-12-05. The upstream patch files that R3 saved there
-(`research/upstream/`) were not copied, like the other downloaded sources (`METHOD.md`). The
-working folder also holds `STATUS.md`, the main session's running summary of the answers. It was
+(`blobstore/docs/upstream/`) were not copied, like the other downloaded sources (`METHOD.md`). The
+working folder also holds `blobstore/docs/STATUS.md`, the main session's running summary of the answers. It was
 not copied: `grilling_rounds.md` has the answers word for word.
 
 R4's recommended path (build in a container, run the unit tests in the VM) was written before

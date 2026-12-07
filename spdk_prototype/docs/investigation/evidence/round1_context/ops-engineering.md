@@ -1,5 +1,9 @@
 # Shipping an SPDK application as the data plane: engineering and operations
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 1: context and design analysis |

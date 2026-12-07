@@ -1,8 +1,12 @@
 # Patch 3a (conditional, Q30): does the freeze miss unmap frees in flight?
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 **reproduced = true.** Committed `af66ff063 lib/blob: freeze also waits for cluster frees in flight`
 in `spdk-dnv-wt` (branch `dnv/wip`), on top of patches 1, 2 (29555) and 3 (29556).
-Patch file: `0001-lib-blob-freeze-also-waits-for-cluster-frees-in-flig.patch` (this folder).
+Patch file: `0001-lib-blob-freeze-also-waits-for-cluster-frees-in-flig.patch` (local only, not in the repo) (this folder).
 
 ## What the code does (at HEAD = 8ed76ec76, before this patch)
 
@@ -41,7 +45,7 @@ free must reach `_blob_cluster_op` after the clone's insert does, hence routes 1
 `blob_resize_waits_for_cluster_free`: B 2 clusters written; hold the device unmap of cluster 1, unmap
 it, `spdk_blob_resize(B, 1)`, `spdk_blob_sync_md(B)`, release.
 
-## Red (before the fix; logs in `red/`)
+## Red (before the fix; logs in `red/` (local only, not in the repo))
 
 | config | snapshot test | resize test |
 |---|---|---|
@@ -53,7 +57,7 @@ it, `spdk_blob_resize(B, 1)`, `spdk_blob_sync_md(B)`, release.
   in the extent configs, 8 failures (lost write) in the others. So both routes reproduce on their own.
 - `summary.txt` lists the exit codes.
 
-## The plan's fix is not enough (logs in `plan-head-only-fix/`)
+## The plan's fix is not enough (logs in `plan-head-only-fix/` (local only, not in the repo))
 
 Plan 6.4 step 2 said: wait while the **head** of `ch->pending_free_cluster` belongs to the frozen blob,
 and resume from `blob_free_cluster_cpl`. I built that first (experiment, not committed) and ran the new
@@ -77,7 +81,7 @@ tests: they fail exactly as on unfixed code (assert / lost write / ASAN). The re
 - Mutation check: with the resume in the unmap error path removed, UT_FREE_UNMAP_FAILS never completes
   the snapshot (the test hangs until the timeout), so the test covers that path.
 
-## Green (after the fix; `green/`)
+## Green (after the fix; `green/` (local only, not in the repo))
 
 `unit4.sh` after `make -j28` (rc 0):
 - blob_ut 570/570 passed (new: 2 tests × 5 configs);

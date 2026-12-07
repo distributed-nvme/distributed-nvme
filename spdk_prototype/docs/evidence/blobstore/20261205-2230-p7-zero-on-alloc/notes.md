@@ -1,5 +1,9 @@
 # Patch 7: zero-on-allocate and the Write Zeroes shortcut (plan 6.8)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-wt`, branch `dnv/wip`. Desktop unit tests only (debug+ASAN+UBSAN); no SPDK app was started.
 
 ## Commits
@@ -14,29 +18,29 @@ F11 `test/lvol/dnv/options_config.sh` is part of 7c (checked with `bash -n`; not
 
 ## Red evidence
 
-- `red-7a.log`: the 6 new blob_ut tests in all 5 configs, run with only the option field and `bs_alloc` plumbing in place (no behavior). `bs_opts_zero_on_alloc` passes, as expected: it tests only the plumbing. The other 5 fail in every config, for the reasons the patch fixes:
+- `red-7a.log` (local only, not in the repo): the 6 new blob_ut tests in all 5 configs, run with only the option field and `bs_alloc` plumbing in place (no behavior). `bs_opts_zero_on_alloc` passes, as expected: it tests only the plumbing. The other 5 fail in every config, for the reasons the patch fixes:
   - `blob_zero_on_alloc_thin`: 0xA5 is visible in the rest of the new cluster, and there are no zeroing bytes (6 failures, all in the `zero_on_alloc=true` half; the `false` half passes);
   - `blob_zero_on_alloc_clone_empty_parent`: the cluster with an empty parent is not zeroed;
   - `blob_zero_on_alloc_write_zeroes_fails_releases`: no zeroing IO, so the write succeeds and nothing fails;
   - `blob_zero_on_alloc_two_threads`: old bytes visible, and the byte count lacks 2 zeroings;
   - `blob_write_zeroes_unallocated_noop`: the Write Zeroes allocates clusters and writes.
-- `red-7b.log`: the lvol_ut tests run with the `spdk_lvs_opts` field but without the plumbing. `lvs_init_zero_on_alloc` and `lvs_load_zero_on_alloc` fail: the blobstore always got false.
-- `red-7c-mutations.log`: `ut_lvol_set_opts` needs the new API, so it cannot run before 7c. Instead it ran against two mutations:
+- `red-7b.log` (local only, not in the repo): the lvol_ut tests run with the `spdk_lvs_opts` field but without the plumbing. `lvs_init_zero_on_alloc` and `lvs_load_zero_on_alloc` fail: the blobstore always got false.
+- `red-7c-mutations.log` (local only, not in the repo): `ut_lvol_set_opts` needs the new API, so it cannot run before 7c. Instead it ran against two mutations:
   - without the two lines that apply the option, the init/load flag asserts fail;
   - without the `g_lvs_inflight` counting, the in-flight asserts and refusals fail.
-- `guard-removed.log`: with the `ch->alloc_blob/alloc_cluster_num` check removed from the shortcut, `blob_write_zeroes_unallocated_noop` fails. The Write Zeroes completes inline, ahead of the write it should follow, and the unit reads 0x5E instead of zeros. This shows the test exercises the 4th condition.
-- `green-7a-new-first-try.log`: the first green attempt. `blob_write_zeroes_unallocated_noop` failed in 4 configs because of a bug in the test: `2*cluster_io+5` fell into cluster 3 when a cluster is only 4 units. The offset was fixed to `+1`.
+- `guard-removed.log` (local only, not in the repo): with the `ch->alloc_blob/alloc_cluster_num` check removed from the shortcut, `blob_write_zeroes_unallocated_noop` fails. The Write Zeroes completes inline, ahead of the write it should follow, and the unit reads 0x5E instead of zeros. This shows the test exercises the 4th condition.
+- `green-7a-new-first-try.log` (local only, not in the repo): the first green attempt. `blob_write_zeroes_unallocated_noop` failed in 4 configs because of a bug in the test: `2*cluster_io+5` fell into cluster 3 when a cluster is only 4 units. The offset was fixed to `+1`.
 
 ## Green
 
-- `unit-7a/summary.txt`, `unit-7b/summary.txt`, `unit-7c/summary.txt`: `unit4.sh` was run at each commit's tree, before committing. Final (7c):
+- `unit-7a/summary.txt` (local only, not in the repo), `unit-7b/summary.txt` (local only, not in the repo), `unit-7c/summary.txt` (local only, not in the repo): `unit4.sh` was run at each commit's tree, before committing. Final (7c):
   - blob_ut 685/685 (655 before, plus 6 tests x 5 configs);
   - lvol_ut 40/40;
   - vbdev_lvol_ut 24/24;
   - blob_bdev_ut 8/8.
 
   No ASAN or UBSAN output.
-- `green-new-tests.log`: every new test at HEAD (blob_ut x 5 configs, lvol_ut, vbdev_lvol_ut). All pass.
+- `green-new-tests.log` (local only, not in the repo): every new test at HEAD (blob_ut x 5 configs, lvol_ut, vbdev_lvol_ut). All pass.
 - The `scripts/genrpc.py --schema schema/schema.yaml` lints pass. `--doc` renders the new section. `scripts/rpc.py bdev_lvol_set_options --help` works.
 
 ## Decisions and notes
@@ -82,5 +86,5 @@ The commits were amended. The new hashes are 7a `e90ed9a09`, 7b `47cd76f70` and 
 - **7a: shortcut guard strengthened (nit).** Condition 4 is now "this channel has no allocation in flight" (`need_cluster_alloc` empty) instead of `ch->alloc_blob == blob && ch->alloc_cluster_num == cluster`. The new check includes the old case and also covers this one: a write to the cluster that waits behind the allocation of another cluster on the same channel. With the old check, a Write Zeroes sent after that write completed inline and was then overwritten by it. Stock queues every op for an unallocated cluster behind an allocation in flight on its channel, so the Write Zeroes waits no longer than before. It is decided again when re-executed and still never allocates. This deviates from the plan's literal condition (it is stronger). New test case in `blob_write_zeroes_unallocated_noop`. It is red with the old guard in all 5 configs (`red-guard.log`: `wz3.calls == 0`, and the unit reads 0x5F).
 - **7a/7c: documented that a range the shortcut leaves unallocated shows a parent attached later** (minor). This covers `spdk_bs_blob_set_parent()`/`spdk_bs_blob_set_external_parent()`, i.e. `bdev_lvol_set_parent`/`bdev_lvol_set_parent_bdev`. It is the same as after an unmap, which frees a whole cluster of a parentless thin blob. The note is in blob.h, changelog.d/blob, doc/lvol.md and changelog.d/lvol. set_parent is not refused, which would be a design change outside the plan; see the fix-review notes.
 - **Test nits.** The clone part of `blob_write_zeroes_unallocated_noop` now zeroes a unit that holds 0x5B in the snapshot, so "zeros" is really shown (mutation M-b in `mutations.log`). `ut_zoa_bs_unload` clears `g_dev_buffer`, so later tests of the suite kind see a clean device.
-- **Red logs re-recorded against the final test sources** (`red-7a-final.log`, `red-7b-final.log`). The red logs above (`red-7a.log`, `red-7b.log`, `guard-removed.log`) were recorded against an earlier version of the tests. Results are the same: in 7a, `bs_opts_zero_on_alloc` passes and the other 5 tests fail in all 5 configs; in 7b, `lvs_init_zero_on_alloc` and `lvs_load_zero_on_alloc` fail.
+- **Red logs re-recorded against the final test sources** (`red-7a-final.log`, `red-7b-final.log`). The red logs above (`red-7a.log` (local only, not in the repo), `red-7b.log` (local only, not in the repo), `guard-removed.log` (local only, not in the repo)) were recorded against an earlier version of the tests. Results are the same: in 7a, `bs_opts_zero_on_alloc` passes and the other 5 tests fail in all 5 configs; in 7b, `lvs_init_zero_on_alloc` and `lvs_load_zero_on_alloc` fail.
 - **Green.** Each commit was checked out, built with `make -j28` and run with unit4.sh. 7a: 685/38/23/8. 7b: 685/40/23/8. 7c: 685/40/24/8. All passed, with no ASAN or UBSAN output. genrpc lints pass, `rpc.py bdev_lvol_set_options --help` works, and options_config.sh passes `bash -n`.

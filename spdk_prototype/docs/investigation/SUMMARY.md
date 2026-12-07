@@ -1,5 +1,9 @@
 # Summary of the findings
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](README.md).
+
 This is the short form. Each line points to the brief under `topics/` that holds the facts
 with their proof. Nothing here was built or run: every time and size is computed
 (`METHOD.md`). Words: cntlr, primary, standby, CN (controller node), DN (disk node), pool,

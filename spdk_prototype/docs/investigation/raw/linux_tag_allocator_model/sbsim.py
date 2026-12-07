@@ -1,3 +1,4 @@
+# Carried 2026-12-06 with the investigation record (see the note atop docs/investigation/README.md): paths rewritten mechanically, nothing else changed.
 # My own re-implementation (for checking my reading) of the non-round-robin
 # allocation path of lib/sbitmap.c at v7.0: sbitmap_get() / sbitmap_queue_clear().
 import random

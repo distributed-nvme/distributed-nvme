@@ -1,5 +1,5 @@
 # stock regression p707 tree=B
-lvol exit=0 end_tests=70 error_lines=121 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-054000-B-p707-lvol
-bsgrow exit=0 end_tests=0 error_lines=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-054209-B-p707-bsgrow
-maxgrow exit=0 end_tests=0 error_lines=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-054214-B-p707-maxgrow
-nvmflvsgrow exit=0 end_tests=2 error_lines=2 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-054225-B-p707-nvmflvsgrow
+lvol exit=0 end_tests=70 error_lines=121 dir=results/20261206-054000-B-p707-lvol (local only, not in the repo)
+bsgrow exit=0 end_tests=0 error_lines=0 dir=results/20261206-054209-B-p707-bsgrow (local only, not in the repo)
+maxgrow exit=0 end_tests=0 error_lines=0 dir=results/20261206-054214-B-p707-maxgrow (local only, not in the repo)
+nvmflvsgrow exit=0 end_tests=2 error_lines=2 dir=results/20261206-054225-B-p707-nvmflvsgrow (local only, not in the repo)

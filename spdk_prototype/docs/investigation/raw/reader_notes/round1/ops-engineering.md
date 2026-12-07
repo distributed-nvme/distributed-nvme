@@ -1,13 +1,17 @@
 # ops-engineering: working notes
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
 Area: what it means in engineering and operations to ship an SPDK application as
 dnv's data plane and to carry changes to SPDK's source.
 
 Trees read (read-only; nothing built or run):
 
-- SPDK: `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09` (VERSION says 26.09.0). Paths below are relative to it unless they start with `dnv:`.
-- dnv: `/home/yupeng/tasks/distributed-nvme` (written as `dnv:`).
-- Spec: `/home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md` (written as `spec`).
+- SPDK: `spdk-26.09` (VERSION says 26.09.0). Paths below are relative to it unless they start with `dnv:`.
+- dnv: `<main-checkout>` (written as `dnv:`).
+- Spec: `docs/investigation/context/ticket-admission-spec.md` (written as `spec`).
 
 Basis marks: [V] verified in source, [I] inferred from source, [M] from memory, not checked here, [NF] not found.
 

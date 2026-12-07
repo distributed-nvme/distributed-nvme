@@ -1,12 +1,16 @@
 # R3: Upstream SPDK changes a v26.09 blobstore/lvol patch series may reuse
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 All facts were fetched on **2026-12-05 between 18:33:00Z and 18:40:15Z (UTC)**, using anonymous GETs to
 `review.spdk.io` (Gerrit REST) and `api.github.com`, plus a blobless clone of
 `https://github.com/spdk/spdk.git`. Per-fact fetch times are given in each section and in the fetch
 log at the end. All Gerrit and GitHub timestamps below are UTC as returned by those APIs. SPDK was not
 built or run, and none of the downloaded scripts were run.
 
-Saved artifacts (in `research/upstream/`):
+Saved artifacts (in `blobstore/docs/upstream/`):
 
 | File | What it is |
 |---|---|
@@ -18,7 +22,7 @@ Saved artifacts (in `research/upstream/`):
 | `29525-ps2.patch` | Gerrit 29525 PS2 (commit b6cd6a515d18) |
 | `issue-3113-repro-md0.sh` | Verbatim copy of the hardware-free reproducer posted in spdk/spdk#3113 ([comment 6327105627](https://github.com/spdk/spdk/issues/3113#issuecomment-6327105627), 2026-10-21T21:37:05Z). Saved, **not run** |
 
-`research/upstream/master-fixes/` was **not created**: master has no blob/lvol fix commits since v26.09 (section 3).
+`blobstore/docs/upstream/master-fixes/` was **not created**: master has no blob/lvol fix commits since v26.09 (section 3).
 
 ---
 
@@ -580,7 +584,7 @@ Clone: `git clone --filter=blob:none https://github.com/spdk/spdk.git` into the 
   `ab5d9a4841f0` = **v26.09-rc1** (2026-09-21 13:13:42 UTC). Seven release-only commits follow it
   (CHANGELOG, deprecation notes, version), and none touches blob/lvol. `origin/v26.09.x` adds only
   "version: v26.09.1-pre", so there are no backports.
-* The local tree `/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09/` is **identical to the tag** for
+* The local tree `spdk-26.09/` is **identical to the tag** for
   every file the patches touch. Checked by sha256: blobstore.c, blobstore.h, request.c, lvol.c, blob.h,
   lvol.h, blob_ut.c, lvol_ut.c and vbdev_lvol.c.
 * `git diff v26.09 <gerrit-base>` restricted to lib/blob, lib/lvol, module/bdev/lvol, module/blob,
@@ -689,7 +693,7 @@ Notes:
   every 30 s diverged in one 4 KiB block. With the fix, 8 of 8 runs had 0 differing blocks.
   It was not reopened as of the fetch.
 * **#3113:** on 2026-10-21T21:37:05Z the 29555 author asked for the issue to be reopened. He posted a
-  standalone reproducer (saved as `research/upstream/issue-3113-repro-md0.sh`). It needs only an aio
+  standalone reproducer (saved as `blobstore/docs/upstream/issue-3113-repro-md0.sh`). It needs only an aio
   file, bdevperf and rpc.py, and runs 4K random writes on 4 cores to a thin 256 MiB lvol with 32 KiB
   clusters, with `bdev_lvol_snapshot` every 0.2 s. He says it reproduced in round 1 on master. The
   original field sighting: AWS i4i.2xlarge, 128 KiB clusters, a snapshot every 300 s, and 2 of 3 nodes

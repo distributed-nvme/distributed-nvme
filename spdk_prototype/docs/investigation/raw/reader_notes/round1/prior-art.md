@@ -1,13 +1,17 @@
 # prior-art: working notes (analyst "prior-art", 2026-12-03)
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
 Scope: how comparable systems solved the plan's design points. Web tools were
 available (WebSearch, WebFetch). Web quotes below were returned by the fetch
 tool's text extraction; the SNIA slides were read page by page as images.
 Local facts were read in the trees:
 
-- SPDK: /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09 (VERSION 26.09.0)
-- spec: /home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md
-- dnv docs: /home/yupeng/tasks/distributed-nvme/doc
+- SPDK: spdk-26.09 (VERSION 26.09.0)
+- spec: docs/investigation/context/ticket-admission-spec.md
+- dnv docs: main:doc
 
 I did not read the other analysts' notes in this folder (independence).
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Carried 2026-12-06 (historical, not ported): paths rewritten mechanically, nothing else changed; labels and old names: the note atop blobstore/docs/blobstore_prototype_result.md.
 # Usage: sync_measure.sh. Copy the measurement scripts (this directory) into the release tree
 # SPDK_C/test/lvol/dnv/measure/ on the desktop and in the VM (same pattern as ../sync_tests.sh).
 # The desktop copy is made first, so a later deploy.sh C (rsync --delete from the desktop tree)

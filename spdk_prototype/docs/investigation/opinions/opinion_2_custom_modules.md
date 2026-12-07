@@ -1,5 +1,9 @@
 # Opinion 2: the custom mirror and the suspend module (given 2026-12-04)
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../README.md).
+
 This is the answer that was given to the author's follow-up (`context/author_messages.md`,
 message 2), copied word for word. It rests on round 3 of the investigation
 (`evidence/round3_custom_modules/`). The fuller, corrected design notes behind it are in
@@ -82,7 +86,7 @@ I lean to thin under the mirror, unless snapshots with three copies are needed i
    - tear down a deposed CN under faults without a process restart;
    - time a whole-node takeover.
 
-The readers' notes are in `/tmp/claude-1000/s/625228619672/scratchpad/digest2` and the skeptic's model is `/tmp/claude-1000/s/625228619672/scratchpad/review2/mirror-protocol-breaker/model.py`; both are temporary. I can save them somewhere durable, or write the mirror rules up as a spec.
+The readers' notes are in `<scratch>/digest2` (session scratch, not kept) and the skeptic's model is `<scratch>/review2/mirror-protocol-breaker/model.py` (session scratch, not kept); both are temporary. I can save them somewhere durable, or write the mirror rules up as a spec.
 
 ---
 

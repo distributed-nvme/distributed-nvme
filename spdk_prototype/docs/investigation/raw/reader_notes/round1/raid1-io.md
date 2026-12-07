@@ -1,7 +1,11 @@
 # raid1-io: working notes
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
 Area: the SPDK raid1 IO path and failure handling, read for the review of the
-"SPDK data plane" plan. Tree: /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09
+"SPDK data plane" plan. Tree: spdk-26.09
 (VERSION 26.09.0). All paths below are relative to that root. Nothing was built
 or run; this is a source read.
 

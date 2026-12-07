@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
+# Carried 2026-12-06 with the investigation record (see the note atop docs/investigation/README.md): paths rewritten mechanically, nothing else changed.
 import random, itertools, sys
-sys.path.insert(0, "/tmp/claude-1000/s/625228619672/scratchpad/ticket-liveness-sim")
+sys.path.insert(0, "<scratch>/ticket-liveness-sim")
 from sim import Sim, Thread, run_case
 
 X = 5

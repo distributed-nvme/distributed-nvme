@@ -1,5 +1,12 @@
 # dnv mirror design
 
+> **Carried design** (2026-12-06): the folder `mirror-design/` of the original desktop, now
+> `mirror/design/`. It kept its layout: its files name each other as before, and its
+> `spdk-26.09/<path>:<line>` citations resolve against upstream SPDK v26.09, the clone the bootstrap
+> makes in `spdk_prototype/spdk-26.09/`. Only references that left the folder were rewritten
+> (mechanically); nothing else changed, except the default of `tools/check_citations.py --spdk`,
+> adapted to this layout (`docs/HISTORY.md`). SPDK paths without a prefix mean SPDK's own tree.
+
 The design of `dnv_mirror`, the RAID1 bdev module for dnv's SPDK data
 plane: an out-of-tree SPDK 26.09 module that mirrors each slice's data over
 1 to 3 legs on different disk nodes, under the concat and lvol store of the
@@ -72,6 +79,6 @@ this folder; every such reference carries a file and line, and
 ## Re-checking
 
 ```
-python3 tools/check_citations.py        # citations against ../spdk-26.09
+python3 tools/check_citations.py        # citations against spdk-26.09
 python3 -B model/sbmodel.py --mutants   # the model, and every broken variant
 ```

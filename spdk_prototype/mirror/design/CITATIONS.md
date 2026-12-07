@@ -1,5 +1,8 @@
 # Citations
 
+> Carried 2026-12-06 with `mirror/design/` (see the note atop [README.md](README.md)); only
+> references that left that folder were rewritten (mechanically), nothing else changed.
+
 Every SPDK reference in this folder, with a quote that is an exact
 substring of the cited line (or of one line in the cited range). Paths are
 relative to the repository root that holds this folder, whose `spdk-26.09`

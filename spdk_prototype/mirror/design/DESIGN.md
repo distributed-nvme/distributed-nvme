@@ -1,5 +1,8 @@
 # The dnv mirror: design
 
+> Carried 2026-12-06 with `mirror/design/` (see the note atop [README.md](README.md)); only
+> references that left that folder were rewritten (mechanically), nothing else changed.
+
 This is the design of `dnv_mirror`, a RAID1 bdev module for dnv's SPDK data
 plane. `REQUIREMENTS.md` says what it must do, `DECISIONS.md` why, and
 `CONTRACTS.md` what the parts around it must provide. Every SPDK statement

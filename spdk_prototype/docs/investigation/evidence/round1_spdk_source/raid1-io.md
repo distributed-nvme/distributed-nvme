@@ -1,5 +1,9 @@
 # SPDK raid1: the IO path and failure handling
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 1: SPDK 26.09 source facts |
@@ -864,13 +868,13 @@ Read in full: raid1.c, bdev_raid.c, bdev_raid_sb.c, the RPC file, the unit and f
 
 **Evidence.**
 
-- `../ticket-admission-spec.md` lines 317
+- `docs/investigation/context/ticket-admission-spec.md` lines 317
 
   ~~~
   **Any** non-success completion of a write from D's direction MUST be treated as "result unknown". The write may still be applied by D.
   ~~~
 
-- `../ticket-admission-spec.md` lines 344
+- `docs/investigation/context/ticket-admission-spec.md` lines 344
 
   ~~~
   D MUST NOT accept a new association from B while an older association from B still exists.

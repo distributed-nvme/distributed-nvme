@@ -1,5 +1,9 @@
 # Linux md raid1, the lockless bitmap, dm mirror and dm-clone as design material
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../README.md).
+
 | | |
 |---|---|
 | Part of | Round 3: the custom mirror and suspend-module proposal (single active cntlr) |
@@ -13,7 +17,7 @@ Later checks changed some statements. Before you rely on a finding here, look it
 
 ## The reader's summary
 
-"The new lockless way" is md's lockless write-intent bitmap (md-llbitmap.c): first in v6.18, present at v7.0, still marked experimental, with a stale-data fix as late as August 2026. It is a bitmap for md raid1, not part of the device-mapper mirror, and it refuses dm-raid, so "dm raid1 with the lockless way" mixes two things. Worth taking from it: one state byte per region (Unwritten, Clean, Dirty, NeedSync, Syncing), the rule that the map block is on every in-sync leg before the data write, lazy cleaning, no cleaning while a leg is out, skipping never-written regions. Not worth taking: its per-CPU machinery, its maturity, md's discard rule. The author's architecture (a mirror with a fixed leg set, reconfigured from outside under suspend) is what the old dm mirror target plus dm suspend already do, including holding a failed write until user space has reconfigured. md does not do that in dnv's failfast setup: there a write is acknowledged before the failure is recorded. md's assembly rules assume one kernel that sees all members; with remote legs and failover, membership truth must sit in etcd and the DN must fence. Offline replacement removes md's online membership code, not the online copy. All these kernel files are GPL-2.0. Sources read are under /tmp/claude-1000/s/625228619672/scratchpad/review2/ (linux-md-v7.0, linux-md-master, mdadm-src, web).
+"The new lockless way" is md's lockless write-intent bitmap (md-llbitmap.c): first in v6.18, present at v7.0, still marked experimental, with a stale-data fix as late as August 2026. It is a bitmap for md raid1, not part of the device-mapper mirror, and it refuses dm-raid, so "dm raid1 with the lockless way" mixes two things. Worth taking from it: one state byte per region (Unwritten, Clean, Dirty, NeedSync, Syncing), the rule that the map block is on every in-sync leg before the data write, lazy cleaning, no cleaning while a leg is out, skipping never-written regions. Not worth taking: its per-CPU machinery, its maturity, md's discard rule. The author's architecture (a mirror with a fixed leg set, reconfigured from outside under suspend) is what the old dm mirror target plus dm suspend already do, including holding a failed write until user space has reconfigured. md does not do that in dnv's failfast setup: there a write is acknowledged before the failure is recorded. md's assembly rules assume one kernel that sees all members; with remote legs and failover, membership truth must sit in etcd and the DN must fence. Offline replacement removes md's online membership code, not the online copy. All these kernel files are GPL-2.0. Sources read are under <scratch>/review2/ (session scratch, not kept) (linux-md-v7.0, linux-md-master, mdadm-src, web).
 
 ## Findings
 

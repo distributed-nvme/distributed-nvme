@@ -1,6 +1,10 @@
 # Design issues
 
-Places where `mirror-design/` is unclear, incomplete or not buildable as
+> Carried 2026-12-06 from the mirror's worktree; paths rewritten mechanically to this folder's
+> layout, nothing else changed (labels: the note atop [ARCHITECTURE.md](ARCHITECTURE.md)). SPDK paths
+> without a prefix mean SPDK's own tree.
+
+Places where `mirror/design/` is unclear, incomplete or not buildable as
 written, with what the implementation does. None of these weakens a rule
 the model checked (superblock changes, the start rule, the anchor rule, a
 start being all or nothing). Ordered by importance.

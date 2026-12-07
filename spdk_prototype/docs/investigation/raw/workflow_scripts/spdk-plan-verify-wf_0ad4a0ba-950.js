@@ -4,7 +4,7 @@ export const meta = {
   phases: [{ title: 'Verify', detail: 'seven skeptics, one per group of claims, each trying to refute from the code' }],
 }
 
-const SPDK = '/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09'
+const SPDK = 'spdk-26.09'
 
 const HEADER = `You are a skeptical verifier. A reviewer is preparing an opinion on a plan to rebuild a distributed NVMe-oF storage system's data plane on SPDK. Earlier investigators read the SPDK source and made the claims listed below. The opinion will rest on them, and a wrong claim would mislead a large engineering decision. Your job is to try to REFUTE each claim by reading the code yourself.
 

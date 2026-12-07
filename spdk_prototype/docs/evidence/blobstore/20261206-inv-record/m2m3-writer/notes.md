@@ -1,21 +1,25 @@
 # Prototype results written into the investigation record (2026-12-06)
 
-Record: `/home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation` (`INV`). Rule: plan 0.2 rule 7 and
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
+Record: `docs/investigation` (`INV`). Rule: plan 0.2 rule 7 and
 7.2. Only `TO_MEASURE.md` and `CORRECTIONS.md` were changed, and only by adding lines. No other record
 file, no `spdk-dnv*` tree and no SPDK run was touched. Nothing was committed.
 
 Files in this folder:
-- `orig/TO_MEASURE.md`, `orig/CORRECTIONS.md`: the two files as they were before the edit (copied with
+- `orig/TO_MEASURE.md` (local only, not in the repo), `orig/CORRECTIONS.md` (local only, not in the repo): the two files as they were before the edit (copied with
   `cp -p`; sha256 ccc9b9de... and 0da4d2cf... matched the record before editing).
-- `to_measure.diff`, `corrections.diff`: `diff -u orig/<file> $INV/<file>`.
-- `verify_additive.py`, `verify_additive.out`: the check that both diffs only add lines. It reads each
+- `to_measure.diff` (local only, not in the repo), `corrections.diff` (local only, not in the repo): `diff -u orig/<file> $INV/<file>` (local only, not in the repo).
+- `verify_additive.py` (local only, not in the repo), `verify_additive.out` (local only, not in the repo): the check that both diffs only add lines. It reads each
   diff (only the `---`/`+++` headers, `@@` lines, context lines and `+` lines are allowed) and runs
   difflib on orig vs current (only `equal` and `insert` opcodes are allowed). Result: only additions.
-- `writer-v1/`: the two record files, diffs and check output as the writer left them (08:52-08:54),
+- `writer-v1/` (local only, not in the repo): the two record files, diffs and check output as the writer left them (08:52-08:54),
   kept so the fixer pass can be compared with them.
-- `build_additions.py`: the fixer pass's builder. It writes orig/<file> plus the added blocks at fixed
+- `build_additions.py` (local only, not in the repo): the fixer pass's builder. It writes orig/<file> (local only, not in the repo) plus the added blocks at fixed
   anchors (prose and bullets wrapped at 95 columns, code spans and number-unit pairs never split, a
-  check that no wrapped line starts a Markdown block). The part I table rows come from `writer-v1/`
+  check that no wrapped line starts a Markdown block). The part I table rows come from `writer-v1/` (local only, not in the repo)
   with three edits. The record files now in place are its output (sha256 TO_MEASURE.md b2c6c305...,
   CORRECTIONS.md a25de22a...).
 
@@ -31,7 +35,7 @@ Files in this folder:
      items 4 and 5;
    - below the table of "The lvol store": a short setup paragraph and items 14, 16 and 19.
    Each bullet: test, setup, stock vs patched with the key numbers, what it does not answer, the result
-   folders (relative to `blobstore-prototype/results/`), "VM-only, prototype".
+   folders (relative to `results/` (local only, not in the repo)), "VM-only, prototype".
 
 | Item | Tests | Main sources |
 |---|---|---|
@@ -128,18 +132,18 @@ F5 (growth limit and its report, matches H5 arithmetic), F7, F8 (a failed load m
 new finding 4), F9, F12, F13 (bad chain page: stock loads without the blob; 29523 fails the load), and the
 stock findings listed in PROGRESS "Findings and deviations" (create-path races, the lib/lvol create-failure
 descriptor leak, the stock rename alias bug from the F4 writer report). They stay in `PROGRESS.md` and
-`results/`.
+`results/` (local only, not in the repo).
 
 ## Fixer pass (2026-12-06, 09:15-09:25)
 
 Two reviews (8 and 7 issues) were checked against the result folders; every issue below was verified
 before a change. Only text the writer had added was rewritten; the record files were rebuilt from
-`orig/` with `build_additions.py`, the diffs regenerated, and `verify_additive.py` rerun. Result:
-`to_measure.diff` added=176, 0 bad lines, 0 non-insert ops (124 -> 300 lines, 4 insert blocks);
-`corrections.diff` added=28, 0 bad lines, 0 non-insert ops (491 -> 519 lines, 2 insert blocks); RESULT:
+`orig/` (local only, not in the repo) with `build_additions.py` (local only, not in the repo), the diffs regenerated, and `verify_additive.py` (local only, not in the repo) rerun. Result:
+`to_measure.diff` (local only, not in the repo) added=176, 0 bad lines, 0 non-insert ops (124 -> 300 lines, 4 insert blocks);
+`corrections.diff` (local only, not in the repo) added=28, 0 bad lines, 0 non-insert ops (491 -> 519 lines, 2 insert blocks); RESULT:
 only additions. An independent check finds every orig line in order in the new files (125/125, 492/492
 with the final empty split element). Only TO_MEASURE.md and CORRECTIONS.md in the record have a
-2026-12-06 mtime. The orig/ copies still hash ccc9b9de... and 0da4d2cf.... Nothing committed, no
+2026-12-06 mtime. The orig/ (local only, not in the repo) copies still hash ccc9b9de... and 0da4d2cf.... Nothing committed, no
 spdk-dnv* tree touched (v26.09 source read only in `spdk-26.09/`), no SPDK run.
 
 Review 1:
@@ -200,7 +204,7 @@ in all 4 stock F1 runs; all patched runs cited are at 6b7449242.
 
 ## M2/M3 pass (2026-12-06, 09:45-10:00): items 6 and 17
 
-Input: `results/20261206-0752-m2m3/` v2, written after its methodology review (`summary.md`,
+Input: `docs/evidence/blobstore/20261206-0752-m2m3/` v2, written after its methodology review (`summary.md`,
 `tables.md`, `compact.md`; v2 runs `runs/20261206-091103-C-m2m3v2-m3-r1`, `-092120-...-m3-r2`,
 `-093054-...-m3-r3`, `-091601-...-m2-r1`, `-092536-...-m2-r2`, `-093516-...-m2-r3`). Every number is
 VM-only, emulated devices, prototype: one QEMU VM, PIIX3 IDE disk (queue_depth 1), aio bases on ext4
@@ -220,9 +224,9 @@ How the numbers were checked:
   of the channel behind `need_cluster_alloc`. The order of the serial rounds in item 17 comes from this
   reading.
 
-What was added to TO_MEASURE.md (all of it built by `build_additions.py` from `orig/`):
+What was added to TO_MEASURE.md (all of it built by `build_additions.py` (local only, not in the repo) from `orig/` (local only, not in the repo)):
 1. The status paragraph that the earlier pass added after line 13 now also names items 6 and 17
-   ("from its measurements M3 and M2 (VM-only, emulated devices, prototype)"). Against `orig/` it is
+   ("from its measurements M3 and M2 (VM-only, emulated devices, prototype)"). Against `orig/` (local only, not in the repo) it is
    still an insertion.
 2. Item 6: a bullet at the end of the block under "The promise that a volume never shows old bytes",
    after item 5. It gives the M3 setup, native times (0.6 us p50 locally, 4.3 us over NVMe/TCP, at
@@ -246,14 +250,14 @@ blocks wrap as before. A difflib of TO_MEASURE.md before against after this pass
 CORRECTIONS.md output is still byte-identical to the record.
 
 Checks after the pass:
-- `verify_additive.out`: to_measure.diff added=251, 0 bad lines, 0 non-insert ops (124 -> 375 lines, 4
-  insert blocks); corrections.diff added=28, unchanged; RESULT: only additions.
+- `verify_additive.out` (local only, not in the repo): to_measure.diff (local only, not in the repo) added=251, 0 bad lines, 0 non-insert ops (124 -> 375 lines, 4
+  insert blocks); corrections.diff (local only, not in the repo) added=28, unchanged; RESULT: only additions.
 - All 124 orig lines are present in order. No added line is longer than 95 columns. The label "VM-only,
   emulated devices, prototype" appears intact 3 times (status, item 6, item 17).
 - CORRECTIONS.md was compared with `cmp` against a copy taken before the pass: identical (sha256
-  a25de22a...). `diff -u orig/CORRECTIONS.md` reproduces `corrections.diff` exactly.
+  a25de22a...). `diff -u orig/CORRECTIONS.md` (local only, not in the repo) reproduces `corrections.diff` (local only, not in the repo) exactly.
 - TO_MEASURE.md now hashes 5dd1500a.... It is the only record file newer than the start of the pass.
-  orig/ still hashes ccc9b9de... and 0da4d2cf....
+  orig/ (local only, not in the repo) still hashes ccc9b9de... and 0da4d2cf....
 - No SPDK, fio or bdevperf was run, nothing ran in the VM, and nothing was committed.
 
 Where the task's key facts were replaced by the verified v2 values:

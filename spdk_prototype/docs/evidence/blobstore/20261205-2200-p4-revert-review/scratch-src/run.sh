@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
+# Carried 2026-12-06 with the old test summaries (labels: docs/HISTORY.md): paths rewritten mechanically, nothing else changed.
 # run.sh <bin-name rvx|rvs> <results dir> [tests...]
-cd /home/yupeng/tasks/dnv/distributed-nvme/spdk-dnv-rv/test/unit/lib/blob || exit 2
+cd spdk-dnv-rv/test/unit/lib/blob || exit 2
 b=$1; R=$2; shift 2
 for s in blob_bs_nocopy_noextent blob_bs_nocopy_extent blob_bs_nocopy_extent_16k_phys blob_bs_copy_noextent blob_bs_copy_extent; do
   for t in "$@"; do

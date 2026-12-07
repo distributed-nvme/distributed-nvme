@@ -1,5 +1,9 @@
 # Patch 14 port: fixes after reviews A and B
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-rv`, branch `dnv/rebased`. I worked on the desktop only and started no SPDK
 application. `spdk-dnv-wt` and `spdk-dnv` were not touched. Backup of the state before this pass:
 branch `dnv/rebased-pre-p14fix` = 4c4775b77. `dnv/rebased-pre14` = f3976ebd8 is unchanged.
@@ -17,11 +21,11 @@ f3976ebd8 (29523) included, keep their hashes.
 | 707d89abe | 4c4775b77 | bdev/lvol: add bdev_lvol_unload_lvstore (14d) |
 
 Files here:
-- `patches/` (format-patch of the 3 new commits);
-- `range-diff.txt` (`git range-diff cb8696ecf..4c4775b77 cb8696ecf..707d89abe`);
-- `red/` (the mutation runs below);
-- `unit_each/`, `unit_each.out`;
-- `green-cli.log`.
+- `patches/` (local only, not in the repo) (format-patch of the 3 new commits);
+- `range-diff.txt` (local only, not in the repo) (`git range-diff cb8696ecf..4c4775b77 cb8696ecf..707d89abe`);
+- `red/` (local only, not in the repo) (the mutation runs below);
+- `unit_each/` (local only, not in the repo), `unit_each.out` (local only, not in the repo);
+- `green-cli.log` (local only, not in the repo).
 
 ## Review issues: verdict and what was done
 
@@ -170,7 +174,7 @@ now counts its calls (`g_lvs_init_count`).
 - `ut_lvs_load_bdev_refused` (14c): NULL cb_fn; -EBUSY during a create, and during the unload of a
   failed create; then the load goes ahead.
 
-Red (`red/`). Each mutant was applied to the final module, built, and run with the whole binary:
+Red (`red/` (local only, not in the repo)). Each mutant was applied to the final module, built, and run with the whole binary:
 
 | Mutant | Effect |
 |---|---|
@@ -184,7 +188,7 @@ Red (`red/`). Each mutant was applied to the final module, built, and run with t
 
 ## Green
 
-`unit_each.sh /home/yupeng/tasks/dnv/distributed-nvme/spdk-dnv-rv cb8696ecf..dnv/rebased`:
+`unit_each.sh spdk-dnv-rv cb8696ecf..dnv/rebased`:
 
 ```
 a455c722c 14b :: rc=0 :: blob_ut 805/805 0;lvol_ut 55/55 0;vbdev_lvol_ut 54/54 0;blob_bdev_ut 8/8 0;
@@ -193,7 +197,7 @@ a455c722c 14b :: rc=0 :: blob_ut 805/805 0;lvol_ut 55/55 0;vbdev_lvol_ut 54/54 0
 FAILS=0
 ```
 
-`green-cli.log` covers these checks; all pass:
+`green-cli.log` (local only, not in the repo) covers these checks; all pass:
 - `genrpc.py --schema` at 14b, 14c and the top;
 - `genrpc.py -d` at 14c and the top (the unload section renders the new text);
 - `rpc.py bdev_lvol_load_lvstore --help` and `rpc.py bdev_lvol_unload_lvstore --help`;

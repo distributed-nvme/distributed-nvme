@@ -1,5 +1,9 @@
 # Patch 7 review fixes (plan 6.8)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-wt`, branch `dnv/wip`. Desktop unit tests only; no SPDK app was started and the VM was not touched.
 
 Commits after the fix (amended with `--fixup` plus autosquash on base 4f2834e59, then the 7a and 7c messages were reworded):
@@ -25,23 +29,23 @@ Commits after the fix (amended with `--fixup` plus autosquash on base 4f2834e59,
    - Condition 4 of the shortcut is now `TAILQ_EMPTY(&ch->need_cluster_alloc)`, which includes 29556's `alloc_blob/alloc_cluster_num` case.
    - Queued Write Zeroes ops are re-executed through `spdk_blob_io_write_zeroes()` (`bs_user_op_execute`) and decided again, so they still never allocate when the shortcut applies.
    - New case in `blob_write_zeroes_unallocated_noop`, on the clone: a write to cluster 1 (allocating), then a write to cluster 3 (queued), then a Write Zeroes to the same unit of cluster 3. The unit must read 0.
-   - `red-guard.log`: with the old guard the case fails in all 5 configs. The Write Zeroes completes inline (`wz3.calls == 0` fails) and the unit reads 0x5F.
-   - `mutations.log` M-a: with no guard at all, both ordering cases fail.
+   - `red-guard.log` (local only, not in the repo): with the old guard the case fails in all 5 configs. The Write Zeroes completes inline (`wz3.calls == 0` fails) and the unit reads 0x5F.
+   - `mutations.log` (local only, not in the repo) M-a: with no guard at all, both ordering cases fail.
 4. **Weak clone assertion (nit): fixed.**
    - Before the snapshot, unit `2*cluster_io+1` gets 0x5B. The clone reads 0x5B there before its Write Zeroes and 0 after it, and the neighbouring copied unit keeps 0x5D.
-   - `mutations.log` M-b: if a Write Zeroes to an allocated cluster of a clone is dropped, the clone read-back fails (and so does the new wz3 case).
+   - `mutations.log` (local only, not in the repo) M-b: if a Write Zeroes to an allocated cluster of a clone is dropped, the clone read-back fails (and so does the new wz3 case).
 5. **Device left full of 0xA5 (nit): fixed.** `ut_zoa_bs_unload` now runs `memset(g_dev_buffer, 0, DEV_BUFFER_SIZE)` after the unload. Every new test, including `bs_opts_zero_on_alloc`, ends through it.
 6. **Red logs from earlier test sources (nit): re-recorded.**
-   - `red-7a-final.log`: the final tests, run with the zeroing branch and the shortcut disabled (option field and `bs_alloc` plumbing kept). In all 5 configs `bs_opts_zero_on_alloc` passes and the other 5 tests fail.
-   - `red-7b-final.log`: the final lvol_ut, run with the two plumbing lines removed. `lvs_init_zero_on_alloc` and `lvs_load_zero_on_alloc` fail.
+   - `red-7a-final.log` (local only, not in the repo): the final tests, run with the zeroing branch and the shortcut disabled (option field and `bs_alloc` plumbing kept). In all 5 configs `bs_opts_zero_on_alloc` passes and the other 5 tests fail.
+   - `red-7b-final.log` (local only, not in the repo): the final lvol_ut, run with the two plumbing lines removed. `lvs_init_zero_on_alloc` and `lvs_load_zero_on_alloc` fail.
 
 ## Green
 
-- `unit-head/`: the working tree with all fixes, before committing. 685/40/24/8.
-- After the rebase, each commit was checked out, built (`make-7a.log`, `make-7b.log`, `make-7c.log`; all rc 0) and run with unit4.sh:
-  - `unit-7a/`: blob_ut 685/685, lvol_ut 38/38, vbdev_lvol_ut 23/23, blob_bdev_ut 8/8.
-  - `unit-7b/`: 685/685, 40/40, 23/23, 8/8.
-  - `unit-7c/` (branch tip ae2c60cbf): 685/685, 40/40, 24/24, 8/8.
+- `unit-head/` (local only, not in the repo): the working tree with all fixes, before committing. 685/40/24/8.
+- After the rebase, each commit was checked out, built (`make-7a.log` (local only, not in the repo), `make-7b.log` (local only, not in the repo), `make-7c.log` (local only, not in the repo); all rc 0) and run with unit4.sh:
+  - `unit-7a/` (local only, not in the repo): blob_ut 685/685, lvol_ut 38/38, vbdev_lvol_ut 23/23, blob_bdev_ut 8/8.
+  - `unit-7b/` (local only, not in the repo): 685/685, 40/40, 23/23, 8/8.
+  - `unit-7c/` (local only, not in the repo) (branch tip ae2c60cbf): 685/685, 40/40, 24/24, 8/8.
   - No ASAN or UBSAN output in any of them.
 - `genrpc.py --schema schema/schema.yaml` passes, `rpc.py bdev_lvol_set_options --help` works, and `bash -n test/lvol/dnv/options_config.sh` passes.
 - F1 and F11 have not been run (they need the VM).

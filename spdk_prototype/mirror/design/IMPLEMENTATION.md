@@ -1,5 +1,8 @@
 # The first implementation
 
+> Carried 2026-12-06 with `mirror/design/` (see the note atop [README.md](README.md)); only
+> references that left that folder were rewritten (mechanically), nothing else changed.
+
 A first implementation of this design was built and tested on 2026-12-06,
 by a separate agent session working from this folder alone. This file
 keeps what it built, how it tested, what it measured, what it left

@@ -1,3 +1,4 @@
+# Carried 2026-12-06 with the old test summaries (labels: docs/HISTORY.md): paths rewritten mechanically, nothing else changed.
 import sys
 f, t, anchor = sys.argv[1], sys.argv[2], sys.argv[3]
 s = open(f).read(); tests = open(t).read()

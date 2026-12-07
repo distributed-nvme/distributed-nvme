@@ -1,23 +1,27 @@
 # dnv-scope: working notes
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
 Area: what dnv loses or cannot do today, and how much of that the Linux kernel
 data plane causes. Analyst notes for the review of the "SPDK replaces the
 kernel data plane" plan. Read-only work; nothing in the trees was changed.
 
 ## 1. What was read
 
-- `/home/yupeng/tasks/distributed-nvme/doc/human/scope.md`, all 3,078 lines
+- `main:doc/human/scope.md`, all 3,078 lines
   (sections 1 to 11), in order.
-- `/home/yupeng/tasks/distributed-nvme/doc/human/introduction.md`, lines
+- `main:doc/human/introduction.md`, lines
   345-750 ("Requirements", "Status and limits"), and lines 1-36.
-- `/home/yupeng/tasks/distributed-nvme/doc/llm/architecture.md`, only where a
+- `main:doc/llm/architecture.md`, only where a
   scope entry needed its mechanism: [D15] and [D16] (9343-9517), "What makes
   the fan-out write-safe" (6940-6978), the bitmap apply and dm-clone discard
   (6193-6234), Known limits 9743-9784 and 10218-10519.
-- `/home/yupeng/tasks/distributed-nvme/integtest/nvmet_debugfs.sh` header,
+- `main:integtest/nvmet_debugfs.sh` header,
   `agent/hostcut.go` 15-45, `agent/cnagent/md.go` (failfast greps),
   `common/osclient.go` (exec), `pb/schema.proto` 149-161, `model/ops.go` 840.
-- `/home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md`, lines
+- `docs/investigation/context/ticket-admission-spec.md`, lines
   1-95 only (context; another analyst owns it).
 - The SPDK tree was not read: the task says to state needed properties only.
 

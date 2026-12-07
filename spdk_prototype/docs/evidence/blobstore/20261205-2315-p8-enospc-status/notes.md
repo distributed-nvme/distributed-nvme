@@ -1,5 +1,9 @@
 # Patch 8: a full store answers NVMe Capacity Exceeded (plan 6.9)
 
+> Carried 2026-12-06 with the old test summaries; only paths were rewritten (mechanically), nothing
+> else changed. Labels and retired names (`spdk-dnv*`, `blobstore-prototype/`): `docs/HISTORY.md`,
+> "Reading carried documents"; SPDK paths without a prefix mean SPDK's own tree.
+
 Tree: `spdk-dnv-wt`, branch `dnv/wip`. Commit `4397df469 bdev/lvol: complete ENOSPC as NVMe Capacity Exceeded`
 (amended after review from `dc187dbdc`, see "Review fixes" at the end)
 (on top of P7 `ae2c60cbf`). Desktop only, debug+ASAN+UBSAN build.
@@ -36,18 +40,18 @@ MEDIUM ERROR, FAILED -> default ABORTED COMMAND (bdev.c:8227-8255).
 
 ## Red
 
-`red-vbdev_lvol_ut.log`: new `ut_lvol_io_enospc` against the unfixed `lvol_op_comp` (mock and knob in
+`red-vbdev_lvol_ut.log` (local only, not in the repo): new `ut_lvol_io_enospc` against the unfixed `lvol_op_comp` (mock and knob in
 place): 8 failed asserts, all the -ENOSPC write / Write Zeroes ones (status FAILED instead of NVME_ERROR,
 sct/sc/cdw0 not set). The -EIO/-EINVAL/-ENOMEM/0 and read/unmap asserts passed (unchanged behaviour).
 
 `blob_thin_write_enospc` is a guard of the existing blobstore propagation and passes before the fix;
-`mutation-blob_thin_write_enospc.log` shows it fails (3 asserts nocopy_noextent, 5 nocopy_extent) when the
+`mutation-blob_thin_write_enospc.log` (local only, not in the repo) shows it fails (3 asserts nocopy_noextent, 5 nocopy_extent) when the
 synchronous `bs_user_op_abort(op, rc)` is mutated to give -EIO for -ENOSPC (mutation reverted; the
 committed blobstore.c is unchanged).
 
 ## Green
 
-`make -j28` OK. `green-final/summary.txt` (after the final build, committed tree):
+`make -j28` OK. `green-final/summary.txt` (local only, not in the repo) (after the final build, committed tree):
 blob_ut 690/690 (685 + 5: new test x 5 configs), lvol_ut 40/40, vbdev_lvol_ut 25/25 (24 + 1),
 blob_bdev_ut 8/8; no ASAN/UBSAN reports.
 
@@ -82,10 +86,10 @@ Three reviews (correctness, tests, plan compliance) approved; each finding was c
    gives NVME_ERROR, cdw0 0, sct 0, sc 0x81. Test comment reworded to match.
 
 Red re-check of the updated test (mapping disabled by `if (0 && ...)` in the working tree, then restored):
-`review-fix/red-vbdev_lvol_ut-unmap.log`: 12 failed asserts (the 8 write/Write Zeroes ones plus the 4 new
+`review-fix/red-vbdev_lvol_ut-unmap.log` (local only, not in the repo): 12 failed asserts (the 8 write/Write Zeroes ones plus the 4 new
 unmap ones), 973/985 passed.
 
-Green after the amend: `make -j28` OK; `review-fix/green/summary.txt` on the committed tree: blob_ut
+Green after the amend: `make -j28` OK; `review-fix/green/summary.txt` (local only, not in the repo) on the committed tree: blob_ut
 690/690, lvol_ut 40/40, vbdev_lvol_ut 25/25 (985 asserts), blob_bdev_ut 8/8; no ASAN/UBSAN/LSAN reports.
 Patch 8 is one commit at HEAD, so the tested tree is that commit.
 

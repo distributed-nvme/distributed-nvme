@@ -4,9 +4,9 @@ export const meta = {
   phases: [{ title: 'Write', detail: 'eight writers, one brief each, from the evidence files' }],
 }
 
-const FOLDER = '/home/yupeng/tasks/distributed-nvme/move_to_spdk_investigation'
-const SPDK = '/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09'
-const DNV = '/home/yupeng/tasks/distributed-nvme'
+const FOLDER = 'docs/investigation'
+const SPDK = 'spdk-26.09'
+const DNV = '<main-checkout>'
 
 const COMMON = `
 You are writing one brief of a permanent investigation record. The record lives in the folder ${FOLDER}.

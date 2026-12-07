@@ -1,12 +1,16 @@
 # Working notes: ticket-safety
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../../../README.md).
+
 Area: safety of the ticket design (ticket-admission-spec.md) when used in the plan's topology
 (every CN owns its own slice and relays the others; raid0 per volume on every CN; thin lvol on
 raid1 over three NVMe-oF legs).
 
 Sources read
-- Spec: /home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md (all 560 lines)
-- SPDK 26.09.0: /home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09
+- Spec: docs/investigation/context/ticket-admission-spec.md (all 560 lines)
+- SPDK 26.09.0: spdk-26.09
   lib/nvmf/{ctrlr.c,ctrlr_bdev.c,subsystem.c,nvmf.c,nvmf_rpc.c,tcp.c}, lib/bdev/bdev.c,
   include/spdk/{bdev.h,nvme.h,nvmf.h,blob.h}, module/bdev/raid/{raid0.c,raid1.c,bdev_raid.c,
   bdev_raid_sb.c,bdev_raid.h,bdev_raid_rpc.c}, module/bdev/nvme/bdev_nvme.c,

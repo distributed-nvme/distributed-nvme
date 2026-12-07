@@ -1,17 +1,17 @@
-re-executing under sudo: sudo -E /usr/bin/python3 -B test_speed.py --binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt --reps 3 --only 5 --replace-leg-mb 256
+re-executing under sudo: sudo -E /usr/bin/python3 -B test_speed.py --binary build-rel/bin/dnv_tgt --reps 3 --only 5 --replace-leg-mb 256
 sudo: preserving the entire environment is not supported, '-E' is ignored
-[   0.23] speed items ['replace_copy'], binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt (asan False), 3 rep(s), results in /home/yupeng/tasks/dnv/mirror/results/vm/speed_20261206-151315
+[   0.23] speed items ['replace_copy'], binary build-rel/bin/dnv_tgt (asan False), 3 rep(s), results in docs/evidence/mirror/vm/speed_20261206-151315
 [   0.00] === speed item 5 replace_copy: Copy rate of a replace whose data passes through the primary (legs on DN processes).
-[   0.01] started dn1 pid 11912 (cores 0x2, 640 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.01] started dn1 pid 11912 (cores 0x2, 640 MB, wait-for-rpc, binary build-rel/bin/dnv_tgt)
 [   0.22] dn1 answers on /var/tmp/dnv_dn1.sock
 [   0.32] dn1 exports m0=dn1_m0 on 127.0.0.1:4421 (host nqn.2026-12.io.dnv:host.p1, term 1)
-[   0.33] started dn2 pid 11914 (cores 0x4, 640 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.33] started dn2 pid 11914 (cores 0x4, 640 MB, wait-for-rpc, binary build-rel/bin/dnv_tgt)
 [   0.53] dn2 answers on /var/tmp/dnv_dn2.sock
 [   0.58] dn2 exports m0=dn2_m0 on 127.0.0.1:4422 (host nqn.2026-12.io.dnv:host.p1, term 1)
-[   0.59] started dn3 pid 11916 (cores 0x8, 640 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.59] started dn3 pid 11916 (cores 0x8, 640 MB, wait-for-rpc, binary build-rel/bin/dnv_tgt)
 [   0.79] dn3 answers on /var/tmp/dnv_dn3.sock
 [   0.88] dn3 exports m0=dn3_m0 on 127.0.0.1:4423 (host nqn.2026-12.io.dnv:host.p1, term 1)
-[   0.88] started p1 pid 11918 (cores 0x1, 768 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.88] started p1 pid 11918 (cores 0x1, 768 MB, wait-for-rpc, binary build-rel/bin/dnv_tgt)
 [   1.09] p1 answers on /var/tmp/dnv_p1.sock
 [   1.12] p1 (term 1, host nqn.2026-12.io.dnv:host.p1) ready; bdev_nvme options {'timeout_us': 0, 'action_on_timeout': 'none', 'bdev_retry_count': 0}
 [   1.19] p1 attached dn1_m0 -> dn1_m0n1
@@ -45,4 +45,4 @@ SPEED 5_replace_copy mib_s=2106.8
 SPEED 5_replace_copy replace_to_healthy_s=0.121
 SPEED 5_replace_copy steady_mib_s=2918.2
 
-results: /home/yupeng/tasks/dnv/mirror/results/vm/speed_20261206-151315/speed.json
+results: docs/evidence/mirror/vm/speed_20261206-151315/speed.json

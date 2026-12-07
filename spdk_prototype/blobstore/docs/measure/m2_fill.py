@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Carried 2026-12-06 (historical, not ported): paths rewritten mechanically, nothing else changed; labels and old names: the note atop blobstore/docs/blobstore_prototype_result.md.
 #  SPDX-License-Identifier: BSD-3-Clause
 #
 # M2 part 2: throughput until a fresh thin lvol is fully allocated.

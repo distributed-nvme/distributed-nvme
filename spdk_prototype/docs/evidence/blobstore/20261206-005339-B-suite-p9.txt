@@ -1,4 +1,4 @@
 # suite p9 tree=B src=cbb12c480602 lib/blob, lib/lvol, bdev/lvol: optional growth reserve at lvstore creation + tests:cbb12c480
-## growth_reserve exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-005339-B-p9-growth_reserve
+## growth_reserve exit=0 dir=results/20261206-005339-B-p9-growth_reserve (local only, not in the repo)
 DNV-RESULT growth_reserve.grow_past_one_page PASS reserve=64GiB gap=3(calc 3) N_max=98264 grew-to-40GiB total_data_clusters=40959 
 DNV-RESULT growth_reserve.reported_max PASS gap=3(calc 3) reported=98264MiB-ok grow-95GiB-ok grow-to-N_max=98264-ok grow-past-N_max-ENOSPC-ok 

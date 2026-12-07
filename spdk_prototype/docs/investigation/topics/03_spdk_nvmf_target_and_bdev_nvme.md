@@ -1,5 +1,9 @@
 # SPDK NVMe-oF target and bdev_nvme initiator: identity, fencing, errors, timeouts, connections
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](../README.md).
+
 | | |
 |---|---|
 | Covers | SPDK's NVMe-oF target (from a CN to hosts, and from a DN to CNs) and its bdev_nvme initiator (from a CN to its legs on DNs): identity, fence calls, error status, timeouts, connections, limits. |
@@ -304,7 +308,7 @@ The host side is covered in full in `topics/05_linux_host_and_kernel_raid_design
 
 ## Where the evidence is
 
-Paths are relative to `move_to_spdk_investigation/`.
+Paths are relative to `docs/investigation/`.
 
 - nvmf-target = `evidence/round1_spdk_source/nvmf-target.md`
 - bdev-nvme = `evidence/round1_spdk_source/bdev-nvme.md`

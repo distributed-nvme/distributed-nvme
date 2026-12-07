@@ -1,6 +1,6 @@
-re-executing under sudo: sudo -E /usr/bin/python3 -B test_module.py --repeat 2 --run-dir /home/yupeng/tasks/dnv/mirror/results/vm/final_mod
+re-executing under sudo: sudo -E /usr/bin/python3 -B test_module.py --repeat 2 --run-dir docs/evidence/mirror/vm/final_mod
 sudo: preserving the entire environment is not supported, '-E' is ignored
-[   0.22] module tests [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], 2 repeat(s), results in /home/yupeng/tasks/dnv/mirror/results/vm/final_mod, seed 1796571332
+[   0.22] module tests [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], 2 repeat(s), results in docs/evidence/mirror/vm/final_mod, seed 1796571332
 [   0.00] === module test 1 write_failure_one_leg (rep 1): Write failure on one leg: excluded before the write completes, next superblock no longer calls it healthy, its missed map has the region.
 [   0.00] started mod pid 13521 (cores 0x3, 1536 MB, wait-for-rpc)
 [   0.31] mod answers on /var/tmp/dnv_mod.sock
@@ -257,7 +257,7 @@ RESULT module.scrub rep 1 PASS (1.9 s)
 [   0.31] mod answers on /var/tmp/dnv_mod.sock
 [   0.46] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
 [   0.47] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
-[   0.47] load l15: start on m0 blocks [0, 8192) qd 8 write 60% wz 5% unmap 5% io 8 blocks seeds from 1177, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_mod/15_load_with_faults_r1/load15.journal
+[   0.47] load l15: start on m0 blocks [0, 8192) qd 8 write 60% wz 5% unmap 5% io 8 blocks seeds from 1177, range assumed zero, journal results/vm/final_mod/15_load_with_faults_r1/load15.journal (local only, not in the repo)
 [   1.70] fault 1: rpc on EE_M2
 [   1.74] agent: re-adding EE_M2 to m0
 [   3.32] fault 2: rpc on EE_M0
@@ -301,7 +301,7 @@ RESULT module.scrub rep 1 PASS (1.9 s)
 [  40.59] inject on EE_M2: read failure x1 
 [  40.62] agent: re-adding EE_M2 to m0
 [  40.74] load l15 stopped: {'name': 'l15', 'bdev': 'm0', 'state': 'stopped', 'ios': 898286, 'writes': 538699, 'write_zeroes': 45201, 'unmaps': 44864, 'reads': 359587, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 0, 'last_seed': 539876, 'violations': 0, 'violation_samples': [], 'journal_errors': 0, 'stuck': False}
-[  41.44] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_mod/15_load_with_faults_r1/load15.journal of m0 [0, 8192) took 0.7 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
+[  41.44] verify results/vm/final_mod/15_load_with_faults_r1/load15.journal (local only, not in the repo) of m0 [0, 8192) took 0.7 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
 [  42.22] legs EE_M0,EE_M1,EE_M2 equal over 32 regions (after the load)
 [  42.22] 15 faults: [('rpc', 'EE_M2'), ('rpc', 'EE_M0'), ('read', 'EE_M2'), ('write', 'EE_M1'), ('read', 'EE_M1'), ('write', 'EE_M2'), ('read', 'EE_M2'), ('write', 'EE_M2'), ('rpc', 'EE_M1'), ('pending', 'EE_M1'), ('pending', 'EE_M0'), ('write', 'EE_M1'), ('pending', 'EE_M2'), ('pending', 'EE_M0'), ('read', 'EE_M2')]
 [  43.04] stopped mod, rc 0
@@ -691,7 +691,7 @@ RESULT module.scrub rep 2 PASS (1.9 s)
 [   0.31] mod answers on /var/tmp/dnv_mod.sock
 [   0.47] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
 [   0.47] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
-[   0.47] load l15: start on m0 blocks [0, 8192) qd 8 write 60% wz 5% unmap 5% io 8 blocks seeds from 100001386, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_mod/15_load_with_faults_r2/load15.journal
+[   0.47] load l15: start on m0 blocks [0, 8192) qd 8 write 60% wz 5% unmap 5% io 8 blocks seeds from 100001386, range assumed zero, journal results/vm/final_mod/15_load_with_faults_r2/load15.journal (local only, not in the repo)
 [   1.71] fault 1: rpc on EE_M2
 [   1.74] agent: re-adding EE_M2 to m0
 [   3.32] fault 2: rpc on EE_M0
@@ -735,7 +735,7 @@ RESULT module.scrub rep 2 PASS (1.9 s)
 [  40.94] inject on EE_M2: read failure x1 
 [  40.96] agent: re-adding EE_M2 to m0
 [  41.07] load l15 stopped: {'name': 'l15', 'bdev': 'm0', 'state': 'stopped', 'ios': 910730, 'writes': 546501, 'write_zeroes': 45086, 'unmaps': 45781, 'reads': 364229, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 0, 'last_seed': 100547887, 'violations': 0, 'violation_samples': [], 'journal_errors': 0, 'stuck': False}
-[  41.80] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_mod/15_load_with_faults_r2/load15.journal of m0 [0, 8192) took 0.7 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
+[  41.80] verify results/vm/final_mod/15_load_with_faults_r2/load15.journal (local only, not in the repo) of m0 [0, 8192) took 0.7 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
 [  42.38] legs EE_M0,EE_M1,EE_M2 equal over 32 regions (after the load)
 [  42.38] 15 faults: [('rpc', 'EE_M2'), ('rpc', 'EE_M0'), ('read', 'EE_M2'), ('write', 'EE_M1'), ('read', 'EE_M1'), ('write', 'EE_M2'), ('read', 'EE_M2'), ('write', 'EE_M2'), ('rpc', 'EE_M1'), ('pending', 'EE_M1'), ('pending', 'EE_M0'), ('write', 'EE_M1'), ('pending', 'EE_M2'), ('pending', 'EE_M0'), ('read', 'EE_M2')]
 [  43.15] stopped mod, rc 0

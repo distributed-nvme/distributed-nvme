@@ -4,9 +4,9 @@ export const meta = {
   phases: [{ title: 'Verify', detail: 'four skeptics: two on Linux host source, one design breaker, one on prior art' }],
 }
 
-const SPDK = '/home/yupeng/tasks/dnv/distributed-nvme/spdk-26.09'
-const SPEC = '/home/yupeng/tasks/dnv/distributed-nvme/ticket-admission-spec.md'
-const NOTES = '/tmp/claude-1000/s/625228619672/scratchpad/review'
+const SPDK = 'spdk-26.09'
+const SPEC = 'docs/investigation/context/ticket-admission-spec.md'
+const NOTES = '<scratch>/review'
 
 const COMMON = `You are a skeptical verifier. A reviewer is preparing an opinion on an architecture plan for a distributed NVMe-oF block storage system (dnv). The plan: rebuild the data plane on SPDK; let several controller nodes (CN) be active for one volume at once, all reporting ANA optimized, with Linux hosts doing round robin over them; each CN exports the same raid0 over "slice" devices; each slice (a thin lvol store on a 3-member raid1 over disk nodes) is owned by exactly one CN, and the other CNs relay IO for that slice to its owner over NVMe/TCP. A design document, the "ticket spec" at ${SPEC}, is meant to stop stale writes (a delayed write that lands after newer data) in this multi-path setup: every write carries a ticket, which is a counter value of the slice's owner that provably predates the moment the host sent the write; the ticket comes from a per-queue slot table indexed by the command identifier (CID), where each slot holds the owner's counter value sampled when the previous completion was sent on that slot; the owner refuses a write if a newer overlapping write was accepted after the ticket value.
 

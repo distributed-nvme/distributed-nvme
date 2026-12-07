@@ -1,7 +1,18 @@
 # dnv_mirror implementation architecture
 
-How the code in this folder realizes `mirror-design/DESIGN.md`
-(`/home/yupeng/tasks/dnv/distributed-nvme/mirror-design/`, read-only). The
+> **Carried document** (2026-12-06). This file is the entry to `mirror/docs/` (with `review/`), the
+> notes of the mirror's worktree on the original desktop. Their layout changed: paths that meant
+> the worktree were rewritten mechanically to this folder's layout (`module/` became
+> `mirror/module/`, `test/` `mirror/test/`, `spdk/` `spdk-26.09/`, `spdk-rel` `spdk-26.09-rel`,
+> `mirror-design/` `mirror/design/`, `review/` `mirror/docs/review/`, `results/`
+> `docs/evidence/mirror/` where carried, else marked "(local only, not in the repo)"; `app/`,
+> `python/`, `mk/`, `scripts/`, `build/` and `build-rel/` kept their paths); nothing else changed.
+> SPDK paths without a prefix (`lib/bdev/bdev.c`) mean SPDK's own tree. `<test-vm>`, `<scratch>`
+> (a session folder, not kept), `<project-root>` and `<mirror-worktree>` (two checkouts on that
+> desktop) are labels.
+
+How the code in this folder realizes `mirror/design/DESIGN.md`
+(`mirror/design/`, read-only). The
 design is the authority; this file only fixes the choices the design leaves
 to the implementation and the protocols between source files. Where this
 file had to read the design one way, `DESIGN_ISSUES.md` says why.
@@ -9,7 +20,7 @@ file had to read the design one way, `DESIGN_ISSUES.md` says why.
 ## Layout
 
 ```
-module/                       the out-of-tree module (libdnv_mirror.a)
+mirror/module/                the out-of-tree module (libdnv_mirror.a)
   include/dnv_mirror.h        public C API: dnv_mirror_lease_flag()
   dnv_mirror_format.[ch]      on-disk format, start rule, saved maps (pure)
   dnv_bitmap.h                atomic region bitmap (header-only)
@@ -26,17 +37,17 @@ module/                       the out-of-tree module (libdnv_mirror.a)
   Makefile
 app/dnv_tgt/                  test application (spdk_tgt-like) + dnvtest
 python/                       RPC client helpers
-test/unit/                    CUnit tests (desktop)
-test/harness/                 VM scripts: processes, agent stand-in, checker,
+mirror/test/unit/             CUnit tests (desktop)
+mirror/test/harness/          VM scripts: processes, agent stand-in, checker,
                               module tests, NVMe-oF scenarios
-spdk/                         SPDK v26.09 clone (submodules), build tree
+spdk-26.09/                   SPDK v26.09 clone (submodules), build tree
 ```
 
-Build: `make` at the top builds `module/libdnv_mirror.a`, `build/bin/dnv_tgt`
-and the unit tests against `spdk/build` through pkg-config
-(`spdk/build/lib/pkgconfig`), only `spdk/include/spdk` headers for the
-module. Unit tests may also use `spdk/include/spdk_internal/mock.h` and
-`spdk/test/common/lib/*` (test-only).
+Build: `make` at the top builds `mirror/module/libdnv_mirror.a`, `build/bin/dnv_tgt`
+and the unit tests against `spdk-26.09/build` through pkg-config
+(`spdk-26.09/build/lib/pkgconfig`), only `spdk-26.09/include/spdk` headers for the
+module. Unit tests may also use `spdk-26.09/include/spdk_internal/mock.h` and
+`spdk-26.09/test/common/lib/*` (test-only).
 
 ## Threads (DESIGN 6.1)
 

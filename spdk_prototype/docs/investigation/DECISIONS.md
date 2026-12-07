@@ -1,5 +1,9 @@
 # Decisions: what is settled, what is open
 
+> Carried 2026-12-06 with the investigation record; only references that left the record were
+> rewritten (mechanically), nothing else changed. SPDK paths without a prefix mean SPDK's own tree;
+> labels: the note atop [README.md](README.md).
+
 Last change: 2026-12-05. Keep this file current: when the author decides something, move it
 from part 2 to part 1 with the date and the author's words.
 
