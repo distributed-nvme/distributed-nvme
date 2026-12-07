@@ -393,7 +393,11 @@ static void world_init(int nhealthy)
 	m->legset = DNV_LS_MAKE((1u << nhealthy) - 1, 0, 3);
 	g_nmsg = 0; g_nio = 0; g_now = 0; g_nsb = 0; g_done = 0; g_nbdev = 0; g_auto_sb = true; g_sb_requests = 0; g_epoch_flips = 0; g_closes = 0;
 	g_io_hook = NULL;
-	assert(dnv_fill_init(m) == 0);
+	/* Not inside assert(): with -DNDEBUG (the release build) the call would vanish. */
+	if (dnv_fill_init(m) != 0) {
+		fprintf(stderr, "FAIL %s:%d: dnv_fill_init\n", __FILE__, __LINE__);
+		exit(1);
+	}
 }
 static int g_stopped;
 static void stop_cb(struct dnv_mirror *m, void *arg) { g_stopped++; }
