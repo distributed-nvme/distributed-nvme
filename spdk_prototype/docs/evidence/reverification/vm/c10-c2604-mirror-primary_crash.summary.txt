@@ -1,0 +1,14 @@
+# suite mirror on the mirror-vm, stage c2604-dnv-debug (2026-12-07T02:08:53-08:00)
+# source: spdk_prototype commit=6493acd7f0814b3cb890fc0a19b911eb854c3106 tree=caa8331dbd7695f49cf38d9cd46d332642b23a3c variant=debug kind=dnv dnv_tgt=fork fsuite=fork spdk=v26.09@0bbb7fe4dccf arch=x86-64-v3
+# stage manifest sha256: e509ced9d411346777307fc0a48bcd2c9bf3eb5680c346a4fd3993e2d71080a2 (the stage on the VM matched it before the run)
+## mirror exit=0 seconds=20
+### vm/harness/20261207-100832/summary.txt
+
+test                 rep  res    seconds  reason
+------------------  ----  ----  --------  ------------------------------
+nvmf.primary_crash     1  PASS      19.4
+
+1 passed, 0 failed, 1 total
+# logs collected from the VM: 1 of 1 step(s)
+# sanitizer report lines in the logs: 0
+# VERDICT: PASS

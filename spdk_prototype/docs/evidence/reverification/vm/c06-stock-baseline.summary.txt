@@ -1,0 +1,44 @@
+# suite stock-baseline on the blobstore-vm, stage stock-debug (2026-12-07T02:03:05-08:00)
+# source: spdk_prototype commit=01ded271edda43c8cc1c7334730a579af7ab5495 tree=c357a650b9b4b43058e73b793c803f910a739de1 variant=debug kind=stock dnv_tgt=none fsuite=220bc1f52e5f163cee1e00f099607c9cf55d091c spdk=v26.09@0bbb7fe4dccf arch=x86-64-v3
+# stage manifest sha256: 8e0b8d210b3b06e6f1fe434ea9379aee072af4200ad78669d7fb69c7e0fdefad (the stage on the VM matched it before the run)
+## smoke exit=0 seconds=8
+DNV-RESULT smoke.smoke PASS recovery-ran(expected)
+## bsinspect_selftest exit=0 seconds=11
+DNV-RESULT bsinspect_selftest.offline PASS crc32c vectors and synthetic image ok
+DNV-RESULT bsinspect_selftest.clean_image PASS md_start=4 used_md=7 bsilv=page:3 root_used=209 crc=spdk-match
+DNV-RESULT bsinspect_selftest.dirty_image PASS clean=0 after kill -9; used-md refused
+DNV-RESULT bsinspect_selftest.corrupt PASS md page 3: bsinspect crc_ok=0, find/root-free/chain exit 3, SPDK logs crc mismatch
+## zero_on_alloc exit=1 seconds=10
+DNV-RESULT zero_on_alloc.old_bytes FAIL zoa=0 t1_write_rc=0 pattern_ok=1 alloc=1 rest_of_cluster: nonzero=1044480 a5=1044480 of 1044480 (old bytes of the deleted lvol visible in the new thin cluster)
+DNV-RESULT zero_on_alloc.wz_noop FAIL zoa=0 oncs=301 bdev_wz=true dlfeat=0 wz_rc=0/0 alloc_whole=1 alloc_4k=1 lvol_write_ops_delta=0 debug_allocs=2 c0_nonzero=0 c2_nonzero=1044480 c2_a5=1044480 info_kernel_zeroout(rc=0 alloc=1) (Write Zeroes reached the lvol natively and allocated clusters) (4 KiB Write Zeroes exposed old bytes in the rest of its new cluster)
+DNV-RESULT zero_on_alloc.wz_allocated PASS zoa=0 write_rc=0 wz_rc=0 alloc=0 block0_ok=1 block1_nonzero=0 block2_ok=1
+## alloc_window exit=1 seconds=15
+DNV-RESULT alloc_window.alloc_window FAIL held=extent-page-write@lba6 A@core2,B@core3 B-data-on-disk@lba4609 B-acked(rc=0-while-A-held)-but-reads-zeros-after-kill9+reload
+## snapshot_md0_race exit=1 seconds=12
+DNV-RESULT snapshot_md0_race.md0_race FAIL REPRODUCED in round 1 of 10 (10s): bdevperf aborted on assert(ctx->extent_page != 0)
+## failing_base_teardown exit=1 seconds=131
+DNV-RESULT failing_base_teardown.resize_dirty FAIL resize-failed(precondition-ok) bdev_error_delete-no-answer-in-60s CN-alive,lvstores-listed=1,M0-claimed=true log:'Could not close blob on lvol'
+DNV-RESULT failing_base_teardown.takeover_dirty FAIL disk-clean=1-after-stop loaded(recovery=no,writes=0) rename-failed(precondition-ok) bdev_error_delete-no-answer-in-60s CN-alive,lvstores-listed=1,A0-claimed=true log:'Could not close blob on lvol'
+## growth_reserve exit=1 seconds=8
+DNV-RESULT growth_reserve.grow_past_one_page FAIL no-reserve-param(stock) gap=1(calc 1) N_max=32728 grow-to-40GiB(C1=40960)-failed:'No space left on device' total_data_clusters=2047
+DNV-RESULT growth_reserve.reported_max FAIL gap=3(calc 3) reported_max_growable_size=32728MiB(expected 98264MiB) (below-store-size-65536MiB) grow-95GiB-ok grow-to-N_max=98264-ok grow-past-N_max-ENOSPC-ok
+## no_space_status exit=1 seconds=9
+DNV-RESULT no_space_status.dd_errno FAIL dd at chunk 254 (store full, free0=254) failed in 0.01s without ENOSPC: 'dd: error writing '/dev/nvme0n1': Input/output error'
+DNV-RESULT no_space_status.nvme_status FAIL nvme write to unallocated LBA 196608: exit=1 'NVMe status: Internal Error: The command was not completed successfully due to an internal error(0x6)' (want Capacity Exceeded, sc 0x81)
+DNV-RESULT no_space_status.readback PASS all 254 MiB written before the store filled read back
+## md_exhaustion exit=1 seconds=22
+DNV-RESULT md_exhaustion.acked_writes_durable FAIL E=485 (auto 485, F=3887): trigger write at range 486 acknowledged (dd 0, read before kill: ok) and lost after kill -9 + recovery (reads zero; recovery=yes)
+## failed_load_clean_flag exit=1 seconds=6
+DNV-RESULT failed_load_clean_flag.clean_flag FAIL failed load (name collision, -EEXIST) marked dirty Y clean: clean 0->1; super changed: clean:0->1 crc:0xa80cac15->0xd03a31a7 crc_calc:0xa80cac15->0xd03a31a7 ; failed-load-ran-recovery log:EEXIST y0-released
+DNV-RESULT failed_load_clean_flag.sanity_reload PASS lvol-dup/t-loaded no-recovery (Y was marked clean by the failed load)
+## hotremove_during_load exit=1 seconds=66
+DNV-RESULT hotremove_during_load.hotremove_during_load FAIL delete-no-answer-in-60s lvstores-left=1 lvol-bdevs-left=1 clean=0(ok) [z0-claimed=true hotremove-unload-logged=0 load-rc=0 delete-at=0.440s load-end=3.805s reads=76] reload-ok(recovery)
+## recovery_validation exit=1 seconds=19
+DNV-RESULT recovery_validation.sanity PASS store, keep13 (3 blocks) and chain13 (300 blocks, md chain of 2 pages) intact after kill -9 and reload; recovery-ran
+DNV-RESULT recovery_validation.bad_chain_page FAIL store loaded despite a bad page in chain13's md chain (md page 305, byte 100 flipped): stores=1 lvols=[keep13] (chain13 missing); only 'Metadata page 305 crc mismatch for blobid 0x100000003' logged (2 time(s)); free_clusters=16025 vs 15725 after the intact recovery
+# cases: 23 reported (PASS 9, FAIL 14, other 0); 23 expected
+# expected outcome: 23 of 23 as expected (0 differ, 0 missing, 0 unexpected)
+# scripts: 12 run, each finished as expected
+# logs collected from the VM: 12 of 12 step(s)
+# sanitizer report lines in the logs: 0
+# VERDICT: PASS

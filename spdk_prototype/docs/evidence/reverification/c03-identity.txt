@@ -1,0 +1,17 @@
+ref: HEAD = 4efecc1c87adc9a050a609062e9fa6fed9c35d23 tree a63a916eca64e0a1747296ca5aa0fd9f73d63e3e
+== item 1: import commit = v26.09 (27 files)
+== items 2 and 3: the 30 replayed commits
+   30 commits checked
+== item 4: final fork tree = series tip (65 files, 17 executable)
+   files 65 executable 17
+== item 5: git diff <replay tip> HEAD -- spdk_prototype/blobstore/spdk (empty, or only rule-f commits)
+   empty
+== 4.4: verbatim imports (blob id and mode per file, in the import commit found by subject)
+   import 33 (spdk_prototype: import dnv_mirror as developed): 40 files, commit a33946706275
+   import 34 (spdk_prototype: import the mirror design and notes): 17 files, commit 40bb232fb333
+   import 35 (spdk_prototype: import the blobstore documents): 24 files, commit e060cee2a705
+   import 36 (spdk_prototype: import the move-to-SPDK investigation record): 98 files, commit 8fb3a5705dc3
+   import 37 (spdk_prototype: import old test summaries): 92 files, commit 8489ea2b5471
+== tracked files outside spdk_prototype/ other than LICENSE
+== gitlinks: 0
+CHECK 3 PASS

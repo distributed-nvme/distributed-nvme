@@ -187,9 +187,11 @@ and reports CAUGHT or MISSED (design/TEST_PLAN.md section 6):
 | `equalize_no_todo` | an equalize marks the region in the todo of non-healthy legs (`DESIGN_ISSUES.md` 1, 13) |
 | `tombstone_first` | the removed leg's own copy comes after the remove (9.5; `DESIGN_ISSUES.md` 11) |
 
-The recorded result: 10 CAUGHT, `no_epoch_drain` MISSED. `no_freeze_guard` was caught by one of
-two runs of `deposed_primary` (its prediction: "may catch it"); why every trial run misses it is
-under review (top README, section 7).
+The recorded result: 10 CAUGHT, `no_epoch_drain` MISSED. `no_freeze_guard` is caught only by a
+timing window of `deposed_primary` (its prediction: "may catch it"): when writes are parked as the
+lease freezes the mirror, about one run in seven. The recorded run caught it in 1 of 2; the
+re-verification missed it with `--repeat 2` and caught it with `--repeat 20` (top README, section 7;
+[docs/evidence/reverification/](../docs/evidence/reverification/README.md)). Use `--repeat 20`.
 
 ## Open items
 

@@ -371,10 +371,28 @@ Process:
   was started on the build host with `--list`, which only prints its table. The rule says the
   harness runs only on a test VM. Nothing else of the harness, and no SPDK program, ran on a build
   host.
+- A second rule slip, reported: a reviewer that fixed the harness ran a stubbed copy of
+  `run_all.sh` on the build host (its `sudo` replaced by a script that only printed its arguments)
+  to test argument forwarding. It could not start anything.
+- A slip outside the folder, reported: a git bundle meant for the work folder was written into the
+  repository's root for a few seconds (a relative path given to `git -C`) and removed at once.
 - Diagnosis of the mutant `no_freeze_guard` (README, section 7): the mirror worktree's own old
   mutant binary was run on the mirror VM with the current harness, and removed afterwards. It
   misses the mutant the same way, so the new build (the fork inside `dnv_tgt`, the CPU baseline) is
-  not the cause. Why every trial run misses it is under review; the question is the owner's.
+  not the cause. A run of 20 repetitions then caught it 3 times, with the recorded failure ("the
+  load did not stop: IO stuck in flight"): the test catches it in about one run in seven.
+- Check 8 ran the mutants twice: with the recorded options (`--repeat 2 --timeout 300`) and with 20
+  repetitions. The plan named no repetition count; more repetitions only make a mutant easier to
+  catch, and stricter for the mutant judged equivalent. The check is judged on the 20-repetition
+  run (10 CAUGHT, `no_epoch_drain` MISSED in all 20); the recorded options gave 9 CAUGHT. This is
+  the owner's to accept or overrule.
+- Known nits left in code files, because any change there would have meant repeating the whole
+  verification: `make check` and some script comments cite the implementation plan by section
+  number ("plan 7.6"), a document that is not in the repository; `mk/fork.mk`'s checksum message
+  gives the steps in the wrong order (README section 9 has the right order); the `--help` of
+  `scripts/bootstrap.sh` and `scripts/lint-rpc.sh` prints two or three lines of code, and the usage
+  text of `scripts/nm-audit.sh` stops mid-sentence; the header of `scripts/vm-run.sh` gives an older
+  order of its steps (README section 4 has the right one).
 
 ## Bugs fixed under the stop rules (rule f)
 
@@ -398,8 +416,8 @@ No file under `blobstore/spdk/` was changed after the replay.
 
 ## Verification
 
-The eleven checks of [README.md](../README.md), section 7, all on the same code; the gates use a
-fresh clone. Expected, from the recorded runs: fork unit tests 805, 55, 58; the mirror's six unit
+The eleven checks of [README.md](../README.md), section 7, all on the same code (the code did not
+change after the functional checks; only documentation did); the gates use a fresh clone. Expected, from the recorded runs: fork unit tests 805, 55, 58; the mirror's six unit
 programs pass; the F-suite 37 of 37 on `dnv_tgt` (debug with sanitizers, release); the stock
 baseline 14 FAIL and 9 PASS by name; SPDK's four suites exit 0 (70 and 2 `END TEST` lines); the
 mirror module tests 40 of 40 and NVMe-oF scenarios 16 of 16; 10 mutants CAUGHT and
@@ -409,8 +427,25 @@ folder.
 
 Before the verification: the planning session's compile, link and unit-test runs passed, and the
 trial runs of every suite on the two test VMs gave the recorded results, except the mutant
-`no_freeze_guard` (under review).
+`no_freeze_guard` (see Deviations).
 
-The verified tree id, the final commit and the date are recorded here once the matrix has passed.
+**Result, 2026-12-07: all eleven checks passed**, check 8 judged on the 20-repetition mutant run
+(Deviations). The numbers: fork unit tests 805, 55, 58 and the mirror's six programs, no sanitizer
+report; identity of the 31 import and replay commits and of every verbatim import; `make check` and
+`make lint-rpc` clean, the mirror's model output identical to the record; the F-suite 37 of 37 on
+`dnv_tgt` in debug with sanitizers and in release; the stock baseline 14 FAIL and 9 PASS by name;
+SPDK's four suites exit 0 with 70, 0, 0 and 2 `END TEST` lines, debug and release; the mirror module
+tests 40 of 40 and NVMe-oF scenarios 16 of 16; mutants 10 CAUGHT and `no_epoch_drain` MISSED; speed
+completes with numbers next to the recorded ones; clean `ubuntu:24.04` and `ubuntu:26.04` containers
+build and pass the unit tests and `make check`; their stages pass the smoke run on the VMs; a reader
+with no context answered ten of ten questions from the folder. Summaries:
+[evidence/reverification/](evidence/reverification/README.md).
 
-<!-- reverification results: filled in after the verification matrix -->
+The verified tree: the repository tree `a63a916eca64e0a1747296ca5aa0fd9f73d63e3e`, the tip of the
+work branch after the fix-up commits were folded into the commits they corrected (the fold kept the
+tree; the 31 import and replay commits kept their ids). The functional checks ran on the code of the
+commit "background digest of main" (its `spdk_prototype` tree `c357a650b9b4b43058e73b793c803f910a739de1`);
+the commits after it change documentation only. The container builds (checks 9 and 10) used the
+commit that added the entry documents, before the documentation fixes of check 11; the identity
+(check 3) was checked on the folded branch. This section is added by the last commit,
+"spdk_prototype: summaries of the re-verification", which changes documentation only.

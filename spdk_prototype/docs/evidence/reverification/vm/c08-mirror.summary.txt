@@ -1,0 +1,69 @@
+# suite mirror on the mirror-vm, stage dnv-debug (2026-12-07T01:37:01-08:00)
+# source: spdk_prototype commit=01ded271edda43c8cc1c7334730a579af7ab5495 tree=c357a650b9b4b43058e73b793c803f910a739de1 variant=debug kind=dnv dnv_tgt=fork fsuite=fork spdk=v26.09@0bbb7fe4dccf arch=x86-64-v3
+# stage manifest sha256: 649b2dfa724d34f8d1bb2250c03c2755da010e0ea2785f855af72dff1c68fff9 (the stage on the VM matched it before the run)
+## mirror exit=0 seconds=579
+### vm/harness/20261207-092721/summary.txt
+
+test                               rep  res    seconds  reason
+--------------------------------  ----  ----  --------  ------------------------------
+module.write_failure_one_leg         1  PASS       3.4
+module.write_failure_all_legs        1  PASS       2.6
+module.read_failure                  1  PASS       1.4
+module.deadline                      1  PASS       2.4
+module.readd_with_map                1  PASS       2.7
+module.readd_without_map_and_add     1  PASS       2.3
+module.replace                       1  PASS       8.3
+module.remove                        1  PASS       1.5
+module.unclean_start                 1  PASS       2.7
+module.orderly_stop_clean_start      1  PASS       5.4
+module.refused_and_forced_start      1  PASS       1.8
+module.freeze                        1  PASS       7.5
+module.lease_loss                    1  PASS       6.7
+module.scrub                         1  PASS       1.8
+module.load_with_faults              1  PASS      44.0
+module.start_superblock_failure      1  PASS       1.5
+module.anchor_rule                   1  PASS       4.0
+module.superblock_targets            1  PASS       3.9
+module.ack_waits_for_exclusion       1  PASS       2.2
+module.equalize_marks_out_leg        1  PASS       2.8
+module.write_failure_one_leg         2  PASS       1.5
+module.write_failure_all_legs        2  PASS       2.6
+module.read_failure                  2  PASS       1.4
+module.deadline                      2  PASS       2.4
+module.readd_with_map                2  PASS       2.7
+module.readd_without_map_and_add     2  PASS       2.3
+module.replace                       2  PASS       8.3
+module.remove                        2  PASS       1.5
+module.unclean_start                 2  PASS       2.8
+module.orderly_stop_clean_start      2  PASS       5.4
+module.refused_and_forced_start      2  PASS       1.8
+module.freeze                        2  PASS       7.5
+module.lease_loss                    2  PASS       6.7
+module.scrub                         2  PASS       1.9
+module.load_with_faults              2  PASS      44.1
+module.start_superblock_failure      2  PASS       1.4
+module.anchor_rule                   2  PASS       3.9
+module.superblock_targets            2  PASS       3.9
+module.ack_waits_for_exclusion       2  PASS       2.2
+module.equalize_marks_out_leg        2  PASS       2.7
+nvmf.primary_crash                   1  PASS      20.3
+nvmf.takeover_dn_down                1  PASS      15.3
+nvmf.silent_dn                       1  PASS      18.6
+nvmf.stuck_write                     1  PASS      11.0
+nvmf.deposed_primary                 1  PASS      22.9
+nvmf.planned_handover                1  PASS      14.9
+nvmf.replace_across_dns              1  PASS       8.9
+nvmf.full_stack_standin              1  PASS      63.6
+nvmf.primary_crash                   2  PASS      19.4
+nvmf.takeover_dn_down                2  PASS      15.2
+nvmf.silent_dn                       2  PASS      34.4
+nvmf.stuck_write                     2  PASS      10.2
+nvmf.deposed_primary                 2  PASS      20.9
+nvmf.planned_handover                2  PASS      14.9
+nvmf.replace_across_dns              2  PASS       8.7
+nvmf.full_stack_standin              2  PASS      61.9
+
+56 passed, 0 failed, 56 total
+# logs collected from the VM: 1 of 1 step(s)
+# sanitizer report lines in the logs: 0
+# VERDICT: PASS

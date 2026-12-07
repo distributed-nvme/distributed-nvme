@@ -139,7 +139,8 @@ wrong `-L` order, or a stock program copied into a stage).
 **Unit tests**, on the build host: `make unit-run UT="blob_ut lvol_ut vbdev_lvol_ut"` (or
 `make unit-run` for all nine programs). Expected: `blob_ut` 805 tests, `lvol_ut` 55,
 `vbdev_lvol_ut` 58, all pass, no sanitizer report (stock v26.09: 500, 37, 23). The runner fails
-when a count differs from the recorded one.
+when a count differs from the recorded one. (The write-up also counts `blob_bdev_ut`, 8 tests: it
+tests SPDK's `module/blob/bdev`, which the series does not change, so it is not built here.)
 
 **The F-suite**, on a test VM only: 14 scripts, 37 cases, in `spdk/test/lvol/dnv/`. Each prints
 `DNV-RESULT <script>.<case> PASS|FAIL|INCONCLUSIVE <detail>` and exits non-zero when a case did not
@@ -202,8 +203,9 @@ The owner's; nothing here settles them. Details and options: write-up section 2.
 
 - **D1** Review 29523 makes a dirty load of the whole store fail after an interrupted multi-page
   blob delete. Options: add the draft fix "13a" before it (recommended in the write-up; the draft
-  is in `docs/evidence/blobstore/20261206-0234-p13-29523/fixer/`, tested only on an older base),
-  record the risk, or drop 29523.
+  is in [docs/evidence/blobstore/20261206-0234-p13-29523/fixer/](../docs/evidence/blobstore/20261206-0234-p13-29523/fixer/) (from the top of the folder), tested only on an older base),
+  record the risk, or drop 29523. (The replayed commits are not rewritten: A or C would now be new
+  commits on top of the fork.)
 - **D2** Keep the snapshot-failure commit and the rename commit (kept)? Fix seven more failure-path
   bugs of stock snapshot and clone, or leave them recorded (recorded)?
 - **D3** The create-tracking commit (the last of the series): keep (current), drop, or reduce.

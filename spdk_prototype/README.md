@@ -20,14 +20,13 @@ This folder holds the two prototypes of that move, in one build:
 
 One program, `dnv_tgt` ([app/dnv_tgt/](app/dnv_tgt/)), holds SPDK, the forked lvol stack,
 `dnv_mirror` and a few test RPCs; both test suites run against it. Apart from the repository's
-`LICENSE` (one level up), the `main` branch and the public repository, the folder needs nothing
-outside itself. The carried documents still name files of the original work that were not carried,
+`LICENSE` (one level up), the `main` branch, the public repository and what section 3 downloads
+(SPDK v26.09 from github.com, Ubuntu packages), the folder needs nothing outside itself. The carried documents still name files of the original work that were not carried,
 marked "(local only, not in the repo)" ([docs/HISTORY.md](docs/HISTORY.md), "Reading carried documents").
 
-**Status:** assembled on 2026-12-06 and 2026-12-07 from the two prototypes, finished and tested
-before. Unit tests and trial runs of every suite gave the recorded results, except one mutant
-under review. The re-verification and its results: [section 7](#7-state).
-<!-- status: the verified commit, its tree id and the date go here after the verification matrix -->
+**Status:** assembled on 2026-12-06 and 2026-12-07 from the two prototypes and re-verified on
+2026-12-07: all eleven checks of [section 7](#7-state) passed on this code (repository tree
+`a63a916e`; one deviation: the mutants ran 20 times, see section 7).
 
 ## 2. Rules
 
@@ -42,7 +41,7 @@ These rules outlive the job that assembled the folder; they replace the mirror's
    - Tests run only from a *stage* (a directory shaped like an SPDK tree) that
      [scripts/vm-run.sh](scripts/vm-run.sh) copies to the VM named in `local.env`.
    - [scripts/vm-setup.sh](scripts/vm-setup.sh) writes the marker file `/etc/dnv-test-vm` on the VM.
-     Without it nothing starts SPDK: the VM-side wrapper ([scripts/vm/run.sh](scripts/vm/run.sh)),
+     Without it none of the scripts starts SPDK (the binaries themselves carry no check): the VM-side wrapper ([scripts/vm/run.sh](scripts/vm/run.sh)),
      the staged copies of SPDK's `test/common/autotest_common.sh` and of the fork's
      `test/lvol/dnv/issue3113_md0_race.sh`, and the mirror harness (`run_all.sh`, `common.py`) all
      refuse. Only the staged copies get the check; `blobstore/spdk/` stays as it is.
@@ -70,14 +69,14 @@ These rules outlive the job that assembled the folder; they replace the mirror's
 
 Supported build hosts: x86-64 with AVX2, Ubuntu 24.04 or 26.04, native or WSL2 (WSL2 itself is not
 tested; read [section 10](#10-wsl2-and-a-first-run-on-a-new-machine) first). The build needs about
-10 GB of disk, network access to github.com once, and no root except for installing packages.
+10 GB of disk, network access to github.com during the bootstrap, and no root except for installing packages.
 
 ```
 git clone https://github.com/distributed-nvme/distributed-nvme.git
 cd distributed-nvme
 git checkout dev
 cd spdk_prototype
-scripts/install-deps.sh               # prints the one apt command
+scripts/install-deps.sh               # prints the apt command line
 scripts/install-deps.sh --yes         # runs it (as root or through sudo)
 scripts/bootstrap.sh                  # clones SPDK v26.09 into spdk-26.09/ and builds it (debug, ASan, UBSan)
 scripts/bootstrap.sh --release        # adds spdk-26.09-rel/ (release); needed for VARIANT=release
@@ -156,12 +155,12 @@ Then the suites, one at a time per VM (each script has `--help`):
 |---|---|---|
 | `scripts/vm-run.sh f-smoke` | one F-suite script (`f-<name>` for any of the 14) | `DNV-RESULT smoke.smoke PASS` |
 | `scripts/vm-run.sh --rounds 5 fsuite` | the 14 F-suite scripts on `dnv_tgt`, debug with sanitizers | 37 of 37 `DNV-RESULT` lines PASS, no sanitizer report |
-| `scripts/vm-run.sh --variant release --rounds 30 fsuite` | the same, release (about 30-35 minutes) | 37 of 37 PASS |
+| `scripts/vm-run.sh --variant release --rounds 30 fsuite` | the same, release (about 25 minutes) | 37 of 37 PASS |
 | `scripts/vm-run.sh stock-baseline` | the 12 first-version F-suite scripts on stock SPDK | 23 cases, 14 FAIL and 9 PASS by name, as recorded (FAIL is the expected outcome here) |
 | `scripts/vm-run.sh spdk-all` (also with `--variant release`) | SPDK's `lvol.sh`, `blobstore_grow.sh`, `max_growable.sh`, `nvmf_lvs_grow.sh` with fork-linked programs | each exits 0; `END TEST` lines 70, 0, 0, 2 |
 | `scripts/vm-run.sh mirror --repeat 2` | the mirror harness: 20 module tests and 8 NVMe-oF scenarios, twice | 56 passed (module 40 of 40, NVMe-oF 16 of 16), no sanitizer report |
-| `scripts/vm-run.sh mutants --repeat 2 --timeout 300` | 11 broken builds of the module against the tests that should catch them | 10 CAUGHT, `no_epoch_drain` MISSED (judged equivalent); see section 7 |
-| `scripts/vm-run.sh --variant release speed --reps 3` | the mirror's speed measurements | completes (a measurement, not a gate); item 5 as [mirror/README.md](mirror/README.md) says |
+| `scripts/vm-run.sh mutants --repeat 2 --timeout 300` | 11 broken builds of the module against the tests that should catch them | 10 CAUGHT, `no_epoch_drain` MISSED (judged equivalent; recorded over two runs, 8 + 2, after tests 19 and 20 were added); any other MISSED mutant makes the run exit 1 (VERDICT FAIL). `no_freeze_guard` is caught only by a timing window (about one run in seven): use `--repeat 20`, section 7 |
+| `scripts/vm-run.sh --variant release speed --reps 3` | the mirror's speed measurements | completes (a measurement, not a gate); with 2048 hugepages item 5 ends "Cannot allocate memory" and the run exits 1 (VERDICT FAIL) as recorded: measure it with `--only 5 --replace-leg-mb 256` ([mirror/README.md](mirror/README.md)) |
 
 The mirror suites use `DNV_TEST_VM_MIRROR` when it is set, else `DNV_TEST_VM`. Each call locks the
 build host, checks the VM's marker, locks the VM, deploys the stage, cleans the VM, runs the
@@ -190,7 +189,7 @@ app/dnv_tgt/            dnv_tgt and its test RPCs (dnvtest)
 python/                 dnv_rpc.py: a JSON-RPC client for SPDK and dnv_mirror
 docs/background/        a digest of dnv's main branch, with pointers into it
 docs/investigation/     the record of the move-to-SPDK investigation (carried whole)
-docs/evidence/          summaries of test runs: blobstore/ and mirror/ (old runs)
+docs/evidence/          summaries of test runs: blobstore/ and mirror/ (old runs), reverification/
 docs/HISTORY.md         how this folder was assembled; how to read carried documents
 ignored, made by the scripts: spdk-26.09/, spdk-26.09-rel/ (SPDK clones), build/, build-rel/,
                         results/, local.env
@@ -258,31 +257,33 @@ path: [docs/investigation/](docs/investigation/README.md) (start with `SUMMARY.m
 
 ## 7. State
 
-Before the re-verification, the planning session (2026-12-06) built the fork, `dnv_tgt` and SPDK's
-programs and ran the unit tests, all passing, but no SPDK program. Trial runs of every suite of
-section 4 on two test VMs, from the uncommitted work tree, gave the recorded results except one,
-under review: the mutant `no_freeze_guard`, CAUGHT in one of two recorded runs, is MISSED in every
-trial, also with the mirror's old binary. Trials are not gates. The re-verification, the owner's
-decision, is eleven checks on the same code, gates from a fresh clone. Expected results:
+The re-verification (the owner's decision) is eleven checks on the same code (the functional ones
+from stages built in a fresh clone, the containers one documentation commit later, the identity on
+the final branch; the differences are documentation only). All passed on 2026-12-07; the summaries are in
+[docs/evidence/reverification/](docs/evidence/reverification/README.md).
 
-| # | Check | Pass when |
-|---|---|---|
-| 1 | fresh clone, bootstrap both variants, `make` both | builds finish, `-Werror` clean, guard and audit clean |
-| 2 | unit tests (debug) | 805, 55, 58 tests and the mirror's six programs pass; no sanitizer report |
-| 3 | identity of the replay and the imports | the fork equals the old series commit by commit; imports byte-identical |
-| 4 | `make check`, `make lint-rpc`, the mirror model | all clean; 130 citations found; model results as its README states |
-| 5 | F-suite on `dnv_tgt`, debug (5 rounds) and release (30 rounds) | 37 of 37 PASS each; no sanitizer report |
-| 6 | stock baseline | the 14 FAIL and 9 PASS of the record, by name |
-| 7 | SPDK's four suites, debug and release | each exits 0; `END TEST` lines 70 and 2 |
-| 8 | mirror harness, mutants, speed | 40 of 40, 16 of 16; 10 CAUGHT, `no_epoch_drain` MISSED; speed completes |
-| 9 | clean containers `ubuntu:24.04` and `ubuntu:26.04` | clone, deps, bootstrap, `make`, `make unit-run`, `make check` succeed |
-| 10 | the container builds on a VM (smoke) | preflight, two F-suite scripts, two mirror tests pass |
-| 11 | a reader with no context follows this README | answers from the folder alone; builds and runs the unit tests |
+| # | Check | Pass when | Result |
+|---|---|---|---|
+| 1 | fresh clone, bootstrap both variants, `make` both | builds finish, `-Werror` clean, guard and audit clean | PASS |
+| 2 | unit tests (debug) | 805, 55, 58 tests and the mirror's six programs pass; no sanitizer report | PASS |
+| 3 | identity of the replay and the imports | the fork equals the old series commit by commit; imports byte-identical | PASS |
+| 4 | `make check`, `make lint-rpc`, the mirror model | all clean; 130 citations found; model results as its README states | PASS |
+| 5 | F-suite on `dnv_tgt`, debug (5 rounds) and release (30 rounds) | 37 of 37 PASS each; no sanitizer report | PASS: 37 / 37 both |
+| 6 | stock baseline | the 14 FAIL and 9 PASS of the record, by name | PASS: 14 FAIL, 9 PASS |
+| 7 | SPDK's four suites, debug and release | each exits 0; `END TEST` lines 70 and 2 | PASS: 70, 0, 0, 2 |
+| 8 | mirror harness, mutants, speed | 40 of 40, 16 of 16; 10 CAUGHT, `no_epoch_drain` MISSED; speed completes | PASS: 40, 16; mutants with `--repeat 20` (below) |
+| 9 | clean containers `ubuntu:24.04` and `ubuntu:26.04` | clone, deps, bootstrap, `make`, `make unit-run`, `make check` succeed | PASS (gcc 13, gcc 15) |
+| 10 | the container builds on a VM (smoke) | preflight, two F-suite scripts, two mirror tests pass | PASS |
+| 11 | a reader with no context follows this README | answers from the folder alone; builds and runs the unit tests | PASS: 10 of 10 |
 
-<!-- reverification results: filled in after the verification matrix -->
+Check 8: `no_freeze_guard` (a frozen mirror still writes) is caught only when writes are parked as
+the lease freezes the mirror, about one run in seven; the recorded run caught it in 1 of 2. With the
+recorded `--repeat 2` it was missed (9 caught); with `--repeat 20` all 10 were caught and
+`no_epoch_drain` was missed in all 20. The check is judged on the 20-repetition run; the owner may
+decide otherwise. Verified tree and dates: [docs/HISTORY.md](docs/HISTORY.md), "Verification".
 
-Old summaries: [docs/evidence/](docs/evidence/) (`blobstore/`, `mirror/`); the re-verification's go
-to a folder `reverification/` beside those two. Build hosts: one desktop (Ubuntu 24.04 userland,
+Old summaries: [docs/evidence/](docs/evidence/) (`blobstore/`, `mirror/`); the re-verification's:
+[docs/evidence/reverification/](docs/evidence/reverification/README.md). Build hosts: one desktop (Ubuntu 24.04 userland,
 gcc 13), clean Ubuntu 24.04 and 26.04 containers (checks 9 and 10). **WSL2 itself is not tested.**
 
 Known gaps:

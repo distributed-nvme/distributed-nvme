@@ -1,0 +1,11 @@
+# suite f-smoke on the blobstore-vm, stage c2404-dnv-debug (2026-12-07T02:03:16-08:00)
+# source: spdk_prototype commit=6493acd7f0814b3cb890fc0a19b911eb854c3106 tree=caa8331dbd7695f49cf38d9cd46d332642b23a3c variant=debug kind=dnv dnv_tgt=fork fsuite=fork spdk=v26.09@0bbb7fe4dccf arch=x86-64-v3
+# stage manifest sha256: f7bb5e2ffb36db20865687398af90846f951320fa469a1da40c954c21cbc67a9 (the stage on the VM matched it before the run)
+## smoke exit=0 seconds=8
+DNV-RESULT smoke.smoke PASS recovery-ran(expected)
+# cases: 1 reported (PASS 1, FAIL 0, other 0); 1 expected
+# expected outcome: 1 of 1 as expected (0 differ, 0 missing, 0 unexpected)
+# scripts: 1 run, each finished as expected
+# logs collected from the VM: 1 of 1 step(s)
+# sanitizer report lines in the logs: 0
+# VERDICT: PASS

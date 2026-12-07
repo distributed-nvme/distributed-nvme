@@ -1,0 +1,58 @@
+# suite speed on the mirror-vm, stage dnv-release (2026-12-07T02:07:46-08:00)
+# source: spdk_prototype commit=01ded271edda43c8cc1c7334730a579af7ab5495 tree=c357a650b9b4b43058e73b793c803f910a739de1 variant=release kind=dnv dnv_tgt=fork fsuite=fork spdk=v26.09@0bbb7fe4dccf arch=x86-64-v3
+# stage manifest sha256: 55eb78edd857f468f48c3ab86756792fd4db82b1a2e6747723ada0aab54b17bf (the stage on the VM matched it before the run)
+## speed exit=1 seconds=323
+### SPEED lines of out.log
+SPEED 1_resync_rate status=ok seconds=10.7
+SPEED 1_resync_rate 2legs.mib_s_per_leg=13263.0
+SPEED 1_resync_rate 2legs.mib_s_read_all_legs=26526.1
+SPEED 1_resync_rate 2legs.steady_mib_s_per_leg=12759.0
+SPEED 1_resync_rate 3legs.mib_s_per_leg=8166.4
+SPEED 1_resync_rate 3legs.mib_s_read_all_legs=24499.1
+SPEED 1_resync_rate 3legs.steady_mib_s_per_leg=7912.7
+SPEED 1_resync_rate pool4x2.aggregate_mib_s=17300.7
+SPEED 1_resync_rate pool4x2.all_active_mib_s=20201.8
+SPEED 1_resync_rate pool4x2.per_mirror_mib_s=6034.8
+SPEED 2_unverified_read status=ok seconds=6.1
+SPEED 2_unverified_read extra_p50_us=-5.2
+SPEED 2_unverified_read extra_p99_us=4.4
+SPEED 2_unverified_read unverified_p50_us=7983.1
+SPEED 2_unverified_read unverified_p99_us=8061.1
+SPEED 2_unverified_read verified_p50_us=7988.3
+SPEED 2_unverified_read verified_p99_us=8056.7
+SPEED 3_silent_dn status=ok seconds=73.6
+SPEED 3_silent_dn idle.excluded_max_s=5.436
+SPEED 3_silent_dn idle.excluded_median_s=3.981
+SPEED 3_silent_dn idle.margin_to_lease_s=4.564
+SPEED 3_silent_dn load.excluded_max_s=3.083
+SPEED 3_silent_dn load.excluded_median_s=3.083
+SPEED 3_silent_dn load.margin_to_lease_s=6.917
+SPEED 4_promotion_pause status=ok seconds=10.1
+SPEED 4_promotion_pause baseline_max_us=8285.7
+SPEED 4_promotion_pause baseline_p50_us=8032.1
+SPEED 4_promotion_pause baseline_p99_us=8172.5
+SPEED 4_promotion_pause promotion_overlap_max_us=8085.7
+SPEED 4_promotion_pause readd_to_healthy_ms=16.09
+SPEED 4_promotion_pause window_max_us=8087.6
+SPEED 4_promotion_pause window_p99_us=8086.4
+SPEED 5_replace_copy status=error seconds=2.5
+SPEED 6_barrier_cost status=ok seconds=219.4
+SPEED 6_barrier_cost qd32.mixed.error_kiops=1031.7
+SPEED 6_barrier_cost qd32.mixed.malloc_kiops=1092.5
+SPEED 6_barrier_cost qd32.mixed.mirror1_extra_us_per_io=0.069
+SPEED 6_barrier_cost qd32.mixed.mirror1_kiops=963.1
+SPEED 6_barrier_cost qd32.mixed.mirror2_kiops=715.8
+SPEED 6_barrier_cost qd32.read.error_kiops=940.9
+SPEED 6_barrier_cost qd32.read.malloc_kiops=967.9
+SPEED 6_barrier_cost qd32.read.mirror1_extra_us_per_io=0.086
+SPEED 6_barrier_cost qd32.read.mirror1_kiops=870.3
+SPEED 6_barrier_cost qd32.read.mirror2_kiops=856.6
+SPEED 6_barrier_cost qd32.write.error_kiops=1082.7
+SPEED 6_barrier_cost qd32.write.malloc_kiops=1121.3
+SPEED 6_barrier_cost qd32.write.mirror1_extra_us_per_io=0.063
+SPEED 6_barrier_cost qd32.write.mirror1_kiops=1014.0
+SPEED 6_barrier_cost qd32.write.mirror2_kiops=694.9
+results: /var/tmp/dnv-spdk-prototype/runs/20261207-020220-speed/harness/speed_20261207-100222/speed.json
+# logs collected from the VM: 1 of 1 step(s)
+# sanitizer report lines in the logs: 0
+# VERDICT: FAIL

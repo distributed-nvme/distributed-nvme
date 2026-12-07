@@ -1,0 +1,10 @@
+# suite spdk-all on the blobstore-vm, stage spdk-release (2026-12-07T02:09:48-08:00)
+# source: spdk_prototype commit=01ded271edda43c8cc1c7334730a579af7ab5495 tree=c357a650b9b4b43058e73b793c803f910a739de1 variant=release kind=spdk dnv_tgt=none fsuite=fork spdk=v26.09@0bbb7fe4dccf arch=x86-64-v3
+# stage manifest sha256: e08911563d5197265af33be82f350c230fa69b8cedef7c71950a90e98a9525be (the stage on the VM matched it before the run)
+## spdk-lvol exit=0 end_tests=70 (recorded 70) seconds=126
+## spdk-blobstore-grow exit=0 end_tests=0 (recorded 0) seconds=3
+## spdk-max-growable exit=0 end_tests=0 (recorded 0) seconds=8
+## spdk-nvmf-lvs-grow exit=0 end_tests=2 (recorded 2) seconds=30
+# logs collected from the VM: 4 of 4 step(s)
+# sanitizer report lines in the logs: 0
+# VERDICT: PASS

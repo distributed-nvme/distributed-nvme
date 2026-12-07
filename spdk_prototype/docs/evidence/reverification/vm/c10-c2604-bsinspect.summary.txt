@@ -1,0 +1,14 @@
+# suite f-bsinspect_selftest on the blobstore-vm, stage c2604-dnv-debug (2026-12-07T02:10:14-08:00)
+# source: spdk_prototype commit=6493acd7f0814b3cb890fc0a19b911eb854c3106 tree=caa8331dbd7695f49cf38d9cd46d332642b23a3c variant=debug kind=dnv dnv_tgt=fork fsuite=fork spdk=v26.09@0bbb7fe4dccf arch=x86-64-v3
+# stage manifest sha256: e509ced9d411346777307fc0a48bcd2c9bf3eb5680c346a4fd3993e2d71080a2 (the stage on the VM matched it before the run)
+## bsinspect_selftest exit=0 seconds=9
+DNV-RESULT bsinspect_selftest.offline PASS crc32c vectors and synthetic image ok
+DNV-RESULT bsinspect_selftest.clean_image PASS md_start=4 used_md=7 bsilv=page:3 root_used=209 crc=spdk-match
+DNV-RESULT bsinspect_selftest.dirty_image PASS clean=0 after kill -9; used-md refused
+DNV-RESULT bsinspect_selftest.corrupt PASS md page 3: bsinspect crc_ok=0, find/root-free/chain exit 3, SPDK logs crc mismatch
+# cases: 4 reported (PASS 4, FAIL 0, other 0); 4 expected
+# expected outcome: 4 of 4 as expected (0 differ, 0 missing, 0 unexpected)
+# scripts: 1 run, each finished as expected
+# logs collected from the VM: 1 of 1 step(s)
+# sanitizer report lines in the logs: 0
+# VERDICT: PASS

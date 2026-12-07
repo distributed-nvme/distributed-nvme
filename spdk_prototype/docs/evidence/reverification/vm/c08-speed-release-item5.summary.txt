@@ -1,0 +1,14 @@
+# suite speed on the mirror-vm, stage dnv-release (2026-12-07T02:07:58-08:00)
+# source: spdk_prototype commit=01ded271edda43c8cc1c7334730a579af7ab5495 tree=c357a650b9b4b43058e73b793c803f910a739de1 variant=release kind=dnv dnv_tgt=fork fsuite=fork spdk=v26.09@0bbb7fe4dccf arch=x86-64-v3
+# stage manifest sha256: 55eb78edd857f468f48c3ab86756792fd4db82b1a2e6747723ada0aab54b17bf (the stage on the VM matched it before the run)
+## speed exit=0 seconds=4
+### SPEED lines of out.log
+SPEED 5_replace_copy status=ok seconds=2.7
+SPEED 5_replace_copy copy_only_mib_s=2994.0
+SPEED 5_replace_copy mib_s=2424.4
+SPEED 5_replace_copy replace_to_healthy_s=0.105
+SPEED 5_replace_copy steady_mib_s=2831.0
+results: /var/tmp/dnv-spdk-prototype/runs/20261207-020752-speed/harness/speed_20261207-100753/speed.json
+# logs collected from the VM: 1 of 1 step(s)
+# sanitizer report lines in the logs: 0
+# VERDICT: PASS

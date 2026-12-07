@@ -89,7 +89,8 @@ top-level folder, with the recorded results they must reproduce:
 
 ```
 scripts/vm-run.sh mirror --repeat 2                  # module 40 of 40, NVMe-oF 16 of 16 (56 passed), no sanitizer report
-scripts/vm-run.sh mutants --repeat 2 --timeout 300   # 10 CAUGHT, no_epoch_drain MISSED (judged equivalent)
+scripts/vm-run.sh mutants --repeat 20 --timeout 300  # 10 CAUGHT, no_epoch_drain MISSED (judged equivalent);
+                                                     # no_freeze_guard needs many repetitions (below)
 scripts/vm-run.sh --variant release speed --reps 3   # completes (a measurement, not a gate; item 5: see below)
 ```
 
@@ -166,6 +167,13 @@ hugepages of a mirror VM, and `test_speed.py` exits 1 when an item does not
 end `ok`) and
 `test_speed.py --binary <release dnv_tgt> --reps 3 --only 5
 --replace-leg-mb 256` (`speed_rel5.out`).
+
+`no_freeze_guard` is caught only by a timing window of `deposed_primary`
+(writes parked as the lease freezes the mirror), about one run in seven: the
+recorded `mutants1` caught it in 1 of 2 runs, the re-verification missed it
+with `--repeat 2` and caught it with `--repeat 20`
+([`docs/evidence/reverification/`](../../../docs/evidence/reverification/README.md)).
+Run the mutants with `--repeat 20`.
 
 Common options: `--run-dir DIR`, `--repeat K`, `--stop-on-fail`,
 `--log-flag dnv_mirror` (SPDK `-L`, debug build only; verbose),
