@@ -1,0 +1,5 @@
+# stock regression p16rel tree=C
+lvol exit=0 end_tests=70 error_lines=121 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-081229-C-p16rel-lvol
+bsgrow exit=0 end_tests=0 error_lines=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-082323-C-p16rel-bsgrow
+maxgrow exit=0 end_tests=0 error_lines=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-082803-C-p16rel-maxgrow
+nvmflvsgrow exit=0 end_tests=2 error_lines=2 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-082811-C-p16rel-nvmflvsgrow

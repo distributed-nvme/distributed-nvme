@@ -1,0 +1,7 @@
+# suite p12 tree=B src=df50774bb6b3 bdev/lvol: tolerate failed lvol closes and refused unloads + tests:df50774bb
+## failing_base_teardown exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-030954-B-p12-failing_base_teardown
+DNV-RESULT failing_base_teardown.resize_dirty PASS resize-failed(precondition-ok) delete-answered-in-0s bdev_malloc_delete-ok 
+DNV-RESULT failing_base_teardown.takeover_dirty PASS disk-clean=1-after-stop loaded(recovery=no,writes=0) rename-failed(precondition-ok) delete-answered-in-0s bdev_aio_delete-ok 
+## failed_load_clean_flag exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031005-B-p12-failed_load_clean_flag
+DNV-RESULT failed_load_clean_flag.clean_flag PASS Y still clean=0 after the failed load (name collision); super changed: none; failed-load-ran-recovery log:EEXIST y0-released 
+DNV-RESULT failed_load_clean_flag.sanity_reload PASS lvol-dup/t-loaded recovery-ran (Y stayed dirty) 

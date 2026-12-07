@@ -1,0 +1,48 @@
+re-executing under sudo: sudo -E /usr/bin/python3 -B test_speed.py --binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt --reps 3 --only 5 --replace-leg-mb 256
+sudo: preserving the entire environment is not supported, '-E' is ignored
+[   0.23] speed items ['replace_copy'], binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt (asan False), 3 rep(s), results in /home/yupeng/tasks/dnv/mirror/results/vm/speed_20261206-151315
+[   0.00] === speed item 5 replace_copy: Copy rate of a replace whose data passes through the primary (legs on DN processes).
+[   0.01] started dn1 pid 11912 (cores 0x2, 640 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.22] dn1 answers on /var/tmp/dnv_dn1.sock
+[   0.32] dn1 exports m0=dn1_m0 on 127.0.0.1:4421 (host nqn.2026-12.io.dnv:host.p1, term 1)
+[   0.33] started dn2 pid 11914 (cores 0x4, 640 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.53] dn2 answers on /var/tmp/dnv_dn2.sock
+[   0.58] dn2 exports m0=dn2_m0 on 127.0.0.1:4422 (host nqn.2026-12.io.dnv:host.p1, term 1)
+[   0.59] started dn3 pid 11916 (cores 0x8, 640 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.79] dn3 answers on /var/tmp/dnv_dn3.sock
+[   0.88] dn3 exports m0=dn3_m0 on 127.0.0.1:4423 (host nqn.2026-12.io.dnv:host.p1, term 1)
+[   0.88] started p1 pid 11918 (cores 0x1, 768 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   1.09] p1 answers on /var/tmp/dnv_p1.sock
+[   1.12] p1 (term 1, host nqn.2026-12.io.dnv:host.p1) ready; bdev_nvme options {'timeout_us': 0, 'action_on_timeout': 'none', 'bdev_retry_count': 0}
+[   1.19] p1 attached dn1_m0 -> dn1_m0n1
+[   1.25] p1 attached dn2_m0 -> dn2_m0n1
+[   1.32] p1 attached dn3_m0 -> dn3_m0n1
+[   1.34] created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 255 regions, 65280 blocks, data offset 256)
+[   1.86] filled m0: 255 MiB in 0.5 s (494 MiB/s through sync dnvtest_io)
+[   1.87] rep 1: replace dn2_m0n1 by dn3_m0n1 (rate_mib_s 0, data bitmap = every region)
+[   1.89] agent: gave m0 data bitmap token 4922373812725223414 (255 of 255 regions); legs [(0, 'dn1_m0n1', 'healthy', None), (1, 'dn2_m0n1', 'healthy', None), (2, 'dn3_m0n1', 'filling', 'copy'), (3, None, 'empty', None)]
+[   1.99] rep 1: 255 MiB copied in 0.117 s from the replace call: 2180 MiB/s (from the data bitmap: 2739.1 MiB/s, steady 2936.9 MiB/s); X removed 0.000 s after Y became healthy
+[   2.02] overwrote the superblock slots of dn2_m0n1 (now addable)
+[   2.03] rep 2: replace dn3_m0n1 by dn2_m0n1 (rate_mib_s 0, data bitmap = every region)
+[   2.05] agent: gave m0 data bitmap token 4922373812725223415 (255 of 255 regions); legs [(0, 'dn1_m0n1', 'healthy', None), (1, 'dn2_m0n1', 'filling', 'copy'), (2, 'dn3_m0n1', 'healthy', None), (3, None, 'empty', None)]
+[   2.16] rep 2: 255 MiB copied in 0.121 s from the replace call: 2106 MiB/s (from the data bitmap: 2739.0 MiB/s, steady 2860.9 MiB/s); X removed 0.000 s after Y became healthy
+[   2.18] overwrote the superblock slots of dn3_m0n1 (now addable)
+[   2.19] rep 3: replace dn2_m0n1 by dn3_m0n1 (rate_mib_s 0, data bitmap = every region)
+[   2.22] agent: gave m0 data bitmap token 4922373812725223416 (255 of 255 regions); legs [(0, 'dn1_m0n1', 'healthy', None), (1, 'dn2_m0n1', 'healthy', None), (2, 'dn3_m0n1', 'filling', 'copy'), (3, None, 'empty', None)]
+[   2.32] rep 3: 255 MiB copied in 0.121 s from the replace call: 2107 MiB/s (from the data bitmap: 2740.0 MiB/s, steady 2918.2 MiB/s); X removed 0.000 s after Y became healthy
+[   2.34] overwrote the superblock slots of dn2_m0n1 (now addable)
+[   2.42] legs dn1_m0n1,dn3_m0n1 equal over 3 regions (after the replaces)
+[   2.42] replace through the primary: {'mib_s': 2106.8, 'copy_only_mib_s': 2739.1, 'steady_mib_s': 2918.2, 'replace_to_healthy_s': 0.121}
+[   2.54] stopped dn1, rc 0
+[   2.61] stopped dn2, rc 0
+[   2.67] stopped dn3, rc 0
+[   2.70] stopped p1, rc 0
+[   2.70] === item 5 replace_copy: ok (3 s)
+
+SPEED 5_replace_copy status=ok seconds=2.7
+SPEED 5_replace_copy copy_only_mib_s=2739.1
+SPEED 5_replace_copy mib_s=2106.8
+SPEED 5_replace_copy replace_to_healthy_s=0.121
+SPEED 5_replace_copy steady_mib_s=2918.2
+
+results: /home/yupeng/tasks/dnv/mirror/results/vm/speed_20261206-151315/speed.json

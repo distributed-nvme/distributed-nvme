@@ -1,0 +1,916 @@
+re-executing under sudo: sudo -E /usr/bin/python3 -B test_module.py --repeat 2 --run-dir /home/yupeng/tasks/dnv/mirror/results/vm/final_mod
+sudo: preserving the entire environment is not supported, '-E' is ignored
+[   0.22] module tests [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], 2 repeat(s), results in /home/yupeng/tasks/dnv/mirror/results/vm/final_mod, seed 1796571332
+[   0.00] === module test 1 write_failure_one_leg (rep 1): Write failure on one leg: excluded before the write completes, next superblock no longer calls it healthy, its missed map has the region.
+[   0.00] started mod pid 13521 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.43] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.43] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.47] inject on EE_M1: write failure x1 
+[   0.49] right after the write: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=1 failure=write_error | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.54] data check: 8 regions of m0 hold the expected seeds
+[   0.54] orderly stop of m0
+[   0.55] agent: start m0 with ['EE_M0'], term 1, group g1 
+[   0.55] agent: started m0: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 - out missed=2 failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.59] data check: 8 regions of m0 hold the expected seeds
+[   1.31] stopped mod, rc 0
+RESULT module.write_failure_one_leg rep 1 PASS (1.3 s)
+[   0.00] === module test 2 write_failure_all_legs (rep 1): Write failure on every healthy leg: fails upward, region unverified, next read equalizes it, an orderly stop then writes no orderly flag.
+[   0.00] started mod pid 13525 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.41] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.42] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.46] inject on EE_M0: write failure x1 
+[   0.47] inject on EE_M1: write failure x1 
+[   0.47] after the failed write: m0 state=running term=1 gen=1 durable=1 no_orderly=True forced=False | slot0 EE_M0 healthy missed=0 failure=write_error; slot1 EE_M1 healthy missed=0 failure=write_error | resync active=False src=-1 unverified=1 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.48] data check: 1 regions of m0 hold the expected seeds
+[   0.50] legs EE_M0,EE_M1 equal over 1 regions
+[   0.50] orderly stop of m0
+[   0.51] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 {'rate_mib_s': 1}
+[   0.51] agent: started m0: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.60] data check: 8 regions of m0 hold the expected seeds
+[   1.67] legs EE_M0,EE_M1 equal over 8 regions
+[   2.39] stopped mod, rc 0
+RESULT module.write_failure_all_legs rep 1 PASS (2.4 s)
+[   0.00] === module test 3 read_failure (rep 1): Read failure: served from another leg, the leg is failed, its region is marked.
+[   0.00] started mod pid 13529 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.41] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.42] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.46] inject on EE_M0: read failure x1 
+[   0.47] data check: 1 regions of m0 hold the expected seeds
+[   0.48] after the read failure: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 out missed=1 failure=read_error; slot1 EE_M1 healthy missed=0 | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.51] data check: 8 regions of m0 hold the expected seeds
+[   1.23] stopped mod, rc 0
+RESULT module.read_failure rep 1 PASS (1.2 s)
+[   0.00] === module test 4 deadline (rep 1): Held IO past the deadline: reset, exclusion, completion of the held write's parent.
+[   0.00] started mod pid 13533 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.42] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.42] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.46] inject on EE_M1: write pending x1 
+[   1.53] held write completed after 1.06 s: status=success sct=0 sc=0
+[   1.53] after the deadline: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=1 failure=deadline | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.57] data check: 8 regions of m0 hold the expected seeds
+[   2.28] stopped mod, rc 0
+RESULT module.deadline rep 1 PASS (2.3 s)
+[   0.00] === module test 5 readd_with_map (rep 1): Re-add with a map: only missed regions copied; writes during the copy reach the filling leg; a write failing on it marks its region again; promotion.
+[   0.00] started mod pid 13537 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.41] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.41] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.54] filling: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 filling missed=7 fill=catchup 1/8 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.55] inject on EE_M1: write failure x1 
+[   0.56] after the writes during the copy: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 filling missed=8 fill=catchup 1/8 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.54] promoted: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.77] legs EE_M0,EE_M1 equal over 16 regions (after the catch-up)
+[   1.89] data check: 16 regions of m0 hold the expected seeds
+[   2.61] stopped mod, rc 0
+RESULT module.readd_with_map rep 1 PASS (2.6 s)
+[   0.00] === module test 6 readd_without_map_and_add (rep 1): Re-add without a map (compare) and add of an empty leg (copy): the data bitmap is asked for after the drain (leg already filling).
+[   0.00] started mod pid 13541 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.46] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.60] delete of m0 (writes nothing: the next start is unclean)
+[   0.62] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   0.62] agent: started m0: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=unknown failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.76] agent: gave m0 data bitmap token 7226111216414295977 (12 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'filling', 'compare'), (2, None, 'empty', None), (3, None, 'empty', None)]
+[   0.96] legs EE_M0,EE_M1 equal over 12 regions (after the compare)
+[   1.05] data check: 12 regions of m0 hold the expected seeds
+[   1.06] a data bitmap with a stale token refused as expected: token 987654321 is stale; no data bitmap is wanted
+[   1.09] agent: gave m0 data bitmap token 7226111216414295978 (12 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'healthy', None), (2, 'EE_M2', 'filling', 'copy'), (3, None, 'empty', None)]
+[   1.48] legs EE_M0,EE_M1,EE_M2 equal over 12 regions (after the add)
+[   1.58] data check: 12 regions of m0 hold the expected seeds
+[   2.34] stopped mod, rc 0
+RESULT module.readd_without_map_and_add rep 1 PASS (2.3 s)
+[   0.00] === module test 7 replace (rep 1): Replace: completes; Y failing halfway rolls back; the deadline passing rolls back.
+[   0.00] started mod pid 13546 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.50] legs: EE_M0, EE_M1, EE_M2, EE_M3, EE_M4 (64 MiB each)
+[   0.51] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.67] (a) replace EE_M1 by EE_M2
+[   0.80] agent: gave m0 data bitmap token 2397424175333171421 (20 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'healthy', None), (2, 'EE_M2', 'filling', 'copy'), (3, None, 'empty', None)]
+[   1.22] legs EE_M0,EE_M2 equal over 20 regions (after the replace)
+[   1.22] (b) replace EE_M2 by EE_M3; EE_M3 fails halfway
+[   1.34] agent: gave m0 data bitmap token 2397424175333171422 (20 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M3', 'filling', 'copy'), (2, 'EE_M2', 'healthy', None), (3, None, 'empty', None)]
+[   2.29] inject on EE_M3: write failure x1000000 
+[   3.34] after the rollback: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=False src=-1 unverified=0 total=20 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
+[   3.51] data check: 20 regions of m0 hold the expected seeds
+[   3.71] legs EE_M0,EE_M2 equal over 20 regions (after the rollback)
+[   3.71] (c) replace EE_M2 by EE_M4 with a 3 s deadline and a slow copy of every region
+[   3.73] agent: gave m0 data bitmap token 2397424175333171423 (63 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M4', 'filling', 'copy'), (2, 'EE_M2', 'healthy', None), (3, None, 'empty', None)]
+[   6.85] dropped after 3.1 s: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
+[   6.94] data check: 20 regions of m0 hold the expected seeds
+[   7.11] legs EE_M0,EE_M2 equal over 20 regions
+[   7.87] stopped mod, rc 0
+RESULT module.replace rep 1 PASS (7.9 s)
+[   0.00] === module test 8 remove (rep 1): Remove: the removed leg's own superblock marks it removed; a start given it refuses it.
+[   0.00] started mod pid 13551 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.47] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.56] superblock on EE_M0 after the remove: term 1 gen 2 (slot A) instance 1578ab3d leg 4bd26bc8 flags [] source none members [0:healthy(4bd26bc8) 1:healthy(9af46e2c) 2:empty 3:empty]
+[   0.57] superblock on EE_M1 after the remove: term 1 gen 2 (slot A) instance 1578ab3d leg 9af46e2c flags [] source none members [0:healthy(4bd26bc8) 1:healthy(9af46e2c) 2:empty 3:empty]
+[   0.58] the removed leg EE_M2 marks itself removed: term 1 gen 2 (slot A) instance 1578ab3d leg 78cdffac flags [] source none members [0:healthy(4bd26bc8) 1:healthy(9af46e2c) 2:removed(78cdffac) 3:empty]
+[   0.66] data check: 9 regions of m0 hold the expected seeds
+[   0.66] orderly stop of m0
+[   0.67] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 
+[   0.68] agent: start of m0 refused: start refused: leg was removed from the array: leg EE_M2 (missing [])
+[   0.68] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   0.69] agent: started m0: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.76] data check: 9 regions of m0 hold the expected seeds
+[   1.53] stopped mod, rc 0
+RESULT module.remove rep 1 PASS (1.5 s)
+[   0.00] === module test 9 unclean_start (rep 1): Unclean start: every region unverified; reads of unverified regions are equalized first; the data bitmap narrows the resync; source loss and the recorded source change.
+[   0.00] started mod pid 13557 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.47] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.55] delete of m0 (writes nothing: the next start is unclean)
+[   0.59] wrote 256 blocks at leg LBA 2048 of EE_M2 directly (seed 1118)
+[   0.60] wrote 256 blocks at leg LBA 13056 of EE_M2 directly (seed 1119)
+[   0.60] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   0.61] agent: started m0: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.61] after the unclean start: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.63] data check: 1 regions of m0 hold the expected seeds
+[   0.67] legs EE_M0,EE_M1,EE_M2 equal over 1 regions (after the read of an unverified region)
+[   0.69] superblock on EE_M0 before the source loss: term 1 gen 2 (slot A) instance a6b602a8 leg ef3b61aa flags [] source 0 members [0:healthy(ef3b61aa) 1:healthy(9a99130b) 2:healthy(097e2718) 3:empty]
+[   0.70] superblock on EE_M1 before the source loss: term 1 gen 2 (slot A) instance a6b602a8 leg 9a99130b flags [] source 0 members [0:healthy(ef3b61aa) 1:healthy(9a99130b) 2:healthy(097e2718) 3:empty]
+[   0.71] superblock on EE_M2 before the source loss: term 1 gen 2 (slot A) instance a6b602a8 leg 097e2718 flags [] source 0 members [0:healthy(ef3b61aa) 1:healthy(9a99130b) 2:healthy(097e2718) 3:empty]
+[   0.72] after the source loss: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 out missed=0 failure=rpc; slot1 EE_M1 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=True src=1 unverified=9 total=11 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
+[   0.75] superblock on EE_M0 after the source loss: term 1 gen 2 (slot A) instance a6b602a8 leg ef3b61aa flags [] source 0 members [0:healthy(ef3b61aa) 1:healthy(9a99130b) 2:healthy(097e2718) 3:empty]
+[   0.75] superblock on EE_M1 after the source loss: term 1 gen 3 (slot B) instance a6b602a8 leg 9a99130b flags [] source 1 members [0:out(ef3b61aa) 1:healthy(9a99130b) 2:healthy(097e2718) 3:empty]
+[   0.76] superblock on EE_M2 after the source loss: term 1 gen 3 (slot B) instance a6b602a8 leg 097e2718 flags [] source 1 members [0:out(ef3b61aa) 1:healthy(9a99130b) 2:healthy(097e2718) 3:empty]
+[   1.79] legs EE_M1,EE_M2 equal over 11 regions (after the resync)
+[   1.87] data check: 11 regions of m0 hold the expected seeds
+[   2.64] stopped mod, rc 0
+RESULT module.unclean_start rep 1 PASS (2.6 s)
+[   0.00] === module test 10 orderly_stop_clean_start (rep 1): Orderly stop and clean start: no resync, saved maps reloaded; each reason to ignore them falls back to a full compare.
+[   0.00] started mod pid 13561 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.46] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.55] (a) clean start with a saved map
+[   0.58] orderly stop of m0
+[   0.59] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   0.60] agent: started m0: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=2 failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.60] after the clean start: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=2 failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.62] agent: re-adding EE_M2 to m0
+[   0.86] legs EE_M0,EE_M1,EE_M2 equal over 10 regions
+[   0.94] data check: 10 regions of m0 hold the expected seeds
+[   0.94] (b) saved-map blocks damaged on every healthy leg: maps ignored
+[   0.97] orderly stop of m0
+[   1.00] wrote 254 blocks at leg LBA 2 of EE_M0 directly (seed 1133)
+[   1.02] wrote 254 blocks at leg LBA 2 of EE_M1 directly (seed 1134)
+[   1.02] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   1.02] agent: started m0: m0 state=running term=1 gen=8 durable=8 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=unknown failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.02] after the start with damaged maps: m0 state=running term=1 gen=8 durable=8 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=unknown failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.05] agent: re-adding EE_M2 to m0
+[   1.09] agent: gave m0 data bitmap token 16521109007269646127 (10 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'healthy', None), (2, 'EE_M2', 'filling', 'compare'), (3, None, 'empty', None)]
+[   1.40] legs EE_M0,EE_M1,EE_M2 equal over 10 regions
+[   1.48] data check: 10 regions of m0 hold the expected seeds
+[   1.49] (c) the newest superblock of one healthy leg destroyed: its key differs, maps ignored
+[   1.52] orderly stop of m0
+[   1.55] wrote 1 blocks at leg LBA 1 of EE_M1 directly (seed 1136)
+[   1.55] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   1.56] agent: started m0: m0 state=running term=1 gen=12 durable=12 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=unknown failure=absent_at_start | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.56] after the start with an older superblock on EE_M1: m0 state=running term=1 gen=12 durable=12 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=unknown failure=absent_at_start | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   2.62] agent: re-adding EE_M2 to m0
+[   2.72] agent: gave m0 data bitmap token 12628894583831346460 (10 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'healthy', None), (2, 'EE_M2', 'filling', 'compare'), (3, None, 'empty', None)]
+[   2.91] legs EE_M0,EE_M1,EE_M2 equal over 10 regions
+[   2.95] data check: 10 regions of m0 hold the expected seeds
+[   2.95] (d) unclean stop (delete): no maps
+[   2.97] delete of m0 (writes nothing: the next start is unclean)
+[   2.97] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   2.98] agent: started m0: m0 state=running term=1 gen=15 durable=15 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=unknown failure=absent_at_start | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   4.03] agent: re-adding EE_M2 to m0
+[   4.13] agent: gave m0 data bitmap token 13640185117055804104 (10 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'healthy', None), (2, 'EE_M2', 'filling', 'compare'), (3, None, 'empty', None)]
+[   4.27] legs EE_M0,EE_M1,EE_M2 equal over 10 regions
+[   4.31] data check: 10 regions of m0 hold the expected seeds
+[   5.08] stopped mod, rc 0
+RESULT module.orderly_stop_clean_start rep 1 PASS (5.1 s)
+[   0.00] === module test 11 refused_and_forced_start (rep 1): Refused start (a healthy leg missing) names the leg; forced start; the left-out leg gets a full compare.
+[   0.00] started mod pid 13566 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.41] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.41] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.45] delete of m0 (writes nothing: the next start is unclean)
+[   0.46] agent: start m0 with ['EE_M0'], term 1, group g1 
+[   0.47] agent: start of m0 refused: start refused: healthy legs missing: 205ea765-96f7-41ae-a34c-f0427ccb66e0 (missing ['205ea765-96f7-41ae-a34c-f0427ccb66e0'])
+[   0.47] agent: start m0 with ['EE_M0'], term 1, group g1 {'force': True}
+[   0.47] agent: start of m0 refused: start refused: a forced start needs a fresh term, larger than every term on its legs (and taken from etcd, larger than any term ever used): term 1 given, leg EE_M0 holds term 1 (missing [])
+[   0.47] a forced start that reuses term 1 refused as expected: start refused: a forced start needs a fresh term, larger than every term on its legs (and taken from etcd, larger than any term ever used): term 1 given, leg EE_M0 holds term 1
+[   0.48] agent: start m0 with ['EE_M0'], term 2, group g1 {'force': True}
+[   0.48] agent: started m0: m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=True | slot0 EE_M0 healthy missed=0; slot1 - out missed=unknown failure=forced_out | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.48] after the forced start: m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=True | slot0 EE_M0 healthy missed=0; slot1 - out missed=unknown failure=forced_out | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.50] agent: re-adding EE_M1 to m0
+[   0.61] agent: gave m0 data bitmap token 9602738040472167460 (8 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'filling', 'compare'), (2, None, 'empty', None), (3, None, 'empty', None)]
+[   0.79] legs EE_M0,EE_M1 equal over 8 regions
+[   0.82] data check: 8 regions of m0 hold the expected seeds
+[   1.54] stopped mod, rc 0
+RESULT module.refused_and_forced_start rep 1 PASS (1.5 s)
+[   0.00] === module test 12 freeze (rep 1): Freeze: IO fails at once and no further write reaches any leg (by name and by group).
+[   0.00] started mod pid 13571 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.44] legs: EE_M0, EE_M1, EE_M2, EE_M3 (64 MiB each)
+[   0.44] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.45] created m1 over ['EE_M2', 'EE_M3']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.51] fail_leg on a frozen mirror refused as expected: mirror m0 is not running
+[   6.54] delete of m0 (writes nothing: the next start is unclean)
+[   6.55] delete of m1 (writes nothing: the next start is unclean)
+[   7.33] stopped mod, rc 0
+RESULT module.freeze rep 1 PASS (7.3 s)
+[   0.00] === module test 13 lease_loss (rep 1): Lease loss: every leg of a mirror held, the lease runs out, every mirror of the group freezes, the lease reads lost (status lease.held).
+[   0.00] started mod pid 13575 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.48] legs: EE_M0, EE_M1, EE_M2, EE_M3, EE_M4 (32 MiB each)
+[   0.49] created mA over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 31 regions, 7936 blocks, data offset 256)
+[   0.49] created mB over ['EE_M2', 'EE_M3']: Geometry(block 4096, region 256 blocks, 31 regions, 7936 blocks, data offset 256)
+[   0.50] created mC over ['EE_M4']: Geometry(block 4096, region 256 blocks, 31 regions, 7936 blocks, data offset 256)
+[   0.56] inject on EE_M0: all pending x1000000 
+[   0.57] inject on EE_M1: all pending x1000000 
+[   2.68] group gL froze 2.1 s after the legs were held: mA state=frozen term=1 gen=3 durable=1 no_orderly=True forced=False | slot0 EE_M0 failing missed=1 failure=write_error; slot1 EE_M1 healthy missed=0 failure=probe | resync active=False src=-1 unverified=1 total=31 pos=0 | bitmap wanted=False token=0 given=False | lease held=False
+[   2.69] superblock writes at the freeze: {'mA': 2, 'mB': 0} (mA writer stuck: True)
+[   2.77] the write in flight at the freeze ended: status=failed sct=0 sc=6
+[   5.82] delete of mA (writes nothing: the next start is unclean)
+[   5.84] delete of mB (writes nothing: the next start is unclean)
+[   5.85] delete of mC (writes nothing: the next start is unclean)
+[   6.65] stopped mod, rc 0
+RESULT module.lease_loss rep 1 PASS (6.6 s)
+[   0.00] === module test 14 scrub (rep 1): Scrub: a corruption on one leg is found and reported, nothing changed; repair equalizes it.
+[   0.00] started mod pid 13579 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.44] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.45] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.53] orderly stop of m0
+[   0.56] wrote 1 blocks at leg LBA 1287 of EE_M1 directly (seed 1176)
+[   0.56] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   0.57] agent: started m0: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.79] scrub: {'active': False, 'done': 63, 'total': 63, 'mismatches': 1, 'regions': [4]}
+[   0.85] legs EE_M0,EE_M1 equal over 1 regions (after the repair)
+[   0.93] data check: 10 regions of m0 hold the expected seeds
+[   1.86] stopped mod, rc 0
+RESULT module.scrub rep 1 PASS (1.9 s)
+[   0.00] === module test 15 load_with_faults (rep 1): Data checking under load (dnvtest load with a journal) while faults are injected at random.
+[   0.00] started mod pid 13583 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.47] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.47] load l15: start on m0 blocks [0, 8192) qd 8 write 60% wz 5% unmap 5% io 8 blocks seeds from 1177, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_mod/15_load_with_faults_r1/load15.journal
+[   1.70] fault 1: rpc on EE_M2
+[   1.74] agent: re-adding EE_M2 to m0
+[   3.32] fault 2: rpc on EE_M0
+[   3.35] agent: re-adding EE_M0 to m0
+[   5.70] fault 3: read on EE_M2
+[   5.71] inject on EE_M2: read failure x1 
+[   5.73] agent: re-adding EE_M2 to m0
+[   8.27] fault 4: write on EE_M1
+[   8.28] inject on EE_M1: write failure x1 
+[   8.31] agent: re-adding EE_M1 to m0
+[  11.17] fault 5: read on EE_M1
+[  11.18] inject on EE_M1: read failure x1 
+[  11.20] agent: re-adding EE_M1 to m0
+[  14.11] fault 6: write on EE_M2
+[  14.12] inject on EE_M2: write failure x1 
+[  14.15] agent: re-adding EE_M2 to m0
+[  15.48] fault 7: read on EE_M2
+[  15.49] inject on EE_M2: read failure x1 
+[  15.51] agent: re-adding EE_M2 to m0
+[  18.39] fault 8: write on EE_M2
+[  18.40] inject on EE_M2: write failure x1 
+[  18.42] agent: re-adding EE_M2 to m0
+[  21.35] fault 9: rpc on EE_M1
+[  21.38] agent: re-adding EE_M1 to m0
+[  24.20] fault 10: pending on EE_M1
+[  24.21] inject on EE_M1: write pending x1 
+[  25.30] agent: re-adding EE_M1 to m0
+[  26.45] fault 11: pending on EE_M0
+[  26.46] inject on EE_M0: write pending x1 
+[  27.56] agent: re-adding EE_M0 to m0
+[  29.90] fault 12: write on EE_M1
+[  29.91] inject on EE_M1: write failure x1 
+[  29.93] agent: re-adding EE_M1 to m0
+[  32.61] fault 13: pending on EE_M2
+[  32.62] inject on EE_M2: write pending x1 
+[  33.71] agent: re-adding EE_M2 to m0
+[  36.49] fault 14: pending on EE_M0
+[  36.50] inject on EE_M0: write pending x1 
+[  37.59] agent: re-adding EE_M0 to m0
+[  40.58] fault 15: read on EE_M2
+[  40.59] inject on EE_M2: read failure x1 
+[  40.62] agent: re-adding EE_M2 to m0
+[  40.74] load l15 stopped: {'name': 'l15', 'bdev': 'm0', 'state': 'stopped', 'ios': 898286, 'writes': 538699, 'write_zeroes': 45201, 'unmaps': 44864, 'reads': 359587, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 0, 'last_seed': 539876, 'violations': 0, 'violation_samples': [], 'journal_errors': 0, 'stuck': False}
+[  41.44] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_mod/15_load_with_faults_r1/load15.journal of m0 [0, 8192) took 0.7 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
+[  42.22] legs EE_M0,EE_M1,EE_M2 equal over 32 regions (after the load)
+[  42.22] 15 faults: [('rpc', 'EE_M2'), ('rpc', 'EE_M0'), ('read', 'EE_M2'), ('write', 'EE_M1'), ('read', 'EE_M1'), ('write', 'EE_M2'), ('read', 'EE_M2'), ('write', 'EE_M2'), ('rpc', 'EE_M1'), ('pending', 'EE_M1'), ('pending', 'EE_M0'), ('write', 'EE_M1'), ('pending', 'EE_M2'), ('pending', 'EE_M0'), ('read', 'EE_M2')]
+[  43.04] stopped mod, rc 0
+RESULT module.load_with_faults rep 1 PASS (43.0 s)
+[   0.00] === module test 16 start_superblock_failure (rep 1): Start superblock failure (REQUIREMENTS F14, DESIGN 7.2 step 7): the start superblock fails on one leg, so the whole start fails, registers nothing and releases the legs; that leg keeps its older superblock; the whole start tried again passes.
+[   0.00] started mod pid 13590 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.44] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.45] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.49] delete of m0 (writes nothing: the next start is unclean)
+[   0.52] superblock on EE_M0 before the start: term 1 gen 1 (slot B) instance 7ce2b20c leg 483277db flags [] source none members [0:healthy(483277db) 1:healthy(0c38ce2b) 2:empty 3:empty]
+[   0.53] superblock on EE_M1 before the start: term 1 gen 1 (slot B) instance 7ce2b20c leg 0c38ce2b flags [] source none members [0:healthy(483277db) 1:healthy(0c38ce2b) 2:empty 3:empty]
+[   0.53] inject on EE_M1: write failure x1 
+[   0.53] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   0.54] agent: start of m0 refused: start failed: the start superblock could not be written to leg EE_M1; the whole start may be retried (missing [])
+[   0.54] a start whose superblock fails on EE_M1 refused as expected: start failed: the start superblock could not be written to leg EE_M1; the whole start may be retried
+[   0.57] superblock on EE_M0 after the failed start: term 1 gen 2 (slot A) instance 4dd468e4 leg 483277db flags [] source 0 members [0:healthy(483277db) 1:healthy(0c38ce2b) 2:empty 3:empty]
+[   0.57] superblock on EE_M1 after the failed start: term 1 gen 1 (slot B) instance 7ce2b20c leg 0c38ce2b flags [] source none members [0:healthy(483277db) 1:healthy(0c38ce2b) 2:empty 3:empty]
+[   0.57] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   0.58] agent: started m0: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.58] the start tried again: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.59] superblock on EE_M0 after the second start: term 1 gen 3 (slot B) instance 205b1dc7 leg 483277db flags [] source 0 members [0:healthy(483277db) 1:healthy(0c38ce2b) 2:empty 3:empty]
+[   0.60] superblock on EE_M1 after the second start: term 1 gen 3 (slot B) instance 205b1dc7 leg 0c38ce2b flags [] source 0 members [0:healthy(483277db) 1:healthy(0c38ce2b) 2:empty 3:empty]
+[   0.65] data check: 6 regions of m0 hold the expected seeds
+[   0.76] legs EE_M0,EE_M1 equal over 6 regions (after the second start)
+[   1.53] stopped mod, rc 0
+RESULT module.start_superblock_failure rep 1 PASS (1.5 s)
+[   0.00] === module test 17 anchor_rule (rep 1): Anchor rule (REQUIREMENTS F13, DESIGN 6.4): the add superblock of a returning leg fails on every leg of the old healthy set; the leg is never promoted, the writer is stuck and the lease runs out; no superblock on the leg names it as the only healthy leg; a start from it alone is refused, a start with both legs follows the start rule.
+[   0.00] started mod pid 13594 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.44] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.45] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.53] inject on EE_M0: write failure x1000000 
+[   2.81] frozen after 11 polls; returning leg states seen ['filling', 'out']; writer stuck seen True: m0 state=frozen term=1 gen=5 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=0 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=False
+[   2.81] delete of m0 (writes nothing: the next start is unclean)
+[   2.84] superblocks on EE_M1 after the freeze and the delete: SlotResult(term 1 gen 4 (slot A) instance 4da92e4a leg 32dc35db flags [] source none members [0:healthy(6ce09e12) 1:healthy(32dc35db) 2:empty 3:empty]) | SlotResult(term 1 gen 5 (slot B) instance 4da92e4a leg 32dc35db flags [] source none members [0:healthy(6ce09e12) 1:healthy(32dc35db) 2:empty 3:empty])
+[   2.85] agent: start m0 with ['EE_M1'], term 2, group gA 
+[   2.85] agent: start of m0 refused: start refused: healthy legs missing: 6ce09e12-2a8c-4191-9b71-282dd74e9bf3 (missing ['6ce09e12-2a8c-4191-9b71-282dd74e9bf3'])
+[   2.86] agent: start m0 with ['EE_M0', 'EE_M1'], term 2, group gA 
+[   2.87] agent: started m0: m0 state=running term=2 gen=6 durable=6 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   2.87] start with both legs (S = term 1 gen 5 (slot B) instance 4da92e4a leg 32dc35db flags [] source none members [0:healthy(6ce09e12) 1:healthy(32dc35db) 2:empty 3:empty]): m0 state=running term=2 gen=6 durable=6 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   3.14] data check: 6 regions of m0 hold the expected seeds
+[   3.25] legs EE_M0,EE_M1 equal over 6 regions (after the restart)
+[   4.01] stopped mod, rc 0
+RESULT module.anchor_rule rep 1 PASS (4.0 s)
+[   0.00] === module test 18 superblock_targets (rep 1): Superblock targets (DESIGN 6.3 "written to"), read back from every leg after each change: create, exclusion (H - F), add (H + X), start (S's healthy set), resync-source change (H), remove (H - X, then the removed leg's own copy), orderly stop (H, with ORDERLY_STOP and SAVED_MAPS and its own key in the saved-map record).
+[   0.00] started mod pid 13598 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.47] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.52] (a) create: generation 1 on every leg, every leg healthy (DESIGN 7.1 step 3)
+[   0.53] superblock on EE_M0 after the create: term 1 gen 1 (slot B) instance d5e6f3c3 leg f3591e28 flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.54] superblock on EE_M1 after the create: term 1 gen 1 (slot B) instance d5e6f3c3 leg 41cdf02a flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.55] superblock on EE_M2 after the create: term 1 gen 1 (slot B) instance d5e6f3c3 leg 4a3a0817 flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.55] (b) exclusion of EE_M2: written to H - F only
+[   0.57] superblock on EE_M0 after the exclusion: term 1 gen 2 (slot A) instance d5e6f3c3 leg f3591e28 flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:out(4a3a0817) 3:empty]
+[   0.58] superblock on EE_M1 after the exclusion: term 1 gen 2 (slot A) instance d5e6f3c3 leg 41cdf02a flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:out(4a3a0817) 3:empty]
+[   0.59] superblock on EE_M2 after the exclusion: term 1 gen 1 (slot B) instance d5e6f3c3 leg 4a3a0817 flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.59] (c) re-add of EE_M2 (catch-up, promotion): the add superblock goes to H + X
+[   0.61] agent: re-adding EE_M2 to m0
+[   0.63] superblock on EE_M0 after the add: term 1 gen 3 (slot B) instance d5e6f3c3 leg f3591e28 flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.64] superblock on EE_M1 after the add: term 1 gen 3 (slot B) instance d5e6f3c3 leg 41cdf02a flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.64] superblock on EE_M2 after the add: term 1 gen 3 (slot B) instance d5e6f3c3 leg 4a3a0817 flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.65] (d) unclean start: the start superblock goes to the healthy set of S, with the resync source
+[   0.65] delete of m0 (writes nothing: the next start is unclean)
+[   0.66] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   0.67] agent: started m0: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.68] superblock on EE_M0 after the start: term 1 gen 4 (slot A) instance 34635d3e leg f3591e28 flags [] source 0 members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.69] superblock on EE_M1 after the start: term 1 gen 4 (slot A) instance 34635d3e leg 41cdf02a flags [] source 0 members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.69] superblock on EE_M2 after the start: term 1 gen 4 (slot A) instance 34635d3e leg 4a3a0817 flags [] source 0 members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.69] (e) the resync source EE_M0 fails: the superblock with the new source goes to H
+[   0.73] superblock on EE_M0 after the source change: term 1 gen 4 (slot A) instance 34635d3e leg f3591e28 flags [] source 0 members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.74] superblock on EE_M1 after the source change: term 1 gen 5 (slot B) instance 34635d3e leg 41cdf02a flags [] source 1 members [0:out(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   0.75] superblock on EE_M2 after the source change: term 1 gen 5 (slot B) instance 34635d3e leg 4a3a0817 flags [] source 1 members [0:out(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   1.60] agent: re-adding EE_M0 to m0
+[   1.73] superblock on EE_M0 after the second add: term 1 gen 6 (slot A) instance 34635d3e leg f3591e28 flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   1.74] superblock on EE_M1 after the second add: term 1 gen 6 (slot A) instance 34635d3e leg 41cdf02a flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   1.75] superblock on EE_M2 after the second add: term 1 gen 6 (slot A) instance 34635d3e leg 4a3a0817 flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:healthy(4a3a0817) 3:empty]
+[   1.75] (f) remove of EE_M2: the remove superblock goes to H - X; the removed leg gets its own copy only once that is durable (DESIGN 9.5, DESIGN_ISSUES 11)
+[   1.75] inject on EE_M0: write pending x1 
+[   2.93] superblock on EE_M0 after the remove: term 1 gen 7 (slot B) instance 34635d3e leg f3591e28 flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:empty 3:empty]
+[   2.94] superblock on EE_M1 after the remove: term 1 gen 7 (slot B) instance 34635d3e leg 41cdf02a flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:empty 3:empty]
+[   2.95] (g) EE_M1 fails, then an orderly stop: the orderly superblock goes to H only
+[   2.97] superblock on EE_M0 after the second exclusion: term 1 gen 8 (slot A) instance 34635d3e leg f3591e28 flags [] source none members [0:healthy(f3591e28) 1:out(41cdf02a) 2:empty 3:empty]
+[   2.98] superblock on EE_M1 after the second exclusion: term 1 gen 7 (slot B) instance 34635d3e leg 41cdf02a flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:empty 3:empty]
+[   2.99] superblock on EE_M2 after the second exclusion: term 1 gen 7 (slot B) instance 34635d3e leg 4a3a0817 flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:removed(4a3a0817) 3:empty]
+[   2.99] orderly stop of m0
+[   3.01] superblock on EE_M0 after the orderly stop: term 1 gen 9 (slot B) instance 34635d3e leg f3591e28 flags [ORDERLY_STOP,SAVED_MAPS] source none members [0:healthy(f3591e28) 1:out(41cdf02a) 2:empty 3:empty] saved (term 1 gen 9 instance 34635d3e maps 0x2)
+[   3.02] superblock on EE_M1 after the orderly stop: term 1 gen 7 (slot B) instance 34635d3e leg 41cdf02a flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:empty 3:empty]
+[   3.03] superblock on EE_M2 after the orderly stop: term 1 gen 7 (slot B) instance 34635d3e leg 4a3a0817 flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:removed(4a3a0817) 3:empty]
+[   3.03] (h) clean start from the orderly superblock: the start superblock goes to S's healthy set only
+[   3.03] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   3.03] agent: started m0: m0 state=running term=1 gen=10 durable=10 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=0 failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   3.04] superblock on EE_M0 after the clean start: term 1 gen 10 (slot A) instance 2dc5ea6f leg f3591e28 flags [] source none members [0:healthy(f3591e28) 1:out(41cdf02a) 2:empty 3:empty]
+[   3.05] superblock on EE_M1 after the clean start: term 1 gen 7 (slot B) instance 34635d3e leg 41cdf02a flags [] source none members [0:healthy(f3591e28) 1:healthy(41cdf02a) 2:empty 3:empty]
+[   3.10] data check: 6 regions of m0 hold the expected seeds
+[   3.86] stopped mod, rc 0
+RESULT module.superblock_targets rep 1 PASS (3.9 s)
+[   0.00] === module test 19 ack_waits_for_exclusion (rep 1): Ack waits for the exclusion (DESIGN 5.2 step 7), made observable with a slow surviving leg (delay bdev): a write that failed on the other leg completes only after its data write and then the exclusion superblock write to the slow leg, about twice that leg's write latency.
+[   0.00] started mod pid 13603 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.41] leg DL_M0: delay bdev over malloc M0 (64 MiB), latencies 0
+[   0.44] legs: EE_M1 (64 MiB each)
+[   0.44] created m0 over ['DL_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.52] write latency of DL_M0 (average and p99): 400000 us
+[   0.52] inject on EE_M1: write failure x1 
+[   1.33] the write that failed on EE_M1 completed after 0.808 s (write latency of DL_M0: 400 ms): status=success sct=0 sc=0
+[   1.36] right after the write: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 DL_M0 healthy missed=0; slot1 EE_M1 out missed=1 failure=write_error | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.37] write latency of DL_M0 (average and p99): 0 us
+[   1.44] data check: 6 regions of m0 hold the expected seeds
+[   2.15] stopped mod, rc 0
+RESULT module.ack_waits_for_exclusion rep 1 PASS (2.2 s)
+[   0.00] === module test 20 equalize_marks_out_leg (rep 1): Equalize marks out legs (DESIGN_ISSUES 1, 13): a leg failed while a region where it differs is unverified gets that region in its missed map when the region is equalized from the other leg, so its catch-up copies it: afterwards the legs are equal and every read returns one version.
+[   0.00] started mod pid 13607 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.44] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.44] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.48] delete of m0 (writes nothing: the next start is unclean)
+[   0.52] wrote region 41 of EE_M1 directly (leg LBA 10752, 256 blocks) as mirror blocks with seed 100001208
+[   0.52] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 {'rate_mib_s': 1}
+[   0.52] agent: started m0: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.52] after the unclean start: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.56] after the failure of EE_M1: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=0 failure=rpc | resync active=True src=0 unverified=62 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.56] data check: 1 regions of m0 hold the expected seeds
+[   0.57] after the read of region 41: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=1 failure=rpc | resync active=True src=0 unverified=61 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True (equalized 1 -> 2)
+[   1.63] resync done: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=62 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.64] agent: re-adding EE_M1 to m0
+[   1.75] after the re-add: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True (copied 0 -> 62)
+[   2.02] reads of region 41: leg read ops EE_M0 +0, EE_M1 +24
+[   2.02] legs equal over 4 regions and 24 reads of region 41 return seed 100001207
+[   2.06] data check: 4 regions of m0 hold the expected seeds
+[   2.82] stopped mod, rc 0
+RESULT module.equalize_marks_out_leg rep 1 PASS (2.8 s)
+[   0.00] === module test 1 write_failure_one_leg (rep 2): Write failure on one leg: excluded before the write completes, next superblock no longer calls it healthy, its missed map has the region.
+[   0.00] started mod pid 13612 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.45] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.46] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.54] inject on EE_M1: write failure x1 
+[   0.57] right after the write: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=1 failure=write_error | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.66] data check: 8 regions of m0 hold the expected seeds
+[   0.66] orderly stop of m0
+[   0.68] agent: start m0 with ['EE_M0'], term 1, group g1 
+[   0.68] agent: started m0: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 - out missed=2 failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.75] data check: 8 regions of m0 hold the expected seeds
+[   1.51] stopped mod, rc 0
+RESULT module.write_failure_one_leg rep 2 PASS (1.5 s)
+[   0.00] === module test 2 write_failure_all_legs (rep 2): Write failure on every healthy leg: fails upward, region unverified, next read equalizes it, an orderly stop then writes no orderly flag.
+[   0.00] started mod pid 13616 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.44] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.45] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.53] inject on EE_M0: write failure x1 
+[   0.53] inject on EE_M1: write failure x1 
+[   0.55] after the failed write: m0 state=running term=1 gen=1 durable=1 no_orderly=True forced=False | slot0 EE_M0 healthy missed=0 failure=write_error; slot1 EE_M1 healthy missed=0 failure=write_error | resync active=False src=-1 unverified=1 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.56] data check: 1 regions of m0 hold the expected seeds
+[   0.60] legs EE_M0,EE_M1 equal over 1 regions
+[   0.60] orderly stop of m0
+[   0.61] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 {'rate_mib_s': 1}
+[   0.62] agent: started m0: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.74] data check: 8 regions of m0 hold the expected seeds
+[   1.88] legs EE_M0,EE_M1 equal over 8 regions
+[   2.65] stopped mod, rc 0
+RESULT module.write_failure_all_legs rep 2 PASS (2.6 s)
+[   0.00] === module test 3 read_failure (rep 2): Read failure: served from another leg, the leg is failed, its region is marked.
+[   0.00] started mod pid 13620 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.47] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.55] inject on EE_M0: read failure x1 
+[   0.56] data check: 1 regions of m0 hold the expected seeds
+[   0.58] after the read failure: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 out missed=1 failure=read_error; slot1 EE_M1 healthy missed=0 | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.64] data check: 8 regions of m0 hold the expected seeds
+[   1.46] stopped mod, rc 0
+RESULT module.read_failure rep 2 PASS (1.5 s)
+[   0.00] === module test 4 deadline (rep 2): Held IO past the deadline: reset, exclusion, completion of the held write's parent.
+[   0.00] started mod pid 13624 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.47] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.55] inject on EE_M1: write pending x1 
+[   1.58] held write completed after 1.03 s: status=success sct=0 sc=0
+[   1.60] after the deadline: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=1 failure=deadline | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.66] data check: 8 regions of m0 hold the expected seeds
+[   2.48] stopped mod, rc 0
+RESULT module.deadline rep 2 PASS (2.5 s)
+[   0.00] === module test 5 readd_with_map (rep 2): Re-add with a map: only missed regions copied; writes during the copy reach the filling leg; a write failing on it marks its region again; promotion.
+[   0.00] started mod pid 13628 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.47] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.71] filling: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 filling missed=7 fill=catchup 1/8 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.72] inject on EE_M1: write failure x1 
+[   0.74] after the writes during the copy: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 filling missed=8 fill=catchup 1/8 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.62] promoted: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.87] legs EE_M0,EE_M1 equal over 16 regions (after the catch-up)
+[   2.00] data check: 16 regions of m0 hold the expected seeds
+[   2.87] stopped mod, rc 0
+RESULT module.readd_with_map rep 2 PASS (2.9 s)
+[   0.00] === module test 6 readd_without_map_and_add (rep 2): Re-add without a map (compare) and add of an empty leg (copy): the data bitmap is asked for after the drain (leg already filling).
+[   0.00] started mod pid 13632 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.47] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.61] delete of m0 (writes nothing: the next start is unclean)
+[   0.62] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   0.63] agent: started m0: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=unknown failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.76] agent: gave m0 data bitmap token 4631082795131673489 (12 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'filling', 'compare'), (2, None, 'empty', None), (3, None, 'empty', None)]
+[   0.96] legs EE_M0,EE_M1 equal over 12 regions (after the compare)
+[   1.06] data check: 12 regions of m0 hold the expected seeds
+[   1.07] a data bitmap with a stale token refused as expected: token 987654321 is stale; no data bitmap is wanted
+[   1.09] agent: gave m0 data bitmap token 4631082795131673490 (12 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'healthy', None), (2, 'EE_M2', 'filling', 'copy'), (3, None, 'empty', None)]
+[   1.49] legs EE_M0,EE_M1,EE_M2 equal over 12 regions (after the add)
+[   1.58] data check: 12 regions of m0 hold the expected seeds
+[   2.35] stopped mod, rc 0
+RESULT module.readd_without_map_and_add rep 2 PASS (2.3 s)
+[   0.00] === module test 7 replace (rep 2): Replace: completes; Y failing halfway rolls back; the deadline passing rolls back.
+[   0.00] started mod pid 13637 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.51] legs: EE_M0, EE_M1, EE_M2, EE_M3, EE_M4 (64 MiB each)
+[   0.51] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.67] (a) replace EE_M1 by EE_M2
+[   0.80] agent: gave m0 data bitmap token 956676662624828224 (20 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'healthy', None), (2, 'EE_M2', 'filling', 'copy'), (3, None, 'empty', None)]
+[   1.22] legs EE_M0,EE_M2 equal over 20 regions (after the replace)
+[   1.22] (b) replace EE_M2 by EE_M3; EE_M3 fails halfway
+[   1.34] agent: gave m0 data bitmap token 956676662624828225 (20 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M3', 'filling', 'copy'), (2, 'EE_M2', 'healthy', None), (3, None, 'empty', None)]
+[   2.29] inject on EE_M3: write failure x1000000 
+[   3.34] after the rollback: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=False src=-1 unverified=0 total=20 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
+[   3.51] data check: 20 regions of m0 hold the expected seeds
+[   3.83] legs EE_M0,EE_M2 equal over 20 regions (after the rollback)
+[   3.83] (c) replace EE_M2 by EE_M4 with a 3 s deadline and a slow copy of every region
+[   3.93] agent: gave m0 data bitmap token 956676662624828226 (63 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M4', 'filling', 'copy'), (2, 'EE_M2', 'healthy', None), (3, None, 'empty', None)]
+[   6.98] dropped after 3.1 s: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
+[   7.10] data check: 20 regions of m0 hold the expected seeds
+[   7.35] legs EE_M0,EE_M2 equal over 20 regions
+[   8.16] stopped mod, rc 0
+RESULT module.replace rep 2 PASS (8.2 s)
+[   0.00] === module test 8 remove (rep 2): Remove: the removed leg's own superblock marks it removed; a start given it refuses it.
+[   0.00] started mod pid 13642 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.43] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.44] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.49] superblock on EE_M0 after the remove: term 1 gen 2 (slot A) instance 927b0775 leg 30543992 flags [] source none members [0:healthy(30543992) 1:healthy(e5c1f082) 2:empty 3:empty]
+[   0.49] superblock on EE_M1 after the remove: term 1 gen 2 (slot A) instance 927b0775 leg e5c1f082 flags [] source none members [0:healthy(30543992) 1:healthy(e5c1f082) 2:empty 3:empty]
+[   0.50] the removed leg EE_M2 marks itself removed: term 1 gen 2 (slot A) instance 927b0775 leg a296e7b9 flags [] source none members [0:healthy(30543992) 1:healthy(e5c1f082) 2:removed(a296e7b9) 3:empty]
+[   0.57] data check: 9 regions of m0 hold the expected seeds
+[   0.57] orderly stop of m0
+[   0.59] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 
+[   0.60] agent: start of m0 refused: start refused: leg was removed from the array: leg EE_M2 (missing [])
+[   0.60] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   0.61] agent: started m0: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.68] data check: 9 regions of m0 hold the expected seeds
+[   1.44] stopped mod, rc 0
+RESULT module.remove rep 2 PASS (1.4 s)
+[   0.00] === module test 9 unclean_start (rep 2): Unclean start: every region unverified; reads of unverified regions are equalized first; the data bitmap narrows the resync; source loss and the recorded source change.
+[   0.00] started mod pid 13646 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.47] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.56] delete of m0 (writes nothing: the next start is unclean)
+[   0.59] wrote 256 blocks at leg LBA 2048 of EE_M2 directly (seed 100001327)
+[   0.60] wrote 256 blocks at leg LBA 13056 of EE_M2 directly (seed 100001328)
+[   0.60] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   0.61] agent: started m0: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.61] after the unclean start: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.64] data check: 1 regions of m0 hold the expected seeds
+[   0.67] legs EE_M0,EE_M1,EE_M2 equal over 1 regions (after the read of an unverified region)
+[   0.69] superblock on EE_M0 before the source loss: term 1 gen 2 (slot A) instance 8b68a893 leg b1a458f6 flags [] source 0 members [0:healthy(b1a458f6) 1:healthy(2dc86432) 2:healthy(9b9479d3) 3:empty]
+[   0.70] superblock on EE_M1 before the source loss: term 1 gen 2 (slot A) instance 8b68a893 leg 2dc86432 flags [] source 0 members [0:healthy(b1a458f6) 1:healthy(2dc86432) 2:healthy(9b9479d3) 3:empty]
+[   0.71] superblock on EE_M2 before the source loss: term 1 gen 2 (slot A) instance 8b68a893 leg 9b9479d3 flags [] source 0 members [0:healthy(b1a458f6) 1:healthy(2dc86432) 2:healthy(9b9479d3) 3:empty]
+[   0.72] after the source loss: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 out missed=0 failure=rpc; slot1 EE_M1 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=True src=1 unverified=9 total=11 pos=0 | bitmap wanted=False token=0 given=True | lease held=True
+[   0.75] superblock on EE_M0 after the source loss: term 1 gen 2 (slot A) instance 8b68a893 leg b1a458f6 flags [] source 0 members [0:healthy(b1a458f6) 1:healthy(2dc86432) 2:healthy(9b9479d3) 3:empty]
+[   0.76] superblock on EE_M1 after the source loss: term 1 gen 3 (slot B) instance 8b68a893 leg 2dc86432 flags [] source 1 members [0:out(b1a458f6) 1:healthy(2dc86432) 2:healthy(9b9479d3) 3:empty]
+[   0.76] superblock on EE_M2 after the source loss: term 1 gen 3 (slot B) instance 8b68a893 leg 9b9479d3 flags [] source 1 members [0:out(b1a458f6) 1:healthy(2dc86432) 2:healthy(9b9479d3) 3:empty]
+[   1.79] legs EE_M1,EE_M2 equal over 11 regions (after the resync)
+[   1.88] data check: 11 regions of m0 hold the expected seeds
+[   2.64] stopped mod, rc 0
+RESULT module.unclean_start rep 2 PASS (2.6 s)
+[   0.00] === module test 10 orderly_stop_clean_start (rep 2): Orderly stop and clean start: no resync, saved maps reloaded; each reason to ignore them falls back to a full compare.
+[   0.00] started mod pid 13650 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.47] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.48] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.56] (a) clean start with a saved map
+[   0.59] orderly stop of m0
+[   0.61] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   0.61] agent: started m0: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=2 failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.61] after the clean start: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=2 failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.63] agent: re-adding EE_M2 to m0
+[   0.88] legs EE_M0,EE_M1,EE_M2 equal over 10 regions
+[   0.96] data check: 10 regions of m0 hold the expected seeds
+[   0.96] (b) saved-map blocks damaged on every healthy leg: maps ignored
+[   0.98] orderly stop of m0
+[   1.01] wrote 254 blocks at leg LBA 2 of EE_M0 directly (seed 100001342)
+[   1.03] wrote 254 blocks at leg LBA 2 of EE_M1 directly (seed 100001343)
+[   1.03] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   1.04] agent: started m0: m0 state=running term=1 gen=8 durable=8 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=unknown failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.04] after the start with damaged maps: m0 state=running term=1 gen=8 durable=8 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=unknown failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.06] agent: re-adding EE_M2 to m0
+[   1.11] agent: gave m0 data bitmap token 10684263972906518534 (10 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'healthy', None), (2, 'EE_M2', 'filling', 'compare'), (3, None, 'empty', None)]
+[   1.42] legs EE_M0,EE_M1,EE_M2 equal over 10 regions
+[   1.50] data check: 10 regions of m0 hold the expected seeds
+[   1.50] (c) the newest superblock of one healthy leg destroyed: its key differs, maps ignored
+[   1.53] orderly stop of m0
+[   1.56] wrote 1 blocks at leg LBA 1 of EE_M1 directly (seed 100001345)
+[   1.56] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   1.57] agent: started m0: m0 state=running term=1 gen=12 durable=12 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=unknown failure=absent_at_start | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.57] after the start with an older superblock on EE_M1: m0 state=running term=1 gen=12 durable=12 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=unknown failure=absent_at_start | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   2.63] agent: re-adding EE_M2 to m0
+[   2.74] agent: gave m0 data bitmap token 2397795091475395928 (10 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'healthy', None), (2, 'EE_M2', 'filling', 'compare'), (3, None, 'empty', None)]
+[   2.99] legs EE_M0,EE_M1,EE_M2 equal over 10 regions
+[   3.07] data check: 10 regions of m0 hold the expected seeds
+[   3.07] (d) unclean stop (delete): no maps
+[   3.09] delete of m0 (writes nothing: the next start is unclean)
+[   3.11] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   3.12] agent: started m0: m0 state=running term=1 gen=15 durable=15 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 out missed=unknown failure=absent_at_start | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   4.18] agent: re-adding EE_M2 to m0
+[   4.26] agent: gave m0 data bitmap token 5206929903795487432 (10 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'healthy', None), (2, 'EE_M2', 'filling', 'compare'), (3, None, 'empty', None)]
+[   4.49] legs EE_M0,EE_M1,EE_M2 equal over 10 regions
+[   4.54] data check: 10 regions of m0 hold the expected seeds
+[   5.41] stopped mod, rc 0
+RESULT module.orderly_stop_clean_start rep 2 PASS (5.4 s)
+[   0.00] === module test 11 refused_and_forced_start (rep 2): Refused start (a healthy leg missing) names the leg; forced start; the left-out leg gets a full compare.
+[   0.00] started mod pid 13655 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.41] mod answers on /var/tmp/dnv_mod.sock
+[   0.53] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.54] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.58] delete of m0 (writes nothing: the next start is unclean)
+[   0.59] agent: start m0 with ['EE_M0'], term 1, group g1 
+[   0.59] agent: start of m0 refused: start refused: healthy legs missing: 3b2a2e0a-d1cd-4d7a-b26e-250b49bff005 (missing ['3b2a2e0a-d1cd-4d7a-b26e-250b49bff005'])
+[   0.60] agent: start m0 with ['EE_M0'], term 1, group g1 {'force': True}
+[   0.60] agent: start of m0 refused: start refused: a forced start needs a fresh term, larger than every term on its legs (and taken from etcd, larger than any term ever used): term 1 given, leg EE_M0 holds term 1 (missing [])
+[   0.60] a forced start that reuses term 1 refused as expected: start refused: a forced start needs a fresh term, larger than every term on its legs (and taken from etcd, larger than any term ever used): term 1 given, leg EE_M0 holds term 1
+[   0.61] agent: start m0 with ['EE_M0'], term 2, group g1 {'force': True}
+[   0.62] agent: started m0: m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=True | slot0 EE_M0 healthy missed=0; slot1 - out missed=unknown failure=forced_out | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.62] after the forced start: m0 state=running term=2 gen=2 durable=2 no_orderly=False forced=True | slot0 EE_M0 healthy missed=0; slot1 - out missed=unknown failure=forced_out | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.63] agent: re-adding EE_M1 to m0
+[   0.75] agent: gave m0 data bitmap token 9749645135319216359 (8 of 63 regions); legs [(0, 'EE_M0', 'healthy', None), (1, 'EE_M1', 'filling', 'compare'), (2, None, 'empty', None), (3, None, 'empty', None)]
+[   0.98] legs EE_M0,EE_M1 equal over 8 regions
+[   1.05] data check: 8 regions of m0 hold the expected seeds
+[   1.86] stopped mod, rc 0
+RESULT module.refused_and_forced_start rep 2 PASS (1.9 s)
+[   0.00] === module test 12 freeze (rep 2): Freeze: IO fails at once and no further write reaches any leg (by name and by group).
+[   0.00] started mod pid 13660 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.48] legs: EE_M0, EE_M1, EE_M2, EE_M3 (64 MiB each)
+[   0.49] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.50] created m1 over ['EE_M2', 'EE_M3']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.62] fail_leg on a frozen mirror refused as expected: mirror m0 is not running
+[   6.66] delete of m0 (writes nothing: the next start is unclean)
+[   6.67] delete of m1 (writes nothing: the next start is unclean)
+[   7.46] stopped mod, rc 0
+RESULT module.freeze rep 2 PASS (7.5 s)
+[   0.00] === module test 13 lease_loss (rep 2): Lease loss: every leg of a mirror held, the lease runs out, every mirror of the group freezes, the lease reads lost (status lease.held).
+[   0.00] started mod pid 13664 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.48] legs: EE_M0, EE_M1, EE_M2, EE_M3, EE_M4 (32 MiB each)
+[   0.49] created mA over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 31 regions, 7936 blocks, data offset 256)
+[   0.50] created mB over ['EE_M2', 'EE_M3']: Geometry(block 4096, region 256 blocks, 31 regions, 7936 blocks, data offset 256)
+[   0.50] created mC over ['EE_M4']: Geometry(block 4096, region 256 blocks, 31 regions, 7936 blocks, data offset 256)
+[   0.56] inject on EE_M0: all pending x1000000 
+[   0.57] inject on EE_M1: all pending x1000000 
+[   2.68] group gL froze 2.1 s after the legs were held: mA state=frozen term=1 gen=3 durable=1 no_orderly=True forced=False | slot0 EE_M0 failing missed=1 failure=write_error; slot1 EE_M1 healthy missed=0 failure=probe | resync active=False src=-1 unverified=1 total=31 pos=0 | bitmap wanted=False token=0 given=False | lease held=False
+[   2.70] superblock writes at the freeze: {'mA': 2, 'mB': 0} (mA writer stuck: True)
+[   2.78] the write in flight at the freeze ended: status=failed sct=0 sc=6
+[   5.83] delete of mA (writes nothing: the next start is unclean)
+[   5.84] delete of mB (writes nothing: the next start is unclean)
+[   5.86] delete of mC (writes nothing: the next start is unclean)
+[   6.65] stopped mod, rc 0
+RESULT module.lease_loss rep 2 PASS (6.6 s)
+[   0.00] === module test 14 scrub (rep 2): Scrub: a corruption on one leg is found and reported, nothing changed; repair equalizes it.
+[   0.00] started mod pid 13668 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.44] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.45] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.53] orderly stop of m0
+[   0.56] wrote 1 blocks at leg LBA 1287 of EE_M1 directly (seed 100001385)
+[   0.56] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   0.57] agent: started m0: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.79] scrub: {'active': False, 'done': 63, 'total': 63, 'mismatches': 1, 'regions': [4]}
+[   0.85] legs EE_M0,EE_M1 equal over 1 regions (after the repair)
+[   0.93] data check: 10 regions of m0 hold the expected seeds
+[   1.86] stopped mod, rc 0
+RESULT module.scrub rep 2 PASS (1.9 s)
+[   0.00] === module test 15 load_with_faults (rep 2): Data checking under load (dnvtest load with a journal) while faults are injected at random.
+[   0.00] started mod pid 13672 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.47] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.47] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.47] load l15: start on m0 blocks [0, 8192) qd 8 write 60% wz 5% unmap 5% io 8 blocks seeds from 100001386, range assumed zero, journal /home/yupeng/tasks/dnv/mirror/results/vm/final_mod/15_load_with_faults_r2/load15.journal
+[   1.71] fault 1: rpc on EE_M2
+[   1.74] agent: re-adding EE_M2 to m0
+[   3.32] fault 2: rpc on EE_M0
+[   3.36] agent: re-adding EE_M0 to m0
+[   5.71] fault 3: read on EE_M2
+[   5.71] inject on EE_M2: read failure x1 
+[   5.74] agent: re-adding EE_M2 to m0
+[   8.28] fault 4: write on EE_M1
+[   8.29] inject on EE_M1: write failure x1 
+[   8.31] agent: re-adding EE_M1 to m0
+[  11.28] fault 5: read on EE_M1
+[  11.29] inject on EE_M1: read failure x1 
+[  11.31] agent: re-adding EE_M1 to m0
+[  14.22] fault 6: write on EE_M2
+[  14.23] inject on EE_M2: write failure x1 
+[  14.25] agent: re-adding EE_M2 to m0
+[  15.59] fault 7: read on EE_M2
+[  15.59] inject on EE_M2: read failure x1 
+[  15.62] agent: re-adding EE_M2 to m0
+[  18.50] fault 8: write on EE_M2
+[  18.51] inject on EE_M2: write failure x1 
+[  18.53] agent: re-adding EE_M2 to m0
+[  21.45] fault 9: rpc on EE_M1
+[  21.49] agent: re-adding EE_M1 to m0
+[  24.30] fault 10: pending on EE_M1
+[  24.31] inject on EE_M1: write pending x1 
+[  25.40] agent: re-adding EE_M1 to m0
+[  26.44] fault 11: pending on EE_M0
+[  26.45] inject on EE_M0: write pending x1 
+[  27.65] agent: re-adding EE_M0 to m0
+[  29.99] fault 12: write on EE_M1
+[  29.99] inject on EE_M1: write failure x1 
+[  30.01] agent: re-adding EE_M1 to m0
+[  32.69] fault 13: pending on EE_M2
+[  32.69] inject on EE_M2: write pending x1 
+[  33.78] agent: re-adding EE_M2 to m0
+[  36.65] fault 14: pending on EE_M0
+[  36.66] inject on EE_M0: write pending x1 
+[  37.85] agent: re-adding EE_M0 to m0
+[  40.94] fault 15: read on EE_M2
+[  40.94] inject on EE_M2: read failure x1 
+[  40.96] agent: re-adding EE_M2 to m0
+[  41.07] load l15 stopped: {'name': 'l15', 'bdev': 'm0', 'state': 'stopped', 'ios': 910730, 'writes': 546501, 'write_zeroes': 45086, 'unmaps': 45781, 'reads': 364229, 'write_failures': 0, 'read_failures': 0, 'submit_failures': 0, 'inflight': 0, 'last_seed': 100547887, 'violations': 0, 'violation_samples': [], 'journal_errors': 0, 'stuck': False}
+[  41.80] verify /home/yupeng/tasks/dnv/mirror/results/vm/final_mod/15_load_with_faults_r2/load15.journal of m0 [0, 8192) took 0.7 s: checked 8192 ok 8192 lost 0 back_in_time 0 garbage 0 unexpected 0 journal_violations 0
+[  42.38] legs EE_M0,EE_M1,EE_M2 equal over 32 regions (after the load)
+[  42.38] 15 faults: [('rpc', 'EE_M2'), ('rpc', 'EE_M0'), ('read', 'EE_M2'), ('write', 'EE_M1'), ('read', 'EE_M1'), ('write', 'EE_M2'), ('read', 'EE_M2'), ('write', 'EE_M2'), ('rpc', 'EE_M1'), ('pending', 'EE_M1'), ('pending', 'EE_M0'), ('write', 'EE_M1'), ('pending', 'EE_M2'), ('pending', 'EE_M0'), ('read', 'EE_M2')]
+[  43.15] stopped mod, rc 0
+RESULT module.load_with_faults rep 2 PASS (43.1 s)
+[   0.00] === module test 16 start_superblock_failure (rep 2): Start superblock failure (REQUIREMENTS F14, DESIGN 7.2 step 7): the start superblock fails on one leg, so the whole start fails, registers nothing and releases the legs; that leg keeps its older superblock; the whole start tried again passes.
+[   0.00] started mod pid 13677 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.41] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.42] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.44] delete of m0 (writes nothing: the next start is unclean)
+[   0.46] superblock on EE_M0 before the start: term 1 gen 1 (slot B) instance e3224dc3 leg 4e318b15 flags [] source none members [0:healthy(4e318b15) 1:healthy(d853d836) 2:empty 3:empty]
+[   0.46] superblock on EE_M1 before the start: term 1 gen 1 (slot B) instance e3224dc3 leg d853d836 flags [] source none members [0:healthy(4e318b15) 1:healthy(d853d836) 2:empty 3:empty]
+[   0.46] inject on EE_M1: write failure x1 
+[   0.46] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   0.47] agent: start of m0 refused: start failed: the start superblock could not be written to leg EE_M1; the whole start may be retried (missing [])
+[   0.47] a start whose superblock fails on EE_M1 refused as expected: start failed: the start superblock could not be written to leg EE_M1; the whole start may be retried
+[   0.48] superblock on EE_M0 after the failed start: term 1 gen 2 (slot A) instance 13114f80 leg 4e318b15 flags [] source 0 members [0:healthy(4e318b15) 1:healthy(d853d836) 2:empty 3:empty]
+[   0.49] superblock on EE_M1 after the failed start: term 1 gen 1 (slot B) instance e3224dc3 leg d853d836 flags [] source none members [0:healthy(4e318b15) 1:healthy(d853d836) 2:empty 3:empty]
+[   0.49] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   0.49] agent: started m0: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.49] the start tried again: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.50] superblock on EE_M0 after the second start: term 1 gen 3 (slot B) instance d649a529 leg 4e318b15 flags [] source 0 members [0:healthy(4e318b15) 1:healthy(d853d836) 2:empty 3:empty]
+[   0.51] superblock on EE_M1 after the second start: term 1 gen 3 (slot B) instance d649a529 leg d853d836 flags [] source 0 members [0:healthy(4e318b15) 1:healthy(d853d836) 2:empty 3:empty]
+[   0.54] data check: 6 regions of m0 hold the expected seeds
+[   0.59] legs EE_M0,EE_M1 equal over 6 regions (after the second start)
+[   1.31] stopped mod, rc 0
+RESULT module.start_superblock_failure rep 2 PASS (1.3 s)
+[   0.00] === module test 17 anchor_rule (rep 2): Anchor rule (REQUIREMENTS F13, DESIGN 6.4): the add superblock of a returning leg fails on every leg of the old healthy set; the leg is never promoted, the writer is stuck and the lease runs out; no superblock on the leg names it as the only healthy leg; a start from it alone is refused, a start with both legs follows the start rule.
+[   0.00] started mod pid 13681 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.44] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.44] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.53] inject on EE_M0: write failure x1000000 
+[   2.81] frozen after 11 polls; returning leg states seen ['filling', 'out']; writer stuck seen True: m0 state=frozen term=1 gen=5 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=0 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=False
+[   2.81] delete of m0 (writes nothing: the next start is unclean)
+[   2.84] superblocks on EE_M1 after the freeze and the delete: SlotResult(term 1 gen 4 (slot A) instance 0e77aa8c leg 8ad184ea flags [] source none members [0:healthy(7c34dd6a) 1:healthy(8ad184ea) 2:empty 3:empty]) | SlotResult(term 1 gen 5 (slot B) instance 0e77aa8c leg 8ad184ea flags [] source none members [0:healthy(7c34dd6a) 1:healthy(8ad184ea) 2:empty 3:empty])
+[   2.85] agent: start m0 with ['EE_M1'], term 2, group gA 
+[   2.85] agent: start of m0 refused: start refused: healthy legs missing: 7c34dd6a-286f-4c93-aa3a-e07ef6d170a1 (missing ['7c34dd6a-286f-4c93-aa3a-e07ef6d170a1'])
+[   2.86] agent: start m0 with ['EE_M0', 'EE_M1'], term 2, group gA 
+[   2.87] agent: started m0: m0 state=running term=2 gen=6 durable=6 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   2.87] start with both legs (S = term 1 gen 5 (slot B) instance 0e77aa8c leg 8ad184ea flags [] source none members [0:healthy(7c34dd6a) 1:healthy(8ad184ea) 2:empty 3:empty]): m0 state=running term=2 gen=6 durable=6 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   3.14] data check: 6 regions of m0 hold the expected seeds
+[   3.24] legs EE_M0,EE_M1 equal over 6 regions (after the restart)
+[   3.96] stopped mod, rc 0
+RESULT module.anchor_rule rep 2 PASS (4.0 s)
+[   0.00] === module test 18 superblock_targets (rep 2): Superblock targets (DESIGN 6.3 "written to"), read back from every leg after each change: create, exclusion (H - F), add (H + X), start (S's healthy set), resync-source change (H), remove (H - X, then the removed leg's own copy), orderly stop (H, with ORDERLY_STOP and SAVED_MAPS and its own key in the saved-map record).
+[   0.00] started mod pid 13685 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.46] legs: EE_M0, EE_M1, EE_M2 (64 MiB each)
+[   0.47] created m0 over ['EE_M0', 'EE_M1', 'EE_M2']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.52] (a) create: generation 1 on every leg, every leg healthy (DESIGN 7.1 step 3)
+[   0.53] superblock on EE_M0 after the create: term 1 gen 1 (slot B) instance 3416ac8b leg 149c5abe flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.54] superblock on EE_M1 after the create: term 1 gen 1 (slot B) instance 3416ac8b leg 67ee5c2f flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.55] superblock on EE_M2 after the create: term 1 gen 1 (slot B) instance 3416ac8b leg 9c4a3703 flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.55] (b) exclusion of EE_M2: written to H - F only
+[   0.57] superblock on EE_M0 after the exclusion: term 1 gen 2 (slot A) instance 3416ac8b leg 149c5abe flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:out(9c4a3703) 3:empty]
+[   0.58] superblock on EE_M1 after the exclusion: term 1 gen 2 (slot A) instance 3416ac8b leg 67ee5c2f flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:out(9c4a3703) 3:empty]
+[   0.59] superblock on EE_M2 after the exclusion: term 1 gen 1 (slot B) instance 3416ac8b leg 9c4a3703 flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.59] (c) re-add of EE_M2 (catch-up, promotion): the add superblock goes to H + X
+[   0.61] agent: re-adding EE_M2 to m0
+[   0.63] superblock on EE_M0 after the add: term 1 gen 3 (slot B) instance 3416ac8b leg 149c5abe flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.64] superblock on EE_M1 after the add: term 1 gen 3 (slot B) instance 3416ac8b leg 67ee5c2f flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.64] superblock on EE_M2 after the add: term 1 gen 3 (slot B) instance 3416ac8b leg 9c4a3703 flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.64] (d) unclean start: the start superblock goes to the healthy set of S, with the resync source
+[   0.64] delete of m0 (writes nothing: the next start is unclean)
+[   0.66] agent: start m0 with ['EE_M0', 'EE_M1', 'EE_M2'], term 1, group g1 {'rate_mib_s': 1}
+[   0.67] agent: started m0: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0; slot2 EE_M2 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.68] superblock on EE_M0 after the start: term 1 gen 4 (slot A) instance d4c31bb6 leg 149c5abe flags [] source 0 members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.68] superblock on EE_M1 after the start: term 1 gen 4 (slot A) instance d4c31bb6 leg 67ee5c2f flags [] source 0 members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.69] superblock on EE_M2 after the start: term 1 gen 4 (slot A) instance d4c31bb6 leg 9c4a3703 flags [] source 0 members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.69] (e) the resync source EE_M0 fails: the superblock with the new source goes to H
+[   0.73] superblock on EE_M0 after the source change: term 1 gen 4 (slot A) instance d4c31bb6 leg 149c5abe flags [] source 0 members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.74] superblock on EE_M1 after the source change: term 1 gen 5 (slot B) instance d4c31bb6 leg 67ee5c2f flags [] source 1 members [0:out(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   0.75] superblock on EE_M2 after the source change: term 1 gen 5 (slot B) instance d4c31bb6 leg 9c4a3703 flags [] source 1 members [0:out(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   1.60] agent: re-adding EE_M0 to m0
+[   1.73] superblock on EE_M0 after the second add: term 1 gen 6 (slot A) instance d4c31bb6 leg 149c5abe flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   1.74] superblock on EE_M1 after the second add: term 1 gen 6 (slot A) instance d4c31bb6 leg 67ee5c2f flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   1.74] superblock on EE_M2 after the second add: term 1 gen 6 (slot A) instance d4c31bb6 leg 9c4a3703 flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:healthy(9c4a3703) 3:empty]
+[   1.74] (f) remove of EE_M2: the remove superblock goes to H - X; the removed leg gets its own copy only once that is durable (DESIGN 9.5, DESIGN_ISSUES 11)
+[   1.75] inject on EE_M0: write pending x1 
+[   2.93] superblock on EE_M0 after the remove: term 1 gen 7 (slot B) instance d4c31bb6 leg 149c5abe flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:empty 3:empty]
+[   2.94] superblock on EE_M1 after the remove: term 1 gen 7 (slot B) instance d4c31bb6 leg 67ee5c2f flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:empty 3:empty]
+[   2.94] (g) EE_M1 fails, then an orderly stop: the orderly superblock goes to H only
+[   2.97] superblock on EE_M0 after the second exclusion: term 1 gen 8 (slot A) instance d4c31bb6 leg 149c5abe flags [] source none members [0:healthy(149c5abe) 1:out(67ee5c2f) 2:empty 3:empty]
+[   2.98] superblock on EE_M1 after the second exclusion: term 1 gen 7 (slot B) instance d4c31bb6 leg 67ee5c2f flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:empty 3:empty]
+[   2.98] superblock on EE_M2 after the second exclusion: term 1 gen 7 (slot B) instance d4c31bb6 leg 9c4a3703 flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:removed(9c4a3703) 3:empty]
+[   2.98] orderly stop of m0
+[   3.01] superblock on EE_M0 after the orderly stop: term 1 gen 9 (slot B) instance d4c31bb6 leg 149c5abe flags [ORDERLY_STOP,SAVED_MAPS] source none members [0:healthy(149c5abe) 1:out(67ee5c2f) 2:empty 3:empty] saved (term 1 gen 9 instance d4c31bb6 maps 0x2)
+[   3.02] superblock on EE_M1 after the orderly stop: term 1 gen 7 (slot B) instance d4c31bb6 leg 67ee5c2f flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:empty 3:empty]
+[   3.02] superblock on EE_M2 after the orderly stop: term 1 gen 7 (slot B) instance d4c31bb6 leg 9c4a3703 flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:removed(9c4a3703) 3:empty]
+[   3.02] (h) clean start from the orderly superblock: the start superblock goes to S's healthy set only
+[   3.02] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 
+[   3.03] agent: started m0: m0 state=running term=1 gen=10 durable=10 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=0 failure=absent_at_start | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   3.04] superblock on EE_M0 after the clean start: term 1 gen 10 (slot A) instance 3e6bd170 leg 149c5abe flags [] source none members [0:healthy(149c5abe) 1:out(67ee5c2f) 2:empty 3:empty]
+[   3.05] superblock on EE_M1 after the clean start: term 1 gen 7 (slot B) instance d4c31bb6 leg 67ee5c2f flags [] source none members [0:healthy(149c5abe) 1:healthy(67ee5c2f) 2:empty 3:empty]
+[   3.10] data check: 6 regions of m0 hold the expected seeds
+[   3.86] stopped mod, rc 0
+RESULT module.superblock_targets rep 2 PASS (3.9 s)
+[   0.00] === module test 19 ack_waits_for_exclusion (rep 2): Ack waits for the exclusion (DESIGN 5.2 step 7), made observable with a slow surviving leg (delay bdev): a write that failed on the other leg completes only after its data write and then the exclusion superblock write to the slow leg, about twice that leg's write latency.
+[   0.00] started mod pid 13690 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.41] leg DL_M0: delay bdev over malloc M0 (64 MiB), latencies 0
+[   0.44] legs: EE_M1 (64 MiB each)
+[   0.44] created m0 over ['DL_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.52] write latency of DL_M0 (average and p99): 400000 us
+[   0.52] inject on EE_M1: write failure x1 
+[   1.33] the write that failed on EE_M1 completed after 0.808 s (write latency of DL_M0: 400 ms): status=success sct=0 sc=0
+[   1.36] right after the write: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 DL_M0 healthy missed=0; slot1 EE_M1 out missed=1 failure=write_error | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.37] write latency of DL_M0 (average and p99): 0 us
+[   1.44] data check: 6 regions of m0 hold the expected seeds
+[   2.15] stopped mod, rc 0
+RESULT module.ack_waits_for_exclusion rep 2 PASS (2.2 s)
+[   0.00] === module test 20 equalize_marks_out_leg (rep 2): Equalize marks out legs (DESIGN_ISSUES 1, 13): a leg failed while a region where it differs is unverified gets that region in its missed map when the region is equalized from the other leg, so its catch-up copies it: afterwards the legs are equal and every read returns one version.
+[   0.00] started mod pid 13694 (cores 0x3, 1536 MB, wait-for-rpc)
+[   0.31] mod answers on /var/tmp/dnv_mod.sock
+[   0.43] legs: EE_M0, EE_M1 (64 MiB each)
+[   0.44] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.48] delete of m0 (writes nothing: the next start is unclean)
+[   0.51] wrote region 41 of EE_M1 directly (leg LBA 10752, 256 blocks) as mirror blocks with seed 200001417
+[   0.51] agent: start m0 with ['EE_M0', 'EE_M1'], term 1, group g1 {'rate_mib_s': 1}
+[   0.52] agent: started m0: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.52] after the unclean start: m0 state=running term=1 gen=2 durable=2 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 | resync active=True src=0 unverified=63 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.55] after the failure of EE_M1: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=0 failure=rpc | resync active=True src=0 unverified=62 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   0.56] data check: 1 regions of m0 hold the expected seeds
+[   0.57] after the read of region 41: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=1 failure=rpc | resync active=True src=0 unverified=61 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True (equalized 1 -> 2)
+[   1.63] resync done: m0 state=running term=1 gen=3 durable=3 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 out missed=62 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[   1.63] agent: re-adding EE_M1 to m0
+[   1.75] after the re-add: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 healthy missed=0; slot1 EE_M1 healthy missed=0 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True (copied 0 -> 62)
+[   2.02] reads of region 41: leg read ops EE_M0 +0, EE_M1 +24
+[   2.02] legs equal over 4 regions and 24 reads of region 41 return seed 200001416
+[   2.05] data check: 4 regions of m0 hold the expected seeds
+[   2.77] stopped mod, rc 0
+RESULT module.equalize_marks_out_leg rep 2 PASS (2.8 s)
+
+test                               rep  res    seconds  reason
+--------------------------------  ----  ----  --------  ------------------------------
+module.write_failure_one_leg         1  PASS       1.3  
+module.write_failure_all_legs        1  PASS       2.4  
+module.read_failure                  1  PASS       1.2  
+module.deadline                      1  PASS       2.3  
+module.readd_with_map                1  PASS       2.6  
+module.readd_without_map_and_add     1  PASS       2.3  
+module.replace                       1  PASS       7.9  
+module.remove                        1  PASS       1.5  
+module.unclean_start                 1  PASS       2.6  
+module.orderly_stop_clean_start      1  PASS       5.1  
+module.refused_and_forced_start      1  PASS       1.5  
+module.freeze                        1  PASS       7.3  
+module.lease_loss                    1  PASS       6.6  
+module.scrub                         1  PASS       1.9  
+module.load_with_faults              1  PASS      43.0  
+module.start_superblock_failure      1  PASS       1.5  
+module.anchor_rule                   1  PASS       4.0  
+module.superblock_targets            1  PASS       3.9  
+module.ack_waits_for_exclusion       1  PASS       2.2  
+module.equalize_marks_out_leg        1  PASS       2.8  
+module.write_failure_one_leg         2  PASS       1.5  
+module.write_failure_all_legs        2  PASS       2.6  
+module.read_failure                  2  PASS       1.5  
+module.deadline                      2  PASS       2.5  
+module.readd_with_map                2  PASS       2.9  
+module.readd_without_map_and_add     2  PASS       2.3  
+module.replace                       2  PASS       8.2  
+module.remove                        2  PASS       1.4  
+module.unclean_start                 2  PASS       2.6  
+module.orderly_stop_clean_start      2  PASS       5.4  
+module.refused_and_forced_start      2  PASS       1.9  
+module.freeze                        2  PASS       7.5  
+module.lease_loss                    2  PASS       6.6  
+module.scrub                         2  PASS       1.9  
+module.load_with_faults              2  PASS      43.1  
+module.start_superblock_failure      2  PASS       1.3  
+module.anchor_rule                   2  PASS       4.0  
+module.superblock_targets            2  PASS       3.9  
+module.ack_waits_for_exclusion       2  PASS       2.2  
+module.equalize_marks_out_leg        2  PASS       2.8  
+
+40 passed, 0 failed, 40 total

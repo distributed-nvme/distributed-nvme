@@ -1,0 +1,38 @@
+== the design's rules ==
+two-legs               design               state limit reached after 20000001 states (164.3s)
+three-legs             design               state limit reached after 20000001 states (161.4s)
+three-legs-two-takeovers design               state limit reached after 20000001 states (235.4s)
+two-legs-takeovers     design               ok: 1399708 states, 3990712 transitions, 104510 starts (10272 with a leg down), 86575 refused-start states, 103748 reads by later primaries (14.2s)
+one-leg-replaced       design               ok: 394081 states, 956438 transitions, 10876 starts (2714 with a leg down), 9931 refused-start states, 22494 reads by later primaries (3.2s)
+two-legs-one-replaced  design               ok: 7105758 states, 18948850 transitions, 178176 starts (63032 with a leg down), 231611 refused-start states, 490651 reads by later primaries (63.4s)
+== mutants (each breaks one rule) ==
+-- any-start: start from whatever fenced legs call themselves healthy (no check that every leg the newest superblock names is present)
+two-legs               any-start            VIOLATION after 408 states (0.0s): I3: t2 has started but older t1 can still reach L1 of its healthy set
+three-legs             any-start            VIOLATION after 772 states (0.0s): I3: t2 has started but older t1 can still reach L1 of its healthy set
+-- quorum-start: start from any n-m+1 fenced legs, dropping missing healthy legs (the floor rule, used without a floor or grant)
+two-legs               quorum-start         VIOLATION after 408 states (0.0s): I3: t2 has started but older t1 can still reach L1 of its healthy set
+three-legs             quorum-start         VIOLATION after 4419 states (0.1s): I3: t2 has started but older t1 can still reach L2 of its healthy set
+-- single-swap: replace in one superblock write (new leg in, old leg out), written to the new healthy set only
+one-leg-replaced       single-swap          VIOLATION after 3780 states (0.1s): I3: t2 has started but older t1 can still reach L0 of its healthy set
+two-legs-one-replaced  single-swap          VIOLATION after 23612 states (0.4s): I3: t2 has started but older t1 can still reach L0 of its healthy set
+-- early-ack: acknowledge a write that failed on a leg before the new superblock is on the remaining healthy legs
+two-legs               early-ack            VIOLATION after 2014 states (0.0s): A1: t1 acknowledged w1, which is missing from L0 of t2's healthy set
+three-legs             early-ack            VIOLATION after 15071 states (0.3s): A1: t1 acknowledged w1, which is missing from L1 of t2's healthy set
+-- no-equalize: after an unclean start, serve reads without first making the healthy legs equal
+two-legs               no-equalize          VIOLATION after 58823 states (1.4s): P2: t2 read from L0 lost write(s) {1} that an earlier read returned
+three-legs             no-equalize          VIOLATION after 177467 states (4.4s): P2: t2 read from L0 lost write(s) {1} that an earlier read returned
+-- no-fence: start without fencing: the DN admits every primary
+two-legs               no-fence             VIOLATION after 396 states (0.0s): I3: t2 has started but older t1 can still reach L0 of its healthy set
+three-legs             no-fence             VIOLATION after 1705 states (0.0s): I3: t2 has started but older t1 can still reach L0 of its healthy set
+-- remove-no-tombstone: remove a leg without writing a 'removed' superblock to it
+one-leg-replaced       remove-no-tombstone  ok: 329198 states, 816249 transitions, 9773 starts (2446 with a leg down), 8758 refused-start states, 19225 reads by later primaries (4.9s)
+two-legs-one-replaced  remove-no-tombstone  state limit reached after 3000001 states (61.4s)
+-- copy-during-write: copy a re-added leg while a write issued before it joined is still in flight
+two-legs               copy-during-write    VIOLATION after 151058 states (2.9s): P1: t1 read from L0 misses acknowledged write(s) {1}
+three-legs             copy-during-write    VIOLATION after 739958 states (22.2s): P1: t1 read from L0 misses acknowledged write(s) {1}
+-- no-anchor: when the superblock that adds a leg fails on every leg of the previous healthy set, keep the new leg as the only healthy leg
+two-legs               no-anchor            VIOLATION after 1066593 states (33.4s): A1: t1 acknowledged w1, which is missing from L1 of t2's healthy set
+one-leg-replaced       no-anchor            VIOLATION after 27251 states (0.4s): A1: t1 acknowledged w1, which is missing from L0 of t2's healthy set
+-- start-retry: when the first superblock of a start fails on a leg, retry the start without that leg
+two-legs-takeovers     start-retry          VIOLATION after 584790 states (11.4s): I3: t3 has started but older t2 can still reach L0 of its healthy set
+rc=0

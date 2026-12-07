@@ -1,0 +1,322 @@
+[
+ {
+  "suite": "module",
+  "test": "write_failure_one_leg",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 1.3,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "write_failure_all_legs",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 2.4,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "read_failure",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 1.2,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "deadline",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 2.3,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "readd_with_map",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 2.6,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "readd_without_map_and_add",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 2.3,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "replace",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 7.9,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "remove",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 1.5,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "unclean_start",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 2.6,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "orderly_stop_clean_start",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 5.1,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "refused_and_forced_start",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 1.5,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "freeze",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 7.3,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "lease_loss",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 6.6,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "scrub",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 1.9,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "load_with_faults",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 43.0,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "start_superblock_failure",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 1.5,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "anchor_rule",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 4.0,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "superblock_targets",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 3.9,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "ack_waits_for_exclusion",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 2.2,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "equalize_marks_out_leg",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 2.8,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "write_failure_one_leg",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 1.5,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "write_failure_all_legs",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 2.6,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "read_failure",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 1.5,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "deadline",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 2.5,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "readd_with_map",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 2.9,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "readd_without_map_and_add",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 2.3,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "replace",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 8.2,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "remove",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 1.4,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "unclean_start",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 2.6,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "orderly_stop_clean_start",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 5.4,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "refused_and_forced_start",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 1.9,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "freeze",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 7.5,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "lease_loss",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 6.6,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "scrub",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 1.9,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "load_with_faults",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 43.1,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "start_superblock_failure",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 1.3,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "anchor_rule",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 4.0,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "superblock_targets",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 3.9,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "ack_waits_for_exclusion",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 2.2,
+  "reason": ""
+ },
+ {
+  "suite": "module",
+  "test": "equalize_marks_out_leg",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 2.8,
+  "reason": ""
+ }
+]

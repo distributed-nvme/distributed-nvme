@@ -1,0 +1,177 @@
+diff -ruN a/lib/blob/blobstore.c b/lib/blob/blobstore.c
+--- a/lib/blob/blobstore.c	2026-12-06 03:05:20.994825583 -0800
++++ b/lib/blob/blobstore.c	2026-12-06 03:05:20.996123330 -0800
+@@ -2411,9 +2411,10 @@
+ 
+ 	lba_count = bs_byte_to_lba(bs, bs->md_page_size);
+ 
+-	/* This loop starts at 1 because the first page is special and handled
+-	 * below. The pages (except the first) are never written in place,
+-	 * so any pages in the clean list must be zeroed.
++	/* This loop starts at 1 because the first page is special: it is
++	 * written in place, and zeroed only by a delete, before this step
++	 * (blob_persist_zero_root_page()). The pages (except the first) are
++	 * never written in place, so any pages in the clean list must be zeroed.
+ 	 */
+ 	for (i = 1; i < blob->clean.num_pages; i++) {
+ 		lba = bs_md_page_to_lba(bs, blob->clean.pages[i]);
+@@ -2421,18 +2422,29 @@
+ 		bs_batch_write_zeroes_dev(batch, lba, lba_count);
+ 	}
+ 
+-	/* The first page will only be zeroed if this is a delete. */
+-	if (blob->active.num_pages == 0) {
+-		uint32_t page_num;
+-
+-		/* The first page in the metadata goes where the blobid indicates */
+-		page_num = bs_blobid_to_page(blob->id);
+-		lba = bs_md_page_to_lba(bs, page_num);
++	bs_batch_close(batch);
++}
+ 
+-		bs_batch_write_zeroes_dev(batch, lba, lba_count);
+-	}
++/*
++ * A delete zeroes the root page first, and the other pages of its chain only
++ * once that write completed. Zeroing them all at once would let a crash or a
++ * failed write leave a valid root page pointing at a zeroed chain page, which
++ * the next dirty load rejects with -EILSEQ (bs_load_replay_md_cpl()): one
++ * interrupted delete would make the whole blobstore fail to load. With the
++ * root page zeroed first, a crash leaves at most chain and extent pages that
++ * no root page references, which recovery ignores and frees.
++ */
++static void
++blob_persist_zero_root_page(spdk_bs_sequence_t *seq, struct spdk_blob_persist_ctx *ctx)
++{
++	struct spdk_blob	*blob = ctx->blob;
++	struct spdk_blob_store	*bs = blob->bs;
+ 
+-	bs_batch_close(batch);
++	assert(blob->active.num_pages == 0);
++	/* The first page in the metadata goes where the blobid indicates */
++	bs_sequence_write_zeroes_dev(seq, bs_md_page_to_lba(bs, bs_blobid_to_page(blob->id)),
++				     bs_byte_to_lba(bs, bs->md_page_size),
++				     blob_persist_zero_pages, ctx);
+ }
+ 
+ static void
+@@ -2452,7 +2464,7 @@
+ 
+ 	if (blob->active.num_pages == 0) {
+ 		/* Move on to the next step */
+-		blob_persist_zero_pages(seq, ctx, 0);
++		blob_persist_zero_root_page(seq, ctx);
+ 		return;
+ 	}
+ 
+@@ -2760,7 +2772,7 @@
+ 		 * Immediately jump to the clean up routine. */
+ 		assert(blob->clean.num_pages > 0);
+ 		blob->state = SPDK_BLOB_STATE_CLEAN;
+-		blob_persist_zero_pages(seq, ctx, 0);
++		blob_persist_zero_root_page(seq, ctx);
+ 		return;
+ 
+ 	}
+diff -ruN a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+--- a/test/unit/lib/blob/blob.c/blob_ut.c	2026-12-06 03:05:20.994985945 -0800
++++ b/test/unit/lib/blob/blob.c/blob_ut.c	2026-12-06 03:05:43.518152482 -0800
+@@ -13040,6 +13040,90 @@
+ 	}
+ }
+ 
++/*
++ * A crash at any point of the delete of a blob whose md spans more than one
++ * page. The next dirty load must succeed, and leave either the whole blob or
++ * nothing of it. A delete that zeroed the root page and its chain pages at the
++ * same time could leave a valid root page that points at a zeroed chain page.
++ */
++static void
++blob_delete_md_chain_power_failure(void)
++{
++	struct spdk_power_failure_thresholds thresholds = {};
++	struct spdk_blob_store *bs;
++	struct spdk_blob *blob;
++	struct spdk_blob_md_page *page;
++	spdk_blob_id blobid;
++	uint8_t xattr[4072 - sizeof(struct spdk_blob_md_descriptor_xattr) - 5] = {};
++	const void *value;
++	size_t value_len;
++	uint64_t free_clusters;
++	int delete_rc = -1;
++
++	thresholds.general_threshold = 1;
++	while (delete_rc != 0) {
++		memset(g_dev_buffer, 0, DEV_BUFFER_SIZE);
++		spdk_bs_init(init_dev(), NULL, bs_op_with_handle_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		SPDK_CU_ASSERT_FATAL(g_bs != NULL);
++		bs = g_bs;
++		free_clusters = spdk_bs_free_cluster_count(bs);
++
++		/* The large xattr fills the root page: the clusters go to a second page. */
++		blob = ut_blob_create_and_open(bs, NULL);
++		blobid = spdk_blob_get_id(blob);
++		CU_ASSERT(spdk_blob_set_xattr(blob, "large", xattr, sizeof(xattr)) == 0);
++		spdk_blob_resize(blob, 4, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		spdk_blob_close(blob, blob_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		page = (void *)&g_dev_buffer[bs_md_page_to_lba(bs, bs_blobid_to_page(blobid)) *
++					     bs->dev->blocklen];
++		SPDK_CU_ASSERT_FATAL(page->next != SPDK_INVALID_MD_PAGE);
++
++		dev_set_power_failure_thresholds(thresholds);
++		spdk_bs_delete_blob(bs, blobid, blob_op_complete, NULL);
++		poll_threads();
++		delete_rc = g_bserrno;
++		dev_reset_power_failure_event();
++
++		/* No clean shutdown: the load replays the md pages. */
++		ut_bs_dirty_load(&bs, NULL);
++		CU_ASSERT(spdk_bs_free_cluster_count(bs) == spdk_bit_pool_count_free(bs->used_clusters));
++
++		spdk_bs_open_blob(bs, blobid, blob_op_with_handle_complete, NULL);
++		poll_threads();
++		if (g_bserrno == 0) {
++			/* The delete failed before the root page was zeroed. */
++			CU_ASSERT(delete_rc != 0);
++			SPDK_CU_ASSERT_FATAL(g_blob != NULL);
++			blob = g_blob;
++			CU_ASSERT(spdk_blob_get_num_clusters(blob) == 4);
++			CU_ASSERT(spdk_blob_get_xattr_value(blob, "large", &value, &value_len) == 0);
++			CU_ASSERT(value_len == sizeof(xattr));
++			CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters - 4);
++			spdk_blob_close(blob, blob_op_complete, NULL);
++			poll_threads();
++			CU_ASSERT(g_bserrno == 0);
++		} else {
++			/* Nothing of the blob is left: no blob id, md page or cluster. */
++			CU_ASSERT(g_bserrno == -ENOENT);
++			CU_ASSERT(spdk_bit_array_count_set(bs->used_md_pages) == 0);
++			CU_ASSERT(spdk_bs_free_cluster_count(bs) == free_clusters);
++		}
++
++		spdk_bs_unload(bs, bs_op_complete, NULL);
++		poll_threads();
++		CU_ASSERT(g_bserrno == 0);
++		g_bs = NULL;
++
++		thresholds.general_threshold++;
++	}
++}
++
+ static void
+ blob_create_snapshot_power_failure(void)
+ {
+@@ -16561,6 +16645,7 @@
+ 		CU_ADD_TEST(suite, blob_relations3);
+ 		CU_ADD_TEST(suite, blobstore_clean_power_failure);
+ 		CU_ADD_TEST(suite, blob_delete_snapshot_power_failure);
++		CU_ADD_TEST(suite, blob_delete_md_chain_power_failure);
+ 		CU_ADD_TEST(suite, blob_create_snapshot_power_failure);
+ 		CU_ADD_TEST(suite_bs, blob_inflate_rw);
+ 		CU_ADD_TEST(suite_bs, blob_inflate_unmap);

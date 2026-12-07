@@ -1,0 +1,43 @@
+# suite p13 tree=B src=9163347ec2c7 blob: validate metadata during dirty recovery + tests:9163347ec
+## smoke exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031018-B-p13-smoke
+DNV-RESULT smoke.smoke PASS recovery-ran(expected) 
+## bsinspect_selftest exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031027-B-p13-bsinspect_selftest
+DNV-RESULT bsinspect_selftest.offline PASS crc32c vectors and synthetic image ok
+DNV-RESULT bsinspect_selftest.clean_image PASS md_start=4 used_md=7 bsilv=page:3 root_used=209 crc=spdk-match
+DNV-RESULT bsinspect_selftest.dirty_image PASS clean=0 after kill -9; used-md refused
+DNV-RESULT bsinspect_selftest.corrupt PASS md page 3: bsinspect crc_ok=0, find/root-free/chain exit 3, SPDK logs crc mismatch
+## zero_on_alloc exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031037-B-p13-zero_on_alloc
+DNV-RESULT zero_on_alloc.old_bytes PASS zoa=1 t1_write_rc=0 pattern_ok=1 alloc=1 rest_of_cluster: nonzero=0 a5=0 of 1044480
+DNV-RESULT zero_on_alloc.wz_noop PASS zoa=1 oncs=301 bdev_wz=true dlfeat=0 wz_rc=0/0 alloc_whole=0 alloc_4k=0 lvol_write_ops_delta=0 debug_allocs=0 c0_nonzero=0 c2_nonzero=0 c2_a5=0 info_kernel_zeroout(rc=0 alloc=0)
+DNV-RESULT zero_on_alloc.wz_allocated PASS zoa=1 write_rc=0 wz_rc=0 alloc=0 block0_ok=1 block1_nonzero=0 block2_ok=1
+## alloc_window exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031047-B-p13-alloc_window
+DNV-RESULT alloc_window.alloc_window PASS held=extent-page-write@lba6 A@core1,B@core3 B-not-acked(rc=1) 
+## snapshot_md0_race exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031105-B-p13-snapshot_md0_race
+DNV-RESULT snapshot_md0_race.md0_race PASS not reproduced in 5 rounds of 20s; snapshots per round: 59 63 65 63 62 (218s)
+## failing_base_teardown exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031445-B-p13-failing_base_teardown
+DNV-RESULT failing_base_teardown.resize_dirty PASS resize-failed(precondition-ok) delete-answered-in-0s bdev_malloc_delete-ok 
+DNV-RESULT failing_base_teardown.takeover_dirty PASS disk-clean=1-after-stop loaded(recovery=no,writes=0) rename-failed(precondition-ok) delete-answered-in-1s bdev_aio_delete-ok 
+## growth_reserve exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031455-B-p13-growth_reserve
+DNV-RESULT growth_reserve.grow_past_one_page PASS reserve=64GiB gap=3(calc 3) N_max=98264 grew-to-40GiB total_data_clusters=40959 
+DNV-RESULT growth_reserve.reported_max PASS gap=3(calc 3) reported=98264MiB-ok grow-95GiB-ok grow-to-N_max=98264-ok grow-past-N_max-ENOSPC-ok 
+## no_space_status exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031503-B-p13-no_space_status
+DNV-RESULT no_space_status.dd_errno PASS dd at chunk 254 (store full, free0=254) failed with ENOSPC in 0.01s: 'dd: error writing '/dev/nvme0n1': No space left on device'
+DNV-RESULT no_space_status.nvme_status PASS nvme write to unallocated LBA 196608: NVMe status: Capacity Exceeded: Execution of the command has caused the capacity of the namespace to be exceeded(0x81)
+DNV-RESULT no_space_status.readback PASS all 254 MiB written before the store filled read back
+## md_exhaustion exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031514-B-p13-md_exhaustion
+DNV-RESULT md_exhaustion.acked_writes_durable PASS E=485 (auto 485): trigger write at range 486 failed (dd 1: dd: error writing '/dev/nvme0n1': No space left on device), after recovery it reads zero; ranges 0..485 intact
+DNV-RESULT md_exhaustion.md_counters PASS total_md_pages=655 == md_len 655; +1 per lvol, +1 per new range, -1 per delete
+## failed_load_clean_flag exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031530-B-p13-failed_load_clean_flag
+DNV-RESULT failed_load_clean_flag.clean_flag PASS Y still clean=0 after the failed load (name collision); super changed: none; failed-load-ran-recovery log:EEXIST y0-released 
+DNV-RESULT failed_load_clean_flag.sanity_reload PASS lvol-dup/t-loaded recovery-ran (Y stayed dirty) 
+## hotremove_during_load exit=1 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031538-B-p13-hotremove_during_load
+DNV-RESULT hotremove_during_load.hotremove_during_load FAIL delete-no-answer-in-60s lvstores-left=1 lvol-bdevs-left=1 clean=0(ok) [z0-claimed=true hotremove-unload-logged=0 load-rc=0 delete-at=0.451s load-end=3.808s reads=76] reload-ok(recovery)
+## options_config exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031645-B-p13-options_config
+DNV-RESULT options_config.saved PASS saved_zero_on_allocate=[true]
+DNV-RESULT options_config.replayed PASS zero_on_allocate_after_replay=[true]
+DNV-RESULT options_config.old_bytes PASS fill_rc=0 free=254/0/254/253 write_rc=0 pattern_ok=1 rest_of_cluster: nonzero=0 a5=0
+DNV-RESULT options_config.examine_load PASS zero_on_allocate=[true] free=253/252 write_rc=0 pattern_ok=1 rest_of_cluster: nonzero=0 a5=0
+DNV-RESULT options_config.refused_with_store PASS refused=1 ebusy=1 same_value_rc=0 zero_on_allocate=[true]
+## recovery_validation exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-031656-B-p13-recovery_validation
+DNV-RESULT recovery_validation.sanity PASS store, keep13 (3 blocks) and chain13 (300 blocks, md chain of 2 pages) intact after kill -9 and reload; recovery-ran 
+DNV-RESULT recovery_validation.bad_chain_page PASS load by examine failed during recovery (no store listed, no blob opened; examine does not report the errno, 29523 fails the replay with -EILSEQ); last replayed root: Recover: blob 0x3 (chain13's root is md page 3); Lvol store not found on DN1n1

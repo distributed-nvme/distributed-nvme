@@ -1,0 +1,10 @@
+# suite r2fix-red-f10q tree=B src=bed4732ab170 bdev/lvol: add bdev_lvol_unload_lvstore + tests:bed4732ab
+## load_unload_rpc exit=1 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-064119-B-r2fix-red-f10q-load_unload_rpc
+DNV-RESULT load_unload_rpc.unload PASS unload_rc=0 answer=true claimed=false lvstores=0 lvol_bdev=gone second_unload_rc=1 code=-19
+DNV-RESULT load_unload_rpc.load PASS load_rc=0 uuid=4bfb8b1d-29bd-4f60-871b-be965ad9a40d(created:4bfb8b1d-29bd-4f60-871b-be965ad9a40d) name=lvs10 base_bdev=DN1n1 found=1 opened=1 pattern=ok
+DNV-RESULT load_unload_rpc.refusals PASS load_again: rc=1 code=-17 (want -17); missing_bdev: rc=1 code=-19 (want -19); store_still_loaded=yes
+DNV-RESULT load_unload_rpc.abandon PASS unload_rc=0 answer=true iostat(write unmap copy): after=[8110 0 0] +2s=[8110 0 0] claimed=false lvstores=0 reload_rc=0 recovery_lines=0->1 pattern=ok
+DNV-RESULT load_unload_rpc.abandon_quiesced FAIL unload(--no-abandon)_rc=0 answer=true iostat(write unmap copy): before=[8113 0 0] after=[8117 0 0] clean(before->after)=0->1 claimed=false reload_rc=0 recovery_lines=1->1 (the unload wrote to the base)
+DNV-RESULT load_unload_rpc.force_recover PASS clean_after_unload=1 load_rc=0 opened=1 recovery_lines=1->2 pattern=ok
+DNV-RESULT load_unload_rpc.failing_base PASS unload_rc=1 answered=error(-5) in 0s claimed=false lvstores=0 clean=1
+DNV-RESULT load_unload_rpc.auto_examine PASS rc=1 code=-1 (want -1) message_mentions_auto_examine=yes

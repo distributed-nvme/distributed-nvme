@@ -1,0 +1,44 @@
+lib/blob: zero a deleted blob's root md page before its other md pages
+
+A delete (blob_persist() with active.num_pages == 0) zeroed the root md
+page and the rest of the blob's md chain in one batch, so the writes ran
+concurrently and could land in any order. A crash, or a failed write, could
+leave the root page valid and pointing at a chain page that was already
+zeroed.
+
+Stock recovery stopped the chain at the zeroed page. The half-deleted blob
+then failed its CRC check when opened, and was skipped. Its root md page and
+blob id stayed claimed for good: the blob cannot be opened, so it cannot be
+deleted either. With "blob: validate metadata during dirty recovery"
+(Gerrit 29523), a page of a live chain that is invalid fails the whole
+dirty load with -EILSEQ. One interrupted delete of a blob whose md spans
+more than one page (an lvol with about 500 or more allocated extent pages,
+or large xattrs) then made the whole blobstore fail to load, and
+force_recover does not help.
+
+The fix: blob_persist_zero_root_page() zeroes the root page alone. Its
+completion runs blob_persist_zero_pages(), which now zeroes only the other
+chain pages. A crash after the root page was zeroed leaves chain and extent
+pages that no root page references. Recovery ignores them, and the rebuilt
+mask frees them. A crash before that leaves the whole blob. Both entry
+points of the delete (blob_persist_start() and the active.num_pages == 0
+branch of blob_persist_write_page_root()) go through the new step. Page
+release in blob_persist_zero_pages_cpl() is unchanged. The persist error
+state machine (md_step, "lib/blob: report metadata persist errors to every
+waiter") is not involved: a delete never sets md_step, and
+blob_persist_failed() returns early for BLOB_PERSIST_MD_NONE as before.
+
+This relies on completion order being persistence order, which the
+blobstore already assumes when it writes a chain before its root page.
+
+Test: blob_delete_md_chain_power_failure creates a blob whose large xattr
+pushes its clusters to a second md page. It then deletes it with a power
+failure at operation 1, 2, ... until the delete succeeds, and does a dirty
+load after each. Every load must succeed. The blob must then be either
+whole (4 clusters, the xattr; only if the delete failed) or gone without a
+trace (-ENOENT, no md page claimed, all clusters free). The free cluster
+count must match the cluster pool. Before the fix, the load fails with
+-EILSEQ (with 29523) or the blob is left half-deleted, with -EINVAL on open
+and its root md page still claimed (without 29523).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

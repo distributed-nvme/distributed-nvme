@@ -1,0 +1,5 @@
+# stock regression r2fix tree=B
+lvol exit=0 end_tests=70 error_lines=121 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-064145-B-r2fix-lvol
+bsgrow exit=0 end_tests=0 error_lines=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-064354-B-r2fix-bsgrow
+maxgrow exit=0 end_tests=0 error_lines=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-064358-B-r2fix-maxgrow
+nvmflvsgrow exit=0 end_tests=2 error_lines=2 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-064408-B-r2fix-nvmflvsgrow

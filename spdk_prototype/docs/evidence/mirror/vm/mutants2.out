@@ -1,0 +1,39 @@
+re-executing under sudo: sudo -E /usr/bin/python3 -B run_mutants.py --only early_ack,equalize_no_todo --repeat 2 --timeout 300 --run-dir /home/yupeng/tasks/dnv/mirror/results/vm/mutants2
+sudo: preserving the entire environment is not supported, '-E' is ignored
+[15:20:54] mutants ['early_ack', 'equalize_no_todo'], repeat 2, results in /home/yupeng/tasks/dnv/mirror/results/vm/mutants2
+[15:20:54] === mutant early_ack (DNV_MUTANT_EARLY_ACK): module.ack_waits_for_exclusion, module.write_failure_one_leg, nvmf.deposed_primary
+    RESULT module.ack_waits_for_exclusion rep 1 FAIL (2.0 s): the write completed after 0.404 s, less than 1.8 x the 400 ms write latency of the surviving leg DL_M0: it was acknowledged before the exclusion superblock, written to DL_M0 after the data write, was durable (DESIGN 5.2 step 7; data write then superblock write is at least 800 ms)
+[15:20:57]   early_ack module.ack_waits_for_exclusion r1: FAIL (2 s): the write completed after 0.404 s, less than 1.8 x the 400 ms write latency of the surviving leg DL_M0: it was acknowledged before the exclusion superblock, written to DL_M0 after the data write, was 
+    RESULT module.write_failure_one_leg rep 1 PASS (1.5 s)
+[15:20:58]   early_ack module.write_failure_one_leg r1: PASS (2 s)
+    RESULT nvmf.deposed_primary rep 1 PASS (22.1 s)
+[15:21:21]   early_ack nvmf.deposed_primary r1: PASS (22 s)
+[15:21:21] mutant early_ack: CAUGHT by module.ack_waits_for_exclusion
+[15:21:21] === mutant equalize_no_todo (DNV_MUTANT_EQUALIZE_NO_TODO): module.equalize_marks_out_leg, module.unclean_start, module.superblock_targets, module.orderly_stop_clean_start
+    RESULT module.equalize_marks_out_leg rep 1 FAIL (1.4 s): region 41 was equalized while EE_M1 was out, but the missed map of EE_M1 is still empty (0): equalizing a region must mark it in the todo bitmap of every non-healthy leg that has one (DESIGN_ISSUES 1, 13), or the catch-up will not copy it
+[15:21:23]   equalize_no_todo module.equalize_marks_out_leg r1: FAIL (2 s): region 41 was equalized while EE_M1 was out, but the missed map of EE_M1 is still empty (0): equalizing a region must mark it in the todo bitmap of every non-healthy leg that has one (DESIGN_ISSUES 1,
+    RESULT module.unclean_start rep 1 PASS (2.6 s)
+[15:21:25]   equalize_no_todo module.unclean_start r1: PASS (3 s)
+    RESULT module.superblock_targets rep 1 PASS (3.7 s)
+[15:21:30]   equalize_no_todo module.superblock_targets r1: PASS (4 s)
+    RESULT module.orderly_stop_clean_start rep 1 PASS (5.4 s)
+[15:21:35]   equalize_no_todo module.orderly_stop_clean_start r1: PASS (6 s)
+[15:21:35] mutant equalize_no_todo: CAUGHT by module.equalize_marks_out_leg
+
+mutant            verdict  runs (r<k>: result)
+----------------  -------  ------------------------------------------------------------
+early_ack         CAUGHT   module.ack_waits_for_exclusion/r1:FAIL module.write_failure_one_leg/r1:pass nvmf.deposed_primary/r1:pass
+equalize_no_todo  CAUGHT   module.equalize_marks_out_leg/r1:FAIL module.unclean_start/r1:pass module.superblock_targets/r1:pass module.orderly_stop_clean_start/r1:pass
+
+early_ack: CAUGHT
+    rule:     DESIGN 5.2 step 7: a write that failed on some healthy legs is acknowledged only once their exclusion superblock is durable
+    expected: CAUGHT by ack_waits_for_exclusion: the surviving leg is a delay bdev (400 ms per write), so the real mirror completes the failed write after the data write and then the exclusion superblock write to that leg (>= 800 ms; the failure is reported only once every leg IO of the piece ended), the mutant after the data write alone (about 400 ms; the test asks >= 720 ms). MISSED by write_failure_one_leg (its superblock read comes at least one RPC poll, milliseconds, after the ack; malloc legs make the exclusion durable within microseconds: INTEGRATION_NOTES "Known limits"); deposed_primary may catch it (timing): writes acked on dn2 alone between the two fences are lost when p2 equalizes from slot 0
+    module.ack_waits_for_exclusion r1 FAIL: the write completed after 0.404 s, less than 1.8 x the 400 ms write latency of the surviving leg DL_M0: it was acknowledged before the exclusion superblock, written to DL_M0 after the data write, was durable (DESIGN 5.2 step 7; data write then superblock write is at least 800 ms)
+equalize_no_todo: CAUGHT
+    rule:     DESIGN_ISSUES 1(a), 13: equalizing a region marks it in the todo of every non-healthy leg that has one
+    expected: CAUGHT by equalize_marks_out_leg: after an unclean start it fails leg B (empty known missed map) while region R, where B differs, is unverified, and reads R, which equalizes it from A alone; the mutant does not set R in B's todo (its missed map stays empty), so the catch-up leaves B's old data in R. The other catchers MISSED it: none fails a leg that differs in a still unverified region and then re-adds it with a catch-up (unclean_start fails the source, whose data equals the other healthy leg)
+    module.equalize_marks_out_leg r1 FAIL: region 41 was equalized while EE_M1 was out, but the missed map of EE_M1 is still empty (0): equalizing a region must mark it in the todo bitmap of every non-healthy leg that has one (DESIGN_ISSUES 1, 13), or the catch-up will not copy it
+
+2 caught, 0 missed (0 of them expected equivalent), 0 error, 2 mutants
+
+summary: /home/yupeng/tasks/dnv/mirror/results/vm/mutants2/summary.json

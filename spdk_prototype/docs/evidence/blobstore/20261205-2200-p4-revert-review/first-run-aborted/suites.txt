@@ -1,0 +1,5 @@
+blob_bs_copy_extent
+blob_bs_copy_noextent
+blob_bs_nocopy_extent
+blob_bs_nocopy_extent_
+blob_bs_nocopy_noextent

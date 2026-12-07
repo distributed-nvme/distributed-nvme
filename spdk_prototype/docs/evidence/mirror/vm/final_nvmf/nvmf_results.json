@@ -1,0 +1,130 @@
+[
+ {
+  "suite": "nvmf",
+  "test": "primary_crash",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 20.6,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "takeover_dn_down",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 15.1,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "silent_dn",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 34.5,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "stuck_write",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 10.2,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "deposed_primary",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 20.8,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "planned_handover",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 14.9,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "replace_across_dns",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 8.8,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "full_stack_standin",
+  "rep": 1,
+  "result": "PASS",
+  "seconds": 60.5,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "primary_crash",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 19.5,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "takeover_dn_down",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 15.3,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "silent_dn",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 34.5,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "stuck_write",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 10.3,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "deposed_primary",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 20.9,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "planned_handover",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 14.7,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "replace_across_dns",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 8.4,
+  "reason": ""
+ },
+ {
+  "suite": "nvmf",
+  "test": "full_stack_standin",
+  "rep": 2,
+  "result": "PASS",
+  "seconds": 60.9,
+  "reason": ""
+ }
+]

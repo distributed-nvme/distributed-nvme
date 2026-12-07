@@ -1,0 +1,150 @@
+re-executing under sudo: sudo -E /usr/bin/python3 -B run_mutants.py --repeat 2 --timeout 300 --run-dir /home/yupeng/tasks/dnv/mirror/results/vm/mutants1
+sudo: preserving the entire environment is not supported, '-E' is ignored
+[14:44:50] mutants ['no_equalize', 'early_ack', 'no_anchor', 'start_retry', 'any_start', 'no_todo_mark', 'no_epoch_drain', 'no_freeze_guard', 'no_exclude_sb', 'equalize_no_todo', 'tombstone_first'], repeat 2, results in /home/yupeng/tasks/dnv/mirror/results/vm/mutants1
+[14:44:50] === mutant no_equalize (DNV_MUTANT_NO_EQUALIZE): nvmf.primary_crash, module.unclean_start
+    RESULT nvmf.primary_crash rep 1 FAIL (15.8 s): no region was equalized while the first verify read the unverified load regions (equalized_regions 1 -> 1)
+[14:45:07]   no_equalize nvmf.primary_crash r1: FAIL (16 s): no region was equalized while the first verify read the unverified load regions (equalized_regions 1 -> 1)
+    RESULT module.unclean_start rep 1 FAIL (1.4 s): region 50 of m0: 256 of 256 blocks do not hold seed 1010 (first at block +0: -1); content: -1 x256
+[14:45:08]   no_equalize module.unclean_start r1: FAIL (2 s): region 50 of m0: 256 of 256 blocks do not hold seed 1010 (first at block +0: -1); content: -1 x256
+[14:45:08] mutant no_equalize: CAUGHT by module.unclean_start, nvmf.primary_crash
+[14:45:08] === mutant early_ack (DNV_MUTANT_EARLY_ACK): module.write_failure_one_leg, nvmf.deposed_primary
+    RESULT module.write_failure_one_leg rep 1 PASS (1.5 s)
+[14:45:10]   early_ack module.write_failure_one_leg r1: PASS (2 s)
+    RESULT nvmf.deposed_primary rep 1 PASS (23.3 s)
+[14:45:33]   early_ack nvmf.deposed_primary r1: PASS (24 s)
+    RESULT module.write_failure_one_leg rep 1 PASS (1.4 s)
+[14:45:35]   early_ack module.write_failure_one_leg r2: PASS (2 s)
+    RESULT nvmf.deposed_primary rep 1 PASS (20.7 s)
+[14:45:56]   early_ack nvmf.deposed_primary r2: PASS (21 s)
+[14:45:56] mutant early_ack: MISSED
+[14:45:56] === mutant no_anchor (DNV_MUTANT_NO_ANCHOR): module.anchor_rule
+    RESULT module.anchor_rule rep 1 FAIL (1.3 s): the returning leg EE_M1 became healthy although its add superblock failed on every leg of the old healthy set: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 out missed=0 failure=sb_write; slot1 EE_M1 healthy missed=0 failure=rpc | resync active=False src=-1 unverified=0 total=63 pos=0 | bitmap wanted=False token=0 given=False | lease held=True
+[14:45:58]   no_anchor module.anchor_rule r1: FAIL (2 s): the returning leg EE_M1 became healthy although its add superblock failed on every leg of the old healthy set: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 out m
+[14:45:58] mutant no_anchor: CAUGHT by module.anchor_rule
+[14:45:58] === mutant start_retry (DNV_MUTANT_START_RETRY): module.start_superblock_failure
+    RESULT module.start_superblock_failure rep 1 FAIL (1.3 s): a start whose superblock fails on EE_M1 was expected to be refused but succeeded
+[14:45:59]   start_retry module.start_superblock_failure r1: FAIL (2 s): a start whose superblock fails on EE_M1 was expected to be refused but succeeded
+[14:45:59] mutant start_retry: CAUGHT by module.start_superblock_failure
+[14:45:59] === mutant any_start (DNV_MUTANT_ANY_START): nvmf.takeover_dn_down, module.refused_and_forced_start
+    RESULT nvmf.takeover_dn_down rep 1 FAIL (2.8 s): a start without the leg on dn2 must be refused (REQUIREMENTS F1)
+[14:46:02]   any_start nvmf.takeover_dn_down r1: FAIL (3 s): a start without the leg on dn2 must be refused (REQUIREMENTS F1)
+    RESULT module.refused_and_forced_start rep 1 FAIL (1.3 s): a start without healthy leg EE_M1 must be refused
+[14:46:04]   any_start module.refused_and_forced_start r1: FAIL (2 s): a start without healthy leg EE_M1 must be refused
+[14:46:04] mutant any_start: CAUGHT by module.refused_and_forced_start, nvmf.takeover_dn_down
+[14:46:04] === mutant no_todo_mark (DNV_MUTANT_NO_TODO_MARK): module.readd_with_map, module.load_with_faults
+    RESULT module.readd_with_map rep 1 FAIL (1.4 s): missed map should hold 8 regions: 0
+[14:46:06]   no_todo_mark module.readd_with_map r1: FAIL (2 s): missed map should hold 8 regions: 0
+    RESULT module.load_with_faults rep 1 FAIL (41.5 s): the load saw 8877 read violations (a read older than an acknowledged write or an earlier read): [{'lba': 6834, 'kind': 'lost', 'seed': 40073, 'acked': 43025, 'last_read': 40073, 'floor': 40073}, {'lba': 6835, 'kind': 'lost', 'seed': 42198, 'acked': 43025, 'last_read': 40073, 'floor': 40073}, {'lba': 5782, 'kind': 'lost', 'seed': 42663, 'acked': 43238, 'last_read': 0, 'floor': 35574}, {'lba': 5783, 'kind': 'lost', 'seed': 42663, 'acked': 43238, 'last_read': 41168, 'floor': 41168}, {'lba': 5784, 'kind': 'lost', 'seed': 42614, 'acked': 43238, 'last_read': 42614, 'floor': 42614}, {'lba': 5785, 'kind': 'lost', 'seed': 42614, 'acked': 43238, 'last_read': 42614, 'floor': 42614}, {'lba': 5786, 'kind': 'lost', 'seed': 42614, 'acked': 43238, 'last_read': 42614, 'floor': 42614}, {'lba': 5787, 'kind': 'lost', 'seed': 42614, 'acked': 43238, 'last_read': 42614, 'floor': 42614}, {'lba': 5788, 'kind': 'lost', 'seed': 42614, 'acked': 43238, 'last_read': 42614, 'floor': 42614}, {'lba': 7842, 'kind': 'lost', 'seed': 41456, 'acked': 42992, 'last_read': 41456, 'floor': 41456}, {'lba': 7843, 'kind': 'lost', 'seed': 41456, 'acked': 42992, 'last_read': 41456, 'floor': 41456}, {'lba': 7844, 'kind': 'lost', 'seed': 41456, 'acked': 42992, 'last_read': 41456, 'floor': 41456}, {'lba': 7845, 'kind': 'lost', 'seed': 41456, 'acked': 42992, 'last_read': 41456, 'floor': 41456}, {'lba': 6753, 'kind': 'back_in_time', 'seed': 42945, 'acked': 43035, 'last_read': 43035, 'floor': 43035}, {'lba': 6754, 'kind': 'back_in_time', 'seed': 42945, 'acked': 43035, 'last_read': 43035, 'floor': 43035}, {'lba': 6755, 'kind': 'back_in_time', 'seed': 42945, 'acked': 43035, 'last_read': 43035, 'floor': 43035}, {'lba': 6756, 'kind': 'back_in_time', 'seed': 42195, 'acked': 43035, 'last_read': 43035, 'floor': 43035}, {'lba': 6757, 'kind': 'back_in_time', 'seed': 42195, 'acked': 43035, 'last_read': 43035, 'floor': 43035}, {'lba': 6758, 'kind': 'back_in_time', 'seed': 42195, 'acked': 43035, 'last_read': 43035, 'floor': 43035}, {'lba': 4590, 'kind': 'back_in_time', 'seed': 0, 'acked': 43249, 'last_read': 0, 'floor': 39168}, {'lba': 4591, 'kind': 'back_in_time', 'seed': 0, 'acked': 43249, 'last_read': 0, 'floor': 42138}, {'lba': 4592, 'kind': 'back_in_time', 'seed': 0, 'acked': 43249, 'last_read': 0, 'floor': 42138}, {'lba': 6528, 'kind': 'lost', 'seed': 39210, 'acked': 43174, 'last_read': 35606, 'floor': 35606}, {'lba': 2081, 'kind': 'lost', 'seed': 42026, 'acked': 43178, 'last_read': 42026, 'floor': 42026}, {'lba': 747, 'kind': 'back_in_time', 'seed': 42910, 'acked': 43187, 'last_read': 43187, 'floor': 43187}, {'lba': 748, 'kind': 'back_in_time', 'seed': 42910, 'acked': 43187, 'last_read': 43187, 'floor': 43187}, {'lba': 2604, 'kind': 'lost', 'seed': 42668, 'acked': 43006, 'last_read': 39760, 'floor': 39760}, {'lba': 2605, 'kind': 'lost', 'seed': 42668, 'acked': 43006, 'last_read': 39760, 'floor': 39760}, {'lba': 2606, 'kind': 'lost', 'seed': 42668, 'acked': 43006, 'last_read': 39760, 'floor': 39760}, {'lba': 2607, 'kind': 'lost', 'seed': 42668, 'acked': 43006, 'last_read': 39760, 'floor': 39760}, {'lba': 2608, 'kind': 'back_in_time', 'seed': 42285, 'acked': 43006, 'last_read': 43006, 'floor': 43006}, {'lba': 2609, 'kind': 'back_in_time', 'seed': 42285, 'acked': 43006, 'last_read': 43006, 'floor': 43006}, {'lba': 2610, 'kind': 'back_in_time', 'seed': 42285, 'acked': 43006, 'last_read': 43006, 'floor': 43006}, {'lba': 1662, 'kind': 'lost', 'seed': 41896, 'acked': 42963, 'last_read': 41896, 'floor': 41896}, {'lba': 1663, 'kind': 'lost', 'seed': 41896, 'acked': 42963, 'last_read': 41896, 'floor': 41896}, {'lba': 1664, 'kind': 'lost', 'seed': 41896, 'acked': 42963, 'last_read': 41896, 'floor': 41896}, {'lba': 1733, 'kind': 'back_in_time', 'seed': 40164, 'acked': 43117, 'last_read': 0, 'floor': 43117}, {'lba': 1734, 'kind': 'back_in_time', 'seed': 40164, 'acked': 43117, 'last_read': 0, 'floor': 43117}, {'lba': 1735, 'kind': 'back_in_time', 'seed': 40164, 'acked': 43117, 'last_read': 0, 'floor': 43117}, {'lba': 7838, 'kind': 'lost', 'seed': 41456, 'acked': 42992, 'last_read': 41456, 'floor': 41456}, {'lba': 7839, 'kind': 'lost', 'seed': 41456, 'acked': 42992, 'last_read': 41456, 'floor': 41456}, {'lba': 7840, 'kind': 'lost', 'seed': 41456, 'acked': 42992, 'last_read': 41456, 'floor': 41456}, {'lba': 7841, 'kind': 'lost', 'seed': 41456, 'acked': 42992, 'last_read': 41456, 'floor': 41456}, {'lba': 7842, 'kind': 'lost', 'seed': 41456, 'acked': 42992, 'last_read': 41456, 'floor': 41456}, {'lba': 7843, 'kind': 'lost', 'seed': 41456, 'acked': 42992, 'last_read': 41456, 'floor': 41456}, {'lba': 5853, 'kind': 'lost', 'seed': 42834, 'acked': 43051, 'last_read': 0, 'floor': 42504}, {'lba': 7555, 'kind': 'lost', 'seed': 42605, 'acked': 43034, 'last_read': 0, 'floor': 41385}, {'lba': 7556, 'kind': 'lost', 'seed': 42605, 'acked': 43034, 'last_read': 0, 'floor': 41385}, {'lba': 7557, 'kind': 'lost', 'seed': 42605, 'acked': 43034, 'last_read': 42605, 'floor': 42605}, {'lba': 7558, 'kind': 'lost', 'seed': 42605, 'acked': 43034, 'last_read': 42605, 'floor': 42605}, {'lba': 2610, 'kind': 'back_in_time', 'seed': 42285, 'acked': 43006, 'last_read': 42285, 'floor': 43006}, {'lba': 2613, 'kind': 'back_in_time', 'seed': 42890, 'acked': 43172, 'last_read': 43172, 'floor': 43172}, {'lba': 2614, 'kind': 'back_in_time', 'seed': 42890, 'acked': 43172, 'last_read': 43172, 'floor': 43172}, {'lba': 2615, 'kind': 'back_in_time', 'seed': 42890, 'acked': 43172, 'last_read': 43172, 'floor': 43172}, {'lba': 2616, 'kind': 'lost', 'seed': 42890, 'acked': 43172, 'last_read': 34699, 'floor': 34699}, {'lba': 2617, 'kind': 'lost', 'seed': 42890, 'acked': 43172, 'last_read': 34699, 'floor': 34699}, {'lba': 6204, 'kind': 'lost', 'seed': 42109, 'acked': 43191, 'last_read': 42109, 'floor': 42109}, {'lba': 6205, 'kind': 'lost', 'seed': 42109, 'acked': 43191, 'last_read': 42109, 'floor': 42109}, {'lba': 2851, 'kind': 'lost', 'seed': 42770, 'acked': 42956, 'last_read': 41897, 'floor': 41897}, {'lba': 2852, 'kind': 'lost', 'seed': 41897, 'acked': 42956, 'last_read': 41897, 'floor': 41897}, {'lba': 2853, 'kind': 'lost', 'seed': 39171, 'acked': 42956, 'last_read': 39171, 'floor': 39171}, {'lba': 2569, 'kind': 'back_in_time', 'seed': 41951, 'acked': 43005, 'last_read': 43005, 'floor': 43005}, {'lba': 2570, 'kind': 'back_in_time', 'seed': 41951, 'acked': 43005, 'last_read': 43005, 'floor': 43005}, {'lba': 2571, 'kind': 'back_in_time', 'seed': 41951, 'acked': 43005, 'last_read': 43005, 'floor': 43005}, {'lba': 1301, 'kind': 'lost', 'seed': 41793, 'acked': 42961, 'last_read': 41793, 'floor': 41793}, {'lba': 1302, 'kind': 'back_in_time', 'seed': 41793, 'acked': 42961, 'last_read': 42961, 'floor': 42961}, {'lba': 1303, 'kind': 'back_in_time', 'seed': 41793, 'acked': 42961, 'last_read': 42961, 'floor': 42961}, {'lba': 1304, 'kind': 'back_in_time', 'seed': 0, 'acked': 42961, 'last_read': 42961, 'floor': 42961}, {'lba': 1305, 'kind': 'back_in_time', 'seed': 0, 'acked': 42961, 'last_read': 42961, 'floor': 42961}, {'lba': 1306, 'kind': 'back_in_time', 'seed': 42618, 'acked': 42961, 'last_read': 42961, 'floor': 42961}, {'lba': 1307, 'kind': 'back_in_time', 'seed': 42618, 'acked': 42961, 'last_read': 42961, 'floor': 42961}, {'lba': 6428, 'kind': 'lost', 'seed': 41497, 'acked': 43282, 'last_read': 41497, 'floor': 41497}, {'lba': 6429, 'kind': 'lost', 'seed': 41497, 'acked': 43282, 'last_read': 41497, 'floor': 41497}, {'lba': 4684, 'kind': 'lost', 'seed': 42452, 'acked': 43220, 'last_read': 41796, 'floor': 41796}, {'lba': 4685, 'kind': 'lost', 'seed': 42452, 'acked': 43220, 'last_read': 41796, 'floor': 41796}, {'lba': 4686, 'kind': 'lost', 'seed': 42452, 'acked': 43220, 'last_read': 41796, 'floor': 41796}, {'lba': 4687, 'kind': 'lost', 'seed': 42452, 'acked': 43220, 'last_read': 0, 'floor': 42025}, {'lba': 4688, 'kind': 'back_in_time', 'seed': 0, 'acked': 43220, 'last_read': 0, 'floor': 42025}, {'lba': 4689, 'kind': 'back_in_time', 'seed': 0, 'acked': 43220, 'last_read': 0, 'floor': 42025}, {'lba': 5708, 'kind': 'lost', 'seed': 42501, 'acked': 43030, 'last_read': 38151, 'floor': 38151}, {'lba': 5709, 'kind': 'lost', 'seed': 42501, 'acked': 43030, 'last_read': 39615, 'floor': 39615}, {'lba': 5710, 'kind': 'lost', 'seed': 42501, 'acked': 43030, 'last_read': 39615, 'floor': 39615}, {'lba': 54, 'kind': 'lost', 'seed': 42782, 'acked': 43218, 'last_read': 41179, 'floor': 41179}, {'lba': 55, 'kind': 'lost', 'seed': 42782, 'acked': 43218, 'last_read': 41179, 'floor': 41179}, {'lba': 56, 'kind': 'lost', 'seed': 42782, 'acked': 43218, 'last_read': 40606, 'floor': 40606}, {'lba': 57, 'kind': 'lost', 'seed': 42782, 'acked': 43218, 'last_read': 40606, 'floor': 40606}, {'lba': 58, 'kind': 'lost', 'seed': 42782, 'acked': 43218, 'last_read': 40606, 'floor': 40606}, {'lba': 59, 'kind': 'lost', 'seed': 42782, 'acked': 43137, 'last_read': 40606, 'floor': 40606}, {'lba': 60, 'kind': 'lost', 'seed': 42782, 'acked': 43137, 'last_read': 40606, 'floor': 40606}, {'lba': 61, 'kind': 'lost', 'seed': 40606, 'acked': 43137, 'last_read': 40606, 'floor': 40606}, {'lba': 1221, 'kind': 'lost', 'seed': 42328, 'acked': 43272, 'last_read': 39029, 'floor': 39029}, {'lba': 1222, 'kind': 'lost', 'seed': 42328, 'acked': 43042, 'last_read': 37416, 'floor': 37416}, {'lba': 1223, 'kind': 'lost', 'seed': 42328, 'acked': 43042, 'last_read': 37416, 'floor': 37416}, {'lba': 1224, 'kind': 'lost', 'seed': 42328, 'acked': 43042, 'last_read': 37416, 'floor': 37416}, {'lba': 1225, 'kind': 'lost', 'seed': 42328, 'acked': 43042, 'last_read': 37416, 'floor': 37416}, {'lba': 5282, 'kind': 'lost', 'seed': 41664, 'acked': 43155, 'last_read': 41367, 'floor': 41367}, {'lba': 5283, 'kind': 'lost', 'seed': 41664, 'acked': 43155, 'last_read': 41367, 'floor': 41367}, {'lba': 5284, 'kind': 'lost', 'seed': 41664, 'acked': 43155, 'last_read': 41367, 'floor': 41367}, {'lba': 5285, 'kind': 'lost', 'seed': 41664, 'acked': 43155, 'last_read': 41188, 'floor': 41188}, {'lba': 5286, 'kind': 'lost', 'seed': 41664, 'acked': 43155, 'last_read': 41188, 'floor': 41188}]
+[14:46:47]   no_todo_mark module.load_with_faults r1: FAIL (42 s): the load saw 8877 read violations (a read older than an acknowledged write or an earlier read): [{'lba': 6834, 'kind': 'lost', 'seed': 40073, 'acked': 43025, 'last_read': 40073, 'floor': 40073}, {'lba
+[14:46:47] mutant no_todo_mark: CAUGHT by module.load_with_faults, module.readd_with_map
+[14:46:47] === mutant no_epoch_drain (DNV_MUTANT_NO_EPOCH_DRAIN): module.load_with_faults
+    RESULT module.load_with_faults rep 1 PASS (44.1 s)
+[14:47:32]   no_epoch_drain module.load_with_faults r1: PASS (44 s)
+    RESULT module.load_with_faults rep 1 PASS (45.1 s)
+[14:48:17]   no_epoch_drain module.load_with_faults r2: PASS (45 s)
+[14:48:17] mutant no_epoch_drain: MISSED
+[14:48:17] === mutant no_freeze_guard (DNV_MUTANT_NO_FREEZE_GUARD): module.freeze, module.lease_loss, nvmf.deposed_primary
+    RESULT module.freeze rep 1 PASS (7.5 s)
+[14:48:25]   no_freeze_guard module.freeze r1: PASS (8 s)
+    RESULT module.lease_loss rep 1 PASS (6.6 s)
+[14:48:32]   no_freeze_guard module.lease_loss r1: PASS (7 s)
+    RESULT nvmf.deposed_primary rep 1 PASS (20.8 s)
+[14:48:53]   no_freeze_guard nvmf.deposed_primary r1: PASS (21 s)
+    RESULT module.freeze rep 1 PASS (7.5 s)
+[14:49:01]   no_freeze_guard module.freeze r2: PASS (8 s)
+    RESULT module.lease_loss rep 1 PASS (6.5 s)
+[14:49:07]   no_freeze_guard module.lease_loss r2: PASS (7 s)
+    RESULT nvmf.deposed_primary rep 1 FAIL (79.0 s): the load did not stop: IO stuck in flight: {'name': 'p1_deposed', 'bdev': 'm0', 'state': 'stopping', 'ios': 106829, 'writes': 74921, 'write_zeroes': 0, 'unmaps': 0, 'reads': 31908, 'write_failures': 10162, 'read_failures': 4404, 'submit_failures': 0, 'inflight': 3, 'last_seed': 75921, 'violations': 0, 'violation_samples': [], 'journal_errors': 0, 'stuck': True}
+[14:50:27]   no_freeze_guard nvmf.deposed_primary r2: FAIL (79 s): the load did not stop: IO stuck in flight: {'name': 'p1_deposed', 'bdev': 'm0', 'state': 'stopping', 'ios': 106829, 'writes': 74921, 'write_zeroes': 0, 'unmaps': 0, 'reads': 31908, 'write_failures': 1
+[14:50:27] mutant no_freeze_guard: CAUGHT by nvmf.deposed_primary
+[14:50:27] === mutant no_exclude_sb (DNV_MUTANT_NO_EXCLUDE_SB): module.write_failure_one_leg, module.superblock_targets
+    RESULT module.write_failure_one_leg rep 1 FAIL (1.3 s): right after the write was acknowledged: the superblock on EE_M0 (term 1 gen 1 (slot B) instance 70a40ce9 leg 5acf47ab flags [] source none members [0:healthy(5acf47ab) 1:healthy(5dd37379) 2:empty 3:empty]) names slots [0, 1] healthy, expected [0]
+[14:50:28]   no_exclude_sb module.write_failure_one_leg r1: FAIL (2 s): right after the write was acknowledged: the superblock on EE_M0 (term 1 gen 1 (slot B) instance 70a40ce9 leg 5acf47ab flags [] source none members [0:healthy(5acf47ab) 1:healthy(5dd37379) 2:empty 3:em
+    RESULT module.superblock_targets rep 1 FAIL (1.3 s): the exclusion superblock: the superblock on EE_M0 (term 1 gen 1 (slot B) instance 93bf50fd leg 754b2f79 flags [] source none members [0:healthy(754b2f79) 1:healthy(d014a29f) 2:healthy(6002768a) 3:empty]) names slots [0, 1, 2] healthy, expected [0, 1]
+[14:50:30]   no_exclude_sb module.superblock_targets r1: FAIL (2 s): the exclusion superblock: the superblock on EE_M0 (term 1 gen 1 (slot B) instance 93bf50fd leg 754b2f79 flags [] source none members [0:healthy(754b2f79) 1:healthy(d014a29f) 2:healthy(6002768a) 3:empt
+[14:50:30] mutant no_exclude_sb: CAUGHT by module.superblock_targets, module.write_failure_one_leg
+[14:50:30] === mutant equalize_no_todo (DNV_MUTANT_EQUALIZE_NO_TODO): module.unclean_start, module.superblock_targets, module.orderly_stop_clean_start
+    RESULT module.unclean_start rep 1 PASS (2.6 s)
+[14:50:33]   equalize_no_todo module.unclean_start r1: PASS (3 s)
+    RESULT module.superblock_targets rep 1 PASS (3.8 s)
+[14:50:37]   equalize_no_todo module.superblock_targets r1: PASS (4 s)
+    RESULT module.orderly_stop_clean_start rep 1 PASS (5.3 s)
+[14:50:42]   equalize_no_todo module.orderly_stop_clean_start r1: PASS (6 s)
+    RESULT module.unclean_start rep 1 PASS (2.3 s)
+[14:50:45]   equalize_no_todo module.unclean_start r2: PASS (3 s)
+    RESULT module.superblock_targets rep 1 PASS (3.7 s)
+[14:50:49]   equalize_no_todo module.superblock_targets r2: PASS (4 s)
+    RESULT module.orderly_stop_clean_start rep 1 PASS (4.6 s)
+[14:50:54]   equalize_no_todo module.orderly_stop_clean_start r2: PASS (5 s)
+[14:50:54] mutant equalize_no_todo: MISSED
+[14:50:54] === mutant tombstone_first (DNV_MUTANT_TOMBSTONE_FIRST): module.remove, module.superblock_targets
+    RESULT module.remove rep 1 PASS (1.5 s)
+[14:50:56]   tombstone_first module.remove r1: PASS (2 s)
+    RESULT module.superblock_targets rep 1 FAIL (2.6 s): the removed leg EE_M2 got its own "removed" copy while the remove superblock was still held on EE_M0, i.e. not durable (DESIGN_ISSUES 11): term 1 gen 7 (slot B) instance 7f9b7594 leg 6536b0b6 flags [] source none members [0:healthy(e04c0a65) 1:healthy(6d4c36de) 2:removed(6536b0b6) 3:empty]
+[14:50:58]   tombstone_first module.superblock_targets r1: FAIL (3 s): the removed leg EE_M2 got its own "removed" copy while the remove superblock was still held on EE_M0, i.e. not durable (DESIGN_ISSUES 11): term 1 gen 7 (slot B) instance 7f9b7594 leg 6536b0b6 flags []
+[14:50:58] mutant tombstone_first: CAUGHT by module.superblock_targets
+
+mutant            verdict  runs (r<k>: result)
+----------------  -------  ------------------------------------------------------------
+no_equalize       CAUGHT   nvmf.primary_crash/r1:FAIL module.unclean_start/r1:FAIL
+early_ack         MISSED   module.write_failure_one_leg/r1:pass nvmf.deposed_primary/r1:pass module.write_failure_one_leg/r2:pass nvmf.deposed_primary/r2:pass
+no_anchor         CAUGHT   module.anchor_rule/r1:FAIL
+start_retry       CAUGHT   module.start_superblock_failure/r1:FAIL
+any_start         CAUGHT   nvmf.takeover_dn_down/r1:FAIL module.refused_and_forced_start/r1:FAIL
+no_todo_mark      CAUGHT   module.readd_with_map/r1:FAIL module.load_with_faults/r1:FAIL
+no_epoch_drain    MISSED   module.load_with_faults/r1:pass module.load_with_faults/r2:pass
+no_freeze_guard   CAUGHT   module.freeze/r1:pass module.lease_loss/r1:pass nvmf.deposed_primary/r1:pass module.freeze/r2:pass module.lease_loss/r2:pass nvmf.deposed_primary/r2:FAIL
+no_exclude_sb     CAUGHT   module.write_failure_one_leg/r1:FAIL module.superblock_targets/r1:FAIL
+equalize_no_todo  MISSED   module.unclean_start/r1:pass module.superblock_targets/r1:pass module.orderly_stop_clean_start/r1:pass module.unclean_start/r2:pass module.superblock_targets/r2:pass module.orderly_stop_clean_start/r2:pass
+tombstone_first   CAUGHT   module.remove/r1:pass module.superblock_targets/r1:FAIL
+
+no_equalize: CAUGHT
+    rule:     DESIGN 8.3: a read of an unverified region parks until the region is equalized
+    expected: CAUGHT: unclean_start reads region 50 (legs differ, unverified) and compares the legs; primary_crash requires every load region to be equalized by the first verify
+    nvmf.primary_crash r1 FAIL: no region was equalized while the first verify read the unverified load regions (equalized_regions 1 -> 1)
+    module.unclean_start r1 FAIL: region 50 of m0: 256 of 256 blocks do not hold seed 1010 (first at block +0: -1); content: -1 x256
+early_ack: MISSED
+    rule:     DESIGN 5.2 step 7: a write that failed on some healthy legs is acknowledged only once their exclusion superblock is durable
+    expected: MISSED by write_failure_one_leg (its superblock read comes at least one RPC poll, milliseconds, after the ack; malloc legs make the exclusion durable within microseconds: INTEGRATION_NOTES "Known limits"); deposed_primary may catch it (timing): writes acked on dn2 alone between the two fences are lost when p2 equalizes from slot 0
+no_anchor: CAUGHT
+    rule:     DESIGN 6.4: the anchor rule (an add superblock that fails on all of H never promotes the joining leg alone)
+    expected: CAUGHT: anchor_rule sees the returning leg healthy and a superblock naming it the only healthy leg
+    module.anchor_rule r1 FAIL: the returning leg EE_M1 became healthy although its add superblock failed on every leg of the old healthy set: m0 state=running term=1 gen=4 durable=4 no_orderly=False forced=False | slot0 EE_M0 out missed=0 failure=sb_write; slot1 EE_M1 healthy missed=0 failure=rpc | resync active=False src=-1 u...
+start_retry: CAUGHT
+    rule:     DESIGN 7.2 step 7: a start whose superblock fails on a leg fails (never retried with fewer legs)
+    expected: CAUGHT: the start succeeds instead of being refused
+    module.start_superblock_failure r1 FAIL: a start whose superblock fails on EE_M1 was expected to be refused but succeeded
+any_start: CAUGHT
+    rule:     DESIGN 7.2 step 4: the start rule (every healthy leg of S must be given)
+    expected: CAUGHT: the start with a healthy leg missing succeeds instead of being refused
+    nvmf.takeover_dn_down r1 FAIL: a start without the leg on dn2 must be refused (REQUIREMENTS F1)
+    module.refused_and_forced_start r1 FAIL: a start without healthy leg EE_M1 must be refused
+no_todo_mark: CAUGHT
+    rule:     DESIGN 5.2 step 4: writes mark their region in the todo bitmap of every out leg
+    expected: CAUGHT: readd_with_map counts the missed regions (0 instead of 8); load_with_faults compares the legs after its catch-ups
+    module.readd_with_map r1 FAIL: missed map should hold 8 regions: 0
+    module.load_with_faults r1 FAIL: the load saw 8877 read violations (a read older than an acknowledged write or an earlier read): [{'lba': 6834, 'kind': 'lost', 'seed': 40073, 'acked': 43025, 'last_read': 40073, 'floor': 40073}, {'lba': 6835, 'kind': 'lost', 'seed': 42198, 'acked': 43025, 'last_read': 40073, 'floor': 40073}, {'lb...
+no_epoch_drain: MISSED
+    rule:     DESIGN 9.2 step 2: a fill waits for the epoch drain after publishing the filling bit
+    expected: MISSED (flaky at best): catch-ups reuse the out leg's own todo bitmap, which old writes still mark, and the COPY barrier drains writes per region; a compare/copy would need the agent's bitmap to miss a region written in the window, but the test responders answer with every written region
+no_freeze_guard: CAUGHT
+    rule:     DESIGN 11.3: a frozen mirror writes nothing (leg write guard) and fails parked IO at once
+    expected: MISSED by freeze and lease_loss: nothing is parked at their freezes, and the superblock writer, new host IO and parked-write retries refuse a frozen mirror before they reach the leg guard; deposed_primary may catch it: p1's partly failed writes are parked on the stuck exclusion when the lease freezes it, never complete, and hold its shutdown
+    nvmf.deposed_primary r2 FAIL: the load did not stop: IO stuck in flight: {'name': 'p1_deposed', 'bdev': 'm0', 'state': 'stopping', 'ios': 106829, 'writes': 74921, 'write_zeroes': 0, 'unmaps': 0, 'reads': 31908, 'write_failures': 10162, 'read_failures': 4404, 'submit_failures': 0, 'inflight': 3, 'last_seed': 75921, 'violations...
+no_exclude_sb: CAUGHT
+    rule:     DESIGN 9.1 step 3, 6.3: a failed leg is excluded by a durable superblock before the writes that failed on it complete
+    expected: CAUGHT: the superblocks read from the legs still name the failed leg healthy
+    module.write_failure_one_leg r1 FAIL: right after the write was acknowledged: the superblock on EE_M0 (term 1 gen 1 (slot B) instance 70a40ce9 leg 5acf47ab flags [] source none members [0:healthy(5acf47ab) 1:healthy(5dd37379) 2:empty 3:empty]) names slots [0, 1] healthy, expected [0]
+    module.superblock_targets r1 FAIL: the exclusion superblock: the superblock on EE_M0 (term 1 gen 1 (slot B) instance 93bf50fd leg 754b2f79 flags [] source none members [0:healthy(754b2f79) 1:healthy(d014a29f) 2:healthy(6002768a) 3:empty]) names slots [0, 1, 2] healthy, expected [0, 1]
+equalize_no_todo: MISSED
+    rule:     DESIGN_ISSUES 1(a), 13: equalizing a region marks it in the todo of every non-healthy leg that has one
+    expected: MISSED: no test fails a leg that differs in a still unverified region and then re-adds it with a catch-up (unclean_start fails the source, whose data equals the other healthy leg); fills never run during a resync on differing legs
+tombstone_first: CAUGHT
+    rule:     DESIGN_ISSUES 11: the removed leg gets its own "removed" copy only after the remove superblock is durable on H - X
+    expected: CAUGHT by superblock_targets (step f holds the remove superblock on one leg and checks the removed leg meanwhile); remove only checks the final superblocks
+    module.superblock_targets r1 FAIL: the removed leg EE_M2 got its own "removed" copy while the remove superblock was still held on EE_M0, i.e. not durable (DESIGN_ISSUES 11): term 1 gen 7 (slot B) instance 7f9b7594 leg 6536b0b6 flags [] source none members [0:healthy(e04c0a65) 1:healthy(6d4c36de) 2:removed(6536b0b6) 3:empty]
+
+8 caught, 3 missed, 0 error, 11 mutants
+
+summary: /home/yupeng/tasks/dnv/mirror/results/vm/mutants1/summary.json
+ALLDONE

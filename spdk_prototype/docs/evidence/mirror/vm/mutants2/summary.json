@@ -1,0 +1,151 @@
+{
+ "started": "2026-12-06T15:20:54",
+ "host": "ubuntu2604d 7.0.0-44-generic",
+ "run_dir": "/home/yupeng/tasks/dnv/mirror/results/vm/mutants2",
+ "repeat": 2,
+ "all_runs": false,
+ "listed_only": false,
+ "module_args": "",
+ "nvmf_args": "",
+ "timeout_s": 300,
+ "binaries": {
+  "early_ack": "2026-12-06 14:40:43",
+  "equalize_no_todo": "2026-12-06 14:40:44"
+ },
+ "finished": "2026-12-06T15:21:35",
+ "updated": "2026-12-06T15:21:35",
+ "baseline": null,
+ "mutants": [
+  {
+   "name": "early_ack",
+   "define": "DNV_MUTANT_EARLY_ACK",
+   "binary": "/home/yupeng/tasks/dnv/mirror/build/mutants/dnv_tgt_early_ack",
+   "rule": "DESIGN 5.2 step 7: a write that failed on some healthy legs is acknowledged only once their exclusion superblock is durable",
+   "catchers": [
+    "module.ack_waits_for_exclusion",
+    "module.write_failure_one_leg",
+    "nvmf.deposed_primary"
+   ],
+   "added_catchers": [
+    "nvmf.deposed_primary"
+   ],
+   "expected": "CAUGHT by ack_waits_for_exclusion: the surviving leg is a delay bdev (400 ms per write), so the real mirror completes the failed write after the data write and then the exclusion superblock write to that leg (>= 800 ms; the failure is reported only once every leg IO of the piece ended), the mutant after the data write alone (about 400 ms; the test asks >= 720 ms). MISSED by write_failure_one_leg (its superblock read comes at least one RPC poll, milliseconds, after the ack; malloc legs make the exclusion durable within microseconds: INTEGRATION_NOTES \"Known limits\"); deposed_primary may catch it (timing): writes acked on dn2 alone between the two fences are lost when p2 equalizes from slot 0",
+   "equivalent": null,
+   "verdict": "CAUGHT",
+   "caught_by": [
+    "module.ack_waits_for_exclusion"
+   ],
+   "suspect": [],
+   "runs": [
+    {
+     "suite": "module",
+     "test": "ack_waits_for_exclusion",
+     "seconds": 2.3,
+     "rc": 1,
+     "run_dir": "/home/yupeng/tasks/dnv/mirror/results/vm/mutants2/early_ack/module.ack_waits_for_exclusion.r1",
+     "reason": "the write completed after 0.404 s, less than 1.8 x the 400 ms write latency of the surviving leg DL_M0: it was acknowledged before the exclusion superblock, written to DL_M0 after the data write, was durable (DESIGN 5.2 step 7; data write then superblock write is at least 800 ms)",
+     "result": "FAIL",
+     "rep": 1,
+     "added": false
+    },
+    {
+     "suite": "module",
+     "test": "write_failure_one_leg",
+     "seconds": 1.7,
+     "rc": 0,
+     "run_dir": "/home/yupeng/tasks/dnv/mirror/results/vm/mutants2/early_ack/module.write_failure_one_leg.r1",
+     "reason": "",
+     "result": "PASS",
+     "rep": 1,
+     "added": false
+    },
+    {
+     "suite": "nvmf",
+     "test": "deposed_primary",
+     "seconds": 22.4,
+     "rc": 0,
+     "run_dir": "/home/yupeng/tasks/dnv/mirror/results/vm/mutants2/early_ack/nvmf.deposed_primary.r1",
+     "reason": "",
+     "result": "PASS",
+     "rep": 1,
+     "added": true
+    }
+   ]
+  },
+  {
+   "name": "equalize_no_todo",
+   "define": "DNV_MUTANT_EQUALIZE_NO_TODO",
+   "binary": "/home/yupeng/tasks/dnv/mirror/build/mutants/dnv_tgt_equalize_no_todo",
+   "rule": "DESIGN_ISSUES 1(a), 13: equalizing a region marks it in the todo of every non-healthy leg that has one",
+   "catchers": [
+    "module.equalize_marks_out_leg",
+    "module.unclean_start",
+    "module.superblock_targets",
+    "module.orderly_stop_clean_start"
+   ],
+   "added_catchers": [
+    "module.orderly_stop_clean_start"
+   ],
+   "expected": "CAUGHT by equalize_marks_out_leg: after an unclean start it fails leg B (empty known missed map) while region R, where B differs, is unverified, and reads R, which equalizes it from A alone; the mutant does not set R in B's todo (its missed map stays empty), so the catch-up leaves B's old data in R. The other catchers MISSED it: none fails a leg that differs in a still unverified region and then re-adds it with a catch-up (unclean_start fails the source, whose data equals the other healthy leg)",
+   "equivalent": null,
+   "verdict": "CAUGHT",
+   "caught_by": [
+    "module.equalize_marks_out_leg"
+   ],
+   "suspect": [],
+   "runs": [
+    {
+     "suite": "module",
+     "test": "equalize_marks_out_leg",
+     "seconds": 1.7,
+     "rc": 1,
+     "run_dir": "/home/yupeng/tasks/dnv/mirror/results/vm/mutants2/equalize_no_todo/module.equalize_marks_out_leg.r1",
+     "reason": "region 41 was equalized while EE_M1 was out, but the missed map of EE_M1 is still empty (0): equalizing a region must mark it in the todo bitmap of every non-healthy leg that has one (DESIGN_ISSUES 1, 13), or the catch-up will not copy it",
+     "result": "FAIL",
+     "rep": 1,
+     "added": false
+    },
+    {
+     "suite": "module",
+     "test": "unclean_start",
+     "seconds": 2.9,
+     "rc": 0,
+     "run_dir": "/home/yupeng/tasks/dnv/mirror/results/vm/mutants2/equalize_no_todo/module.unclean_start.r1",
+     "reason": "",
+     "result": "PASS",
+     "rep": 1,
+     "added": false
+    },
+    {
+     "suite": "module",
+     "test": "superblock_targets",
+     "seconds": 4.0,
+     "rc": 0,
+     "run_dir": "/home/yupeng/tasks/dnv/mirror/results/vm/mutants2/equalize_no_todo/module.superblock_targets.r1",
+     "reason": "",
+     "result": "PASS",
+     "rep": 1,
+     "added": false
+    },
+    {
+     "suite": "module",
+     "test": "orderly_stop_clean_start",
+     "seconds": 5.7,
+     "rc": 0,
+     "run_dir": "/home/yupeng/tasks/dnv/mirror/results/vm/mutants2/equalize_no_todo/module.orderly_stop_clean_start.r1",
+     "reason": "",
+     "result": "PASS",
+     "rep": 1,
+     "added": true
+    }
+   ]
+  }
+ ],
+ "counts": {
+  "CAUGHT": 2,
+  "MISSED": 0,
+  "ERROR": 0,
+  "NOT RUN": 0,
+  "MISSED_EXPECTED_EQUIVALENT": 0
+ }
+}

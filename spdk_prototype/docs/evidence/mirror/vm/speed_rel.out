@@ -1,0 +1,344 @@
+re-executing under sudo: sudo -E /usr/bin/python3 -B test_speed.py --binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt --reps 3
+sudo: preserving the entire environment is not supported, '-E' is ignored
+[   0.24] speed items ['resync_rate', 'unverified_read', 'silent_dn', 'promotion_pause', 'replace_copy', 'barrier_cost'], binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt (asan False), 3 rep(s), results in /home/yupeng/tasks/dnv/mirror/results/vm/speed_20261206-150734
+[   0.00] === speed item 1 resync_rate: Resync compare rate after an unclean start: 2 legs, 3 legs, a pool of mirrors at once.
+[   0.00] --- resync variant 2legs: 1 mirror(s) of 2 legs
+[   0.00] started speed pid 11596 (cores 0x3, 2560 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   1.11] speed answers on /var/tmp/dnv_speed.sock
+[   1.17] legs: EE_L0_0, EE_L0_1 (1024 MiB each, error)
+[   1.17] created m0 over ['EE_L0_0', 'EE_L0_1']: Geometry(block 4096, region 256 blocks, 1023 regions, 261888 blocks, data offset 256)
+[   3.22] filled m0: 1023 MiB in 2.0 s (500 MiB/s through sync dnvtest_io)
+[   3.25] rep 1: m0 deleted (unclean); starting with rate_mib_s 0
+[   3.34] rep 1: 1023 regions (1023 MiB per leg) compared in 0.077 s: 13258 MiB/s per leg (12006 MiB/s incl. the start RPC, steady 12486.2), 26516 MiB/s read over 2 legs
+[   3.37] rep 2: m0 deleted (unclean); starting with rate_mib_s 0
+[   3.46] rep 2: 1023 regions (1023 MiB per leg) compared in 0.077 s: 13273 MiB/s per leg (12022 MiB/s incl. the start RPC, steady 12470.4), 26546 MiB/s read over 2 legs
+[   3.49] rep 3: m0 deleted (unclean); starting with rate_mib_s 0
+[   3.58] rep 3: 1023 regions (1023 MiB per leg) compared in 0.077 s: 13241 MiB/s per leg (11996 MiB/s incl. the start RPC, steady 12451.7), 26482 MiB/s read over 2 legs
+[   3.58] resync 1 x 2 legs: {'mib_s_per_leg': 13257.8, 'steady_mib_s_per_leg': 12470.4, 'mib_s_read_all_legs': 26515.7}
+[   3.80] stopped speed, rc 0
+[   3.80] --- resync variant 3legs: 1 mirror(s) of 3 legs
+[   3.80] started speed pid 11599 (cores 0x3, 3584 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   6.31] speed answers on /var/tmp/dnv_speed.sock
+[   6.38] legs: EE_L0_0, EE_L0_1, EE_L0_2 (1024 MiB each, error)
+[   6.39] created m0 over ['EE_L0_0', 'EE_L0_1', 'EE_L0_2']: Geometry(block 4096, region 256 blocks, 1023 regions, 261888 blocks, data offset 256)
+[   8.44] filled m0: 1023 MiB in 2.0 s (500 MiB/s through sync dnvtest_io)
+[   8.46] rep 1: m0 deleted (unclean); starting with rate_mib_s 0
+[   8.61] rep 1: 1023 regions (1023 MiB per leg) compared in 0.125 s: 8162 MiB/s per leg (7671 MiB/s incl. the start RPC, steady 7893.0), 24485 MiB/s read over 3 legs
+[   8.63] rep 2: m0 deleted (unclean); starting with rate_mib_s 0
+[   8.78] rep 2: 1023 regions (1023 MiB per leg) compared in 0.125 s: 8186 MiB/s per leg (7685 MiB/s incl. the start RPC, steady 7979.8), 24557 MiB/s read over 3 legs
+[   8.80] rep 3: m0 deleted (unclean); starting with rate_mib_s 0
+[   8.95] rep 3: 1023 regions (1023 MiB per leg) compared in 0.125 s: 8162 MiB/s per leg (7671 MiB/s incl. the start RPC, steady 7860.4), 24486 MiB/s read over 3 legs
+[   8.95] resync 1 x 3 legs: {'mib_s_per_leg': 8161.9, 'steady_mib_s_per_leg': 7893.0, 'mib_s_read_all_legs': 24485.8}
+[   9.21] stopped speed, rc 0
+[   9.21] --- resync variant pool4x2: 4 mirror(s) of 2 legs
+[   9.21] legs cut to 384 MiB (8 legs within --malloc-budget-mb 3072)
+[   9.21] started speed pid 11602 (cores 0x3, 3584 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   9.52] speed answers on /var/tmp/dnv_speed.sock
+[   9.58] legs: EE_L0_0, EE_L0_1 (384 MiB each, error)
+[   9.58] created m0 over ['EE_L0_0', 'EE_L0_1']: Geometry(block 4096, region 256 blocks, 383 regions, 98048 blocks, data offset 256)
+[   9.62] legs: EE_L1_0, EE_L1_1 (384 MiB each, error)
+[   9.62] created m1 over ['EE_L1_0', 'EE_L1_1']: Geometry(block 4096, region 256 blocks, 383 regions, 98048 blocks, data offset 256)
+[   9.66] legs: EE_L2_0, EE_L2_1 (384 MiB each, error)
+[   9.66] created m2 over ['EE_L2_0', 'EE_L2_1']: Geometry(block 4096, region 256 blocks, 383 regions, 98048 blocks, data offset 256)
+[   9.70] legs: EE_L3_0, EE_L3_1 (384 MiB each, error)
+[   9.70] created m3 over ['EE_L3_0', 'EE_L3_1']: Geometry(block 4096, region 256 blocks, 383 regions, 98048 blocks, data offset 256)
+[  10.47] filled m0: 383 MiB in 0.8 s (499 MiB/s through sync dnvtest_io)
+[  11.24] filled m1: 383 MiB in 0.8 s (499 MiB/s through sync dnvtest_io)
+[  12.01] filled m2: 383 MiB in 0.8 s (499 MiB/s through sync dnvtest_io)
+[  12.78] filled m3: 383 MiB in 0.8 s (499 MiB/s through sync dnvtest_io)
+[  12.87] rep 1: m0, m1, m2, m3 deleted (unclean); starting with rate_mib_s 0
+[  12.98] rep 1: pool of 4 mirrors (383 MiB each per leg): 0.089 s from the first start to the last end, aggregate 17290 MiB/s per leg (all-active window 0.053 s: 19479.2 MiB/s), per mirror {'m0': 5517.5, 'm1': 5844.9, 'm2': 6225.5, 'm3': 5234.6}
+[  13.08] rep 2: m0, m1, m2, m3 deleted (unclean); starting with rate_mib_s 0
+[  13.18] rep 2: pool of 4 mirrors (383 MiB each per leg): 0.088 s from the first start to the last end, aggregate 17337 MiB/s per leg (all-active window 0.053 s: 19303.7 MiB/s), per mirror {'m0': 5212.1, 'm1': 5844.1, 'm2': 4943.0, 'm3': 5521.0}
+[  13.28] rep 3: m0, m1, m2, m3 deleted (unclean); starting with rate_mib_s 0
+[  13.39] rep 3: pool of 4 mirrors (383 MiB each per leg): 0.089 s from the first start to the last end, aggregate 17240 MiB/s per leg (all-active window 0.053 s: 19637.5 MiB/s), per mirror {'m0': 6246.9, 'm1': 6687.7, 'm2': 5529.9, 'm3': 5861.4}
+[  13.39] resync 4 x 2 legs: {'aggregate_mib_s': 17289.8, 'all_active_mib_s': 19479.2, 'per_mirror_mib_s': 5681.2}
+[  13.65] stopped speed, rc 0
+[  13.66] === item 1 resync_rate: ok (14 s)
+[   0.00] === speed item 2 unverified_read: 4 KiB reads of regions not yet equalized vs of verified regions, during a 1 MiB/s resync.
+[   0.00] started speed pid 11617 (cores 0x3, 2560 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.31] speed answers on /var/tmp/dnv_speed.sock
+[   0.36] legs: EE_M0, EE_M1 (1024 MiB each, error)
+[   0.37] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 1023 regions, 261888 blocks, data offset 256)
+[   2.42] filled m0: 1023 MiB in 2.0 s (500 MiB/s through sync dnvtest_io)
+[   5.93] unverified-region reads: {'n': 200, 'min_us': 7902.7, 'p50_us': 7982.9, 'p90_us': 7988.3, 'p99_us': 8055.9, 'max_us': 8066.1, 'mean_us': 7977.7}
+[   5.93] verified-region reads:   {'n': 200, 'min_us': 7918.6, 'p50_us': 7986.1, 'p90_us': 7990.6, 'p99_us': 8055.1, 'max_us': 8059.1, 'mean_us': 7986.4}
+[   5.93] extra cost of an unverified read: p50 -3.2 us, p99 0.8 us, mean -8.7 us (213 regions equalized meanwhile, unverified 1022 -> 809)
+[   6.14] stopped speed, rc 0
+[   6.14] === item 2 unverified_read: ok (6 s)
+[   0.00] === speed item 3 silent_dn: Time from a silent DN (packets dropped) to its leg being excluded, under load and idle.
+[   0.01] started dn1 pid 11621 (cores 0x2, 640 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.21] dn1 answers on /var/tmp/dnv_dn1.sock
+[   0.30] dn1 exports m0=dn1_m0 on 127.0.0.1:4421 (host nqn.2026-12.io.dnv:host.p1, term 1)
+[   0.30] started dn2 pid 11623 (cores 0x4, 640 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.51] dn2 answers on /var/tmp/dnv_dn2.sock
+[   0.59] dn2 exports m0=dn2_m0 on 127.0.0.1:4422 (host nqn.2026-12.io.dnv:host.p1, term 1)
+[   0.59] started p1 pid 11625 (cores 0x1, 768 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.79] p1 answers on /var/tmp/dnv_p1.sock
+[   0.82] p1 (term 1, host nqn.2026-12.io.dnv:host.p1) ready; bdev_nvme options {'timeout_us': 0, 'action_on_timeout': 'none', 'bdev_retry_count': 0}
+[   0.89] p1 attached dn1_m0 -> dn1_m0n1
+[   0.96] p1 attached dn2_m0 -> dn2_m0n1
+[   0.99] created m0 over ['dn1_m0n1', 'dn2_m0n1']: Geometry(block 4096, region 256 blocks, 63 regions, 16128 blocks, data offset 256)
+[   0.99] --- silent DN, under load
+[   0.99] load silent: m0 blocks [0, 8192) qd 8 write 70% io 8 blocks, no journal
+[   3.01] firewall: dropping every packet of tcp port 4422 (nft)
+[   6.12] firewall: restored (ports [4422])
+[   6.12] rep 1: leg on dn2 failing after 3.083 s, out (exclusion durable) after 3.083 s (lease 10000 ms, deadline 3000 ms, contact 0 ms before the drop, reason deadline)
+[   7.17] agent: re-adding dn2_m0n1 to m0
+[   7.31] firewall: dropping every packet of tcp port 4422 (nft)
+[  10.42] firewall: restored (ports [4422])
+[  10.42] rep 2: leg on dn2 failing after 3.084 s, out (exclusion durable) after 3.084 s (lease 10000 ms, deadline 3000 ms, contact 0 ms before the drop, reason deadline)
+[  11.99] agent: re-adding dn2_m0n1 to m0
+[  12.12] firewall: dropping every packet of tcp port 4422 (nft)
+[  15.21] firewall: restored (ports [4422])
+[  15.21] rep 3: leg on dn2 failing after 3.067 s, out (exclusion durable) after 3.067 s (lease 10000 ms, deadline 3000 ms, contact 0 ms before the drop, reason deadline)
+[  32.68] agent: re-adding dn2_m0n1 to m0
+[  32.81] load silent stopped: ios 3281147 writes 2296973 reads 984174 failures w0 r0 s0 violations 0
+[  32.81] silent DN (load): {'n': 3, 'excluded_median_s': 3.083, 'excluded_min_s': 3.067, 'excluded_max_s': 3.084, 'failing_median_s': 3.083, 'lease_s': 10.0, 'deadline_s': 3.0, 'margin_to_lease_s': 6.916, 'all_before_lease': True}
+[  32.81] --- silent DN, idle (lease probes only)
+[  32.81] idle: waiting 2.32 s before the drop
+[  35.14] firewall: dropping every packet of tcp port 4422 (nft)
+[  38.40] firewall: restored (ports [4422])
+[  38.40] rep 1: leg on dn2 failing after 3.244 s, out (exclusion durable) after 3.244 s (lease 10000 ms, deadline 3000 ms, contact 2328 ms before the drop, reason deadline)
+[  39.97] agent: re-adding dn2_m0n1 to m0
+[  39.98] idle: waiting 1.78 s before the drop
+[  41.77] firewall: dropping every packet of tcp port 4422 (nft)
+[  45.91] firewall: restored (ports [4422])
+[  45.91] rep 2: leg on dn2 failing after 4.124 s, out (exclusion durable) after 4.124 s (lease 10000 ms, deadline 3000 ms, contact 1791 ms before the drop, reason deadline)
+[  46.96] agent: re-adding dn2_m0n1 to m0
+[  46.97] idle: waiting 3.45 s before the drop
+[  50.44] firewall: dropping every packet of tcp port 4422 (nft)
+[  55.91] firewall: restored (ports [4422])
+[  55.91] rep 3: leg on dn2 failing after 5.452 s, out (exclusion durable) after 5.452 s (lease 10000 ms, deadline 3000 ms, contact 691 ms before the drop, reason deadline)
+[  59.02] agent: re-adding dn2_m0n1 to m0
+[  59.03] silent DN (idle): {'n': 3, 'excluded_median_s': 4.124, 'excluded_min_s': 3.244, 'excluded_max_s': 5.452, 'failing_median_s': 4.124, 'lease_s': 10.0, 'deadline_s': 3.0, 'margin_to_lease_s': 4.548, 'all_before_lease': True}
+[  59.10] stopped dn1, rc 0
+[  59.16] stopped dn2, rc 0
+[  59.20] stopped p1, rc 0
+[  59.20] === item 3 silent_dn: ok (59 s)
+[   0.00] === speed item 4 promotion_pause: Write round trips around the promotion of a re-added leg with a small missed map.
+[   0.00] started speed pid 11658 (cores 0x3, 1024 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.21] speed answers on /var/tmp/dnv_speed.sock
+[   0.27] legs: EE_M0, EE_M1 (256 MiB each, error)
+[   0.27] created m0 over ['EE_M0', 'EE_M1']: Geometry(block 4096, region 256 blocks, 255 regions, 65280 blocks, data offset 256)
+[   0.27] load promo: m0 blocks [0, 2048) qd 8 write 70% io 8 blocks, no journal
+[   5.85] rep 1: missed 16 regions; readd -> healthy in 8.1 ms; counters {'reads': 74158, 'writes': 173776, 'parked_barrier': 180, 'parked_durable': 0, 'equalized_regions': 0, 'equalize_writes': 0, 'copied_regions': 16, 'compared_regions': 0, 'sb_writes': 1, 'resets': 0}
+[   7.92] rep 2: missed 16 regions; readd -> healthy in 16.1 ms; counters {'reads': 75918, 'writes': 176657, 'parked_barrier': 232, 'parked_durable': 0, 'equalized_regions': 0, 'equalize_writes': 0, 'copied_regions': 16, 'compared_regions': 0, 'sb_writes': 1, 'resets': 0}
+[   9.98] rep 3: missed 16 regions; readd -> healthy in 16.2 ms; counters {'reads': 76139, 'writes': 177320, 'parked_barrier': 205, 'parked_durable': 0, 'equalized_regions': 0, 'equalize_writes': 0, 'copied_regions': 16, 'compared_regions': 0, 'sb_writes': 1, 'resets': 0}
+[  10.00] load promo stopped: ios 2375670 writes 1662848 reads 712822 failures w0 r0 s0 violations 0
+[  10.00] promotion: baseline {'n': 374, 'min_us': 7801.9, 'p50_us': 8029.3, 'p90_us': 8094.9, 'p99_us': 8204.5, 'max_us': 8240.8, 'mean_us': 8028.7, 'load_iops': 235502.7}; per rep (median): {'baseline_p50_us': 8029.3, 'baseline_p99_us': 8204.5, 'baseline_max_us': 8240.8, 'window_max_us': 8150.2, 'window_p99_us': 8148.7, 'promotion_overlap_max_us': 8115.0, 'readd_to_healthy_ms': 16.12}
+[  10.11] stopped speed, rc 0
+[  10.11] === item 4 promotion_pause: ok (10 s)
+[   0.00] === speed item 5 replace_copy: Copy rate of a replace whose data passes through the primary (legs on DN processes).
+[   0.01] started dn1 pid 11663 (cores 0x2, 896 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.22] dn1 answers on /var/tmp/dnv_dn1.sock
+[   0.32] dn1 exports m0=dn1_m0 on 127.0.0.1:4421 (host nqn.2026-12.io.dnv:host.p1, term 1)
+[   0.32] started dn2 pid 11665 (cores 0x4, 896 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.53] dn2 answers on /var/tmp/dnv_dn2.sock
+[   0.60] dn2 exports m0=dn2_m0 on 127.0.0.1:4422 (host nqn.2026-12.io.dnv:host.p1, term 1)
+[   0.60] started dn3 pid 11667 (cores 0x8, 896 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   1.31] dn3 answers on /var/tmp/dnv_dn3.sock
+[   2.72] stopped dn1, rc 0
+[   2.84] stopped dn2, rc 0
+[   2.90] stopped dn3, rc 0
+[   2.90] ERROR: RpcError: Cannot allocate memory (code -12)
+Traceback (most recent call last):
+  File "/home/yupeng/tasks/dnv/mirror/test/harness/test_speed.py", line 1567, in main
+    fn(sp, tdir, out)
+    ~~^^^^^^^^^^^^^^^
+  File "/home/yupeng/tasks/dnv/mirror/test/harness/test_speed.py", line 1250, in item_replace_copy
+    dns = [ctx.start_dn('dn%d' % (i + 1), [LegSpec('m0', leg_mb)], host, dn_mem)
+           ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/yupeng/tasks/dnv/mirror/test/harness/test_speed.py", line 358, in start_dn
+    dn.setup(legs, host, term)
+    ~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/home/yupeng/tasks/dnv/mirror/test/harness/agent.py", line 137, in setup
+    self._boot()
+    ~~~~~~~~~~^^
+  File "/home/yupeng/tasks/dnv/mirror/test/harness/agent.py", line 152, in _boot
+    self._create_leg(c, spec)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "/home/yupeng/tasks/dnv/mirror/test/harness/agent.py", line 169, in _create_leg
+    c.call('bdev_malloc_create', {'name': base, 'num_blocks': nblocks,
+    ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                                  'block_size': common.LEG_BLOCK_SIZE})
+                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/yupeng/tasks/dnv/mirror/python/dnv_rpc.py", line 221, in call
+    raise RpcError(err.get('code'), err.get('message', ''), err.get('data'), method)
+dnv_rpc.RpcError: bdev_malloc_create: Cannot allocate memory (code -12)
+
+[   2.91] === item 5 replace_copy: error (3 s)
+[   0.00] === speed item 6 barrier_cost: dnvtest load IOPS: 1-leg and 2-leg mirror vs a malloc leg and an error leg used directly.
+[   0.00] started speed pid 11670 (cores 0x3, 1792 MB, wait-for-rpc, binary /home/yupeng/tasks/dnv/mirror/build-rel/bin/dnv_tgt)
+[   0.21] speed answers on /var/tmp/dnv_speed.sock
+[   0.23] legs: D0 (256 MiB each, malloc)
+[   0.24] legs: EE_E0 (256 MiB each, error)
+[   0.24] legs: EE_A0 (256 MiB each, error)
+[   0.25] created m1 over ['EE_A0']: Geometry(block 4096, region 256 blocks, 255 regions, 65280 blocks, data offset 256)
+[   0.26] legs: EE_B0, EE_B1 (256 MiB each, error)
+[   0.27] created m2 over ['EE_B0', 'EE_B1']: Geometry(block 4096, region 256 blocks, 255 regions, 65280 blocks, data offset 256)
+[   2.12] load bc_malloc: D0 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[   8.15] load bc_malloc stopped: ios 6667584 writes 6667584 reads 0 failures w0 r0 s0 violations 0
+[   8.15] qd 32 write rep 1 malloc      1112898 IOPS
+[   8.15] load bc_error: EE_E0 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[  14.18] load bc_error stopped: ios 6425056 writes 6425056 reads 0 failures w0 r0 s0 violations 0
+[  14.18] qd 32 write rep 1 error       1069032 IOPS
+[  14.18] load bc_mirror1: m1 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[  20.21] load bc_mirror1 stopped: ios 5883104 writes 5883104 reads 0 failures w0 r0 s0 violations 0
+[  20.21] qd 32 write rep 1 mirror1      995270 IOPS
+[  20.21] load bc_mirror2: m2 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[  26.24] load bc_mirror2 stopped: ios 3859328 writes 3859328 reads 0 failures w0 r0 s0 violations 0
+[  26.24] qd 32 write rep 1 mirror2      653502 IOPS
+[  26.24] load bc_mirror2: m2 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[  32.27] load bc_mirror2 stopped: ios 3927328 writes 3927328 reads 0 failures w0 r0 s0 violations 0
+[  32.27] qd 32 write rep 2 mirror2      651980 IOPS
+[  32.27] load bc_mirror1: m1 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[  38.30] load bc_mirror1 stopped: ios 5988064 writes 5988064 reads 0 failures w0 r0 s0 violations 0
+[  38.30] qd 32 write rep 2 mirror1      996914 IOPS
+[  38.30] load bc_error: EE_E0 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[  44.33] load bc_error stopped: ios 6444096 writes 6444096 reads 0 failures w0 r0 s0 violations 0
+[  44.33] qd 32 write rep 2 error       1070303 IOPS
+[  44.33] load bc_malloc: D0 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[  50.36] load bc_malloc stopped: ios 6703872 writes 6703872 reads 0 failures w0 r0 s0 violations 0
+[  50.36] qd 32 write rep 2 malloc      1113425 IOPS
+[  50.36] load bc_malloc: D0 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[  56.39] load bc_malloc stopped: ios 6722112 writes 6722112 reads 0 failures w0 r0 s0 violations 0
+[  56.39] qd 32 write rep 3 malloc      1116148 IOPS
+[  56.39] load bc_error: EE_E0 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[  62.42] load bc_error stopped: ios 6468640 writes 6468640 reads 0 failures w0 r0 s0 violations 0
+[  62.42] qd 32 write rep 3 error       1075104 IOPS
+[  62.42] load bc_mirror1: m1 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[  68.45] load bc_mirror1 stopped: ios 5996832 writes 5996832 reads 0 failures w0 r0 s0 violations 0
+[  68.45] qd 32 write rep 3 mirror1      996106 IOPS
+[  68.45] load bc_mirror2: m2 blocks [0, 65280) qd 32 write 100% io 1 blocks, no journal
+[  74.48] load bc_mirror2 stopped: ios 3918368 writes 3918368 reads 0 failures w0 r0 s0 violations 0
+[  74.48] qd 32 write rep 3 mirror2      652201 IOPS
+[  74.48] qd 32 write: {'iops': {'malloc': 1113425.3, 'error': 1070302.6, 'mirror1': 996105.8, 'mirror2': 652201.2}, 'runs': {'malloc': [1112898.1, 1113425.3, 1116148.3], 'error': [1069031.8, 1070302.6, 1075103.9], 'mirror1': [995270.2, 996914.0, 996105.8], 'mirror2': [653502.2, 651979.9, 652201.2]}, 'mirror1_vs_error': 0.931, 'mirror1_extra_us_per_io_vs_error': 0.07, 'mirror2_vs_error': 0.609, 'mirror2_extra_us_per_io_vs_error': 0.599, 'mirror1_vs_malloc': 0.895, 'mirror1_extra_us_per_io_vs_malloc': 0.106}
+[  74.48] load bc_malloc: D0 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[  80.51] load bc_malloc stopped: ios 6046784 writes 0 reads 6046784 failures w0 r0 s0 violations 0
+[  80.51] qd 32 read rep 1 malloc      1005768 IOPS
+[  80.51] load bc_error: EE_E0 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[  86.53] load bc_error stopped: ios 5825408 writes 0 reads 5825408 failures w0 r0 s0 violations 0
+[  86.53] qd 32 read rep 1 error        968023 IOPS
+[  86.53] load bc_mirror1: m1 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[  92.56] load bc_mirror1 stopped: ios 5433792 writes 0 reads 5433792 failures w0 r0 s0 violations 0
+[  92.56] qd 32 read rep 1 mirror1      901701 IOPS
+[  92.56] load bc_mirror2: m2 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[  98.59] load bc_mirror2 stopped: ios 5205568 writes 0 reads 5205568 failures w0 r0 s0 violations 0
+[  98.59] qd 32 read rep 1 mirror2      864675 IOPS
+[  98.59] load bc_mirror2: m2 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[ 104.62] load bc_mirror2 stopped: ios 5228128 writes 0 reads 5228128 failures w0 r0 s0 violations 0
+[ 104.62] qd 32 read rep 2 mirror2      868640 IOPS
+[ 104.62] load bc_mirror1: m1 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[ 110.65] load bc_mirror1 stopped: ios 5442688 writes 0 reads 5442688 failures w0 r0 s0 violations 0
+[ 110.65] qd 32 read rep 2 mirror1      904781 IOPS
+[ 110.65] load bc_error: EE_E0 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[ 116.67] load bc_error stopped: ios 5796736 writes 0 reads 5796736 failures w0 r0 s0 violations 0
+[ 116.67] qd 32 read rep 2 error        961438 IOPS
+[ 116.67] load bc_malloc: D0 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[ 122.70] load bc_malloc stopped: ios 6100672 writes 0 reads 6100672 failures w0 r0 s0 violations 0
+[ 122.70] qd 32 read rep 2 malloc      1013160 IOPS
+[ 122.70] load bc_malloc: D0 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[ 128.73] load bc_malloc stopped: ios 6015648 writes 0 reads 6015648 failures w0 r0 s0 violations 0
+[ 128.73] qd 32 read rep 3 malloc       998595 IOPS
+[ 128.73] load bc_error: EE_E0 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[ 134.76] load bc_error stopped: ios 5817728 writes 0 reads 5817728 failures w0 r0 s0 violations 0
+[ 134.76] qd 32 read rep 3 error        966026 IOPS
+[ 134.76] load bc_mirror1: m1 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[ 140.79] load bc_mirror1 stopped: ios 5417024 writes 0 reads 5417024 failures w0 r0 s0 violations 0
+[ 140.79] qd 32 read rep 3 mirror1      900058 IOPS
+[ 140.79] load bc_mirror2: m2 blocks [0, 65280) qd 32 write 0% io 1 blocks, no journal
+[ 146.81] load bc_mirror2 stopped: ios 5220224 writes 0 reads 5220224 failures w0 r0 s0 violations 0
+[ 146.81] qd 32 read rep 3 mirror2      867053 IOPS
+[ 146.82] qd 32 read: {'iops': {'malloc': 1005768.3, 'error': 966025.9, 'mirror1': 901701.3, 'mirror2': 867053.3}, 'runs': {'malloc': [1005768.3, 1013159.7, 998594.6], 'error': [968022.7, 961438.4, 966025.9], 'mirror1': [901701.3, 904780.7, 900058.1], 'mirror2': [864674.8, 868640.5, 867053.3]}, 'mirror1_vs_error': 0.933, 'mirror1_extra_us_per_io_vs_error': 0.074, 'mirror2_vs_error': 0.898, 'mirror2_extra_us_per_io_vs_error': 0.118, 'mirror1_vs_malloc': 0.897, 'mirror1_extra_us_per_io_vs_malloc': 0.115}
+[ 146.82] load bc_malloc: D0 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 152.85] load bc_malloc stopped: ios 6640128 writes 4649054 reads 1991074 failures w0 r0 s0 violations 0
+[ 152.85] qd 32 mixed rep 1 malloc      1102059 IOPS
+[ 152.85] load bc_error: EE_E0 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 158.88] load bc_error stopped: ios 6216384 writes 4351018 reads 1865366 failures w0 r0 s0 violations 0
+[ 158.88] qd 32 mixed rep 1 error       1032170 IOPS
+[ 158.88] load bc_mirror1: m1 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 164.91] load bc_mirror1 stopped: ios 5959360 writes 4169550 reads 1789810 failures w0 r0 s0 violations 0
+[ 164.91] qd 32 mixed rep 1 mirror1      989319 IOPS
+[ 164.91] load bc_mirror2: m2 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 170.94] load bc_mirror2 stopped: ios 4334400 writes 3035309 reads 1299091 failures w0 r0 s0 violations 0
+[ 170.94] qd 32 mixed rep 1 mirror2      719930 IOPS
+[ 170.94] load bc_mirror2: m2 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 176.97] load bc_mirror2 stopped: ios 4328576 writes 3031214 reads 1297362 failures w0 r0 s0 violations 0
+[ 176.97] qd 32 mixed rep 2 mirror2      719376 IOPS
+[ 176.97] load bc_mirror1: m1 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 183.00] load bc_mirror1 stopped: ios 5965440 writes 4174438 reads 1791002 failures w0 r0 s0 violations 0
+[ 183.00] qd 32 mixed rep 2 mirror1      991089 IOPS
+[ 183.00] load bc_error: EE_E0 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 189.03] load bc_error stopped: ios 6218176 writes 4352443 reads 1865733 failures w0 r0 s0 violations 0
+[ 189.03] qd 32 mixed rep 2 error       1031980 IOPS
+[ 189.03] load bc_malloc: D0 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 195.06] load bc_malloc stopped: ios 6645440 writes 4651743 reads 1993697 failures w0 r0 s0 violations 0
+[ 195.06] qd 32 mixed rep 2 malloc      1103525 IOPS
+[ 195.06] load bc_malloc: D0 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 201.09] load bc_malloc stopped: ios 6645184 writes 4650671 reads 1994513 failures w0 r0 s0 violations 0
+[ 201.09] qd 32 mixed rep 3 malloc      1103544 IOPS
+[ 201.09] load bc_error: EE_E0 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 207.12] load bc_error stopped: ios 6229376 writes 4360862 reads 1868514 failures w0 r0 s0 violations 0
+[ 207.12] qd 32 mixed rep 3 error       1034732 IOPS
+[ 207.12] load bc_mirror1: m1 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 213.15] load bc_mirror1 stopped: ios 5960064 writes 4172576 reads 1787488 failures w0 r0 s0 violations 0
+[ 213.15] qd 32 mixed rep 3 mirror1      990897 IOPS
+[ 213.15] load bc_mirror2: m2 blocks [0, 65280) qd 32 write 70% io 1 blocks, no journal
+[ 219.18] load bc_mirror2 stopped: ios 4320608 writes 3024339 reads 1296269 failures w0 r0 s0 violations 0
+[ 219.18] qd 32 mixed rep 3 mirror2      717696 IOPS
+[ 219.18] qd 32 mixed: {'iops': {'malloc': 1103524.8, 'error': 1032170.2, 'mirror1': 990897.4, 'mirror2': 719375.7}, 'runs': {'malloc': [1102058.6, 1103524.8, 1103544.4], 'error': [1032170.2, 1031979.7, 1034732.1], 'mirror1': [989319.4, 991088.9, 990897.4], 'mirror2': [719929.5, 719375.7, 717696.0]}, 'mirror1_vs_error': 0.96, 'mirror1_extra_us_per_io_vs_error': 0.04, 'mirror2_vs_error': 0.697, 'mirror2_extra_us_per_io_vs_error': 0.421, 'mirror1_vs_malloc': 0.898, 'mirror1_extra_us_per_io_vs_malloc': 0.103}
+[ 219.36] stopped speed, rc 0
+[ 219.36] === item 6 barrier_cost: ok (219 s)
+
+SPEED 1_resync_rate status=ok seconds=13.7
+SPEED 1_resync_rate 2legs.mib_s_per_leg=13257.8
+SPEED 1_resync_rate 2legs.mib_s_read_all_legs=26515.7
+SPEED 1_resync_rate 2legs.steady_mib_s_per_leg=12470.4
+SPEED 1_resync_rate 3legs.mib_s_per_leg=8161.9
+SPEED 1_resync_rate 3legs.mib_s_read_all_legs=24485.8
+SPEED 1_resync_rate 3legs.steady_mib_s_per_leg=7893.0
+SPEED 1_resync_rate pool4x2.aggregate_mib_s=17289.8
+SPEED 1_resync_rate pool4x2.all_active_mib_s=19479.2
+SPEED 1_resync_rate pool4x2.per_mirror_mib_s=5681.2
+SPEED 2_unverified_read status=ok seconds=6.1
+SPEED 2_unverified_read extra_p50_us=-3.2
+SPEED 2_unverified_read extra_p99_us=0.8
+SPEED 2_unverified_read unverified_p50_us=7982.9
+SPEED 2_unverified_read unverified_p99_us=8055.9
+SPEED 2_unverified_read verified_p50_us=7986.1
+SPEED 2_unverified_read verified_p99_us=8055.1
+SPEED 3_silent_dn status=ok seconds=59.2
+SPEED 3_silent_dn idle.excluded_max_s=5.452
+SPEED 3_silent_dn idle.excluded_median_s=4.124
+SPEED 3_silent_dn idle.margin_to_lease_s=4.548
+SPEED 3_silent_dn load.excluded_max_s=3.084
+SPEED 3_silent_dn load.excluded_median_s=3.083
+SPEED 3_silent_dn load.margin_to_lease_s=6.916
+SPEED 4_promotion_pause status=ok seconds=10.1
+SPEED 4_promotion_pause baseline_max_us=8240.8
+SPEED 4_promotion_pause baseline_p50_us=8029.3
+SPEED 4_promotion_pause baseline_p99_us=8204.5
+SPEED 4_promotion_pause promotion_overlap_max_us=8115.0
+SPEED 4_promotion_pause readd_to_healthy_ms=16.12
+SPEED 4_promotion_pause window_max_us=8150.2
+SPEED 4_promotion_pause window_p99_us=8148.7
+SPEED 5_replace_copy status=error seconds=2.9
+SPEED 6_barrier_cost status=ok seconds=219.4
+SPEED 6_barrier_cost qd32.mixed.error_kiops=1032.2
+SPEED 6_barrier_cost qd32.mixed.malloc_kiops=1103.5
+SPEED 6_barrier_cost qd32.mixed.mirror1_extra_us_per_io=0.04
+SPEED 6_barrier_cost qd32.mixed.mirror1_kiops=990.9
+SPEED 6_barrier_cost qd32.mixed.mirror2_kiops=719.4
+SPEED 6_barrier_cost qd32.read.error_kiops=966.0
+SPEED 6_barrier_cost qd32.read.malloc_kiops=1005.8
+SPEED 6_barrier_cost qd32.read.mirror1_extra_us_per_io=0.074
+SPEED 6_barrier_cost qd32.read.mirror1_kiops=901.7
+SPEED 6_barrier_cost qd32.read.mirror2_kiops=867.1
+SPEED 6_barrier_cost qd32.write.error_kiops=1070.3
+SPEED 6_barrier_cost qd32.write.malloc_kiops=1113.4
+SPEED 6_barrier_cost qd32.write.mirror1_extra_us_per_io=0.07
+SPEED 6_barrier_cost qd32.write.mirror1_kiops=996.1
+SPEED 6_barrier_cost qd32.write.mirror2_kiops=652.2
+
+results: /home/yupeng/tasks/dnv/mirror/results/vm/speed_20261206-150734/speed.json

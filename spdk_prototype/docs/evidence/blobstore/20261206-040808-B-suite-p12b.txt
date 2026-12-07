@@ -1,0 +1,15 @@
+# suite p12b tree=B src=f3976ebd87b3 blob: validate metadata during dirty recovery + tests:f3976ebd8
+## smoke exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-040808-B-p12b-smoke
+DNV-RESULT smoke.smoke PASS recovery-ran(expected) 
+## failing_base_teardown exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-040820-B-p12b-failing_base_teardown
+DNV-RESULT failing_base_teardown.resize_dirty PASS resize-failed(precondition-ok) delete-answered-in-1s bdev_malloc_delete-ok 
+DNV-RESULT failing_base_teardown.takeover_dirty PASS disk-clean=1-after-stop loaded(recovery=no,writes=0) rename-failed(precondition-ok) delete-answered-in-0s bdev_aio_delete-ok 
+## failed_load_clean_flag exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-040831-B-p12b-failed_load_clean_flag
+DNV-RESULT failed_load_clean_flag.clean_flag PASS Y still clean=0 after the failed load (name collision); super changed: none; failed-load-ran-recovery log:EEXIST y0-released 
+DNV-RESULT failed_load_clean_flag.sanity_reload PASS lvol-dup/t-loaded recovery-ran (Y stayed dirty) 
+## recovery_validation exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-040838-B-p12b-recovery_validation
+DNV-RESULT recovery_validation.sanity PASS store, keep13 (3 blocks) and chain13 (300 blocks, md chain of 2 pages) intact after kill -9 and reload; recovery-ran 
+DNV-RESULT recovery_validation.bad_chain_page PASS load by examine failed during recovery (no store listed, no blob opened; examine does not report the errno, 29523 fails the replay with -EILSEQ); last replayed root: Recover: blob 0x3 (chain13's root is md page 3); Lvol store not found on DN1n1
+## md_exhaustion exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-040853-B-p12b-md_exhaustion
+DNV-RESULT md_exhaustion.acked_writes_durable PASS E=485 (auto 485): trigger write at range 486 failed (dd 1: dd: error writing '/dev/nvme0n1': No space left on device), after recovery it reads zero; ranges 0..485 intact
+DNV-RESULT md_exhaustion.md_counters PASS total_md_pages=655 == md_len 655; +1 per lvol, +1 per new range, -1 per delete

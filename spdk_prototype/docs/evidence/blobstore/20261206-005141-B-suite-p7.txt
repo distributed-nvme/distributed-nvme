@@ -1,0 +1,17 @@
+# suite p7 tree=B src=ae2c60cbfb12 bdev/lvol: add bdev_lvol_set_options with zero_on_allocate + tests:ae2c60cbf
+## smoke exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-005141-B-p7-smoke
+DNV-RESULT smoke.smoke PASS recovery-ran(expected) 
+## zero_on_alloc exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-005156-B-p7-zero_on_alloc
+DNV-RESULT zero_on_alloc.old_bytes PASS zoa=1 t1_write_rc=0 pattern_ok=1 alloc=1 rest_of_cluster: nonzero=0 a5=0 of 1044480
+DNV-RESULT zero_on_alloc.wz_noop PASS zoa=1 oncs=301 bdev_wz=true dlfeat=0 wz_rc=0/0 alloc_whole=0 alloc_4k=0 lvol_write_ops_delta=0 debug_allocs=0 c0_nonzero=0 c2_nonzero=0 c2_a5=0 info_kernel_zeroout(rc=0 alloc=0)
+DNV-RESULT zero_on_alloc.wz_allocated PASS zoa=1 write_rc=0 wz_rc=0 alloc=0 block0_ok=1 block1_nonzero=0 block2_ok=1
+## options_config exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-005206-B-p7-options_config
+DNV-RESULT options_config.saved PASS saved_zero_on_allocate=[true]
+DNV-RESULT options_config.replayed PASS zero_on_allocate_after_replay=[true]
+DNV-RESULT options_config.old_bytes PASS fill_rc=0 free=254/0/254/253 write_rc=0 pattern_ok=1 rest_of_cluster: nonzero=0 a5=0
+DNV-RESULT options_config.examine_load PASS zero_on_allocate=[true] free=253/252 write_rc=0 pattern_ok=1 rest_of_cluster: nonzero=0 a5=0
+DNV-RESULT options_config.refused_with_store PASS refused=1 ebusy=1 same_value_rc=0 zero_on_allocate=[true]
+## alloc_window exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-005217-B-p7-alloc_window
+DNV-RESULT alloc_window.alloc_window PASS held=extent-page-write@lba6 A@core3,B@core2 B-not-acked(rc=1) 
+## md_exhaustion exit=0 dir=/home/yupeng/tasks/dnv/distributed-nvme/blobstore-prototype/results/20261206-005235-B-p7-md_exhaustion
+DNV-RESULT md_exhaustion.acked_writes_durable PASS E=485 (auto 485): trigger write at range 486 failed (dd 1: dd: error writing '/dev/nvme0n1': Input/output error), after recovery it reads zero; ranges 0..485 intact
