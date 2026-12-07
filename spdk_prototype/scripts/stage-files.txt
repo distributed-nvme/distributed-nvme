@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+#
+# What a test stage holds (read by scripts/stage.sh; README.md explains the stages). A stage is a directory
+# shaped like an SPDK tree, assembled on the build host and copied to the test VM; every functional
+# test runs from it. Three kinds:
+#   dnv    build/bin/spdk_tgt is dnv_tgt: the F-suite (the gate), the mirror harness, the mutants
+#   spdk   SPDK's own programs rebuilt with the fork: SPDK's four suites, F-suite diagnosis re-runs
+#   stock  stock SPDK programs and the phase-1 F-suite: the stock baseline
+#
+# One entry per line, fields separated by blanks:
+#   KINDS  SOURCE  PATH  [DEST]  [optional]
+# KINDS    comma-separated stage kinds (dnv, spdk, stock) or "all"
+# SOURCE   where PATH is read from:
+#            spdk        SPDK_DIR, the unmodified, built SPDK v26.09 tree
+#            fork        blobstore/spdk/ of this folder (the fork, in SPDK's layout)
+#            build       BUILD_DIR (what `make` built)
+#            repo        this folder (spdk_prototype/)
+#            git:<id>    this folder as of commit <id> (git archive; needs a checkout with history)
+#            dnvtgt      the dnv_tgt of the stage: BUILD_DIR/bin/dnv_tgt, or stage.sh --dnv-tgt FILE
+#          or an action on a file already in the stage:
+#            link        PATH is hard-linked as DEST (the same file under a second name)
+#            marker      add the test-VM marker check (/etc/dnv-test-vm) near the top of the staged PATH
+#            config      replace the build host's SPDK_DIR prefix in the staged PATH by nothing, so
+#                        that the stage carries no path of the build host (the values become relative
+#                        to the stage root; nothing in a test uses them)
+#            sanitizer-libs  copy the sanitizer runtimes (lib{asan,ubsan,...}.so.*) that `ldd` of the
+#                        staged ELF files resolves on the build host into the directory PATH (only
+#                        what ldd shows, so nothing is copied for a build without sanitizers)
+# PATH     a file; a directory, written with a trailing "/" (copied whole, without __pycache__, *.pyc,
+#          *.o, *.d, *.a, *.gcno, *.gcda); or a glob of files (DEST must then be a directory, "/")
+# DEST     where it goes in the stage; "-" or omitted: the same as PATH
+# optional skip the entry with a note when the source does not exist (otherwise it is an error)
+#
+# Rules stage.sh enforces whatever this list says: no ELF file is ever taken from SPDK_DIR/test/
+# (it holds stock bdev_svc and esnap); after assembly every ELF file of the stage passes
+# scripts/nm-audit.sh with the expectation of the stage kind; no text file may hold a path of the
+# build host. The list was read from the test scripts; the first runs on a VM show what is missing:
+# add it here, not in code.
+
+# --- SPDK's tree: scripts, Python library, test framework (all stages) -----------------------------
+all          spdk     scripts/
+all          spdk     python/
+all          spdk     test/common/autotest_common.sh
+all          spdk     test/common/applications.sh
+all          spdk     test/common/colors.sh
+all          spdk     test/common/build_config.sh
+all          spdk     include/spdk/config.h
+all          spdk     include/spdk/pci_ids.h
+all          spdk     module/bdev/gpt/gpt.h
+all          spdk     mk/config.mk
+all          spdk     build/bin/spdk_trace
+all          spdk     examples/bdev/bdevperf/bdevperf.py
+all          config   test/common/build_config.sh
+all          config   include/spdk/config.h
+all          config   mk/config.mk
+all          marker   test/common/autotest_common.sh
+
+# fork stages: the fork's lvol RPC client (new and changed bdev_lvol_* commands)
+dnv,spdk     fork     python/spdk/cli/lvol.py
+
+# --- the F-suite (test/lvol/dnv) ---------------------------------------------------------------------
+dnv,spdk     fork     test/lvol/dnv/
+# stock: the tests of the first replayed commit (phase 1), as recorded for the stock baseline
+stock        git:220bc1f52e5f163cee1e00f099607c9cf55d091c  blobstore/spdk/test/lvol/dnv/  test/lvol/dnv/
+all          marker   test/lvol/dnv/issue3113_md0_race.sh
+
+# --- the target and bdevperf ----------------------------------------------------------------------------
+dnv          dnvtgt   -                              build/bin/dnv_tgt
+dnv          link     build/bin/dnv_tgt              build/bin/spdk_tgt
+dnv          build    spdk/bdevperf/bdevperf         build/examples/bdevperf
+spdk         build    spdk/spdk_tgt/spdk_tgt         build/bin/spdk_tgt
+spdk         build    spdk/bdevperf/bdevperf         build/examples/bdevperf
+stock        spdk     build/bin/spdk_tgt
+stock        spdk     build/examples/bdevperf
+
+# --- SPDK's own four suites (spdk stage) ---------------------------------------------------------
+spdk         spdk     test/lvol/*.sh                 test/lvol/
+spdk         spdk     test/bdev/nbd_common.sh
+spdk         spdk     test/blobstore/blobstore_grow/*.sh  test/blobstore/blobstore_grow/
+spdk         spdk     test/nvmf/common.sh
+spdk         spdk     test/nvmf/target/nvmf_lvs_grow.sh
+spdk         fork     test/json_config/config_filter.py
+spdk         build    spdk/nvmf_tgt/nvmf_tgt         build/bin/nvmf_tgt
+spdk         build    spdk/bdev_svc/bdev_svc         test/app/bdev_svc/bdev_svc
+spdk         build    spdk/esnap/esnap               test/lvol/esnap/esnap
+
+# --- the mirror suites (dnv stage): our own files go under dnv/, in the repository's layout ----------
+dnv          repo     mirror/test/harness/           dnv/mirror/test/harness/
+dnv          repo     python/                        dnv/python/
+dnv          build    mutants/                       dnv/build/mutants/   optional
+
+# --- the VM-side helpers (clean, preflight, run wrapper, setup) ------------------------------------
+all          repo     scripts/vm/                    dnv/scripts/vm/
+
+# --- the sanitizer runtimes of the build host (debug + ASan/UBSan builds only) ------------------
+all          sanitizer-libs  build/lib/

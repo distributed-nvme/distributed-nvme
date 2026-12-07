@@ -43,7 +43,7 @@ __all__ = [
 DEFAULT_SOCK = '/var/tmp/spdk.sock'
 
 # SPDK's JSON-RPC server reads a request into a fixed buffer
-# (SPDK_JSONRPC_RECV_BUF_SIZE = 256 KiB, spdk/lib/jsonrpc/jsonrpc_internal.h)
+# (SPDK_JSONRPC_RECV_BUF_SIZE = 256 KiB, spdk-26.09/lib/jsonrpc/jsonrpc_internal.h)
 # and closes the connection when a request does not fit, and it refuses a
 # request with more than SPDK_JSONRPC_MAX_VALUES = 8192 JSON values.
 SPDK_RECV_BUF_SIZE = 256 * 1024

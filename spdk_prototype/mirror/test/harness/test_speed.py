@@ -26,8 +26,9 @@ core 0, bdev_nvme set as in CONTRACTS.md 4, nftables for a silent DN):
                      malloc leg and an error leg used directly (same qd)
 
 Numbers are printed (SPEED lines) and written to
-results/vm/speed_<timestamp>/speed.json (raw samples next to it, in one
-folder per item, with test.log and every process log). The script measures;
+<results>/speed_<timestamp>/speed.json (<results> is DNV_RESULTS_DIR, default
+results/vm under the dnv root; raw samples next to it, in one folder per
+item, with test.log and every process log). The script measures;
 it fails (exit 1) only when an item could not produce its numbers, a data
 check failed, or a process reported a sanitizer finding or exited uncleanly.
 
@@ -143,7 +144,7 @@ def steady_rate(samples, total, falling=True):
 # ---------------------------------------------------------------------------
 
 def binary_info(path):
-    info = {'path': path}
+    info = {'path': common.display_path(path)}     # relative to the stage when inside it
     try:
         stt = os.stat(path)
         info['size'] = stt.st_size
@@ -191,13 +192,17 @@ class Speed:
         self.run_dir = run_dir
         self.path = os.path.join(run_dir, 'speed.json')
         un = os.uname()
+        meta_args = dict(vars(args))
+        meta_args['binary'] = common.display_path(args.binary)
+        # No host name: speed.json summaries are committed (the kernel and CPU count say enough).
         self.doc = {
             'meta': {
                 'started': datetime.datetime.now().isoformat(timespec='seconds'),
                 'binary': binary_info(args.binary),
-                'host': un.nodename, 'kernel': un.release, 'cpus': os.cpu_count(),
+                'source': common.SOURCE,
+                'kernel': un.release, 'cpus': os.cpu_count(),
                 'python': platform.python_version(), 'hugepages': hugepage_info(),
-                'args': dict(vars(args)),
+                'args': meta_args,
             },
             'items': {},
         }
@@ -1483,7 +1488,8 @@ def main():
     ap.add_argument('--list', action='store_true', help='list the items and exit')
     ap.add_argument('--binary', default=getattr(spdk_proc, 'DEFAULT_BIN', spdk_proc.BIN),
                     help='dnv_tgt to measure, e.g. a release build (default %(default)s)')
-    ap.add_argument('--run-dir', help='results folder (default results/vm/speed_<timestamp>)')
+    ap.add_argument('--run-dir', help='results folder (default <results>/speed_<timestamp>, <results> = '
+                    'DNV_RESULTS_DIR or results/vm under the dnv root)')
     ap.add_argument('--reps', type=int, default=3, help='repetitions of each measurement')
     ap.add_argument('--leg-mb', type=int, default=1024,
                     help='leg size of items 1 and 2 (items 4 and 6 use at most 256)')

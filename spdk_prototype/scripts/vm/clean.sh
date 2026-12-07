@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+#
+# Runs ON THE TEST VM, as root (scripts/vm-run.sh calls it before and after every run). Puts the VM
+# back into a state in which a suite can start:
+#
+#   - kills every process whose executable (/proc/<pid>/exe) lies below the VM directory, which
+#     covers dnv_tgt, the mutants, spdk_tgt, nvmf_tgt, bdevperf, bdev_svc and esnap of every
+#     deployed stage. Never by command line (pkill -f would match the calling shell);
+#   - disconnects the kernel NVMe hosts (nvme disconnect-all);
+#   - removes SPDK's sockets and lock files under /var/tmp, its files in /dev/shm and its hugepage
+#     files, and deletes the nftables table "inet dnvtest" (mirror tests);
+#   - brings the 2 MiB hugepage pool back to the size and loads the kernel modules that the marker
+#     /etc/dnv-test-vm records (written by scripts/vm-setup.sh), so that a rebooted VM heals here.
+#
+#   clean.sh --vm-dir DIR
+#
+# It touches nothing else (README.md lists what the scripts may do to a test VM), and nothing at
+# all on a machine without the marker: that is not a test VM. Exit status 0; 1 when the marker is
+# missing or a process could not be killed; 2 when the arguments are wrong.
+set -uo pipefail
+
+MARKER=/etc/dnv-test-vm
+vm_dir=
+
+while (($#)); do
+	case "$1" in
+	--vm-dir) vm_dir=${2:-}; shift ;;
+	-h | --help) awk 'NR >= 5 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
+	*) echo "clean: unknown argument $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+say() { printf 'clean: %s\n' "$*"; }
+die() { printf 'clean: ERROR: %s\n' "$*" >&2; exit 2; }
+
+if [[ ! -e $MARKER ]]; then
+	printf 'clean: ERROR: refusing to run: %s is missing, so this machine is not a dnv test VM; nothing was touched (scripts/vm-setup.sh prepares a test VM)\n' "$MARKER" >&2
+	exit 1
+fi
+((EUID == 0)) || die "run as root"
+vm_dir=${vm_dir%/}
+[[ $vm_dir =~ ^/[A-Za-z0-9._/-]+$ && $vm_dir != *..* && $vm_dir == /*/* ]] ||
+	die "--vm-dir must be an absolute directory at least two levels deep (got '$vm_dir')"
+top=${vm_dir#/}
+top=/${top%%/*}
+case "$top" in
+/home | /root | /usr | /etc | /proc | /sys | /dev | /boot | /bin | /sbin | /lib | /lib64)
+	die "--vm-dir '$vm_dir' is not a directory of its own"
+	;;
+esac
+case "$vm_dir" in
+/var/lib | /var/tmp | /var | /tmp | /opt | /srv)
+	die "--vm-dir '$vm_dir' is not a directory of its own"
+	;;
+esac
+export PATH=$PATH:/usr/sbin:/sbin
+
+marker_get() { [[ -r $MARKER ]] && sed -n "s/^$1=//p" "$MARKER" | head -n 1; }
+
+# --- processes ----------------------------------------------------------------------------------------
+pids_below() {
+	local p exe
+	for p in /proc/[0-9]*; do
+		exe=$(readlink "$p/exe" 2> /dev/null) || continue
+		exe=${exe% (deleted)}
+		[[ $exe == "$vm_dir"/* ]] && printf '%s ' "${p#/proc/}"
+	done
+}
+killed=$(pids_below)
+if [[ -n $killed ]]; then
+	say "killing $(wc -w <<< "$killed") process(es) running from $vm_dir: $killed"
+	# shellcheck disable=SC2086 # a list of pids
+	kill -9 $killed 2> /dev/null
+	for _ in $(seq 50); do
+		[[ -z $(pids_below) ]] && break
+		sleep 0.1
+	done
+fi
+left=$(pids_below)
+rc=0
+if [[ -n $left ]]; then
+	say "still running after kill -9: $left"
+	rc=1
+fi
+
+# --- kernel NVMe host, sockets, shared memory, hugepage files ------------------------------------
+command -v nvme > /dev/null && nvme disconnect-all > /dev/null 2>&1
+rm -f /var/tmp/*.sock /var/tmp/*.sock.lock /var/tmp/spdk*.lock /var/tmp/spdk_cpu_lock_* 2> /dev/null
+rm -f /dev/shm/spdk* /dev/shm/*_trace.pid* 2> /dev/null
+rm -rf /dev/hugepages/spdk* /dev/hugepages/*map_* 2> /dev/null
+command -v nft > /dev/null && nft delete table inet dnvtest > /dev/null 2>&1
+
+# --- hugepages and modules, as the marker records them -------------------------------------------
+# the 2 MiB pool by its own size (/proc/sys/vm/nr_hugepages counts pages of the default size, which
+# a VM booted with default_hugepagesz=1G makes 1 GiB)
+HP_2M=/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+want=$(marker_get hugepages)
+if [[ $want =~ ^[0-9]+$ ]]; then
+	if [[ ! -w $HP_2M ]]; then
+		say "hugepages: this kernel has no 2 MiB pool ($HP_2M); not touched"
+	else
+		cur=$(cat "$HP_2M")
+		if ((cur < want)); then
+			echo "$want" > "$HP_2M"
+			say "hugepages: $cur -> $(cat "$HP_2M") x 2 MiB (want $want)"
+		fi
+	fi
+fi
+if ! mountpoint -q /dev/hugepages; then
+	mkdir -p /dev/hugepages && mount -t hugetlbfs nodev /dev/hugepages && say "mounted hugetlbfs on /dev/hugepages"
+fi
+mods=$(marker_get modules)
+for m in ${mods//,/ } nvme-tcp; do
+	modprobe "$m" 2> /dev/null || say "modprobe $m failed"
+done
+
+free=$(awk '/HugePages_Free/ { print $2 }' /proc/meminfo)
+say "done; hugepages free: $free"
+exit $rc

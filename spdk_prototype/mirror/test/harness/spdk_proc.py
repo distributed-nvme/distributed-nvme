@@ -6,7 +6,11 @@
 Each process has a name, a core mask, an RPC socket /var/tmp/dnv_<name>.sock,
 a hugepage memory size, optionally --wait-for-rpc, and a log file
 <log_dir>/<name>.log (stdout and stderr, so sanitizer reports land there).
-It runs with the desktop's ASan/UBSan runtimes from build/vmlib.
+The binary is common.DNV_TGT (DNV_TGT; default build/bin/dnv_tgt of the
+stage or repository). LD_LIBRARY_PATH starts with common.LIB_DIR
+(DNV_LIB_DIR; in a stage build/lib, the build host's ASan/UBSan runtimes,
+and dnv/extra-lib when it exists).
+No process starts on a machine without the test-VM marker (common.py).
 
 Processes are started directly by this (root) Python process so that kill -9
 reaches dnv_tgt itself, not a sudo wrapper. The CLIs re-execute themselves
@@ -31,12 +35,12 @@ import subprocess
 import time
 
 import common
-from common import REPO, log
+from common import log
 
-BIN = os.path.join(REPO, 'build', 'bin', 'dnv_tgt')
+BIN = common.DNV_TGT
 DEFAULT_BIN = BIN
-MUTANTS_DIR = os.path.join(REPO, 'build', 'mutants')   # make mutants: dnv_tgt_<name>
-VMLIB = os.path.join(REPO, 'build', 'vmlib')
+MUTANTS_DIR = common.MUTANTS_DIR   # make mutants: dnv_tgt_<name>
+LIB_DIR = common.LIB_DIR           # prepended to LD_LIBRARY_PATH (None: nothing)
 SOCK_DIR = '/var/tmp'
 
 ASAN_OPTIONS = 'abort_on_error=1:detect_leaks=1'
@@ -177,18 +181,22 @@ class SpdkProc:
 
     def env(self):
         env = dict(os.environ)
-        old = env.get('LD_LIBRARY_PATH', '')
-        env['LD_LIBRARY_PATH'] = VMLIB + (':' + old if old else '')
+        if LIB_DIR:
+            old = env.get('LD_LIBRARY_PATH', '')
+            env['LD_LIBRARY_PATH'] = LIB_DIR + (':' + old if old else '')
         env['ASAN_OPTIONS'] = ASAN_OPTIONS
         env['UBSAN_OPTIONS'] = UBSAN_OPTIONS
         return env
 
     def start(self, timeout=90.0):
+        refusal = common.marker_refusal()
+        if refusal:
+            raise ProcError(refusal)
         if os.geteuid() != 0:
             raise ProcError('dnv_tgt must be started as root (run the harness with sudo)')
         if not os.access(self.binary, os.X_OK):
-            raise ProcError('%s is missing or not executable (build on the desktop, then run vm_setup.sh)'
-                            % self.binary)
+            raise ProcError('%s is missing or not executable (build it on the build host and deploy a '
+                            'dnv stage, or set DNV_TGT: mirror/test/harness/README.md)' % self.binary)
         if self.alive():
             raise ProcError('%s is already running (pid %d)' % (self.name, self.popen.pid))
         if os.path.exists(self.sock):

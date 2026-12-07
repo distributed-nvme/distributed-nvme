@@ -1,0 +1,799 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+#
+# Run a test suite on the test VM: deploy the stage, lock the VM, clean, preflight, run, collect
+# the logs, clean again. Runs on the build host; SPDK runs only on the VM (local.env names it).
+# Nothing at all is done on a machine without the test-VM marker /etc/dnv-test-vm (vm-setup.sh).
+#
+#   scripts/vm-run.sh [OPTIONS] SUITE [ARG...]
+#
+# Suites (stage kind in brackets; scripts/stage.sh assembles the stages):
+#   f-<name>             one F-suite script, ./test/lvol/dnv/<name>.sh, e.g. f-smoke   [dnv; spdk, stock]
+#   fsuite               the 14 F-suite scripts, one run (and one clean) each           [dnv; spdk]
+#   stock-baseline       the 12 phase-1 scripts on stock binaries, compared case by
+#                        case with the recorded 14 FAIL / 9 PASS                        [stock]
+#   spdk-lvol            test/lvol/lvol.sh (recorded: exit 0, 70 END TEST lines)        [spdk]
+#   spdk-blobstore-grow  test/blobstore/blobstore_grow/blobstore_grow.sh                [spdk]
+#   spdk-max-growable    test/blobstore/blobstore_grow/max_growable.sh                  [spdk]
+#   spdk-nvmf-lvs-grow   NET_TYPE=virt test/nvmf/target/nvmf_lvs_grow.sh --transport=tcp
+#                        (recorded: exit 0, 2 END TEST lines)                           [spdk]
+#   spdk-all             the four, one run each                                         [spdk]
+#   mirror [ARG...]      the mirror harness, run_all.sh ARG..., e.g. --repeat 2, or
+#                        --module-only --module-args "--only 1", or
+#                        --nvmf-only --nvmf-args "--only primary_crash"                 [dnv]
+#   mutants [ARG...]     the harness's run_mutants.py ARG...                            [dnv]
+#   speed [ARG...]       the harness's test_speed.py ARG..., e.g. --reps 3 (on a
+#                        release stage: a debug build measures the sanitizers)          [dnv]
+#   preflight            check the VM; with --stage also deploy it and check that every
+#                        binary of the stage finds its libraries there
+#   clean                kill SPDK processes and remove their files on the VM (no stage)
+#   run -- CMD [ARG...]  any command from the stage root, through the same wrapper (diagnosis)
+# The blobstore suites (f-*, fsuite, stock-baseline, spdk-*) run on DNV_TEST_VM, the mirror
+# suites on DNV_TEST_VM_MIRROR (else DNV_TEST_VM).
+#
+# Options:
+#   --stage DIR          the stage; default build/stage-<kind> (build-rel/ with --variant release)
+#   --variant V          debug (default) or release: which default stage
+#   --as NAME            the stage's name on the VM and in the results (default: from the stage)
+#   --vm blobstore|mirror  the VM for preflight, clean and run (default blobstore)
+#   --rounds N           ROUNDS for snapshot_md0_race (recorded runs: 5 debug, 30 release)
+#   --env NAME=VALUE     an extra variable for the tests (repeatable), e.g. --env DNV_KEEP=1
+#   --timeout S          per-script timeout in seconds; default 1800 for an F-suite script
+#                        (snapshot_md0_race: from ROUNDS), 3600 for an SPDK suite, none for
+#                        the mirror harness and run
+#   --lock-wait S        wait at most S seconds for a busy VM (default DNV_LOCK_WAIT, else 600)
+#   --copy-missing-libs  when the preflight finds a library the VM lacks, copy the build host's
+#                        file into the deployed stage (dnv/extra-lib) and check again
+#   --no-deploy          use the stage as it is on the VM already (it must match the stage
+#                        here: the same DNV_SOURCE and dnv/MANIFEST.tsv, as after a deploy)
+#   --keep-vm-run        keep the run directory on the VM (default: removed once collected)
+#   --dry-run            print the commands (ssh, rsync), run nothing
+#
+# On the VM: DNV_VM_DIR/stages/<name>/ (the stage, deployed with rsync --delete as root),
+# DNV_VM_DIR/runs/<run>/ (output_dir, harness results, blobstore logs), DNV_VM_DIR/vm.lock.
+# Results on this host: DNV_RESULTS_DIR (default results/) /<time>-<vm label>-<stage>-<suite>/:
+#   session.log   what this script did (deploy, clean, preflight)
+#   out.log       the run's output; vm/ the VM's run directory (dnvtest-logs/, output/, harness/)
+#                 (suites of several scripts: one sub-directory per script)
+#   summary.txt   the stage's source line (as checked on the VM); all DNV-RESULT lines and the
+#                 expected cases, END TEST counts, or the harness's summary; whether every run's
+#                 logs were collected; sanitizer reports found in the logs; the verdict
+# Lock files: DNV_RESULTS_DIR/.locks/. One suite at a time per VM: a flock here and one on the VM.
+# Exit status: 0 the suite passed, 1 it failed (or could not run), 2 wrong use, 75 the VM stayed
+# busy for --lock-wait seconds.
+set -euo pipefail
+
+DNV_PROG=vm-run.sh
+# shellcheck source=lib/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+
+usage() { awk 'NR >= 5 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; }
+usage_die() {
+	printf '%s: %s (scripts/vm-run.sh --help)\n' "$DNV_PROG" "$*" >&2
+	exit 2
+}
+
+FSUITE=(smoke bsinspect_selftest zero_on_alloc alloc_window snapshot_md0_race failing_base_teardown
+	growth_reserve no_space_status md_exhaustion failed_load_clean_flag hotremove_during_load
+	load_unload_rpc options_config recovery_validation)
+PHASE1=(smoke bsinspect_selftest zero_on_alloc alloc_window snapshot_md0_race failing_base_teardown
+	growth_reserve no_space_status md_exhaustion failed_load_clean_flag hotremove_during_load
+	recovery_validation)
+
+# The final F-suite: 37 cases, all PASS on the fork (as recorded for the series).
+declare -A FSUITE_CASES=(
+	[alloc_window]="alloc_window"
+	[bsinspect_selftest]="offline clean_image dirty_image corrupt"
+	[failed_load_clean_flag]="clean_flag sanity_reload"
+	[failing_base_teardown]="resize_dirty takeover_dirty"
+	[growth_reserve]="grow_past_one_page reported_max"
+	[hotremove_during_load]="hotremove_during_load"
+	[load_unload_rpc]="unload load refusals abandon abandon_quiesced force_recover failing_base auto_examine"
+	[md_exhaustion]="acked_writes_durable md_counters"
+	[no_space_status]="dd_errno nvme_status readback"
+	[options_config]="saved replayed old_bytes examine_load refused_with_store"
+	[recovery_validation]="sanity bad_chain_page"
+	[smoke]="smoke"
+	[snapshot_md0_race]="md0_race"
+	[zero_on_alloc]="old_bytes wz_noop wz_allocated"
+)
+# The stock baseline as recorded on 2026-12-05 (phase-1 tests, stock v26.09): 14 FAIL, 9 PASS.
+# On stock code a FAIL is the expected outcome: the tests detect the defects the fork fixes.
+declare -A STOCK_EXPECTED=(
+	[alloc_window.alloc_window]=FAIL [failed_load_clean_flag.clean_flag]=FAIL
+	[failing_base_teardown.resize_dirty]=FAIL [failing_base_teardown.takeover_dirty]=FAIL
+	[growth_reserve.grow_past_one_page]=FAIL [growth_reserve.reported_max]=FAIL
+	[hotremove_during_load.hotremove_during_load]=FAIL [md_exhaustion.acked_writes_durable]=FAIL
+	[no_space_status.dd_errno]=FAIL [no_space_status.nvme_status]=FAIL
+	[recovery_validation.bad_chain_page]=FAIL [snapshot_md0_race.md0_race]=FAIL
+	[zero_on_alloc.old_bytes]=FAIL [zero_on_alloc.wz_noop]=FAIL
+	[bsinspect_selftest.clean_image]=PASS [bsinspect_selftest.corrupt]=PASS
+	[bsinspect_selftest.dirty_image]=PASS [bsinspect_selftest.offline]=PASS
+	[failed_load_clean_flag.sanity_reload]=PASS [no_space_status.readback]=PASS
+	[recovery_validation.sanity]=PASS [smoke.smoke]=PASS [zero_on_alloc.wz_allocated]=PASS
+)
+# SPDK's suites: command, expected number of END TEST lines (recorded on the patched tree)
+declare -A SPDK_CMD=(
+	[spdk-lvol]="./test/lvol/lvol.sh"
+	[spdk-blobstore-grow]="./test/blobstore/blobstore_grow/blobstore_grow.sh"
+	[spdk-max-growable]="./test/blobstore/blobstore_grow/max_growable.sh"
+	[spdk-nvmf-lvs-grow]="./test/nvmf/target/nvmf_lvs_grow.sh --transport=tcp"
+)
+declare -A SPDK_ENV=([spdk-nvmf-lvs-grow]="NET_TYPE=virt")
+declare -A SPDK_END_TESTS=([spdk-lvol]=70 [spdk-blobstore-grow]=0 [spdk-max-growable]=0 [spdk-nvmf-lvs-grow]=2)
+SPDK_ALL=(spdk-lvol spdk-blobstore-grow spdk-max-growable spdk-nvmf-lvs-grow)
+SANITIZER_RE='ERROR: AddressSanitizer|ERROR: LeakSanitizer|AddressSanitizer:DEADLYSIGNAL|SUMMARY: (AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer)|runtime error:'
+
+# --- options ------------------------------------------------------------------------------------------
+stage=
+variant=debug
+as=
+vm_role=
+rounds=
+user_env=()
+tmo_opt=
+lock_wait=
+copy_libs=0
+deploy=1
+keep_vm_run=0
+while (($#)); do
+	case "$1" in
+	--stage) stage=${2:?--stage needs a directory}; shift ;;
+	--variant) variant=${2:?--variant needs debug or release}; shift ;;
+	--as) as=${2:?--as needs a name}; shift ;;
+	--vm) vm_role=${2:?--vm needs blobstore or mirror}; shift ;;
+	--rounds) rounds=${2:?--rounds needs a number}; shift ;;
+	--env)
+		[[ ${2:-} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || usage_die "--env wants NAME=VALUE"
+		user_env+=("$2")
+		shift
+		;;
+	--timeout) tmo_opt=${2:?--timeout needs seconds}; shift ;;
+	--lock-wait) lock_wait=${2:?--lock-wait needs seconds}; shift ;;
+	--copy-missing-libs) copy_libs=1 ;;
+	--no-deploy) deploy=0 ;;
+	--keep-vm-run) keep_vm_run=1 ;;
+	--dry-run) export DNV_DRY_RUN=1 ;;
+	-h | --help) usage; exit 0 ;;
+	--) shift; break ;;
+	-*) usage_die "unknown option '$1'" ;;
+	*) break ;;
+	esac
+	shift
+done
+(($#)) || usage_die "no suite given"
+suite=$1
+shift
+pass_args=("$@")
+[[ ${1:-} == -- ]] && pass_args=("${@:2}")
+DRY=${DNV_DRY_RUN:-0}
+
+case "$variant" in debug | release) ;; *) usage_die "--variant must be debug or release" ;; esac
+[[ -z $vm_role || $vm_role == blobstore || $vm_role == mirror ]] || usage_die "--vm must be blobstore or mirror"
+[[ -z $rounds || $rounds =~ ^[1-9][0-9]*$ ]] || usage_die "--rounds must be a positive number"
+[[ -z $tmo_opt || $tmo_opt =~ ^[0-9]+$ ]] || usage_die "--timeout must be a number of seconds"
+[[ -z $as || $as =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || usage_die "--as: letters, digits and '._-' only"
+[[ -n $rounds ]] && user_env+=("ROUNDS=$rounds")
+
+dnv_load_env
+lock_wait=${lock_wait:-$DNV_LOCK_WAIT}
+[[ $lock_wait =~ ^[0-9]+$ ]] || usage_die "the lock wait must be a number of seconds"
+
+# --- the suite: VM role, stage kinds, steps ---------------------------------------------------------
+# A step is one run on the VM: STEP_NAME, STEP_CMD (quoted for the remote shell), STEP_TMO,
+# STEP_LOGS (1: the F-suite's /var/lib/dnvtest/logs), STEP_ENV (extra NAME=VALUE, blank-separated)
+STEP_NAME=() STEP_CMD=() STEP_TMO=() STEP_LOGS=() STEP_ENV=()
+add_step() {
+	STEP_NAME+=("$1") STEP_CMD+=("$2") STEP_TMO+=("$3") STEP_LOGS+=("$4") STEP_ENV+=("${5:-}")
+}
+env_value() { # env_value NAME DEFAULT: the value user_env gives NAME, else DEFAULT
+	local e v=$2
+	for e in "${user_env[@]}"; do [[ $e == "$1"=* ]] && v=${e#*=}; done
+	printf '%s\n' "$v"
+}
+fsuite_tmo() {
+	if [[ -n $tmo_opt ]]; then
+		echo "$tmo_opt"
+	elif [[ $1 == snapshot_md0_race ]]; then
+		local r t
+		r=$(env_value ROUNDS 10) t=$(env_value RUNTIME 20)
+		[[ $r =~ ^[0-9]+$ && $t =~ ^[0-9]+$ ]] || { echo 7200; return; }
+		# the test's own bound (F3_TIMEOUT default) plus ten minutes
+		echo $((r * (t + 240) + 60 + 600))
+	else
+		echo 1800
+	fi
+}
+add_fsuite_step() { add_step "$1" "$(q "./test/lvol/dnv/$1.sh")" "$(fsuite_tmo "$1")" 1; }
+
+need_stage=1
+case "$suite" in
+f-*)
+	script=${suite#f-}
+	[[ $script =~ ^[A-Za-z0-9_]+$ ]] || usage_die "bad F-suite script name '$script'"
+	role=blobstore kinds="dnv spdk stock" default_kind=dnv class=blobstore summary=fsuite
+	add_fsuite_step "$script"
+	;;
+fsuite)
+	role=blobstore kinds="dnv spdk" default_kind=dnv class=blobstore summary=fsuite
+	for s in "${FSUITE[@]}"; do add_fsuite_step "$s"; done
+	;;
+stock-baseline)
+	role=blobstore kinds="stock" default_kind=stock class=blobstore summary=fsuite
+	for s in "${PHASE1[@]}"; do add_fsuite_step "$s"; done
+	;;
+spdk-all | spdk-lvol | spdk-blobstore-grow | spdk-max-growable | spdk-nvmf-lvs-grow)
+	role=blobstore kinds="spdk" default_kind=spdk class=blobstore summary=spdk
+	list=("$suite")
+	[[ $suite == spdk-all ]] && list=("${SPDK_ALL[@]}")
+	for s in "${list[@]}"; do
+		read -r -a c <<< "${SPDK_CMD[$s]}"
+		add_step "$s" "$(q "${c[@]}")" "${tmo_opt:-3600}" 0 "${SPDK_ENV[$s]:-}"
+	done
+	;;
+mirror)
+	role=mirror kinds="dnv" default_kind=dnv class=mirror summary=harness
+	add_step mirror "$(q bash dnv/mirror/test/harness/run_all.sh "${pass_args[@]}")" "${tmo_opt:-0}" 0
+	;;
+mutants)
+	role=mirror kinds="dnv" default_kind=dnv class=mirror summary=harness
+	add_step mutants "$(q python3 -B dnv/mirror/test/harness/run_mutants.py "${pass_args[@]}")" "${tmo_opt:-0}" 0
+	;;
+speed)
+	role=mirror kinds="dnv" default_kind=dnv class=mirror summary=harness
+	add_step speed "$(q python3 -B dnv/mirror/test/harness/test_speed.py "${pass_args[@]}")" "${tmo_opt:-0}" 0
+	;;
+preflight)
+	role=${vm_role:-blobstore} kinds="dnv spdk stock" default_kind= class=$role summary=none
+	[[ -n $stage ]] || need_stage=0
+	;;
+clean)
+	role=${vm_role:-blobstore} kinds= default_kind= class=$role summary=none need_stage=0
+	[[ -z $stage ]] || usage_die "clean needs no stage"
+	;;
+run)
+	role=${vm_role:-blobstore} kinds="dnv spdk stock" default_kind=dnv class=$role summary=run
+	((${#pass_args[@]})) || usage_die "run needs a command: vm-run.sh run -- CMD [ARG...]"
+	add_step run "$(q "${pass_args[@]}")" "${tmo_opt:-0}" 0
+	;;
+*) usage_die "unknown suite '$suite'" ;;
+esac
+case "$suite" in
+mirror | mutants | speed | run) ;;
+*) ((${#pass_args[@]} == 0)) || usage_die "suite '$suite' takes no arguments (got: ${pass_args[*]})" ;;
+esac
+[[ -z $vm_role || $suite == preflight || $suite == clean || $suite == run ]] ||
+	usage_die "--vm applies to preflight, clean and run; '$suite' runs on the $role VM"
+
+# --- the stage --------------------------------------------------------------------------------------
+stage_name=
+stage_kind=
+if ((need_stage)); then
+	if [[ -z $stage ]]; then
+		bd=build
+		[[ $variant == release ]] && bd=build-rel
+		stage=$DNV_ROOT/$bd/stage-$default_kind
+	fi
+	[[ -d $stage ]] || die "no stage at $stage: build it with 'make stage' (scripts/stage.sh)"
+	stage=$(cd "$stage" && pwd -P)
+	[[ -f $stage/dnv/stage.env && -f $stage/DNV_SOURCE && -f $stage/dnv/MANIFEST.tsv ]] ||
+		die "$stage is not a stage (no dnv/stage.env, DNV_SOURCE or dnv/MANIFEST.tsv)"
+	stage_name=${as:-$(dnv_stage_get "$stage" DNV_STAGE_NAME)}
+	stage_kind=$(dnv_stage_get "$stage" DNV_STAGE_KIND)
+	stage_variant=$(dnv_stage_get "$stage" DNV_STAGE_VARIANT)
+	[[ $stage_name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad stage name '$stage_name'"
+	[[ " $kinds " == *" $stage_kind "* ]] ||
+		usage_die "suite '$suite' needs a stage of kind ${kinds// / or }; $stage is a $stage_kind stage"
+	case "$suite" in
+	f-*) [[ -f $stage/test/lvol/dnv/$script.sh ]] || usage_die "the stage has no test/lvol/dnv/$script.sh" ;;
+	mutants) [[ $(dnv_stage_get "$stage" DNV_STAGE_MUTANTS) != 0 ]] || die "the stage has no mutants (make mutants, then make stage)" ;;
+	speed) [[ $stage_variant == release ]] || warn "speed on a $stage_variant stage: the recorded numbers are from a release build" ;;
+	esac
+	if [[ $(dnv_stage_get "$stage" DNV_STAGE_DNV_TGT) == stock ]]; then
+		warn "this stage's dnv_tgt has the stock lvol stack (WITH_FORK=0): a diagnosis configuration, not a gate"
+	fi
+	if [[ $suite == stock-baseline ]]; then
+		[[ $(dnv_stage_get "$stage" DNV_STAGE_FSUITE) != fork ]] || die "the stock stage must carry the phase-1 tests"
+	fi
+fi
+
+addr=$(dnv_vm_addr "$role")
+label=$role-vm
+vm_stage=
+[[ -n $stage_name ]] && vm_stage=$DNV_VM_DIR/stages/$stage_name
+
+# --- logging, locks ---------------------------------------------------------------------------------
+RES=
+log() {
+	say "$*"
+	if [[ -n $RES && $DRY != 1 ]]; then printf '%s %s\n' "$(date +%T)" "$*" >> "$RES/session.log"; fi
+	return 0
+}
+tee_session() { # copy stdin to stdout and the session log
+	if [[ -n $RES && $DRY != 1 ]]; then tee -a "$RES/session.log"; else cat; fi
+}
+
+HOST_LOCK_FD=
+lock_host() {
+	local dir=$DNV_RESULTS_DIR/.locks key
+	key=$(dnv_vm_key "$addr")
+	if [[ $DRY == 1 ]]; then
+		dnv_show flock -w "$lock_wait" "$dir/$key.lock"
+		return 0
+	fi
+	mkdir -p "$dir"
+	exec {HOST_LOCK_FD}> "$dir/$key.lock"
+	if ! flock -w "$lock_wait" "$HOST_LOCK_FD"; then
+		say "VM-BUSY: the $label is in use by another run of this build host (holder: $(cat "$dir/$key.holder" 2> /dev/null)); retry later"
+		exit 75
+	fi
+	printf '%s stage %s, pid %s, since %s\n' "$suite" "${stage_name:--}" "$$" "$(date -Is)" > "$dir/$key.holder"
+}
+
+# The marker /etc/dnv-test-vm (scripts/vm-setup.sh writes it) is what tells a test VM apart. It is
+# checked before anything is done on the VM (no directory, lock, deploy or clean without it).
+check_marker() {
+	local rc=0
+	vm_ssh "$addr" 'test -e /etc/dnv-test-vm' || rc=$?
+	((rc == 0)) && return 0
+	((rc != 255)) || die "cannot reach the $label over ssh (key-based login in batch mode; the address in local.env)"
+	die "the $label has no marker /etc/dnv-test-vm, so it is not a dnv test VM; nothing was done there. Prepare it with scripts/vm-setup.sh, or check its address in local.env (DNV_TEST_VM, DNV_TEST_VM_MIRROR)"
+}
+
+# The VM's lock: an ssh session that holds flock on DNV_VM_DIR/vm.lock until its stdin closes
+# (release_vm_lock, or this script's end; a broken connection releases it too). The session ignores
+# INT, TERM and HUP (ssh keeps signals it finds ignored), so that a Ctrl-C or a TERM to the process
+# group cannot release the VM before on_exit has stopped and cleaned the run; and it does not keep
+# this host's lock file open.
+VMLOCK_FD=
+VMLOCK_PID=
+VMLOCK_HELD=0
+VMLOCK_STATUS=
+lock_vm() {
+	local cmd deadline text
+	cmd="sudo mkdir -p $(q "$DNV_VM_DIR") && { sudo flock -w $lock_wait $(q "$DNV_VM_DIR/vm.lock") sh -c 'echo dnv-vm-locked; exec cat > /dev/null' || echo dnv-vm-busy; }"
+	if [[ $DRY == 1 ]]; then
+		printf '+ ssh %s %s   (held until the end)\n' "$addr" "$cmd"
+		return 0
+	fi
+	VMLOCK_STATUS=$DNV_RESULTS_DIR/.locks/$(dnv_vm_key "$addr").vm.$$
+	: > "$VMLOCK_STATUS"
+	exec {VMLOCK_FD}> >(
+		trap '' INT TERM HUP
+		exec ssh "${DNV_SSH[@]}" "$addr" "$cmd" > "$VMLOCK_STATUS" 2>&1 {HOST_LOCK_FD}>&-
+	)
+	VMLOCK_PID=$!
+	deadline=$((SECONDS + lock_wait + 120))
+	while :; do
+		if grep -qx dnv-vm-locked "$VMLOCK_STATUS"; then
+			VMLOCK_HELD=1
+			rm -f "$VMLOCK_STATUS"
+			VMLOCK_STATUS=
+			return 0
+		fi
+		grep -qx dnv-vm-busy "$VMLOCK_STATUS" && break
+		kill -0 "$VMLOCK_PID" 2> /dev/null || break
+		((SECONDS < deadline)) || break
+		sleep 0.3
+	done
+	text=$(cat "$VMLOCK_STATUS")
+	release_vm_lock
+	if [[ $text == *dnv-vm-busy* ]]; then
+		say "VM-BUSY: the $label's lock ($DNV_VM_DIR/vm.lock) is held by another build host; retry later"
+		exit 75
+	fi
+	die "cannot lock the $label over ssh: ${text:-no answer}"
+}
+release_vm_lock() {
+	[[ -n $VMLOCK_FD ]] || return 0
+	exec {VMLOCK_FD}>&-
+	VMLOCK_FD=
+	# not acquired (yet): the VM side may wait in flock for up to lock_wait seconds and would not
+	# notice the end of its input before; end the session here (KILL: it ignores TERM)
+	((VMLOCK_HELD)) || kill -KILL "$VMLOCK_PID" 2> /dev/null || true
+	# the ssh session ends once the VM has seen the end of its input (bash >= 5.1 can wait for it)
+	wait "$VMLOCK_PID" 2> /dev/null || true
+	VMLOCK_PID=
+	VMLOCK_HELD=0
+	if [[ -n $VMLOCK_STATUS ]]; then
+		rm -f "$VMLOCK_STATUS"
+		VMLOCK_STATUS=
+	fi
+}
+
+# --- VM steps ---------------------------------------------------------------------------------------
+vm_clean() {
+	local rc=0
+	if [[ -n $vm_stage && $DEPLOYED == 1 ]]; then
+		vm_ssh "$addr" "sudo bash $(q "$vm_stage/dnv/scripts/vm/clean.sh") --vm-dir $(q "$DNV_VM_DIR")" 2>&1 | tee_session || rc=$?
+	else
+		vm_script "$addr" "$DNV_ROOT/scripts/vm/clean.sh" --vm-dir "$DNV_VM_DIR" 2>&1 | tee_session || rc=$?
+	fi
+	return $rc
+}
+
+DEPLOYED=0
+# The stage's DNV_SOURCE line and the SHA-256 of its dnv/MANIFEST.tsv, read once, just before the
+# deploy; the copy on the VM must match both (check_vm_stage). out.log and summary.txt name this
+# source, not what the local stage holds later (a 'make stage' may replace it during a run).
+STAGE_SOURCE=
+STAGE_SUM=
+manifest_sum() { sha256sum < "$1/dnv/MANIFEST.tsv" | cut -c1-64; }
+deploy_stage() {
+	STAGE_SOURCE=$(cat "$stage/DNV_SOURCE")
+	STAGE_SUM=$(manifest_sum "$stage")
+	if ((!deploy)); then
+		log "using the stage already on the VM ($vm_stage)"
+	else
+		log "deploying $stage_name to the $label ($vm_stage)"
+		vm_ssh "$addr" "sudo mkdir -p $(q "$DNV_VM_DIR/stages" "$DNV_VM_DIR/runs")"
+		dnv_rsync -aH --delete --no-owner --no-group "$stage/" "$addr:$vm_stage/" 2>&1 | tee_session ||
+			die "deploying the stage failed (rsync; is rsync installed on the VM? scripts/vm-setup.sh)"
+		[[ $DRY == 1 || $(manifest_sum "$stage") == "$STAGE_SUM" ]] ||
+			die "the stage $stage changed while it was being deployed (a 'make stage' at the same time?); run again"
+	fi
+	check_vm_stage
+	DEPLOYED=1
+}
+# check_vm_stage: the stage on the VM must be the one read above (same DNV_SOURCE, same manifest)
+check_vm_stage() {
+	local cmd out vm_sum vm_src
+	cmd="sudo sha256sum $(q "$vm_stage/dnv/MANIFEST.tsv") && sudo cat $(q "$vm_stage/DNV_SOURCE")"
+	if [[ $DRY == 1 ]]; then
+		vm_ssh "$addr" "$cmd"
+		return 0
+	fi
+	out=$(vm_ssh "$addr" "$cmd") || die "the stage $stage_name is not on the $label ($vm_stage: no dnv/MANIFEST.tsv or DNV_SOURCE); deploy it (without --no-deploy)"
+	vm_sum=$(head -n 1 <<< "$out" | cut -c1-64)
+	vm_src=$(tail -n +2 <<< "$out")
+	if [[ $vm_sum != "$STAGE_SUM" || $vm_src != "$STAGE_SOURCE" ]]; then
+		log "on the $label: $vm_src (manifest sha256 $vm_sum)"
+		log "here:         $STAGE_SOURCE (manifest sha256 $STAGE_SUM)"
+		die "the stage $stage_name on the $label differs from $stage (above); deploy it (without --no-deploy), or name another with --as"
+	fi
+	log "the stage on the $label is $stage: $vm_src (manifest sha256 $vm_sum)"
+}
+
+PREFLIGHT_OUT=
+run_preflight() {
+	local rc=0
+	if [[ -n $vm_stage ]]; then
+		PREFLIGHT_OUT=$(vm_ssh "$addr" "sudo bash $(q "$vm_stage/dnv/scripts/vm/preflight.sh") --class $class --vm-dir $(q "$DNV_VM_DIR") --stage $(q "$vm_stage")" 2>&1) || rc=$?
+	else
+		PREFLIGHT_OUT=$(vm_script "$addr" "$DNV_ROOT/scripts/vm/preflight.sh" --class "$class" --vm-dir "$DNV_VM_DIR" 2>&1) || rc=$?
+	fi
+	printf '%s\n' "$PREFLIGHT_OUT" | tee_session
+	return $rc
+}
+
+# copy_missing_libs: the libraries the preflight reported missing, from this build host into the
+# deployed stage's dnv/extra-lib (the run wrapper puts that directory on LD_LIBRARY_PATH)
+copy_missing_libs() {
+	local -A want=()
+	local tag soname file path dir
+	while read -r _ tag soname file; do
+		[[ $tag == MISSING-LIB ]] && want[$soname]=$file
+	done <<< "$PREFLIGHT_OUT"
+	((${#want[@]})) || return 1
+	dir=$RES/extra-lib
+	mkdir -p "$dir"
+	for soname in "${!want[@]}"; do
+		path=$(ldd "$stage/${want[$soname]}" 2> /dev/null | awk -v l="$soname" '$1 == l && $2 == "=>" { print $3 }')
+		[[ $path == /* && -f $path ]] || { log "the build host does not resolve $soname either"; return 1; }
+		cp -L "$path" "$dir/$soname"
+		log "copying $soname ($path) to the VM's dnv/extra-lib"
+	done
+	dnv_rsync -a --no-owner --no-group "$dir/" "$addr:$vm_stage/dnv/extra-lib/" 2>&1 | tee_session
+}
+
+# run_step INDEX OUTDIR: one run through the stage's wrapper; sets STEP_RC, STEP_SECS and
+# STEP_COLL (1: the VM's run directory was collected into OUTDIR/vm)
+STEP_RC=0
+STEP_SECS=0
+STEP_COLL=0
+run_step() {
+	local i=$1 out=$2 vm_run remote e t0
+	vm_run=$DNV_VM_DIR/runs/$TS-$suite
+	((${#STEP_NAME[@]} == 1)) || vm_run=$vm_run-${STEP_NAME[i]}
+	remote="sudo bash $(q "$vm_stage/dnv/scripts/vm/run.sh") --run-dir $(q "$vm_run") --timeout ${STEP_TMO[i]}"
+	((STEP_LOGS[i])) && remote+=" --dnvtest-logs"
+	for e in ${STEP_ENV[i]} "${user_env[@]}"; do remote+=" --env $(q "$e")"; done
+	remote+=" -- ${STEP_CMD[i]}"
+	log "run ${STEP_NAME[i]}: ${STEP_CMD[i]} (timeout ${STEP_TMO[i]}s, 0 = none)"
+	t0=$(date +%s)
+	if [[ $DRY == 1 ]]; then
+		vm_ssh "$addr" "$remote"
+		dnv_rsync -a "$addr:$vm_run/" "$out/vm/"
+		((keep_vm_run)) || vm_ssh "$addr" "sudo rm -rf $(q "$vm_run")"
+		STEP_RC=0 STEP_SECS=0 STEP_COLL=1
+		return 0
+	fi
+	mkdir -p "$out"
+	printf '== %s %s on the %s, stage %s: %s\n' "$(date -Is)" "${STEP_NAME[i]}" "$label" "$stage_name" "$STAGE_SOURCE" > "$out/out.log"
+	# ssh in the background, writing out.log itself (tail shows it here), so that an interrupt
+	# reaches this script at once and on_exit can stop the run on the VM. It inherits both locks on
+	# purpose: should this script be killed outright, the run goes on and keeps the VM locked.
+	CUR_VM_RUN=$vm_run CUR_OUT=$out
+	ssh -n "${DNV_SSH[@]}" "$addr" "$remote" >> "$out/out.log" 2>&1 &
+	RUN_SSH_PID=$!
+	tail -n +2 -s 0.5 -f --pid="$RUN_SSH_PID" "$out/out.log" &
+	RUN_TAIL_PID=$!
+	STEP_RC=0
+	wait "$RUN_SSH_PID" || STEP_RC=$?
+	RUN_SSH_PID=
+	wait "$RUN_TAIL_PID" || true
+	RUN_TAIL_PID=
+	CUR_VM_RUN= CUR_OUT=
+	STEP_SECS=$(($(date +%s) - t0))
+	printf '== exit %s after %s s\n' "$STEP_RC" "$STEP_SECS" >> "$out/out.log"
+	STEP_COLL=0
+	if dnv_rsync -a "$addr:$vm_run/" "$out/vm/" 2>&1 | tee_session; then
+		STEP_COLL=1
+		((keep_vm_run)) || vm_ssh "$addr" "sudo rm -rf $(q "$vm_run")" || true
+	else
+		log "collecting $vm_run from the VM failed; it stays there (the run counts as failed: its logs were not checked)"
+	fi
+	log "${STEP_NAME[i]}: exit $STEP_RC after $STEP_SECS s"
+}
+
+# --- summary ----------------------------------------------------------------------------------------
+# results_of FILE: "case status" for every DNV-RESULT line (the last line of a case wins)
+results_of() { awk '$1 == "DNV-RESULT" { print $2, $3 }' "$1" 2> /dev/null; }
+
+VERDICT=0
+summarize() {
+	local s=$RES/summary.txt i out n
+	{
+		echo "# suite $suite on the $label, stage $stage_name ($(date -Is))"
+		echo "# source: $STAGE_SOURCE"
+		echo "# stage manifest sha256: $STAGE_SUM (the stage on the VM matched it before the run)"
+		((${#user_env[@]})) && echo "# env: ${user_env[*]}"
+	} > "$s"
+	local -A got=()
+	local -a order=()
+	local bad=0 c st exp line
+	local -a failed_steps=()
+	for i in "${!STEP_NAME[@]}"; do
+		out=${STEP_DIR[i]}
+		case "$summary" in
+		fsuite)
+			echo "## ${STEP_NAME[i]} exit=${STEP_RCS[i]} seconds=${STEP_SECONDS[i]}" >> "$s"
+			if ! grep -h '^DNV-RESULT ' "$out/out.log" >> "$s" 2> /dev/null; then echo "(no DNV-RESULT lines)" >> "$s"; fi
+			while read -r c st; do
+				[[ -n ${got[$c]+x} ]] || order+=("$c")
+				got[$c]=$st
+			done < <(results_of "$out/out.log")
+			if [[ ${STEP_RCS[i]} != 0 ]] && [[ $stage_kind != stock || ${STEP_RCS[i]} != 1 ]]; then
+				bad=1
+				failed_steps+=("${STEP_NAME[i]}(exit ${STEP_RCS[i]})")
+			fi
+			;;
+		spdk)
+			n=$(grep -c 'END TEST' "$out/out.log" 2> /dev/null || true)
+			exp=${SPDK_END_TESTS[${STEP_NAME[i]}]}
+			echo "## ${STEP_NAME[i]} exit=${STEP_RCS[i]} end_tests=$n (recorded $exp) seconds=${STEP_SECONDS[i]}" >> "$s"
+			[[ ${STEP_RCS[i]} == 0 && $n == "$exp" ]] || bad=1
+			;;
+		harness | run)
+			echo "## ${STEP_NAME[i]} exit=${STEP_RCS[i]} seconds=${STEP_SECONDS[i]}" >> "$s"
+			[[ ${STEP_RCS[i]} == 0 ]] || bad=1
+			local f found=0
+			while IFS= read -r -d '' f; do
+				echo "### ${f#"$out"/}" >> "$s"
+				cat "$f" >> "$s"
+				found=1
+			done < <(find "$out/vm/harness" -name summary.txt -print0 2> /dev/null | sort -z)
+			if ((found)); then
+				:
+			elif grep -q '^mutant  *verdict' "$out/out.log" 2> /dev/null; then
+				# run_mutants.py: its closing report (table, per-mutant details, counts)
+				echo "### the mutants report of out.log" >> "$s"
+				awk '/^mutant  *verdict/ { buf = ""; on = 1 } on { buf = buf $0 "\n" } END { printf "%s", buf }' \
+					"$out/out.log" >> "$s"
+			elif grep -q '^SPEED ' "$out/out.log" 2> /dev/null; then
+				# test_speed.py: every SPEED line (status and summary numbers per item)
+				echo "### SPEED lines of out.log" >> "$s"
+				grep '^SPEED ' "$out/out.log" >> "$s" || true
+				{ grep -E '^results: ' "$out/out.log" || true; } | tail -n 1 >> "$s"
+			else
+				echo "### last 40 lines of out.log" >> "$s"
+				tail -n 40 "$out/out.log" >> "$s"
+			fi
+			;;
+		esac
+	done
+
+	# expected cases of the F-suite (fork: every case PASS; stock: the recorded outcome)
+	if [[ $summary == fsuite ]]; then
+		local -a expected=()
+		local -A want=()
+		for i in "${!STEP_NAME[@]}"; do
+			if [[ $stage_kind == stock ]]; then
+				for c in "${!STOCK_EXPECTED[@]}"; do [[ $c == "${STEP_NAME[i]}".* ]] && want[$c]=${STOCK_EXPECTED[$c]}; done
+			else
+				for c in ${FSUITE_CASES[${STEP_NAME[i]}]:-}; do want[${STEP_NAME[i]}.$c]=PASS; done
+			fi
+		done
+		((${#want[@]} == 0)) || mapfile -t expected < <(printf '%s\n' "${!want[@]}" | LC_ALL=C sort)
+		local match=0 mism=0 missing=0 extra=0 npass=0 nfail=0 ninc=0
+		for c in "${order[@]}"; do
+			case "${got[$c]}" in PASS) npass=$((npass + 1)) ;; FAIL) nfail=$((nfail + 1)) ;; *) ninc=$((ninc + 1)) ;; esac
+		done
+		{
+			echo "# cases: ${#order[@]} reported (PASS $npass, FAIL $nfail, other $ninc); ${#expected[@]} expected"
+			for c in "${expected[@]}"; do
+				if [[ -z ${got[$c]+x} ]]; then
+					echo "#   MISSING   $c (expected ${want[$c]})"
+					missing=$((missing + 1))
+				elif [[ ${got[$c]} == "${want[$c]}" ]]; then
+					match=$((match + 1))
+				else
+					echo "#   DIFFERS   $c: ${got[$c]}, expected ${want[$c]}"
+					mism=$((mism + 1))
+				fi
+			done
+			for c in "${order[@]}"; do
+				[[ -n ${want[$c]+x} ]] || {
+					echo "#   UNEXPECTED $c ${got[$c]}"
+					extra=$((extra + 1))
+				}
+			done
+			echo "# expected outcome: $match of ${#expected[@]} as expected ($mism differ, $missing missing, $extra unexpected)"
+			if ((${#failed_steps[@]})); then
+				echo "# scripts that did not finish as expected: ${failed_steps[*]}"
+			else
+				echo "# scripts: ${#STEP_NAME[@]} run, each finished as expected"
+			fi
+		} >> "$s"
+		((match == ${#expected[@]} && mism == 0 && missing == 0 && extra == 0)) || bad=1
+		((${#expected[@]})) || bad=1
+	fi
+
+	# logs that the scan below cannot see fail the run: a step whose run directory was not collected,
+	# an F-suite step without the targets' logs (every F-suite script writes them; dnvtest-logs/)
+	local -a uncollected=()
+	for i in "${!STEP_NAME[@]}"; do
+		if [[ ${STEP_COLLECTED[i]} != 1 ]]; then
+			uncollected+=("${STEP_NAME[i]}: collecting the VM's run directory failed (it stays on the VM)")
+		elif ((STEP_LOGS[i])) && [[ ! -d ${STEP_DIR[i]}/vm/dnvtest-logs ]]; then
+			uncollected+=("${STEP_NAME[i]}: no dnvtest-logs/ in the collected run directory")
+		fi
+	done
+	{
+		echo "# logs collected from the VM: $((${#STEP_NAME[@]} - ${#uncollected[@]})) of ${#STEP_NAME[@]} step(s)"
+		for line in "${uncollected[@]}"; do echo "#   NOT COLLECTED (so not scanned for sanitizer reports) ${line}"; done
+	} >> "$s"
+	((${#uncollected[@]} == 0)) || bad=1
+
+	# sanitizer reports anywhere in the collected logs. -a: a NUL byte must not hide a log (grep -I
+	# would skip the whole file); binary files are left out by name instead (the sanitizer runtimes
+	# hold the report texts as literals)
+	local -a scan=(-r -a -E -e "$SANITIZER_RE" --exclude=summary.txt --exclude=session.log
+		--exclude-dir=extra-lib --exclude='*.so' --exclude='*.so.[0-9]*' --exclude='*.tar.gz' --exclude='*.tgz'
+		--exclude=core --exclude='core.[0-9]*' --exclude='*.core' --exclude='*.img' --exclude='*.bin' -- "$RES")
+	local -a hits=()
+	mapfile -t hits < <(LC_ALL=C grep -n "${scan[@]}" 2> /dev/null | head -n 20 | tr -d '\000' | cut -c1-400)
+	local nsan
+	nsan=$( (LC_ALL=C grep -h "${scan[@]}" 2> /dev/null || true) | wc -l)
+	{
+		echo "# sanitizer report lines in the logs: $nsan"
+		for line in "${hits[@]}"; do echo "#   ${line#"$RES"/}"; done
+	} >> "$s"
+	if ((nsan > 0)); then
+		case "$suite" in
+		stock-baseline | mutants) echo "# (reported only: stock code and mutants may trip the sanitizers)" >> "$s" ;;
+		*) bad=1 ;;
+		esac
+	fi
+	if ((bad)); then echo "# VERDICT: FAIL" >> "$s"; else echo "# VERDICT: PASS" >> "$s"; fi
+	VERDICT=$bad
+	cat "$s"
+}
+
+# --- go ---------------------------------------------------------------------------------------------
+IN_RUN=0
+CUR_VM_RUN=
+CUR_OUT=
+RUN_SSH_PID=
+RUN_TAIL_PID=
+on_exit() {
+	local rc=$?
+	trap - INT TERM
+	if [[ -n $RUN_SSH_PID ]]; then kill "$RUN_SSH_PID" 2> /dev/null; fi
+	if [[ -n $RUN_TAIL_PID ]]; then kill "$RUN_TAIL_PID" 2> /dev/null; fi
+	if [[ -n $CUR_VM_RUN ]]; then
+		# stop the wrapper on the VM (it passes the TERM on to the test's process group) and wait
+		# until it is gone: the test's own cleanup (its EXIT trap, under timeout -k 60) and the
+		# wrapper's copy of the logs come first; only then collect, clean and unlock
+		log "interrupted: stopping the run on the VM (waiting up to 75 s for its cleanup)"
+		if vm_ssh "$addr" "f=$(q "$CUR_VM_RUN/wrapper.pid"); if [ -f \$f ]; then p=\$(cat \$f); sudo kill -TERM \$p 2> /dev/null; i=0; while [ \$i -lt 75 ] && [ -d /proc/\$p ]; do sleep 1; i=\$((i + 1)); done; [ -d /proc/\$p ] && echo dnv-run-still-running; fi" 2> /dev/null |
+			grep -q dnv-run-still-running; then
+			log "interrupted: the run on the VM was still running after 75 s; collecting and cleaning anyway"
+		fi
+		# keep what the run wrote so far
+		if [[ -n $CUR_OUT ]] && dnv_rsync -a "$addr:$CUR_VM_RUN/" "$CUR_OUT/vm/" > /dev/null 2>&1; then
+			((keep_vm_run)) || vm_ssh "$addr" "sudo rm -rf $(q "$CUR_VM_RUN")" > /dev/null 2>&1 || true
+			log "interrupted: the run's files so far are in $CUR_OUT/vm"
+		fi
+		echo "== interrupted" >> "$CUR_OUT/out.log" 2> /dev/null || true
+	fi
+	if ((IN_RUN)); then
+		IN_RUN=0
+		log "interrupted: cleaning the VM"
+		vm_clean > /dev/null 2>&1 || true
+	fi
+	release_vm_lock
+	exit $rc
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+lock_host
+check_marker
+lock_vm
+TS=$(date +%Y%m%d-%H%M%S)
+RES=$DNV_RESULTS_DIR/$TS-$label-${stage_name:+$stage_name-}$suite
+if [[ $DRY == 1 ]]; then
+	say "dry run: results would go to $RES"
+else
+	mkdir -p "$RES"
+fi
+log "suite $suite on the $label${stage_name:+, stage $stage_name ($stage)}; results in $RES"
+
+case "$suite" in
+clean)
+	rc=0
+	vm_clean || rc=$?
+	exit $rc
+	;;
+esac
+
+IN_RUN=1
+if [[ -n $vm_stage ]]; then deploy_stage; fi
+vm_clean || die "the clean step failed on the $label (output above)"
+if [[ $DRY != 1 ]]; then
+	if ! run_preflight; then
+		if ((copy_libs)) && copy_missing_libs && run_preflight; then
+			log "preflight passes with the copied libraries"
+		else
+			IN_RUN=0
+			[[ $suite == preflight ]] && exit 1
+			die "the $label does not qualify for the $class suites (preflight above); nothing was run"
+		fi
+	fi
+else
+	run_preflight || true
+fi
+if [[ $suite == preflight ]]; then
+	IN_RUN=0
+	log "preflight passed"
+	exit 0
+fi
+
+STEP_DIR=() STEP_RCS=() STEP_SECONDS=() STEP_COLLECTED=()
+for i in "${!STEP_NAME[@]}"; do
+	if ((${#STEP_NAME[@]} > 1)); then
+		STEP_DIR[i]=$RES/${STEP_NAME[i]}
+		((i == 0)) || vm_clean > /dev/null || log "clean before ${STEP_NAME[i]} reported a problem"
+	else
+		STEP_DIR[i]=$RES
+	fi
+	run_step "$i" "${STEP_DIR[i]}"
+	STEP_RCS[i]=$STEP_RC STEP_SECONDS[i]=$STEP_SECS STEP_COLLECTED[i]=$STEP_COLL
+done
+vm_clean || log "the clean step after the run reported a problem (output above)"
+IN_RUN=0
+
+if [[ $DRY == 1 ]]; then
+	say "dry run: nothing ran"
+	exit 0
+fi
+summarize
+if ((VERDICT)); then
+	log "suite $suite: FAIL (summary: $RES/summary.txt)"
+	exit 1
+fi
+log "suite $suite: PASS (summary: $RES/summary.txt)"
+exit 0

@@ -7,8 +7,21 @@ Paths, logging, PASS/FAIL bookkeeping, waits with timeouts and small
 helpers around the dnv_mirror status (DESIGN.md 13). Everything here is
 plain Python 3 standard library plus python/dnv_rpc.py.
 
-Run as a script to print the summary of a results folder:
+Paths are derived from this file's location, in one of two layouts (the
+harness README.md, "Paths", has the table):
+  repository  <root>/mirror/test/harness/  dnv root <root>
+  stage       <stage>/dnv/mirror/test/harness/  dnv root <stage>/dnv; a
+              stage is recognized by the file <stage>/DNV_SOURCE
+The environment overrides the pieces that live elsewhere: DNV_TGT,
+DNV_MUTANTS_DIR, DNV_LIB_DIR, DNV_SPDK_SETUP, DNV_RESULTS_DIR.
+
+Nothing here starts SPDK on a machine without the test-VM marker
+/etc/dnv-test-vm (written by scripts/vm-setup.sh): see require_test_vm().
+
+Run as a script to print the summary of a results folder, or the derived
+paths as shell assignments (run_all.sh reads them):
     python3 -B common.py summarize <run_dir>
+    python3 -B common.py paths
 """
 
 import sys
@@ -17,13 +30,115 @@ sys.dont_write_bytecode = True
 import datetime
 import json
 import os
+import shlex
 import time
 import traceback
 
-REPO = '/home/yupeng/tasks/dnv/mirror'
+# ---------------------------------------------------------------------------
+# Paths (repository or stage layout, environment overrides)
+# ---------------------------------------------------------------------------
+
 HARNESS_DIR = os.path.dirname(os.path.abspath(__file__))
-PYTHON_DIR = os.path.join(REPO, 'python')
-RESULTS_ROOT = os.path.join(REPO, 'results', 'vm')
+# dnv root: <root> in the repository, <stage>/dnv in a stage (three levels up
+# from mirror/test/harness in both).
+DNV_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HARNESS_DIR)))
+_ABOVE_ROOT = os.path.dirname(DNV_ROOT)
+STAGE_DIR = _ABOVE_ROOT if os.path.isfile(os.path.join(_ABOVE_ROOT, 'DNV_SOURCE')) else None
+# Paths recorded in results files are relative to this when they lie inside it.
+BASE_DIR = STAGE_DIR or DNV_ROOT
+PYTHON_DIR = os.path.join(DNV_ROOT, 'python')
+
+
+def _env_path(name, default, is_list=False):
+    """The environment's value of name (made absolute, also in os.environ so
+    that child processes started from another directory see the same path),
+    else default. An empty value counts as unset. is_list: a ':'-separated
+    list of directories (DNV_LIB_DIR)."""
+    val = os.environ.get(name)
+    if not val:
+        return default
+    if is_list:
+        val = ':'.join(os.path.abspath(p) for p in val.split(':') if p)
+    else:
+        val = os.path.abspath(val)
+    os.environ[name] = val
+    return val
+
+
+if STAGE_DIR:
+    _DEF_TGT = os.path.join(STAGE_DIR, 'build', 'bin', 'dnv_tgt')
+    _DEF_LIB = os.path.join(STAGE_DIR, 'build', 'lib')        # sanitizer runtimes of the build host
+    # libraries the VM lacked, copied by scripts/vm-run.sh --copy-missing-libs (dnv/scripts/vm/run.sh
+    # adds the folder too)
+    if os.path.isdir(os.path.join(DNV_ROOT, 'extra-lib')):
+        _DEF_LIB += ':' + os.path.join(DNV_ROOT, 'extra-lib')
+    _DEF_SETUP = os.path.join(STAGE_DIR, 'scripts', 'setup.sh')
+else:
+    _DEF_TGT = os.path.join(DNV_ROOT, 'build', 'bin', 'dnv_tgt')
+    _DEF_LIB = None                                             # nothing prepended
+    _DEF_SETUP = os.path.join(DNV_ROOT, 'spdk-26.09', 'scripts', 'setup.sh')
+
+DNV_TGT = _env_path('DNV_TGT', _DEF_TGT)
+MUTANTS_DIR = _env_path('DNV_MUTANTS_DIR', os.path.join(DNV_ROOT, 'build', 'mutants'))
+LIB_DIR = _env_path('DNV_LIB_DIR', _DEF_LIB, is_list=True)
+SPDK_SETUP = _env_path('DNV_SPDK_SETUP', _DEF_SETUP)
+RESULTS_ROOT = _env_path('DNV_RESULTS_DIR', os.path.join(DNV_ROOT, 'results', 'vm'))
+
+
+def _read_source():
+    """First line of <stage>/DNV_SOURCE (commit, variant, kind of stage), or None."""
+    if not STAGE_DIR:
+        return None
+    try:
+        with open(os.path.join(STAGE_DIR, 'DNV_SOURCE')) as f:
+            return f.readline().strip() or None
+    except OSError:
+        return None
+
+
+SOURCE = _read_source()
+
+
+def display_path(path):
+    """path relative to the stage (the repository root in the repository
+    layout) when it lies inside it, else path unchanged: results files keep
+    no absolute path of the machine they ran on."""
+    if not path:
+        return path
+    ap = os.path.abspath(path)
+    if ap == BASE_DIR:
+        return '.'
+    if ap.startswith(BASE_DIR + os.sep):
+        return os.path.relpath(ap, BASE_DIR)
+    return path
+
+
+def env_overrides():
+    """The DNV_* variables of the environment, as NAME=value strings (for
+    `sudo env`, since sudo may drop the environment)."""
+    return ['%s=%s' % (k, v) for k, v in sorted(os.environ.items()) if k.startswith('DNV_')]
+
+
+TEST_VM_MARKER = '/etc/dnv-test-vm'
+
+
+def marker_refusal():
+    """None on a marked test VM, else the message that refuses to start SPDK."""
+    if os.path.exists(TEST_VM_MARKER):
+        return None
+    return ('refusing to start SPDK: %s does not exist, so this machine is not a dnv test VM. '
+            'SPDK programs run only on a dedicated test VM reached by ssh, never on a build host. '
+            'Prepare a VM from the build host with scripts/vm-setup.sh (it writes the marker), '
+            'then run the suites there (mirror/test/harness/README.md).' % TEST_VM_MARKER)
+
+
+def require_test_vm():
+    """Exit unless this machine carries the test-VM marker."""
+    msg = marker_refusal()
+    if msg:
+        sys.stderr.write(msg + '\n')
+        sys.exit(1)
+
 
 MiB = 1024 * 1024
 LEG_BLOCK_SIZE = 4096
@@ -152,10 +267,19 @@ def sleep_log(seconds, why):
 # ---------------------------------------------------------------------------
 
 def ensure_root():
-    """Re-execute this script under sudo if not root."""
+    """Refuse to go on off a test VM (require_test_vm); re-execute this
+    script under sudo if not root.
+
+    The DNV_* path overrides are passed through `env`: sudo may drop the
+    environment (Ubuntu 26.04's sudo ignores -E)."""
+    require_test_vm()
     if os.geteuid() == 0:
         return
-    args = ['sudo', '-E', sys.executable, '-B'] + sys.argv
+    args = ['sudo', '-E']
+    fwd = env_overrides()
+    if fwd:
+        args += ['env'] + fwd
+    args += [sys.executable, '-B'] + sys.argv
     print('re-executing under sudo: %s' % ' '.join(args), flush=True)
     os.execvp('sudo', args)
 
@@ -443,9 +567,28 @@ def write_counts(client, bdevs):
     return {k: v[:3] for k, v in iostat(client, bdevs).items()}
 
 
+def print_paths():
+    """The derived paths as shell assignments (values quoted), for run_all.sh.
+
+    DNV_TGT .. DNV_RESULTS_DIR are the overridable ones (DNV_LIB_DIR is empty
+    when nothing is prepended); DNV_ROOT, DNV_STAGE_DIR (empty in the
+    repository layout), DNV_BASE_DIR and DNV_SOURCE_LINE are for information.
+    """
+    vals = (('DNV_TGT', DNV_TGT), ('DNV_MUTANTS_DIR', MUTANTS_DIR), ('DNV_LIB_DIR', LIB_DIR),
+            ('DNV_SPDK_SETUP', SPDK_SETUP), ('DNV_RESULTS_DIR', RESULTS_ROOT),
+            ('DNV_ROOT', DNV_ROOT), ('DNV_STAGE_DIR', STAGE_DIR), ('DNV_BASE_DIR', BASE_DIR),
+            ('DNV_SOURCE_LINE', SOURCE))
+    for name, val in vals:
+        print('%s=%s' % (name, shlex.quote(val or '')))
+
+
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == 'summarize':
         nfail, ntotal = summarize(sys.argv[2])
         sys.exit(1 if nfail or not ntotal else 0)
-    print('usage: python3 -B common.py summarize <run_dir>')
+    if len(sys.argv) == 2 and sys.argv[1] == 'paths':
+        print_paths()
+        sys.exit(0)
+    print('usage: python3 -B common.py summarize <run_dir>\n'
+          '       python3 -B common.py paths')
     sys.exit(2)

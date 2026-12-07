@@ -1716,7 +1716,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--only', help='comma-separated test numbers or names')
     ap.add_argument('--repeat', type=int, default=1)
-    ap.add_argument('--run-dir', help='results folder (default results/vm/<timestamp>/module)')
+    ap.add_argument('--run-dir', help='results folder (default <results>/<timestamp>/module, <results> = '
+                    'DNV_RESULTS_DIR or results/vm under the dnv root)')
     ap.add_argument('--cores', default='0x3', help='core mask of the test process')
     ap.add_argument('--mem-mb', type=int, default=1536, help='hugepage memory of the test process')
     ap.add_argument('--leg-mb', type=int, default=64, help='size of each malloc leg')

@@ -1,7 +1,14 @@
 # dnv_rpc.py
 
 A JSON-RPC client for SPDK applications and the `dnv_mirror` module's calls
-(`DESIGN.md` section 13). Python 3, standard library only.
+([`mirror/design/DESIGN.md`](../mirror/design/DESIGN.md) section 13). Python 3, standard library only.
+
+Where it is: `python/dnv_rpc.py` in this repository; in a dnv test stage it
+is `<stage>/dnv/python/dnv_rpc.py` (the stage's own `<stage>/python/` is
+SPDK's). The mirror harness imports it from the `python/` folder of its dnv
+root in both layouts ([`mirror/test/harness/README.md`](../mirror/test/harness/README.md), "Paths").
+It talks to a running SPDK application over its Unix socket, so it is used on
+the test VM, where SPDK runs.
 
 ## Command line
 
@@ -31,7 +38,7 @@ Run it with `python3 -B` (or `PYTHONDONTWRITEBYTECODE=1`) if no
 
 ```python
 import sys
-sys.path.insert(0, '/path/to/mirror/python')
+sys.path.insert(0, '<root>/python')    # <root>: this repository folder, or <stage>/dnv in a stage
 from dnv_rpc import Client, RpcError, bitmap_from_regions, regions_from_bitmap
 
 c = Client('/var/tmp/spdk.sock', timeout=60.0)

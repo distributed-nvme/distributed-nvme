@@ -83,7 +83,8 @@ class Firewall:
 
     def drop(self, port):
         if self.tool is None:
-            raise TestFail('neither nft nor iptables is installed on the VM (run vm_setup.sh)')
+            raise TestFail('neither nft nor iptables is installed on the VM '
+                           '(scripts/vm-setup.sh installs nftables)')
         if self.tool == 'nft':
             self._run(['nft', 'add table inet %s' % self.TABLE])
             self._run(['nft', 'add chain inet %s input { type filter hook input priority -10 ; '
@@ -1066,7 +1067,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--only', help='comma-separated scenario names or numbers')
     ap.add_argument('--repeat', type=int, default=1)
-    ap.add_argument('--run-dir', help='results folder (default results/vm/<timestamp>/nvmf)')
+    ap.add_argument('--run-dir', help='results folder (default <results>/<timestamp>/nvmf, <results> = '
+                    'DNV_RESULTS_DIR or results/vm under the dnv root)')
     ap.add_argument('--lease-ms', type=int, default=10000, help='mirror lease (design default 10 s)')
     ap.add_argument('--deadline-ms', type=int, default=3000, help='leg deadline (design default 3 s)')
     ap.add_argument('--leg-mb', type=int, default=64)

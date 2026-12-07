@@ -1,69 +1,212 @@
 # dnv_mirror VM test harness
 
 Python 3 (standard library only) and bash scripts that run the module tests
-(`TEST_PLAN.md` section 4) and the NVMe-oF/TCP scenarios (`TEST_PLAN.md`
-section 5) against real `dnv_tgt` processes on the test VM.
+([`TEST_PLAN.md`](../../design/TEST_PLAN.md) section 4), the NVMe-oF/TCP
+scenarios (`TEST_PLAN.md` section 5), the module mutants and the speed
+measurements against real `dnv_tgt` processes on a test VM.
 
-SPDK runs only on the VM (`yupeng@192.168.122.70`, Ubuntu 26.04, 4 vCPU,
-15 GB, no compiler). Everything is built on the desktop and copied to the VM
-at the same absolute path, `/home/yupeng/tasks/dnv/mirror`.
+SPDK runs only on a dedicated test VM reached by ssh, never on a build host.
+Everything is built on the build host, assembled into a **dnv stage** (a
+directory shaped like an SPDK tree, with this harness under `dnv/`) and
+copied to the VM; the harness runs there from the stage. Every entry point
+that starts `dnv_tgt` (`run_all.sh`, the four Python programs through
+`common.ensure_root()`, and `spdk_proc.SpdkProc.start()`) refuses to run
+unless the marker file `/etc/dnv-test-vm` exists. The marker is written by
+[`scripts/vm-setup.sh`](../../../scripts/vm-setup.sh) when it prepares a VM.
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `vm_setup.sh` | Run **on the desktop** after a build: copies sanitizer runtimes into `build/vmlib`, installs `python3 rsync nftables` on the VM if missing, rsyncs `build/ python/ test/harness/ spdk/scripts/ spdk/python/` to the VM, copies any other library the VM lacks, reserves hugepages (`HUGEMEM`, default 4096 MB, no PCI device bound), prints a summary. Idempotent. |
-| `run_all.sh` | Run **on the VM**: module tests, then NVMe-oF scenarios; results in `results/vm/<timestamp>/`; summary table at the end. |
+| `run_all.sh` | Run **on the VM**: module tests, then NVMe-oF scenarios; prints where the results go (`<results>/<timestamp>/`) and a summary table at the end. |
 | `test_module.py` | Module tests 1-20 in one `dnv_tgt` (malloc legs under error bdevs; test 19 puts one leg under a delay bdev): 1-15 are `TEST_PLAN.md` 4; 16-18 were added after the design review; 19-20 catch two mutants that 1-18 missed (below). |
-| `test_nvmf.py` | NVMe-oF scenarios 1-8 with DN target processes and two primaries (8 = full-stack stand-in: a stock lvol store on one mirror, options `--fs-*`). |
-| `test_speed.py` | Speed measurements of `DESIGN.md` 17 (`TEST_PLAN.md` 5.9), items 1-6 (below); numbers in `results/vm/speed_<timestamp>/speed.json`. Not part of `run_all.sh`. |
+| `test_nvmf.py` | NVMe-oF scenarios 1-8 with DN target processes and two primaries (8 = full-stack stand-in: an lvol store on one mirror, options `--fs-*`; see "Known limits"). |
+| `test_speed.py` | Speed measurements of [`DESIGN.md`](../../design/DESIGN.md) 17 (`TEST_PLAN.md` 5.9), items 1-6 (below); numbers in `<results>/speed_<timestamp>/speed.json`. Not part of `run_all.sh`. |
+| `run_mutants.py` | Runs each module mutant (`make mutants`: `dnv_tgt_<name>` in the mutants folder) against its catcher tests, one fresh suite process per run; verdict CAUGHT / MISSED / ERROR per mutant; a mutant marked expected-equivalent (`no_epoch_drain`) may be MISSED without failing the run. `--list` shows the catchers and the predictions. |
 | `spdk_proc.py` | Starts/stops `dnv_tgt` (core mask, socket `/var/tmp/dnv_<name>.sock`, hugepage MB, `--wait-for-rpc`, log file, ASan/UBSan environment), kill -9 or SIGTERM, scans logs for sanitizer reports. |
-| `agent.py` | Stand-in for the contracts (`CONTRACTS.md` 3-5): DN setup and fence, primary bdev_nvme settings, start with refusal parsing, gate wait, data bitmap answers, re-add. |
+| `agent.py` | Stand-in for the contracts ([`CONTRACTS.md`](../../design/CONTRACTS.md) 3-5): DN setup and fence, primary bdev_nvme settings, start with refusal parsing, gate wait, data bitmap answers, re-add. |
 | `checker.py` | Data checks with dnv_tgt's `dnvtest_*` RPCs: pattern writes/reads, leg comparison, loads with a journal (reads, writes, Write Zeroes, Unmap), journal verify. |
 | `sbdecode.py` | Decodes a superblock slot (`DESIGN.md` 3.2, CRC32C in pure Python) and picks a leg's superblock from its first 8 KiB, read with `dnvtest_read_raw`; `python3 -B sbdecode.py --selftest`, or `sbdecode.py FILE` to decode a dump. |
-| `common.py` | Paths, logging, waits with timeouts, PASS/FAIL records, status helpers; `python3 -B common.py summarize <dir>` prints a results table. |
-| `run_mutants.py` | Runs each module mutant (`make mutants`: `build/mutants/dnv_tgt_<name>`) against its catcher tests, one fresh suite process per run; verdict CAUGHT / MISSED / ERROR per mutant; a mutant marked expected-equivalent (`no_epoch_drain`) may be MISSED without failing the run. `--list` shows the catchers and the predictions. |
+| `common.py` | Paths (below), the test-VM marker check, logging, waits with timeouts, PASS/FAIL records, status helpers; `python3 -B common.py summarize <dir>` prints a results table, `python3 -B common.py paths` prints the derived paths. |
+
+The JSON-RPC client the harness uses is `python/dnv_rpc.py`
+([`python/README.md`](../../../python/README.md)). The harness never calls
+SPDK's `rpc.py`.
+
+## Paths
+
+Every path is derived from the harness's own location. The same code runs
+in two layouts; a stage is recognized by the file `DNV_SOURCE` in the
+directory above the dnv root. Environment variables override the pieces
+that live elsewhere in a stage, and win over both layouts. The VM-side
+wrapper that `scripts/vm-run.sh` goes through sets them when it runs the
+harness from a stage.
+
+`<root>` is the repository folder (the one with the top-level `README.md`),
+`<stage>` a stage directory on the VM.
+
+| Piece | Repository layout | Stage layout | Override |
+|---|---|---|---|
+| harness | `<root>/mirror/test/harness/` | `<stage>/dnv/mirror/test/harness/` | - |
+| dnv root | `<root>` | `<stage>/dnv` | - |
+| `dnv_rpc.py` | `<root>/python/` | `<stage>/dnv/python/` | - |
+| `dnv_tgt` | `<root>/build/bin/dnv_tgt` | `<stage>/build/bin/dnv_tgt` | `DNV_TGT` |
+| mutants (`dnv_tgt_<name>`) | `<root>/build/mutants/` | `<stage>/dnv/build/mutants/` | `DNV_MUTANTS_DIR` |
+| prepended to `LD_LIBRARY_PATH` of every `dnv_tgt` | nothing | `<stage>/build/lib` (the build host's sanitizer runtimes), then `<stage>/dnv/extra-lib` when it exists (libraries the VM lacked, copied by `scripts/vm-run.sh --copy-missing-libs`; the next deploy removes them) | `DNV_LIB_DIR` (a `:` list is allowed) |
+| SPDK's `setup.sh` (named in the hint when no hugepages are free) | `<root>/spdk-26.09/scripts/setup.sh` | `<stage>/scripts/setup.sh` | `DNV_SPDK_SETUP` |
+| results (run folders are created here) | `<root>/results/vm/` | `<stage>/dnv/results/vm/` | `DNV_RESULTS_DIR` |
+
+- An empty variable counts as unset; a relative value is made absolute
+  against the current directory.
+- The suites and `run_all.sh` re-execute themselves under `sudo` when not
+  run as root (a stage deployed by `scripts/vm-run.sh` belongs to root, so
+  the login user cannot write the default results folder in it). Ubuntu
+  26.04's `sudo` ignores `-E`, so the `DNV_*` variables are passed on
+  explicitly (`sudo -E env DNV_...=...`).
+  `LD_LIBRARY_PATH` is built by `spdk_proc.py` after that, from the library
+  folder above.
+- `python3 -B common.py paths` prints what the harness derived, as shell
+  assignments; it starts nothing and needs no marker. `run_all.sh` reads its
+  paths from it, so the bash and the Python side cannot disagree.
+- A redeploy of a stage (`rsync --delete`) removes everything inside the
+  stage that the build host does not have, the default results folder
+  included: collect results first, or set `DNV_RESULTS_DIR` outside the
+  stage.
 
 ## Running
 
-On the desktop, after building `build/bin/dnv_tgt` and `python/dnv_rpc.py`:
+### From the build host
+
+The usual way: [`scripts/vm-setup.sh`](../../../scripts/vm-setup.sh)
+prepares the VM (packages, hugepages, the marker), and the mirror suites of
+[`scripts/vm-run.sh`](../../../scripts/vm-run.sh) run this harness on the
+VM from a deployed dnv stage, with the variables above set, and bring the
+run folder back to the build host. The VM is `DNV_TEST_VM_MIRROR` from
+`local.env` if it is set, else `DNV_TEST_VM`. The suite names and what each
+one runs are listed by `scripts/vm-run.sh` itself and in the top-level
+[`README.md`](../../../README.md). The three mirror suites, from the
+top-level folder, with the recorded results they must reproduce:
 
 ```
-test/harness/vm_setup.sh                 # VM=user@host HUGEMEM=4096 to override
+scripts/vm-run.sh mirror --repeat 2                  # module 40 of 40, NVMe-oF 16 of 16 (56 passed), no sanitizer report
+scripts/vm-run.sh mutants --repeat 2 --timeout 300   # 10 CAUGHT, no_epoch_drain MISSED (judged equivalent)
+scripts/vm-run.sh --variant release speed --reps 3   # completes (a measurement, not a gate; item 5: see below)
 ```
 
-On the VM:
+### Directly on the VM, from a stage
+
+On the VM, from a deployed dnv stage (`<stage>` is
+`<DNV_VM_DIR>/stages/<name>`, with the default `DNV_VM_DIR` for example
+`/var/tmp/dnv-spdk-prototype/stages/dnv-debug` or `.../stages/dnv-release`).
+
+Run directly only while no `scripts/vm-run.sh` suite uses the VM, and hold
+the VM's lock (`<DNV_VM_DIR>/vm.lock`, the one `vm-run.sh` takes) for the
+whole run, so that none starts meanwhile: every suite kills the leftover
+`dnv_tgt` processes of its own stage when it starts
+(`spdk_proc.cleanup_stale()`), those of a `vm-run.sh` suite running from
+the same stage included, and `vm-run.sh` cleans the VM before and after
+each run. With `flock -n` the command gives up at once if the lock is
+held, for example
+`sudo flock -n /var/tmp/dnv-spdk-prototype/vm.lock ./run_all.sh --repeat 2`
+(`sudo` drops the environment: put `DNV_*` settings after it, as
+`... vm.lock env DNV_RESULTS_DIR=DIR ./run_all.sh`).
+
+That cleanup knows only its own stage's binaries: `dnv_tgt` processes left
+by a run from another stage (an interrupted speed run of the release stage,
+for example) keep their sockets, ports and hugepages, and the next start
+fails with "socket ... is in use by another process". Clean the VM first:
+`scripts/vm-run.sh --vm mirror clean` on the build host, or on the VM
+`sudo bash <stage>/dnv/scripts/vm/clean.sh --vm-dir /var/tmp/dnv-spdk-prototype`
+(it kills every process whose executable lies below that folder).
+
+The commands (`run_all.sh` re-executes itself with `sudo` when not run as
+root):
 
 ```
-/home/yupeng/tasks/dnv/mirror/test/harness/run_all.sh
-/home/yupeng/tasks/dnv/mirror/test/harness/run_all.sh --repeat 3
-/home/yupeng/tasks/dnv/mirror/test/harness/run_all.sh --module-only --module-args "--only 1,4,13"
-/home/yupeng/tasks/dnv/mirror/test/harness/run_all.sh --nvmf-only --nvmf-args "--only primary_crash --lease-ms 5000"
+cd <stage>/dnv/mirror/test/harness
+./run_all.sh --repeat 2
+./run_all.sh --module-only --module-args "--only 1,4,13"
+./run_all.sh --nvmf-only --nvmf-args "--only primary_crash --lease-ms 5000"
+python3 -B run_mutants.py --list
+python3 -B run_mutants.py
+python3 -B test_speed.py --list
+python3 -B test_speed.py --reps 3          # from the release dnv stage
 ```
 
 or one suite directly (it re-executes itself with `sudo`; SPDK needs root
 for hugepages, the firewall needs root):
 
 ```
-cd /home/yupeng/tasks/dnv/mirror/test/harness
 python3 -B test_module.py --list
 python3 -B test_module.py --only 5 --repeat 3
 python3 -B test_nvmf.py --list
 python3 -B test_nvmf.py --only stuck_write,deposed_primary
 ```
 
+`--list` (all four programs) only prints and needs neither root nor the
+marker. Speed is measured on a release build: run `test_speed.py` from the
+release dnv stage, whose `<stage>/build/bin/dnv_tgt` is the release binary, or pass
+`--binary <release stage>/build/bin/dnv_tgt` (or set `DNV_TGT`) from the
+debug one. A debug stage's `dnv_tgt` is built with ASan and UBSan and needs
+the library folder of its own stage.
+
+The commands of the recorded runs (before the repackaging, from the mirror
+worktree; evidence in
+[`docs/evidence/mirror/vm/`](../../../docs/evidence/mirror/vm/)):
+`run_all.sh --repeat 2` (module 40 of 40, NVMe-oF 16 of 16, exit 0, no
+sanitizer report; recorded as `test_module.py --repeat 2` and
+`test_nvmf.py --repeat 2`); `run_mutants.py --repeat 2 --timeout 300` with
+the 11 binaries (`mutants1`: 8 CAUGHT; `early_ack` and `equalize_no_todo`
+were MISSED then, tests 19 and 20 were added for them, and
+`run_mutants.py --only early_ack,equalize_no_todo --repeat 2 --timeout 300`
+caught both in `mutants2`: 10 CAUGHT in all, `no_epoch_drain` MISSED, judged
+equivalent); `test_speed.py --binary <release dnv_tgt> --reps 3`
+(`speed_rel.out`; item 5 ended with "Cannot allocate memory" on the 2048
+hugepages of a mirror VM, and `test_speed.py` exits 1 when an item does not
+end `ok`) and
+`test_speed.py --binary <release dnv_tgt> --reps 3 --only 5
+--replace-leg-mb 256` (`speed_rel5.out`).
+
 Common options: `--run-dir DIR`, `--repeat K`, `--stop-on-fail`,
-`--log-flag dnv_mirror` (SPDK `-L`, debug build only; verbose).
+`--log-flag dnv_mirror` (SPDK `-L`, debug build only; verbose),
+`--binary PATH` (another `dnv_tgt` for every process, for example a mutant).
 Module tests: `--cores`, `--mem-mb`, `--leg-mb`, `--duration` and `--seed`
 (test 15). NVMe-oF: `--lease-ms` (10000), `--deadline-ms` (3000),
 `--load-regions`, `--load-seconds`, `--hold-seconds`, `--dn-mem-mb`,
 `--p-mem-mb`, `--dn-down-mode auto|restart|pause`.
 
-Each test prints `RESULT <suite>.<test> rep <k> PASS|FAIL (<s>) [: reason]`
-and appends to `<run_dir>/<suite>_results.json`. Every test folder holds
-`test.log` and one `<process>.log` per `dnv_tgt` (stdout and stderr, so
-sanitizer reports are there). A sanitizer report or an unclean exit of any
-process fails the test. The exit status is 0 only if every test passed.
+## Results
+
+`<results>` is the results folder of the table above.
+
+- `run_all.sh`: `<results>/<timestamp>/` with `info.txt` (the `DNV_SOURCE`
+  line of the stage, kernel, vCPUs, `dnv_tgt` path, size and time, free
+  hugepages, arguments), `module/` and `nvmf/` (the suites' run folders),
+  `module.out`, `nvmf.out` and `summary.txt` (the table). It prints the
+  folder at the start and at the end.
+- `run_mutants.py`: `<results>/mutants_<timestamp>/summary.json` and one
+  folder per run. `test_speed.py`: `<results>/speed_<timestamp>/speed.json`
+  and one folder per item.
+- Each test prints `RESULT <suite>.<test> rep <k> PASS|FAIL (<s>) [: reason]`
+  and appends to `<run_dir>/<suite>_results.json`. Every test folder holds
+  `test.log` and one `<process>.log` per `dnv_tgt` (stdout and stderr, so
+  sanitizer reports are there). A sanitizer report or an unclean exit of any
+  process fails the test. The exit status is 0 only if every test passed.
+- What a results file records so that a summary can be committed: no host
+  name (`info.txt` and `speed.json` record the kernel release and the vCPU
+  count instead, `summary.json` the kernel release; all three the stage's
+  `DNV_SOURCE` line);
+  binary paths (`summary.json`: `binary`; `speed.json`: `meta.binary.path`,
+  `meta.args.binary`) and the run folders in `summary.json` are relative to
+  the stage (to `<root>` in the repository layout) when they lie inside it,
+  absolute otherwise. Logs (`*.out`, `test.log`, process logs) and failure
+  reasons keep absolute paths on the VM; under `DNV_VM_DIR` they carry no
+  login name.
+- Nothing in the harness reads source file names or paths out of SPDK's log
+  lines: it looks for message texts (`Host ID is already attached`,
+  `Performing recovery on blobstore`) and for sanitizer markers
+  (`spdk_proc.SANITIZER_MARKERS`). How the build spells `__FILE__` in log
+  lines does not matter to it.
 
 ## Processes and resources
 
@@ -74,7 +217,8 @@ process fails the test. The exit status is 0 only if every test passed.
   All traffic is over 127.0.0.1.
 - Every process runs with `--disable-cpumask-locks` (primaries share a
   core), `--huge-unlink` (hugepages come back after kill -9) and `--no-pci`.
-- Environment: `LD_LIBRARY_PATH=build/vmlib`, `ASAN_OPTIONS=abort_on_error=1:detect_leaks=1`,
+- Environment: `LD_LIBRARY_PATH` starts with the library folder of "Paths"
+  (if any), `ASAN_OPTIONS=abort_on_error=1:detect_leaks=1`,
   `UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`.
 - Before a suite runs, leftover `dnv_tgt` processes, stale sockets and
   hugepage files are cleaned up; firewall rules live in the nft table
@@ -210,17 +354,18 @@ times (default 3) and the summary takes the median.
 | 6 `barrier_cost` | Cost of the mirror's counts on the write path | One process: a malloc bdev, an error bdev over malloc, a 1-leg mirror and a 2-leg mirror (legs of `--leg-kind`), all prefilled; a 4 KiB dnvtest load without journal on each (`--qd`, default 32, comma list; `--workloads` write, read, mixed 70 %), `--warmup-s` 1 then `--load-seconds` 5, targets in alternating order per rep. Median IOPS, ratios to the direct legs, and the extra CPU time per IO (1/IOPS difference: the load and the bdev stack share the app thread). |
 
 ```
-cd /home/yupeng/tasks/dnv/mirror/test/harness
+cd <stage>/dnv/mirror/test/harness
 python3 -B test_speed.py --list
-python3 -B test_speed.py                                  # all items, debug build
-python3 -B test_speed.py --binary /path/to/release/dnv_tgt --reps 5
+python3 -B test_speed.py                                  # all items, the stage's dnv_tgt
+python3 -B test_speed.py --binary <release stage>/build/bin/dnv_tgt --reps 5
 python3 -B test_speed.py --only 1,5 --leg-mb 512
 python3 -B test_speed.py --only replace_copy --replace-mirror-legs 1 --replace-leg-mb 1024
 ```
 
 Output: a `SPEED <item> <key>=<value>` line per summary number at the end;
 `speed.json` holds `meta` (binary path, size, mtime, whether it is an ASan
-build, host, hugepages, the arguments) and per item its status, every
+build, the stage's `DNV_SOURCE` line, kernel, vCPUs, hugepages, the
+arguments; no host name) and per item its status, every
 repetition and a `summary`; it is rewritten after every step, so an
 interrupted run keeps what it measured. Each item folder holds `test.log`,
 every process log and the raw samples (`resync_samples.json`,
@@ -266,14 +411,20 @@ Reading the numbers:
   ended (a mirror that started it as soon as the first leg failed could
   acknowledge after one leg latency and still be correct).
 - The SPDK 26.09 error bdev writes a `corrupt_data` write at byte 0 of its
-  base (`module/bdev/error/vbdev_error.c:398-400`), so the tests make legs
+  base (`spdk-26.09/module/bdev/error/vbdev_error.c:398-400`), so the tests make legs
   differ by writing a leg directly while no mirror holds it.
 - TEST_PLAN 4.15 names bdevperf or the fio plugin; the harness uses
   dnvtest's load and journal verify instead. TEST_PLAN 5.7's multipath leg
   is not covered. 5.8 (full stack) is covered only by a stand-in
-  (scenario 8, `full_stack_standin`): a stock SPDK lvol store directly on
-  one mirror, no concat, no gate, no zero-on-allocate, no used-cluster
-  bitmap (the data bitmap names every region), and no orderly variant
-  (stock SPDK cannot unload a store without deleting it). It also records
-  the takeover time including the store's load. 5.9 (speed) is measured by
+  (scenario 8, `full_stack_standin`): an SPDK lvol store directly on one
+  mirror, no concat, no gate, no zero-on-allocate, no used-cluster bitmap
+  (the data bitmap names every region), and no orderly variant (stock SPDK
+  cannot unload a store without deleting it). It also records the takeover
+  time including the store's load. 5.9 (speed) is measured by
   `test_speed.py`.
+- Scenario 8 and its comments were written against stock SPDK 26.09's lvol
+  and use none of the blobstore fork's additions. In the default `dnv_tgt`,
+  linked with the fork (`blobstore/`), the store on the mirror is the
+  fork's: the first full-stack test of the two prototypes together. A
+  `dnv_tgt` built with `WITH_FORK=0` (stock lvol) gives the configuration of
+  the recorded runs.

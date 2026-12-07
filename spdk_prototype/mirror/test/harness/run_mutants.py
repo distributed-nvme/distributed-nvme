@@ -3,13 +3,13 @@
 # Copyright (c) 2026 dnv authors
 """Run the module mutants against the VM tests that should catch them.
 
-Like the model's mutants (mirror-design/model/README.md): each mutant is a
+Like the model's mutants (mirror/design/model/README.md): each mutant is a
 dnv_tgt whose module breaks exactly one rule of the design, built on the
-desktop with `make mutants` as build/mutants/dnv_tgt_<name> from the
-`#ifdef DNV_MUTANT_<NAME>` blocks in module/*.c (vm_setup.sh copies them to
-the VM with the rest of build/). For each mutant this script runs its catcher
-tests (test_module.py / test_nvmf.py --only <test> --binary <mutant>), one
-fresh suite process per run:
+build host with `make mutants` as build/mutants/dnv_tgt_<name> from the
+`#ifdef DNV_MUTANT_<NAME>` blocks in mirror/module/*.c (a dnv stage carries
+them as dnv/build/mutants/; DNV_MUTANTS_DIR overrides the folder). For each
+mutant this script runs its catcher tests (test_module.py / test_nvmf.py
+--only <test> --binary <mutant>), one fresh suite process per run:
 
   CAUGHT   at least one run of a catcher failed (or timed out: the test
            cannot finish against the mutant)
@@ -24,11 +24,13 @@ implementation, so MISSED is the expected verdict. Its catchers still run.
 
 With --repeat K a mutant counts as caught if any repetition of any catcher
 fails; once caught, no further repetition runs (unless --all-runs). With
---baseline each catcher test first runs once against build/bin/dnv_tgt; a
-catch by a test that failed its baseline is marked suspect.
+--baseline each catcher test first runs once against build/bin/dnv_tgt
+(DNV_TGT); a catch by a test that failed its baseline is marked suspect.
 
-Results: results/vm/mutants_<timestamp>/summary.json (rewritten after every
-run), one folder per run with the suite's own results and logs
+Results: <results>/mutants_<timestamp>/summary.json (rewritten after every
+run; <results> is DNV_RESULTS_DIR, default results/vm under the dnv root;
+binary and run folder paths in it are relative to the stage when inside it),
+one folder per run with the suite's own results and logs
 (<mutant>/<suite>.<test>.r<k>/, suite.out = the suite's output), and a table
 at the end. The "expected" column is a prediction from reading the code, not
 a VM result. Exit status 0 only if every mutant run was CAUGHT, or MISSED
@@ -49,7 +51,6 @@ import json
 import os
 import shlex
 import signal
-import socket
 import subprocess
 import threading
 import time
@@ -214,7 +215,7 @@ class Runner:
         seconds = time.monotonic() - t0
         row = self._result_row(rdir, suite, test)
         res = {'suite': suite, 'test': test, 'seconds': round(seconds, 1), 'rc': rc,
-               'run_dir': rdir, 'reason': ''}
+               'run_dir': common.display_path(rdir), 'reason': ''}
         if timed_out:
             res['result'] = 'TIMEOUT'
             res['reason'] = 'no result within %d s (%s)' % (
@@ -293,7 +294,8 @@ def mutant_record(mu, catchers, runs, baseline):
                            if r['result'] in ('FAIL', 'TIMEOUT')))
     suspect = sorted(k for k in caught_by if baseline is not None and
                      baseline.get(k, {}).get('result') not in (None, 'PASS'))
-    return {'name': mu.name, 'define': mu.define, 'binary': mu.binary, 'rule': mu.rule,
+    return {'name': mu.name, 'define': mu.define, 'binary': common.display_path(mu.binary),
+            'rule': mu.rule,
             'catchers': ['%s.%s' % c for c in catchers],
             'added_catchers': ['%s.%s' % c for c in catchers if c in mu.added],
             'expected': mu.expected, 'equivalent': mu.equivalent,
@@ -382,7 +384,8 @@ def main():
     ap.add_argument('--timeout', type=int, default=2400, help='seconds per suite run (default 2400)')
     ap.add_argument('--module-args', default='', help='extra arguments for test_module.py')
     ap.add_argument('--nvmf-args', default='', help='extra arguments for test_nvmf.py')
-    ap.add_argument('--run-dir', help='results folder (default results/vm/mutants_<timestamp>)')
+    ap.add_argument('--run-dir', help='results folder (default <results>/mutants_<timestamp>, <results> = '
+                    'DNV_RESULTS_DIR or results/vm under the dnv root)')
     ap.add_argument('--verbose', action='store_true', help="echo the suites' whole output")
     ap.add_argument('--list', action='store_true', help='list the mutants and their catchers')
     args = ap.parse_args()
@@ -408,8 +411,9 @@ def main():
     common.ensure_root()
     missing = [mu.binary for mu in sel if not os.access(mu.binary, os.X_OK)]
     if missing:
-        raise SystemExit('missing mutant binaries (run "make mutants" on the desktop, then '
-                         'test/harness/vm_setup.sh):\n  ' + '\n  '.join(missing))
+        raise SystemExit('missing mutant binaries (build them on the build host with "make mutants" and '
+                         'deploy a dnv stage, or set DNV_MUTANTS_DIR: mirror/test/harness/README.md):\n  '
+                         + '\n  '.join(missing))
     if args.baseline and not os.access(spdk_proc.DEFAULT_BIN, os.X_OK):
         raise SystemExit('--baseline needs %s' % spdk_proc.DEFAULT_BIN)
 
@@ -418,8 +422,8 @@ def main():
     os.makedirs(root, exist_ok=True)
     summary_path = os.path.join(root, 'summary.json')
     info = {'started': datetime.datetime.now().isoformat(timespec='seconds'),
-            'host': '%s %s' % (socket.gethostname(), os.uname().release),
-            'run_dir': root, 'repeat': args.repeat, 'all_runs': args.all_runs,
+            'kernel': os.uname().release, 'source': common.SOURCE,
+            'run_dir': common.display_path(root), 'repeat': args.repeat, 'all_runs': args.all_runs,
             'listed_only': args.listed_only, 'module_args': args.module_args,
             'nvmf_args': args.nvmf_args, 'timeout_s': args.timeout,
             'binaries': dict((mu.name, time.strftime('%Y-%m-%d %H:%M:%S',
