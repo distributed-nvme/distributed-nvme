@@ -1,0 +1,1771 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+"""dnv_mirror module tests in one dnv_tgt process (TEST_PLAN.md section 4).
+
+Legs are malloc bdevs (64 MiB, 4096-byte blocks) under SPDK's error bdev
+(EE_<name>), region size 1 MiB. Each test starts a fresh dnv_tgt, so tests
+are independent. Faults are injected with bdev_error_inject_error.
+
+Tests 1-15 are TEST_PLAN.md 4, items 1-15. Tests 16-18 cover what the design
+review asked for: a start superblock that fails on a leg (REQUIREMENTS F14),
+the anchor rule (F13), and the legs every kind of superblock change is
+written to (DESIGN 6.3). Superblocks are read back from the legs with
+dnvtest_read_raw and decoded by sbdecode.py (DESIGN 3.2), so a test checks
+what the mirror wrote, not only what its status says. Tests 19-20 catch two
+module mutants that 1-18 missed (run_mutants.py): 19 puts the surviving leg
+under SPDK's delay bdev so that an acknowledgement given before the exclusion
+superblock is durable shows in the write's latency (EARLY_ACK); 20 fails a
+leg while a region where it differs is unverified and checks that equalizing
+the region puts it in the leg's missed map (EQUALIZE_NO_TODO).
+
+Notes on the delay bdev of SPDK 26.09 (module/bdev/delay/vbdev_delay.c):
+latencies are in microseconds; each read or write pays the average latency,
+or the p99 latency for one IO in 100 (chosen at random), so test 19 sets both
+to the same value; Write Zeroes, Unmap and Flush pay none.
+
+Notes on the error bdev of SPDK 26.09 (module/bdev/error/vbdev_error.c):
+  - it injects only into read, write, unmap and flush (not Write Zeroes);
+  - 'pending' holds IO until a reset of the error bdev (which aborts it)
+    or bdev_error_resume_pending (which submits it);
+  - 'corrupt_data' on a write writes the corrupted copy at byte 0 of the
+    base bdev, not at the IO's offset (vbdev_error.c:398-400), which would
+    destroy superblock slot A. These tests never use it on writes. To make
+    legs differ they write a leg directly while no mirror holds it.
+
+Usage (as root, or it re-executes itself with sudo):
+    python3 -B test_module.py [--only N[,N...]] [--repeat K] [--run-dir DIR]
+"""
+
+import sys
+sys.dont_write_bytecode = True
+
+import argparse
+import os
+import random
+import threading
+import time
+
+import common
+from common import (MiB, TestFail, check, log, wait_until, mirror_status, leg_by_bdev,
+                    leg_by_uuid, leg_state, healthy_bdevs, counter, failure_reason,
+                    describe_status, wait_leg_state, wait_mirror_gone, wait_resync_done)
+import spdk_proc
+from spdk_proc import SpdkProc
+import checker
+from checker import SEEDS, DataModel, status_ok, describe_io
+from agent import Agent, StartRefused, give_bitmap
+import sbdecode
+from sbdecode import OUT, REMOVED, EMPTY
+
+MIRROR = 'm0'
+
+
+# ---------------------------------------------------------------------------
+# Test context: one fresh dnv_tgt per test
+# ---------------------------------------------------------------------------
+
+class ModuleCtx:
+    def __init__(self, run_dir, args):
+        self.args = args
+        self.run_dir = run_dir
+        self.agent = Agent()
+        self.models = {}
+        self.proc = SpdkProc('mod', cores=args.cores, mem_mb=args.mem_mb, wait_for_rpc=True,
+                             log_dir=run_dir, log_flags=args.log_flag)
+        try:
+            self.proc.start()
+            self.c = self.proc.client()
+            spdk_proc.init_framework(self.c)
+        except BaseException:
+            spdk_proc.stop_all([self.proc])
+            raise
+
+    def close(self):
+        self.agent.stop_responders()
+        return spdk_proc.stop_all([self.proc])
+
+    # -- legs ----------------------------------------------------------------
+
+    def make_legs(self, n, size_mb=None, prefix='M', start=0):
+        """n malloc bdevs <prefix><i> under error bdevs; returns the EE_ names."""
+        size_mb = size_mb or self.args.leg_mb
+        out = []
+        for i in range(start, start + n):
+            base = '%s%d' % (prefix, i)
+            self.c.call('bdev_malloc_create', {'name': base,
+                                               'num_blocks': size_mb * MiB // common.LEG_BLOCK_SIZE,
+                                               'block_size': common.LEG_BLOCK_SIZE})
+            self.c.call('bdev_error_create', {'base_name': base})
+            out.append('EE_' + base)
+        log('legs: %s (%d MiB each)', ', '.join(out), size_mb)
+        return out
+
+    def inject(self, bdev, io_type, error_type, num=1, **kw):
+        params = {'name': bdev, 'io_type': io_type, 'error_type': error_type, 'num': int(num)}
+        params.update(kw)
+        self.c.call('bdev_error_inject_error', params)
+        log('inject on %s: %s %s x%d %s', bdev, io_type, error_type, num, kw or '')
+
+    def clear(self, bdev):
+        self.c.call('bdev_error_inject_error', {'name': bdev, 'io_type': 'clear',
+                                                'error_type': 'failure', 'num': 0})
+
+    def resume(self, bdev):
+        self.c.call('bdev_error_resume_pending', {'name': bdev})
+
+    # -- mirrors -------------------------------------------------------------
+
+    def create(self, name, legs, region_size=MiB, term=1, group='g1', **opt):
+        st = self.c.dnv_mirror_create(name, legs, region_size, term, group, **opt)
+        if not isinstance(st, dict) or 'region_count' not in st:
+            st = mirror_status(self.c, name)
+        geo = common.Geometry(st)
+        self.models[name] = DataModel(geo, name)
+        log('created %s over %s: %r', name, legs, geo)
+        return st
+
+    def start(self, name, legs, term=1, group='g1', **opt):
+        st = self.agent.start_mirror(self.c, name, legs, term, group, **opt)
+        if name not in self.models:
+            self.models[name] = DataModel(common.Geometry(st), name)
+        return st
+
+    def st(self, name=MIRROR):
+        return mirror_status(self.c, name)
+
+    def stop(self, name=MIRROR):
+        log('orderly stop of %s', name)
+        self.c.dnv_mirror_stop(name)
+        wait_mirror_gone(self.c, name, 30)
+
+    def delete(self, name=MIRROR):
+        log('delete of %s (writes nothing: the next start is unclean)', name)
+        self.c.dnv_mirror_delete(name)
+        wait_mirror_gone(self.c, name, 30)
+
+    def rate(self, name, mib_s):
+        self.c.dnv_mirror_set_options(name, rate_mib_s=mib_s)
+
+    def responder(self, name, regions_fn):
+        return self.agent.responder(self.proc.sock, name, regions_fn)
+
+
+def slot_of(st, bdev):
+    lg = leg_by_bdev(st, bdev)
+    return lg.get('slot') if lg else None
+
+
+def wait_counter(x, name, cname, minimum, timeout, desc):
+    return wait_until(lambda: (counter(x.st(name), cname, 0) or 0) >= minimum, timeout, 0.1, desc)
+
+
+def assert_refused(fn, what):
+    """fn must raise an RpcError; returns its message."""
+    try:
+        fn()
+    except Exception as e:  # noqa: BLE001
+        if common.is_rpc_error(e) or isinstance(e, StartRefused):
+            msg = getattr(e, 'rpc_message', None) or getattr(e, 'message', str(e))
+            log('%s refused as expected: %s', what, msg)
+            return msg
+        raise
+    raise TestFail('%s was expected to be refused but succeeded' % what)
+
+
+def leg_mode_at_request(req, bdev):
+    for (_slot, b, state, mode) in req['legs']:
+        if b == bdev:
+            return state, str(mode or '')
+    return None, ''
+
+
+# ---------------------------------------------------------------------------
+# Superblocks read from the legs themselves (sbdecode.py, DESIGN 3.2)
+# ---------------------------------------------------------------------------
+
+def leg_sb(x, bdev):
+    """The superblock on leg bdev (its valid slot with the larger key), read from the leg now."""
+    return sbdecode.leg_superblock(x.c, bdev)
+
+
+def leg_sbs(x, bdevs, what=''):
+    """{bdev: superblock} of several legs, logged."""
+    out = {}
+    for b in bdevs:
+        out[b] = leg_sb(x, b)
+        log('superblock on %s%s: %s', b, (' ' + what) if what else '', out[b].describe())
+    return out
+
+
+def leg_uuids(st, bdevs):
+    return dict((b, (leg_by_bdev(st, b).get('uuid') or '').lower()) for b in bdevs)
+
+
+def check_sb(sb, bdev, what, gen=None, healthy=None, states=None, source=None, own_uuid=None):
+    """Assert fields of the superblock read from leg bdev; what names the change it should be.
+
+    healthy: the exact set of healthy slots; states: {slot: member state};
+    source: the resync source slot (sbdecode.NO_SOURCE for none).
+    """
+    pre = '%s: the superblock on %s (%s)' % (what, bdev, sb.describe())
+    # DESIGN 3.2: generation g goes to slot g mod 2.
+    check(sb.slot_index == sb.generation % 2, '%s sits in slot %s; generation %d belongs in slot %s'
+          % (pre, 'AB'[sb.slot_index], sb.generation, 'AB'[sb.generation % 2]))
+    if gen is not None:
+        check(sb.generation == gen, '%s has generation %d, expected %d' % (pre, sb.generation, gen))
+    if healthy is not None:
+        check(sb.healthy_slots() == set(healthy), '%s names slots %s healthy, expected %s'
+              % (pre, sorted(sb.healthy_slots()), sorted(healthy)))
+    for slot, state in sorted((states or {}).items()):
+        check(sb.state(slot) == state, '%s marks slot %d %s, expected %s'
+              % (pre, slot, sb.state_name(slot), sbdecode.STATE_NAMES[state]))
+    if source is not None:
+        check(sb.resync_source == source, '%s records resync source %s, expected %s'
+              % (pre, sb.resync_source, source))
+    if own_uuid is not None:
+        check(sb.leg_uuid == own_uuid, '%s carries leg UUID %s, the leg is %s' % (pre, sb.leg_uuid, own_uuid))
+
+
+def wait_recorded_source(x, bdev, source, timeout=10.0):
+    """Wait until the superblock on leg bdev records resync source `source` (DESIGN 8.4); return it.
+
+    The change may be merged into the exclusion superblock or follow it.
+    """
+    last = {}
+
+    def probe():
+        sb = leg_sb(x, bdev)
+        last['sb'] = sb
+        return sb if sb.resync_source == source else None
+    try:
+        return wait_until(probe, timeout, 0.1, 'the superblock on %s to record resync source %s'
+                          % (bdev, source))
+    except TestFail as e:
+        raise TestFail('%s; last superblock there: %s' % (e, last['sb'].describe() if 'sb' in last else '-'))
+
+
+# ---------------------------------------------------------------------------
+# The tests (TEST_PLAN.md 4, items 1-15; 16-18 from the design review)
+# ---------------------------------------------------------------------------
+
+def t01_write_failure_one_leg(x):
+    """Write failure on one leg: excluded before the write completes, next superblock no longer
+    calls it healthy, its missed map has the region."""
+    c = x.c
+    legs = x.make_legs(2)
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    d.write_many(c, range(8))
+    st0 = x.st()
+    gen0 = st0['durable_generation']
+    s0, s1 = slot_of(st0, legs[0]), slot_of(st0, legs[1])
+    x.inject(legs[1], 'write', 'failure', 1)
+    seed = SEEDS.one()
+    res = checker.io(c, MIRROR, 'write', d.geo.region_lba(5), d.geo.rb, seed)
+    check(status_ok(res), 'a write that failed on one of two healthy legs must complete successfully: %s'
+          % describe_io(res))
+    d.set(5, seed)
+    # Review finding t01-ack-before-exclusion-undetectable: read what is on the
+    # surviving leg right after the write returned. RPCs run in order on the
+    # app thread, so this read is submitted after the write completed; the
+    # exclusion superblock must already be there (DESIGN 5.2 step 7, 9.1 step
+    # 3: acknowledged only once the superblock that no longer calls the leg
+    # healthy is durable), and not on the failed leg (6.3: written to H - F).
+    sb0 = leg_sb(x, legs[0])
+    check_sb(sb0, legs[0], 'right after the write was acknowledged', healthy={s0}, states={s1: OUT})
+    check(sb0.generation > gen0, 'the superblock on %s right after the acknowledgement is generation %d, '
+          'not newer than %d: the write completed before the exclusion superblock was durable'
+          % (legs[0], sb0.generation, gen0))
+    sb1 = leg_sb(x, legs[1])
+    check(sb1.generation <= gen0, 'the failed leg %s received the exclusion superblock (%s); DESIGN 6.3 '
+          'writes it to H - F only' % (legs[1], sb1.describe()))
+    st = x.st()
+    log('right after the write: %s', describe_status(st))
+    # DESIGN 5.2 step 7 / 9.1: the exclusion superblock is durable before the write completes.
+    check(leg_state(st, legs[1]) in ('out', 'failing'),
+          'leg %s is %s right after the write completed' % (legs[1], leg_state(st, legs[1])))
+    check(st['durable_generation'] > gen0,
+          'durable generation %s did not grow past %s: the write completed before the exclusion '
+          'superblock was durable' % (st['durable_generation'], gen0))
+    st = wait_leg_state(c, MIRROR, legs[1], 'out', 5)
+    lg = leg_by_bdev(st, legs[1])
+    check('write' in failure_reason(lg).lower(), 'failure reason %r should name a write error'
+          % failure_reason(lg))
+    check(lg.get('missed_regions') == 1, 'missed map should hold region 5 only, has %r'
+          % lg.get('missed_regions'))
+    check(healthy_bdevs(st) == [legs[0]], 'healthy legs %s, expected [%s]' % (healthy_bdevs(st), legs[0]))
+    d.write(c, 6)
+    lg = leg_by_bdev(x.st(), legs[1])
+    check(lg.get('missed_regions') == 2, 'a write after the exclusion must mark the out leg: missed %r'
+          % lg.get('missed_regions'))
+    d.verify(c)
+    # The superblock no longer calls the leg healthy: a start given only the
+    # other leg passes the start rule (DESIGN 7.2 step 4).
+    x.stop()
+    st = x.start(MIRROR, [legs[0]])
+    check(not st['resync'].get('active'), 'the start after an orderly stop must be clean: %s'
+          % describe_status(st))
+    check(healthy_bdevs(st) == [legs[0]], 'healthy after restart: %s' % healthy_bdevs(st))
+    d.verify(c)
+
+
+def t02_write_failure_all_legs(x):
+    """Write failure on every healthy leg: fails upward, region unverified, next read equalizes it,
+    an orderly stop then writes no orderly flag."""
+    c = x.c
+    legs = x.make_legs(2)
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    d.write_many(c, range(8))
+    eq0 = counter(x.st(), 'equalized_regions', 0) or 0
+    for lg in legs:
+        x.inject(lg, 'write', 'failure', 1)
+    res = checker.io(c, MIRROR, 'write', d.geo.region_lba(3), d.geo.rb, SEEDS.one())
+    check(not status_ok(res), 'a write that failed on every healthy leg must fail upward, got %s'
+          % describe_io(res))
+    st = x.st()
+    log('after the failed write: %s', describe_status(st))
+    check(st.get('no_orderly') is True, 'no_orderly must be set (DESIGN 5.2 step 8): %r'
+          % st.get('no_orderly'))
+    check(sorted(healthy_bdevs(st)) == sorted(legs),
+          'the owner must not fail legs when a write failed on all of them: healthy %s' % healthy_bdevs(st))
+    unv = st['resync'].get('unverified', 0) or 0
+    eq1 = counter(st, 'equalized_regions', 0) or 0
+    if unv < 1 and eq1 <= eq0:
+        log('note: status reports no unverified region right after the failed write (unverified %s, '
+            'equalized %s -> %s); the equalize count below decides', unv, eq0, eq1)
+    # The next read equalizes the region first (the region was marked
+    # unverified); the failed write did not land.
+    d.verify(c, [3])
+    wait_counter(x, MIRROR, 'equalized_regions', eq0 + 1, 10,
+                 'region 3 to be equalized (a write that failed on every healthy leg must make its '
+                 'region unverified, DESIGN 5.2 step 8)')
+    wait_until(lambda: (x.st()['resync'].get('unverified', 0) or 0) == 0, 30, 0.2,
+               'no region to be unverified')
+    checker.assert_legs_equal(c, x.st(), [3])
+    x.stop()
+    st = x.start(MIRROR, legs, rate_mib_s=1)
+    rs = st['resync']
+    check(rs.get('active') or (rs.get('unverified') or 0) > 0,
+          'the start after a stop with no_orderly set must be unclean (resync): %s' % describe_status(st))
+    x.rate(MIRROR, 0)
+    wait_resync_done(c, MIRROR, 120)
+    d.verify(c)
+    checker.assert_legs_equal(c, x.st(), d.regions())
+
+
+def t03_read_failure(x):
+    """Read failure: served from another leg, the leg is failed, its region is marked."""
+    c = x.c
+    legs = x.make_legs(2)
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    d.write_many(c, range(8))
+    rr0 = counter(x.st(), 'read_retries', 0) or 0
+    failed = None
+    for target in legs:   # the mirror may prefer either leg for reads
+        x.inject(target, 'read', 'failure', 1)
+        for _i in range(30):
+            d.verify(c, [2])   # every read must return the right data
+            if leg_state(x.st(), target) != 'healthy':
+                failed = target
+                break
+        if failed:
+            break
+        x.clear(target)
+        log('no read reached %s; trying the other leg', target)
+    check(failed, 'no read reached a leg with an injected read failure after 60 reads')
+    st = wait_leg_state(c, MIRROR, failed, 'out', 5)
+    lg = leg_by_bdev(st, failed)
+    log('after the read failure: %s', describe_status(st))
+    check('read' in failure_reason(lg).lower(), 'failure reason %r should name a read error'
+          % failure_reason(lg))
+    check(isinstance(lg.get('missed_regions'), int) and lg['missed_regions'] >= 1,
+          "the failed read's region must be in the leg's missed map, missed %r" % lg.get('missed_regions'))
+    rr = counter(st, 'read_retries')
+    if rr is not None:
+        check(rr > rr0, 'read_retries did not grow (%s -> %s)' % (rr0, rr))
+    check(healthy_bdevs(st) == [b for b in legs if b != failed], 'healthy %s' % healthy_bdevs(st))
+    d.verify(c)
+
+
+def t04_deadline(x):
+    """Held IO past the deadline: reset, exclusion, completion of the held write's parent."""
+    c = x.c
+    legs = x.make_legs(2)
+    deadline_ms = 1000
+    x.create(MIRROR, legs, deadline_ms=deadline_ms)
+    d = x.models[MIRROR]
+    d.write_many(c, range(8))
+    st0 = x.st()
+    gen0 = st0['durable_generation']
+    s0, s1 = slot_of(st0, legs[0]), slot_of(st0, legs[1])
+    x.inject(legs[1], 'write', 'pending', 1)
+    seed = SEEDS.one()
+    t0 = time.monotonic()
+    res = checker.io(c, MIRROR, 'write', d.geo.region_lba(4), d.geo.rb, seed, timeout_ms=30000)
+    el = time.monotonic() - t0
+    log('held write completed after %.2f s: %s', el, describe_io(res))
+    check(status_ok(res), 'the write held on one leg must complete successfully after the deadline: %s'
+          % describe_io(res))
+    d.set(4, seed)
+    # As in test 1 (review finding t01-ack-before-exclusion-undetectable): the
+    # exclusion superblock is on the surviving leg when the write returns.
+    sb0 = leg_sb(x, legs[0])
+    check_sb(sb0, legs[0], 'right after the held write was acknowledged', healthy={s0}, states={s1: OUT})
+    check(sb0.generation > gen0, 'the superblock on %s right after the acknowledgement is generation %d, '
+          'not newer than %d: the write completed before the exclusion superblock was durable'
+          % (legs[0], sb0.generation, gen0))
+    check(el >= deadline_ms / 1000.0 * 0.8, 'the write completed after %.2f s, before the %d ms deadline '
+          'could have ended the held leg IO' % (el, deadline_ms))
+    check(el <= deadline_ms / 1000.0 + 6.0, 'the write took %.2f s (deadline %d ms)' % (el, deadline_ms))
+    st = wait_leg_state(c, MIRROR, legs[1], 'out', 5)
+    lg = leg_by_bdev(st, legs[1])
+    log('after the deadline: %s', describe_status(st))
+    resets = max(int(lg.get('resets') or 0), int(counter(st, 'resets', 0) or 0))
+    check(resets >= 1, 'no leg reset recorded (leg resets %r, counters.resets %r)'
+          % (lg.get('resets'), counter(st, 'resets')))
+    if 'deadline' not in failure_reason(lg).lower():
+        log('note: failure reason is %r (expected the deadline)', failure_reason(lg))
+    check(isinstance(lg.get('missed_regions'), int) and lg['missed_regions'] >= 1,
+          'missed map of the held leg should hold region 4: %r' % lg.get('missed_regions'))
+    d.verify(c)
+
+
+def t05_readd_with_map(x):
+    """Re-add with a map: only missed regions copied; writes during the copy reach the filling leg;
+    a write failing on it marks its region again; promotion."""
+    c = x.c
+    legs = x.make_legs(2)
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    geo = d.geo
+    d.write_many(c, range(16))
+    c.dnv_mirror_fail_leg(MIRROR, legs[1])
+    st = wait_leg_state(c, MIRROR, legs[1], 'out', 10)
+    check(leg_by_bdev(st, legs[1]).get('missed_regions') == 0, 'fresh missed map should be empty: %r'
+          % leg_by_bdev(st, legs[1]).get('missed_regions'))
+    missed = list(range(2, 10))
+    for r in missed:
+        d.write(c, r)
+    st = x.st()
+    check(leg_by_bdev(st, legs[1]).get('missed_regions') == len(missed),
+          'missed map should hold %d regions: %r' % (len(missed), leg_by_bdev(st, legs[1]).get('missed_regions')))
+    cp0 = counter(st, 'copied_regions', 0) or 0
+    x.rate(MIRROR, 1)   # 1 MiB/s: the catch-up of 8 regions takes about 8 s
+    c.dnv_mirror_readd_leg(MIRROR, legs[1])
+    st = wait_leg_state(c, MIRROR, legs[1], 'filling', 5)
+    lg = leg_by_bdev(st, legs[1])
+    fill = lg.get('fill') or {}
+    log('filling: %s', describe_status(st))
+    check('catch' in str(fill.get('mode', '')).lower(), 'a re-add with a missed map must catch up, mode %r'
+          % fill.get('mode'))
+    if fill.get('total') is not None:
+        check(int(fill['total']) == len(missed), 'catch-up total %r, missed %d' % (fill['total'], len(missed)))
+    check(not (st.get('data_bitmap') or {}).get('wanted'), 'a catch-up must not ask for a data bitmap')
+    # A write during the copy, to a region not in the map, must reach the filling leg.
+    d.write(c, 12)
+    # A write that fails on the filling leg completes and marks its region again.
+    x.inject(legs[1], 'write', 'failure', 1)
+    d.write(c, 13)
+    st = x.st()
+    lg = leg_by_bdev(st, legs[1])
+    log('after the writes during the copy: %s', describe_status(st))
+    check(lg['state'] in ('filling', 'out'), 'the fill ended before the writes during the copy (state %s); '
+          'the test needs a slower copy' % lg['state'])
+    if lg['state'] == 'out':
+        # The injected failure hit a copy write (FILL_IO): the fill stopped and kept its map.
+        log('the injected failure hit a copy write (reason %s); re-adding', failure_reason(lg))
+        check(isinstance(lg.get('missed_regions'), int) and lg['missed_regions'] >= 1,
+              'the fill stopped but its map was not kept: %r' % lg.get('missed_regions'))
+        x.clear(legs[1])
+        c.dnv_mirror_readd_leg(MIRROR, legs[1])
+    x.rate(MIRROR, 0)
+    st = wait_leg_state(c, MIRROR, legs[1], 'healthy', 60)
+    log('promoted: %s', describe_status(st))
+    check(sorted(healthy_bdevs(st)) == sorted(legs), 'healthy %s' % healthy_bdevs(st))
+    cp = counter(st, 'copied_regions')
+    if cp is not None:
+        n = cp - cp0
+        check(len(missed) <= n <= len(missed) + 4,
+              'a catch-up must copy only the missed regions (plus regions marked again): copied %d, missed %d'
+              % (n, len(missed)))
+        check(n < geo.region_count // 2, 'copied %d of %d regions' % (n, geo.region_count))
+    checker.assert_legs_equal(c, st, d.regions(), what='after the catch-up')
+    d.verify(c)
+
+
+def t06_readd_without_map_and_add(x):
+    """Re-add without a map (compare) and add of an empty leg (copy): the data bitmap is asked for
+    after the drain (leg already filling)."""
+    c = x.c
+    legs = x.make_legs(3)
+    x.create(MIRROR, legs[:2])
+    d = x.models[MIRROR]
+    d.write_many(c, range(12))
+    c.dnv_mirror_fail_leg(MIRROR, legs[1])
+    wait_leg_state(c, MIRROR, legs[1], 'out', 10)
+    for r in (1, 4, 7):
+        d.write(c, r)
+    x.delete()   # unclean: the missed map is lost
+    st = x.start(MIRROR, legs[:2])
+    lg = leg_by_bdev(st, legs[1])
+    check(lg is not None and lg['state'] == 'out', 'leg %s should be out after the start: %s'
+          % (legs[1], describe_status(st)))
+    check(lg.get('missed_regions') == 'unknown', 'history of the out leg should be unknown: %r'
+          % lg.get('missed_regions'))
+    wait_resync_done(c, MIRROR, 60)
+    written = set(d.regions())
+    resp = x.responder(MIRROR, lambda _st: written)
+    cmp0 = counter(x.st(), 'compared_regions', 0) or 0
+    c.dnv_mirror_readd_leg(MIRROR, legs[1])
+    st = wait_leg_state(c, MIRROR, legs[1], 'healthy', 60)
+    check(resp.requests, 'a re-add without a map must ask for the data bitmap (errors: %s)' % resp.errors)
+    state, mode = leg_mode_at_request(resp.requests[0], legs[1])
+    check(state == 'filling', 'the data bitmap must be asked for after the leg is filling (9.2), leg '
+          'was %s' % state)
+    check('compare' in mode.lower() or not mode, 'a re-add without a map must compare, mode %r' % mode)
+    cmp = counter(st, 'compared_regions')
+    if cmp is not None:
+        check(cmp - cmp0 >= len(written), 'compared %d regions, data bitmap had %d' % (cmp - cmp0, len(written)))
+    checker.assert_legs_equal(c, st, d.regions(), what='after the compare')
+    d.verify(c)
+    # A stale token is refused (DESIGN_ISSUES 10).
+    assert_refused(lambda: give_bitmap(c, MIRROR, 987654321, d.geo.region_count, written),
+                   'a data bitmap with a stale token')
+    # Add an empty leg: copy of the data bitmap's regions.
+    n0 = len(resp.requests)
+    cp0 = counter(x.st(), 'copied_regions', 0) or 0
+    c.dnv_mirror_add_leg(MIRROR, legs[2])
+    st = wait_leg_state(c, MIRROR, legs[2], 'healthy', 60)
+    check(len(resp.requests) > n0, 'adding an empty leg must ask for the data bitmap')
+    state, mode = leg_mode_at_request(resp.requests[n0], legs[2])
+    check(state == 'filling', 'bitmap asked while the new leg was %s (expected filling)' % state)
+    check('copy' in mode.lower() or not mode, 'an add must copy, mode %r' % mode)
+    cp = counter(st, 'copied_regions')
+    if cp is not None:
+        check(cp - cp0 >= len(written), 'copied %d regions, data bitmap had %d' % (cp - cp0, len(written)))
+    check(sorted(healthy_bdevs(st)) == sorted(legs), 'healthy %s' % healthy_bdevs(st))
+    checker.assert_legs_equal(c, st, d.regions(), what='after the add')
+    d.verify(c)
+
+
+def t07_replace(x):
+    """Replace: completes; Y failing halfway rolls back; the deadline passing rolls back."""
+    c = x.c
+    legs = x.make_legs(5)
+    x.create(MIRROR, legs[:2])
+    d = x.models[MIRROR]
+    geo = d.geo
+    d.write_many(c, range(20))
+    written = set(d.regions())
+    resp = x.responder(MIRROR, lambda _st: written)
+
+    log('(a) replace %s by %s', legs[1], legs[2])
+    c.dnv_mirror_replace_leg(MIRROR, legs[1], legs[2], 120)
+
+    def replaced():
+        st = x.st()
+        return st if leg_state(st, legs[2]) == 'healthy' and leg_state(st, legs[1]) is None else None
+    st = wait_until(replaced, 60, 0.2, 'the replace of %s by %s to finish' % (legs[1], legs[2]))
+    check(sorted(healthy_bdevs(st)) == sorted([legs[0], legs[2]]), 'healthy %s' % healthy_bdevs(st))
+    checker.assert_legs_equal(c, st, d.regions(), what='after the replace')
+
+    log('(b) replace %s by %s; %s fails halfway', legs[2], legs[3], legs[3])
+    x.rate(MIRROR, 1)
+    c.dnv_mirror_replace_leg(MIRROR, legs[2], legs[3], 120)
+
+    def copied_some():
+        lg = leg_by_bdev(x.st(), legs[3])
+        fill = (lg or {}).get('fill') or {}
+        return lg and lg['state'] == 'filling' and int(fill.get('done') or 0) >= 2
+    wait_until(copied_some, 40, 0.2, 'the copy to %s to pass 2 regions' % legs[3])
+    x.inject(legs[3], 'write', 'failure', 1000000)
+
+    def dropped(bdev):
+        st = x.st()
+        return st if leg_state(st, bdev) is None else None
+    st = wait_until(lambda: dropped(legs[3]), 30, 0.2, '%s to be dropped after its failure' % legs[3])
+    log('after the rollback: %s', describe_status(st))
+    check(sorted(healthy_bdevs(st)) == sorted([legs[0], legs[2]]),
+          'X must stay healthy when Y fails: healthy %s' % healthy_bdevs(st))
+    x.clear(legs[3])
+    d.write(c, 3)
+    d.verify(c)
+    checker.assert_legs_equal(c, st, d.regions(), what='after the rollback')
+
+    log('(c) replace %s by %s with a 3 s deadline and a slow copy of every region', legs[2], legs[4])
+    resp.provider = lambda _st: range(geo.region_count)
+    t0 = time.monotonic()
+    c.dnv_mirror_replace_leg(MIRROR, legs[2], legs[4], 3)
+    wait_until(lambda: leg_state(x.st(), legs[4]) == 'filling', 3, 0.05, '%s to be filling' % legs[4])
+    st = wait_until(lambda: dropped(legs[4]), 20, 0.2, '%s to be dropped at the deadline' % legs[4])
+    el = time.monotonic() - t0
+    log('dropped after %.1f s: %s', el, describe_status(st))
+    check(el >= 2.5, 'Y was dropped after %.1f s, before its 3 s deadline' % el)
+    check(el <= 3 + 8, 'Y was dropped only after %.1f s (deadline 3 s)' % el)
+    check(sorted(healthy_bdevs(st)) == sorted([legs[0], legs[2]]),
+          'X must stay healthy when the deadline passes: healthy %s' % healthy_bdevs(st))
+    x.rate(MIRROR, 0)
+    d.verify(c)
+    checker.assert_legs_equal(c, x.st(), d.regions())
+
+
+def t08_remove(x):
+    """Remove: the removed leg's own superblock marks it removed; a start given it refuses it."""
+    c = x.c
+    legs = x.make_legs(3)
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    d.write_many(c, range(8))
+    st0 = x.st()
+    uuid2 = (leg_by_bdev(st0, legs[2]).get('uuid') or '').lower()
+    s0, s1, s2 = (slot_of(st0, b) for b in legs)
+    c.dnv_mirror_remove_leg(MIRROR, legs[2])
+    st = wait_until(lambda: (lambda s: s if leg_state(s, legs[2]) is None else None)(x.st()), 15, 0.1,
+                    '%s to be removed' % legs[2])
+    check(sorted(healthy_bdevs(st)) == sorted(legs[:2]), 'healthy %s' % healthy_bdevs(st))
+    # Review finding t08-removed-copy-unchecked (DESIGN 6.3, 9.5, DESIGN_ISSUES
+    # 11): the remaining legs' copy of the remove superblock shows the slot
+    # empty; the removed leg's own copy (written once that one is durable)
+    # marks its own slot removed. Read from the legs, not inferred from a
+    # refused start (which refuses a non-member just the same).
+    rem = leg_sbs(x, legs[:2], 'after the remove')
+    for b in legs[:2]:
+        check_sb(rem[b], b, 'the remove superblock', gen=rem[legs[0]].generation, healthy={s0, s1},
+                 states={s2: EMPTY})
+        check(rem[b].slot_of(uuid2) is None, 'the remove superblock on %s still lists the removed leg %s'
+              % (b, uuid2))
+
+    def tombstone():
+        sb = leg_sb(x, legs[2])
+        return sb if sb.slot_of(uuid2) == s2 and sb.state(s2) == REMOVED else None
+    try:
+        tsb = wait_until(tombstone, 10, 0.2, 'the removed leg %s to carry its own "removed" superblock'
+                         % legs[2])
+    except TestFail as e:
+        raise TestFail('%s; its superblock: %s' % (e, sbdecode.leg_pick(c, legs[2]).describe()))
+    check_sb(tsb, legs[2], "the removed leg's own copy", own_uuid=uuid2)
+    check(tsb.generation >= rem[legs[0]].generation, "the removed leg's own copy (%s) is older than the "
+          'remove superblock (generation %d)' % (tsb.describe(), rem[legs[0]].generation))
+    if tsb.generation == rem[legs[0]].generation:
+        # DESIGN 3.2: the same superblock on every leg, except the leg UUID and
+        # the removed leg's own slot.
+        check(tsb.own_removed_as_empty() == rem[legs[0]].shared_fields(),
+              "the removed leg's own copy differs from the remove superblock beyond its own slot: "
+              '%s vs %s' % (tsb.describe(), rem[legs[0]].describe()))
+    log('the removed leg %s marks itself removed: %s', legs[2], tsb.describe())
+    d.write(c, 9)
+    d.verify(c)
+    x.stop()
+    try:
+        x.start(MIRROR, legs)
+    except StartRefused as e:
+        msg = e.rpc_message
+        check(legs[2] in msg or (uuid2 and uuid2 in msg.lower()),
+              'the refusal should name the removed leg %s (%s): %r' % (legs[2], uuid2, msg))
+    else:
+        raise TestFail('a start given the removed leg %s must be refused' % legs[2])
+    st = x.start(MIRROR, legs[:2])
+    check(sorted(healthy_bdevs(st)) == sorted(legs[:2]), 'healthy %s' % healthy_bdevs(st))
+    d.verify(c)
+
+
+def t09_unclean_start(x):
+    """Unclean start: every region unverified; reads of unverified regions are equalized first;
+    the data bitmap narrows the resync; source loss and the recorded source change."""
+    c = x.c
+    legs = x.make_legs(3)
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    geo = d.geo
+    far = min(50, geo.region_count - 1)
+    d.write_many(c, list(range(10)) + [far])
+    x.delete()
+    # Make leg 2 differ in regions 7 and far (written directly, no mirror holds it).
+    for r in (7, far):
+        checker.write_leg_blocks(c, legs[2], geo.data_off + geo.region_lba(r), geo.rb, SEEDS.one())
+    st = x.start(MIRROR, legs, rate_mib_s=1)
+    rs = st['resync']
+    log('after the unclean start: %s', describe_status(st))
+    check(rs.get('active'), 'an unclean start must run a resync')
+    check((rs.get('unverified') or 0) >= geo.region_count - 3,
+          'every region must be unverified after an unclean start: %s of %d' % (rs.get('unverified'),
+                                                                                geo.region_count))
+    check(rs.get('source_slot') == slot_of(st, legs[0]), 'resync source should be the lowest healthy slot '
+          '%s, is %s' % (slot_of(st, legs[0]), rs.get('source_slot')))
+    checker.assert_legs_differ(c, st, far, [legs[0], legs[2]])
+    # A read of an unverified region far ahead of the resync is equalized first.
+    d.verify(c, [far])
+    st = x.st()
+    check((st['resync'].get('position') or 0) < far, 'the resync reached region %d already (position %s); '
+          'the read-triggered equalize was not tested' % (far, st['resync'].get('position')))
+    checker.assert_legs_equal(c, st, [far], legs, 'after the read of an unverified region')
+    # Token 0 narrows the resync to the regions with data (8.2).
+    give_bitmap(c, MIRROR, 0, geo.region_count, d.regions())
+    st = x.st()
+    check((st['resync'].get('unverified') or 0) <= len(d.regions()),
+          'the data bitmap must narrow the resync to %d regions: unverified %s'
+          % (len(d.regions()), st['resync'].get('unverified')))
+    # Source loss: the lowest healthy slot becomes the source, recorded with a superblock.
+    gen = st['durable_generation']
+    s0, s1, s2 = (slot_of(st, b) for b in legs)
+    # Review finding t09-source-change-check-vacuous: read the recorded source
+    # from the legs. The unclean start's superblock names slot s0 (7.2 step 6).
+    for b, sb in leg_sbs(x, legs, 'before the source loss').items():
+        check_sb(sb, b, 'the unclean start superblock', gen=gen, source=s0)
+    c.dnv_mirror_fail_leg(MIRROR, legs[0])
+    st = wait_leg_state(c, MIRROR, legs[0], 'out', 10)
+    log('after the source loss: %s', describe_status(st))
+    check(st['resync'].get('active'), 'the resync ended before the source could be lost; test needs a '
+          'slower resync')
+    check(st['resync'].get('source_slot') == slot_of(st, legs[1]),
+          'new source should be slot %s, is %s' % (slot_of(st, legs[1]), st['resync'].get('source_slot')))
+    check(st['durable_generation'] > gen, 'the source change must be recorded in a superblock')
+    # DESIGN 8.4 / REQUIREMENTS R6: the durable superblock on the remaining
+    # healthy legs records the new source (and the old source out); the failed
+    # leg did not receive it (6.3).
+    wait_recorded_source(x, legs[1], s1)
+    st = x.st()
+    sbs = leg_sbs(x, legs, 'after the source loss')
+    for b in legs[1:]:
+        check_sb(sbs[b], b, 'the superblock after the source loss', gen=st['durable_generation'],
+                 healthy={s1, s2}, states={s0: OUT}, source=s1)
+    check(sbs[legs[0]].generation == gen, 'the failed source %s received a later superblock: %s'
+          % (legs[0], sbs[legs[0]].describe()))
+    x.rate(MIRROR, 0)
+    st = wait_resync_done(c, MIRROR, 120)
+    checker.assert_legs_equal(c, st, d.regions(), [legs[1], legs[2]], 'after the resync')
+    d.verify(c)
+
+
+def t10_orderly_stop_clean_start(x):
+    """Orderly stop and clean start: no resync, saved maps reloaded; each reason to ignore them
+    falls back to a full compare."""
+    c = x.c
+    legs = x.make_legs(3)
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    geo = d.geo
+    d.write_many(c, range(10))
+    resp = x.responder(MIRROR, lambda _st: set(d.regions()))
+
+    def leg2_out_with_writes(regions):
+        c.dnv_mirror_fail_leg(MIRROR, legs[2])
+        wait_leg_state(c, MIRROR, legs[2], 'out', 10)
+        for r in regions:
+            d.write(c, r)
+
+    log('(a) clean start with a saved map')
+    leg2_out_with_writes((3, 4))
+    x.stop()
+    st = x.start(MIRROR, legs, rate_mib_s=1)
+    log('after the clean start: %s', describe_status(st))
+    check(not st['resync'].get('active'), 'a start after an orderly stop must not resync')
+    check((counter(st, 'equalized_regions', 0) or 0) == 0, 'a clean start equalized regions')
+    lg = leg_by_bdev(st, legs[2])
+    check(lg and lg['state'] == 'out' and lg.get('missed_regions') == 2,
+          'the saved missed map (2 regions) must be reloaded: %s' % describe_status(st))
+    x.rate(MIRROR, 0)
+    n0 = len(resp.requests)
+    cp0 = counter(st, 'copied_regions', 0) or 0
+    st = x.agent.readd_leg(c, MIRROR, legs[2], 60)
+    check(len(resp.requests) == n0, 'a catch-up from a saved map must not ask for a data bitmap')
+    cp = counter(st, 'copied_regions')
+    if cp is not None:
+        check(cp - cp0 == 2, 'the catch-up should copy the 2 saved regions, copied %d' % (cp - cp0))
+    checker.assert_legs_equal(c, st, d.regions())
+    d.verify(c)
+
+    log('(b) saved-map blocks damaged on every healthy leg: maps ignored')
+    leg2_out_with_writes((5,))
+    x.stop()
+    for lg in legs[:2]:
+        # Leg bytes 8192 to the data offset hold the saved maps (DESIGN 3.1).
+        checker.write_leg_blocks(c, lg, 2, min(geo.data_off - 2, checker.MAX_IO_BLOCKS), SEEDS.one())
+    st = x.start(MIRROR, legs, rate_mib_s=1)
+    log('after the start with damaged maps: %s', describe_status(st))
+    lg = leg_by_bdev(st, legs[2])
+    check(lg and lg.get('missed_regions') == 'unknown',
+          'damaged saved-map blocks must be ignored (missed map unknown): %r' % (lg or {}).get('missed_regions'))
+    x.rate(MIRROR, 0)
+    wait_resync_done(c, MIRROR, 60)
+    n0 = len(resp.requests)
+    st = x.agent.readd_leg(c, MIRROR, legs[2], 60)
+    check(len(resp.requests) > n0, 'without a map the re-add must compare over the data bitmap')
+    checker.assert_legs_equal(c, st, d.regions())
+    d.verify(c)
+
+    log('(c) the newest superblock of one healthy leg destroyed: its key differs, maps ignored')
+    leg2_out_with_writes((6,))
+    st = x.st()
+    orderly_gen = int(st['generation']) + 1   # the orderly-stop superblock's generation
+    x.stop()
+    checker.write_leg_blocks(c, legs[1], orderly_gen % 2, 1, SEEDS.one())   # slot gen mod 2 (DESIGN 3.2)
+    st = x.start(MIRROR, legs, rate_mib_s=1)
+    log('after the start with an older superblock on %s: %s', legs[1], describe_status(st))
+    check(st['resync'].get('active') or (st['resync'].get('unverified') or 0) > 0,
+          'a healthy leg whose superblock is older than the newest makes the start unclean')
+    lg = leg_by_bdev(st, legs[2])
+    check(lg and lg.get('missed_regions') == 'unknown', 'maps must be ignored: %r' % (lg or {}).get('missed_regions'))
+    x.rate(MIRROR, 0)
+    wait_resync_done(c, MIRROR, 120)
+    st = x.agent.readd_leg(c, MIRROR, legs[2], 60)
+    checker.assert_legs_equal(c, st, d.regions())
+    d.verify(c)
+
+    log('(d) unclean stop (delete): no maps')
+    leg2_out_with_writes((8,))
+    x.delete()
+    st = x.start(MIRROR, legs, rate_mib_s=1)
+    check(st['resync'].get('active'), 'a start after a delete must resync')
+    lg = leg_by_bdev(st, legs[2])
+    check(lg and lg.get('missed_regions') == 'unknown', 'no map after an unclean stop: %r'
+          % (lg or {}).get('missed_regions'))
+    x.rate(MIRROR, 0)
+    wait_resync_done(c, MIRROR, 120)
+    st = x.agent.readd_leg(c, MIRROR, legs[2], 60)
+    checker.assert_legs_equal(c, st, d.regions())
+    d.verify(c)
+
+
+def t11_refused_and_forced_start(x):
+    """Refused start (a healthy leg missing) names the leg; forced start; the left-out leg gets a
+    full compare."""
+    c = x.c
+    legs = x.make_legs(2)
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    d.write_many(c, range(8))
+    uuid1 = (leg_by_bdev(x.st(), legs[1]).get('uuid') or '').lower()
+    x.delete()
+    try:
+        x.start(MIRROR, [legs[0]])
+    except StartRefused as e:
+        check(e.missing == [uuid1], 'the refusal must name exactly the missing healthy leg %s; got %s '
+              '(message %r)' % (uuid1, e.missing, e.rpc_message))
+    else:
+        raise TestFail('a start without healthy leg %s must be refused' % legs[1])
+    check(not common.mirror_exists(c, MIRROR), 'a refused start must register nothing')
+    # DESIGN_ISSUES 15 (review finding forced-start-reused-term-outranked): a
+    # forced start needs a term larger than every term on the given legs.
+    assert_refused(lambda: x.start(MIRROR, [legs[0]], term=1, force=True),
+                   'a forced start that reuses term 1')
+    check(not common.mirror_exists(c, MIRROR), 'a refused forced start must register nothing')
+    st = x.start(MIRROR, [legs[0]], term=2, force=True)
+    log('after the forced start: %s', describe_status(st))
+    check(st.get('forced') is True, 'status must say the start was forced')
+    check(healthy_bdevs(st) == [legs[0]], 'healthy %s' % healthy_bdevs(st))
+    lg = leg_by_uuid(st, uuid1)
+    check(lg and lg['state'] == 'out', 'the left-out leg should be out: %r' % lg)
+    d.write(c, 3)
+    wait_resync_done(c, MIRROR, 60)
+    resp = x.responder(MIRROR, lambda _st: set(d.regions()))
+    st = x.agent.readd_leg(c, MIRROR, legs[1], 60)
+    check(resp.requests, 'a leg left out by a forced start must get a full compare (data bitmap)')
+    _state, mode = leg_mode_at_request(resp.requests[0], legs[1])
+    check('compare' in mode.lower() or not mode, 'fill mode %r, expected compare (never catch-up)' % mode)
+    checker.assert_legs_equal(c, st, d.regions())
+    d.verify(c)
+
+
+def t12_freeze(x):
+    """Freeze: IO fails at once and no further write reaches any leg (by name and by group)."""
+    c = x.c
+    legs = x.make_legs(4)
+    x.create('m0', legs[:2], group='gF')
+    x.create('m1', legs[2:], group='gF')
+    for m in ('m0', 'm1'):
+        x.models[m].write_many(c, range(4))
+    bases = [b[len('EE_'):] for b in legs]
+    c.dnv_mirror_freeze(name='m0')
+    st = wait_until(lambda: (lambda s: s if s['state'] == 'frozen' else None)(x.st('m0')), 5, 0.05,
+                    'm0 to be frozen')
+    check(x.st('m1')['state'] == 'running', 'freezing m0 by name must not freeze m1')
+    w0 = common.write_counts(c, legs + bases)
+    for op in ('write', 'read'):
+        t0 = time.monotonic()
+        res = checker.io(c, 'm0', op, 0, 8, SEEDS.one() if op == 'write' else None, timeout_ms=10000)
+        el = time.monotonic() - t0
+        check(not status_ok(res), 'a %s to a frozen mirror must fail, got %s' % (op, describe_io(res)))
+        check(el < 1.0, 'a %s to a frozen mirror must fail at once, took %.2f s' % (op, el))
+    assert_refused(lambda: c.dnv_mirror_fail_leg('m0', legs[0]), 'fail_leg on a frozen mirror')
+    time.sleep(3.0)   # more than a quarter lease: no probe, no superblock may be written
+    w1 = common.write_counts(c, legs + bases)
+    check(w1 == w0, 'writes reached the legs of a frozen mirror: %s -> %s' % (w0, w1))
+    c.dnv_mirror_freeze(lease_group='gF', term=1)
+    wait_until(lambda: x.st('m1')['state'] == 'frozen', 5, 0.05, 'm1 to be frozen by its group')
+    w2 = common.write_counts(c, legs + bases)
+    res = checker.io(c, 'm1', 'write', 0, 8, SEEDS.one(), timeout_ms=10000)
+    check(not status_ok(res), 'a write to group-frozen m1 must fail')
+    time.sleep(3.0)
+    x.delete('m0')
+    x.delete('m1')
+    w3 = common.write_counts(c, legs + bases)
+    check(w3 == w2, 'writes reached the legs after the group freeze or the delete: %s -> %s' % (w2, w3))
+
+
+def t13_lease_loss(x):
+    """Lease loss: every leg of a mirror held, the lease runs out, every mirror of the group
+    freezes, the lease reads lost (status lease.held)."""
+    c = x.c
+    legs = x.make_legs(5, size_mb=32)
+    lease_ms, deadline_ms = 2000, 1000
+    x.create('mA', legs[0:2], group='gL', lease_ms=lease_ms, deadline_ms=deadline_ms)
+    x.create('mB', legs[2:4], group='gL', lease_ms=lease_ms, deadline_ms=deadline_ms)
+    x.create('mC', legs[4:5], group='gOther', lease_ms=lease_ms, deadline_ms=deadline_ms)
+    for m in ('mA', 'mB', 'mC'):
+        x.models[m].write_many(c, range(2))
+    for lg in legs[0:2]:
+        x.inject(lg, 'all', 'pending', 1000000)
+    t0 = time.monotonic()
+    aid = checker.io_async(c, 'mA', 'write', 0, 8, SEEDS.one(), timeout_ms=60000)
+
+    def frozen():
+        a, b = x.st('mA'), x.st('mB')
+        return (a, b) if a['state'] == 'frozen' and b['state'] == 'frozen' else None
+    a, b = wait_until(frozen, 3 * lease_ms / 1000.0 + deadline_ms / 1000.0 + 10, 0.1,
+                      'mA and mB to freeze after the lease runs out')
+    el = time.monotonic() - t0
+    log('group gL froze %.1f s after the legs were held: %s', el, describe_status(a))
+    # Review finding t13-no-write-check-after-lease-freeze (DESIGN 11.3: a
+    # frozen mirror writes nothing, not even a superblock). Here mA's writer
+    # is normally stuck when the lease runs out (the exclusion superblock of
+    # the deadline-failed leg reached no leg of the durable healthy set, and
+    # DESIGN_ISSUES 9 retries it every second): the path most likely to keep
+    # writing. A superblock attempt is counted (sb_writes) when it starts,
+    # and none may start once the state reads frozen.
+    bases = [lg[len('EE_'):] for lg in legs[0:4]]
+    sbw_frozen = dict((m, counter(x.st(m), 'sb_writes')) for m in ('mA', 'mB'))
+    log('superblock writes at the freeze: %s (mA writer stuck: %s)', sbw_frozen, a.get('sb_stuck'))
+    # mB's legs hold nothing back, so any write to them shows at once.
+    w_frozen_b = common.write_counts(c, legs[2:4] + bases[2:4])
+    check(el <= 2 * lease_ms / 1000.0 + deadline_ms / 1000.0 + 4,
+          'the group froze only after %.1f s (lease %d ms, deadline %d ms)' % (el, lease_ms, deadline_ms))
+    check(a['lease'].get('held') is False and b['lease'].get('held') is False,
+          'the lease of group gL must read lost: %r %r' % (a['lease'], b['lease']))
+    st = x.st('mC')
+    check(st['state'] == 'running' and st['lease'].get('held') is True,
+          'a mirror of another group must keep running: %s' % describe_status(st))
+    t1 = time.monotonic()
+    res = checker.io(c, 'mB', 'write', 0, 8, SEEDS.one(), timeout_ms=10000)
+    check(not status_ok(res) and time.monotonic() - t1 < 1.0, 'a write to frozen mB must fail at once')
+    x.models['mC'].write(c, 1)
+    w_now_b = common.write_counts(c, legs[2:4] + bases[2:4])
+    check(w_now_b == w_frozen_b, 'writes reached the legs of mB (frozen with its group) while mA was '
+          'held: %s -> %s' % (w_frozen_b, w_now_b))
+    for lg in legs[0:2]:
+        x.clear(lg)
+        x.resume(lg)
+    try:
+        r = checker.io_wait(c, aid, 20)
+        log('the write in flight at the freeze ended: %s', describe_io(r))
+        check(not status_ok(r), 'the write held at the freeze must not succeed: %s' % describe_io(r))
+    except TestFail as e:
+        raise TestFail('the write in flight at the freeze never completed: %s' % e)
+    # IO that was in flight (held by the error bdev) at the freeze may land
+    # now (DESIGN 11.3 lets it finish); after that, nothing more: the watch
+    # spans several writer retry periods (1 s) and quarter-lease probes.
+    time.sleep(0.5)
+    w_base = common.write_counts(c, legs[0:4] + bases)
+    time.sleep(lease_ms / 1000.0 + 0.5)
+    w_end = common.write_counts(c, legs[0:4] + bases)
+    check(w_end == w_base, 'writes reached the legs of a mirror frozen by lease loss (stuck writer '
+          'path): %s -> %s' % (w_base, w_end))
+    sbw_end = dict((m, counter(x.st(m), 'sb_writes')) for m in ('mA', 'mB'))
+    check(sbw_end == sbw_frozen, 'superblock writes were started after the freeze: %s -> %s'
+          % (sbw_frozen, sbw_end))
+    check(x.st('mA')['state'] == 'frozen' and x.st('mA')['lease'].get('held') is False,
+          'a lost lease must never come back')
+    for m in ('mA', 'mB', 'mC'):
+        x.delete(m)
+    w_del = common.write_counts(c, legs[0:4] + bases)
+    check(w_del == w_end, 'the delete of a frozen mirror wrote to its legs: %s -> %s' % (w_end, w_del))
+
+
+def t14_scrub(x):
+    """Scrub: a corruption on one leg is found and reported, nothing changed; repair equalizes it."""
+    c = x.c
+    legs = x.make_legs(2)
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    geo = d.geo
+    d.write_many(c, range(10))
+    x.stop()
+    checker.write_leg_blocks(c, legs[1], geo.data_off + geo.region_lba(4) + 7, 1, SEEDS.one())
+    st = x.start(MIRROR, legs)
+    check(not st['resync'].get('active'), 'clean start expected')
+
+    def scrub_done():
+        st = x.st()
+        sc = st.get('scrub') or {}
+        return st if not sc.get('active') and int(sc.get('total') or 0) > 0 and \
+            int(sc.get('done') or 0) >= int(sc.get('total') or 0) else None
+    c.dnv_mirror_scrub(MIRROR, 'start')
+    st = wait_until(scrub_done, 120, 0.2, 'the scrub to finish')
+    sc = st['scrub']
+    log('scrub: %s', sc)
+    check(int(sc.get('mismatches') or 0) == 1 and 4 in (sc.get('regions') or []),
+          'the scrub must report exactly region 4: %r' % sc)
+    checker.assert_legs_differ(c, st, 4, legs)   # the scrub changes nothing
+    c.dnv_mirror_scrub(MIRROR, 'repair', regions=[4])
+    wait_until(lambda: not (x.st().get('scrub') or {}).get('active'), 30, 0.2, 'the repair to finish')
+    checker.assert_legs_equal(c, x.st(), [4], legs, 'after the repair')
+    d.verify(c)   # from the source leg (slot 0), which was not changed
+    c.dnv_mirror_scrub(MIRROR, 'start')
+    time.sleep(0.2)
+    st = wait_until(scrub_done, 120, 0.2, 'the second scrub to finish')
+    check(int(st['scrub'].get('mismatches') or 0) == 0, 'a scrub after the repair found %r'
+          % st['scrub'])
+
+
+def t15_load_with_faults(x):
+    """Data checking under load (dnvtest load with a journal) while faults are injected at random."""
+    c = x.c
+    args = x.args
+    legs = x.make_legs(3)
+    x.create(MIRROR, legs, deadline_ms=1000)
+    geo = x.models[MIRROR].geo
+    nreg = min(32, geo.region_count)
+    num = nreg * geo.rb
+    journal = os.path.join(x.run_dir, 'load15.journal')
+    # Review finding no-write-zeroes-unmap-coverage: 5% Write Zeroes and 5%
+    # Unmap through the mirror (DESIGN 5.1, 5.4: cut at region boundaries by
+    # the mirror, todo bits of out legs, completion of the parent). The legs
+    # are fresh malloc bdevs (zeroed), so the range starts as zeros; malloc
+    # also reads zeros after an Unmap, so the legs still compare equal.
+    load = checker.Load(c, 'l15', MIRROR, 0, num, journal, qd=8, write_pct=60, io_blocks=8,
+                        wz_pct=5, unmap_pct=5, assume_zero=True).start()
+    x.responder(MIRROR, lambda _st: range(nreg))
+    rng = random.Random(args.seed)
+    t_end = time.monotonic() + args.duration
+    faults = []
+    last_ios = 0
+    try:
+        while time.monotonic() < t_end:
+            time.sleep(rng.uniform(1.0, 3.0))
+            prev = last_ios
+            last_ios = wait_until(lambda: (lambda n: n if n > prev else None)(load.ios()), 10, 0.2,
+                                  'the load to make progress past %d ios' % prev)
+            st = x.st()
+            healthy = healthy_bdevs(st)
+            if len(healthy) < 2:
+                continue
+            victim = rng.choice(healthy)
+            kind = rng.choice(['write', 'read', 'pending', 'rpc'])
+            log('fault %d: %s on %s', len(faults) + 1, kind, victim)
+            if kind == 'rpc':
+                c.dnv_mirror_fail_leg(MIRROR, victim)
+            elif kind == 'pending':
+                x.inject(victim, 'write', 'pending', 1)
+            else:
+                x.inject(victim, kind, 'failure', 1)
+            try:
+                wait_leg_state(c, MIRROR, victim, 'out', 10)
+            except TestFail:
+                x.clear(victim)
+                if leg_state(x.st(), victim) == 'healthy':
+                    log('the fault on %s was not hit; cleared', victim)
+                    continue
+                wait_leg_state(c, MIRROR, victim, 'out', 10)
+            x.clear(victim)
+            faults.append((kind, victim))
+            x.agent.readd_leg(c, MIRROR, victim, 90)
+    finally:
+        stats = load.stop()
+    checker.assert_load_clean(stats)
+    check(len(faults) >= 3, 'only %d faults were injected (%s)' % (len(faults), faults))
+    res = checker.verify_journal(x.proc.client(700.0), MIRROR, 0, num, journal)
+    checker.assert_verify_clean(res)
+    st = x.st()
+    check(sorted(healthy_bdevs(st)) == sorted(legs), 'healthy %s' % healthy_bdevs(st))
+    checker.assert_legs_equal(c, st, range(nreg), what='after the load')
+    log('%d faults: %s', len(faults), faults)
+
+
+def t16_start_superblock_failure(x):
+    """Start superblock failure (REQUIREMENTS F14, DESIGN 7.2 step 7): the start superblock fails on
+    one leg, so the whole start fails, registers nothing and releases the legs; that leg keeps its
+    older superblock; the whole start tried again passes."""
+    c = x.c
+    legs = x.make_legs(2)
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    d.write_many(c, range(6))
+    x.delete()   # unclean: the next start writes a new superblock to both legs
+    before = leg_sbs(x, legs, 'before the start')
+    check(before[legs[0]].key == before[legs[1]].key, 'both legs should hold the create superblock: %s | %s'
+          % (before[legs[0]].describe(), before[legs[1]].describe()))
+    # The first write the start sends to legs[1] is its start superblock (the
+    # start only reads the legs before that).
+    x.inject(legs[1], 'write', 'failure', 1)
+    msg = assert_refused(lambda: x.start(MIRROR, legs), 'a start whose superblock fails on %s' % legs[1])
+    check(legs[1] in msg or 'superblock' in msg,
+          'the error should say the start superblock could not be written to %s: %r' % (legs[1], msg))
+    names = [bd.get('name') for bd in c.call('bdev_get_bdevs')]
+    check(MIRROR not in names, 'a failed start must register no bdev, but %s is listed' % MIRROR)
+    check(not common.mirror_exists(c, MIRROR), 'a failed start must leave no mirror behind')
+    after = leg_sbs(x, legs, 'after the failed start')
+    # It failed at step 7: its superblock did land on the other leg ...
+    check(after[legs[0]].key > before[legs[0]].key,
+          'the start never wrote its superblock to %s (%s), so it did not fail at the superblock '
+          'write (step 7); the test did not reach F14' % (legs[0], after[legs[0]].describe()))
+    # ... and the leg where it failed still has its older superblock.
+    check(after[legs[1]].key == before[legs[1]].key and after[legs[1]].instance == before[legs[1]].instance,
+          'the newest superblock on %s changed although the start superblock failed there: %s -> %s'
+          % (legs[1], before[legs[1]].describe(), after[legs[1]].describe()))
+    # The injection (x1) is used up. The whole start, tried again, passes: the
+    # failed start closed and released both legs and was never retried with
+    # fewer legs (DESIGN 7.2 step 7).
+    st = x.start(MIRROR, legs)
+    log('the start tried again: %s', describe_status(st))
+    check(sorted(healthy_bdevs(st)) == sorted(legs), 'healthy after the second start: %s' % healthy_bdevs(st))
+    check(st['durable_generation'] == after[legs[0]].generation + 1,
+          'the second start must build on the newest superblock S (on %s, generation %d): its own '
+          'generation is %s, not S + 1 (DESIGN 7.2 step 6)' % (legs[0], after[legs[0]].generation,
+                                                              st['durable_generation']))
+    s = dict((b, slot_of(st, b)) for b in legs)
+    for b, sb in leg_sbs(x, legs, 'after the second start').items():
+        check_sb(sb, b, 'the second start superblock', gen=st['durable_generation'], healthy=set(s.values()))
+    wait_resync_done(c, MIRROR, 120)
+    d.verify(c)
+    checker.assert_legs_equal(c, x.st(), d.regions(), what='after the second start')
+
+
+def t17_anchor_rule(x):
+    """Anchor rule (REQUIREMENTS F13, DESIGN 6.4): the add superblock of a returning leg fails on
+    every leg of the old healthy set; the leg is never promoted, the writer is stuck and the lease
+    runs out; no superblock on the leg names it as the only healthy leg; a start from it alone is
+    refused, a start with both legs follows the start rule."""
+    c = x.c
+    legs = x.make_legs(2)
+    lease_ms, deadline_ms = 2000, 1000
+    x.create(MIRROR, legs, group='gA', lease_ms=lease_ms, deadline_ms=deadline_ms)
+    d = x.models[MIRROR]
+    d.write_many(c, range(6))
+    st = x.st()
+    s0, s1 = slot_of(st, legs[0]), slot_of(st, legs[1])
+    uu = leg_uuids(st, legs)
+    c.dnv_mirror_fail_leg(MIRROR, legs[1])
+    st = wait_leg_state(c, MIRROR, legs[1], 'out', 10)
+    check(healthy_bdevs(st) == [legs[0]], 'healthy after the exclusion: %s' % healthy_bdevs(st))
+    excl = leg_sb(x, legs[0])
+    check_sb(excl, legs[0], 'the exclusion superblock', gen=st['durable_generation'], healthy={s0},
+             states={s1: OUT})
+    # Every write to the only healthy leg fails from now on. Nothing was
+    # written since the exclusion, so the re-add is a catch-up with nothing to
+    # copy and goes straight to promotion, whose add superblock (to H + X)
+    # fails on all of H = {legs[0]}.
+    x.inject(legs[0], 'write', 'failure', 1000000)
+    c.dnv_mirror_readd_leg(MIRROR, legs[1])
+    seen = {'states': set(), 'stuck': False, 'polls': 0}
+
+    def anchor_kept():
+        """No valid slot on legs[1] names it as the only healthy leg."""
+        p = sbdecode.leg_pick(c, legs[1])
+        for sb in p.valid_sbs():
+            check(sb.healthy_slots() != {s1},
+                  'anchor rule broken: a superblock on %s names it as the only healthy leg (a start '
+                  'from the old legs could not see it): %s' % (legs[1], sb.describe()))
+        return p
+
+    def poll():
+        s = x.st()
+        state = leg_state(s, legs[1])
+        seen['states'].add(state)
+        seen['polls'] += 1
+        seen['stuck'] = seen['stuck'] or bool(s.get('sb_stuck'))
+        check(state != 'healthy', 'the returning leg %s became healthy although its add superblock '
+              'failed on every leg of the old healthy set: %s' % (legs[1], describe_status(s)))
+        anchor_kept()
+        now0 = leg_sb(x, legs[0])
+        check(now0.key == excl.key, 'a superblock reached %s despite the injected write failure: %s'
+              % (legs[0], now0.describe()))
+        return s if s['state'] == 'frozen' else None
+    st = wait_until(poll, 3 * lease_ms / 1000.0 + deadline_ms / 1000.0 + 15, 0.2,
+                    'the mirror to freeze (its superblock writer can reach no leg of the old healthy '
+                    'set, DESIGN 6.4, 11.1)')
+    log('frozen after %d polls; returning leg states seen %s; writer stuck seen %s: %s', seen['polls'],
+        sorted(str(v) for v in seen['states']), seen['stuck'], describe_status(st))
+    check(st['lease'].get('held') is False, 'the lease must read lost: %r' % st.get('lease'))
+    x.delete()   # a frozen mirror can only be deleted; that writes nothing
+    x.clear(legs[0])
+    p1 = anchor_kept()
+    log('superblocks on %s after the freeze and the delete: %s', legs[1],
+        ' | '.join(repr(s_) for s_ in p1.slots))
+    sb0, sb1 = leg_sb(x, legs[0]), p1.sb
+    check(sb0.key == excl.key, 'the superblock on %s changed after the injection: %s'
+          % (legs[0], sb0.describe()))
+    check(sb1 is not None, '%s has no superblock: %s' % (legs[1], p1.error))
+    # The lease of (gA, 1) is lost for good; a new primary starts with term 2.
+    try:
+        x.start(MIRROR, [legs[1]], term=2, group='gA')
+    except StartRefused as e:
+        check(e.missing == [uu[legs[0]]], 'a start from %s alone must be refused naming %s (%s), got %s '
+              '(message %r)' % (legs[1], legs[0], uu[legs[0]], e.missing, e.rpc_message))
+    else:
+        raise TestFail('a start from %s alone must be refused: its superblock names %s healthy'
+                       % (legs[1], legs[0]))
+    check(not common.mirror_exists(c, MIRROR), 'a refused start must register nothing')
+    # With both legs, S is the newer of the two superblocks and its healthy
+    # set must all be given (DESIGN 7.2 steps 3, 4); legs[0] is in it either way.
+    S = sb0 if sb0.key > sb1.key else sb1
+    want = sorted(b for b in legs if S.slot_of(uu[b]) in S.healthy_slots())
+    check(legs[0] in want, 'S (%s) does not name %s healthy' % (S.describe(), legs[0]))
+    st = x.start(MIRROR, legs, term=2, group='gA')
+    log('start with both legs (S = %s): %s', S.describe(), describe_status(st))
+    check(sorted(healthy_bdevs(st)) == want, 'the start must make the healthy set of S healthy: %s, '
+          'healthy %s' % (want, healthy_bdevs(st)))
+    wait_resync_done(c, MIRROR, 120)
+    if leg_state(x.st(), legs[1]) != 'healthy':
+        x.responder(MIRROR, lambda _st: set(d.regions()))
+        x.agent.readd_leg(c, MIRROR, legs[1], 60)
+    d.verify(c)
+    checker.assert_legs_equal(c, x.st(), d.regions(), legs, 'after the restart')
+
+
+def t18_superblock_targets(x):
+    """Superblock targets (DESIGN 6.3 "written to"), read back from every leg after each change:
+    create, exclusion (H - F), add (H + X), start (S's healthy set), resync-source change (H),
+    remove (H - X, then the removed leg's own copy), orderly stop (H, with ORDERLY_STOP and
+    SAVED_MAPS and its own key in the saved-map record)."""
+    c = x.c
+    legs = x.make_legs(3)
+    # A long leg deadline: step (f) holds one superblock write for about a second.
+    x.create(MIRROR, legs, deadline_ms=8000)
+    d = x.models[MIRROR]
+    d.write_many(c, range(6))
+    st = x.st()
+    s0, s1, s2 = (slot_of(st, b) for b in legs)
+    all3 = {s0, s1, s2}
+    uu = leg_uuids(st, legs)
+    no_src = sbdecode.NO_SOURCE
+
+    log('(a) create: generation 1 on every leg, every leg healthy (DESIGN 7.1 step 3)')
+    check(st['durable_generation'] == 1, 'a new mirror should be at generation 1: %s' % describe_status(st))
+    sbs = leg_sbs(x, legs, 'after the create')
+    for b in legs:
+        sb = sbs[b]
+        check_sb(sb, b, 'the create superblock', gen=1, healthy=all3, source=no_src, own_uuid=uu[b])
+        check(sb.array_uuid == st['uuid'].lower() and sb.term == st['term'] and
+              sb.instance == st['instance'].lower() and sb.flags == 0,
+              'the create superblock on %s does not match the status (uuid %s term %s instance %s): %s'
+              % (b, st['uuid'], st['term'], st['instance'], sb.describe()))
+        check(sb.block_size == st['block_size'] and sb.region_blocks * sb.block_size == st['region_size']
+              and sb.data_offset_blocks * sb.block_size == st['data_offset']
+              and sb.data_blocks * sb.block_size == st['size'],
+              'the geometry in the superblock on %s (block %d, region %d blocks, data offset %d, data %d '
+              'blocks) does not match the status' % (b, sb.block_size, sb.region_blocks,
+                                                     sb.data_offset_blocks, sb.data_blocks))
+        check(sb.shared_fields() == sbs[legs[0]].shared_fields(), 'the create superblock differs '
+              'between %s and %s (DESIGN 3.2: the same on every leg but the leg UUID)' % (b, legs[0]))
+
+    log('(b) exclusion of %s: written to H - F only', legs[2])
+    g_before = st['durable_generation']
+    c.dnv_mirror_fail_leg(MIRROR, legs[2])
+    st = wait_leg_state(c, MIRROR, legs[2], 'out', 10)
+    ge = st['durable_generation']
+    sbs = leg_sbs(x, legs, 'after the exclusion')
+    for b in legs[:2]:
+        check_sb(sbs[b], b, 'the exclusion superblock', gen=ge, healthy={s0, s1}, states={s2: OUT},
+                 own_uuid=uu[b])
+    check(sbs[legs[2]].generation == g_before, 'the excluded leg %s received a superblock after its '
+          'exclusion (generation %d, expected its older %d)' % (legs[2], sbs[legs[2]].generation, g_before))
+
+    log('(c) re-add of %s (catch-up, promotion): the add superblock goes to H + X', legs[2])
+    for r in (1, 3):
+        d.write(c, r)
+    st = x.agent.readd_leg(c, MIRROR, legs[2], 60)
+    ga = st['durable_generation']
+    check(ga > ge, 'no add superblock after the promotion: %s' % describe_status(st))
+    sbs = leg_sbs(x, legs, 'after the add')
+    for b in legs:
+        check_sb(sbs[b], b, 'the add superblock', gen=ga, healthy=all3, own_uuid=uu[b])
+        check(sbs[b].shared_fields() == sbs[legs[0]].shared_fields(), 'the add superblock differs '
+              'between %s and %s' % (b, legs[0]))
+
+    log('(d) unclean start: the start superblock goes to the healthy set of S, with the resync source')
+    x.delete()
+    st = x.start(MIRROR, legs, rate_mib_s=1)
+    gs = st['durable_generation']
+    check(gs == ga + 1, 'the start superblock should be generation S + 1 = %d, is %d (DESIGN 7.2 step 6)'
+          % (ga + 1, gs))
+    sbs = leg_sbs(x, legs, 'after the start')
+    for b in legs:
+        # 7.2 step 6: an unclean start records the lowest healthy slot as the source.
+        check_sb(sbs[b], b, 'the start superblock', gen=gs, healthy=all3, source=min(all3),
+                 own_uuid=uu[b])
+        check(sbs[b].term == st['term'] and sbs[b].instance == st['instance'].lower(),
+              'the start superblock on %s carries term %d instance %s; the start has term %s instance %s'
+              % (b, sbs[b].term, sbs[b].instance, st['term'], st['instance']))
+
+    log('(e) the resync source %s fails: the superblock with the new source goes to H', legs[0])
+    check(st['resync'].get('active'), 'an unclean start must run a resync: %s' % describe_status(st))
+    check(st['resync'].get('source_slot') == s0 == min(all3), 'the resync source should be %s (slot %s, '
+          'the lowest healthy slot): %s' % (legs[0], s0, describe_status(st)))
+    c.dnv_mirror_fail_leg(MIRROR, legs[0])
+    st = wait_leg_state(c, MIRROR, legs[0], 'out', 10)
+    check(st['resync'].get('active'), 'the resync ended before the source was lost; the test needs a '
+          'slower resync: %s' % describe_status(st))
+    new_src = min(s1, s2)   # 8.4: the lowest healthy slot
+    check(st['resync'].get('source_slot') == new_src, 'the new resync source should be slot %d: %s'
+          % (new_src, describe_status(st)))
+    wait_recorded_source(x, legs[1], new_src)
+    gc = x.st()['durable_generation']
+    sbs = leg_sbs(x, legs, 'after the source change')
+    for b in legs[1:]:
+        check_sb(sbs[b], b, 'the superblock recording the new source', gen=gc, healthy={s1, s2},
+                 states={s0: OUT}, source=new_src)
+    check(sbs[legs[0]].generation == gs, 'the failed source %s received a later superblock: %s'
+          % (legs[0], sbs[legs[0]].describe()))
+    x.rate(MIRROR, 0)
+    wait_resync_done(c, MIRROR, 120)
+    st = x.agent.readd_leg(c, MIRROR, legs[0], 60)
+    sbs = leg_sbs(x, legs, 'after the second add')
+    for b in legs:
+        # DESIGN_ISSUES 10: no source once the resync has ended.
+        check_sb(sbs[b], b, 'the add superblock after the resync', gen=st['durable_generation'],
+                 healthy=all3, source=no_src)
+
+    log('(f) remove of %s: the remove superblock goes to H - X; the removed leg gets its own copy only '
+        'once that is durable (DESIGN 9.5, DESIGN_ISSUES 11)', legs[2])
+    g_before = st['durable_generation']
+    x.inject(legs[0], 'write', 'pending', 1)   # holds the remove superblock's write to legs[0]
+    box = {}
+
+    def remove():
+        try:
+            box['res'] = common.rpc().Client(x.proc.sock, timeout=60.0).dnv_mirror_remove_leg(MIRROR,
+                                                                                            legs[2])
+        except Exception as e:  # noqa: BLE001 - reported below
+            box['err'] = e
+    th = threading.Thread(target=remove, name='remove-leg', daemon=True)
+    th.start()
+    try:
+        wait_until(lambda: (lambda sb: sb if sb.generation > g_before and sb.state(s2) == EMPTY else None)(
+            leg_sb(x, legs[1])), 10, 0.05, 'the remove superblock to reach %s' % legs[1])
+        t_end = time.monotonic() + 1.0
+        while time.monotonic() < t_end:
+            for sb in sbdecode.leg_pick(c, legs[2]).valid_sbs():
+                check(sb.state(s2) != REMOVED, 'the removed leg %s got its own "removed" copy while the '
+                      'remove superblock was still held on %s, i.e. not durable (DESIGN_ISSUES 11): %s'
+                      % (legs[2], legs[0], sb.describe()))
+            check(th.is_alive(), 'dnv_mirror_remove_leg returned while its superblock was held on %s '
+                  '(not durable): %r' % (legs[0], box))
+            time.sleep(0.1)
+    finally:
+        x.clear(legs[0])
+        x.resume(legs[0])
+    th.join(30)
+    check(not th.is_alive(), 'dnv_mirror_remove_leg did not return after the held write was released')
+    if 'err' in box:
+        raise TestFail('dnv_mirror_remove_leg failed: %s' % common.err_text(box['err']))
+    st = wait_until(lambda: (lambda s: s if leg_state(s, legs[2]) is None else None)(x.st()), 15, 0.1,
+                    '%s to leave the status' % legs[2])
+    sbs = leg_sbs(x, legs[:2], 'after the remove')
+    gr = sbs[legs[0]].generation
+    check(gr > g_before, 'no remove superblock on %s: %s' % (legs[0], sbs[legs[0]].describe()))
+    for b in legs[:2]:
+        check_sb(sbs[b], b, 'the remove superblock', gen=gr, healthy={s0, s1}, states={s2: EMPTY},
+                 own_uuid=uu[b])
+
+    def tombstone():
+        sb = leg_sb(x, legs[2])
+        return sb if sb.slot_of(uu[legs[2]]) == s2 and sb.state(s2) == REMOVED else None
+    try:
+        tsb = wait_until(tombstone, 10, 0.2, 'the removed leg %s to carry its own "removed" superblock'
+                         % legs[2])
+    except TestFail as e:
+        raise TestFail('%s; its superblock: %s' % (e, sbdecode.leg_pick(c, legs[2]).describe()))
+    check_sb(tsb, legs[2], "the removed leg's own copy", own_uuid=uu[legs[2]])
+    check(tsb.generation >= gr, "the removed leg's own copy (%s) is older than the remove superblock "
+          '(generation %d)' % (tsb.describe(), gr))
+    if tsb.generation == gr:
+        check(tsb.own_removed_as_empty() == sbs[legs[0]].shared_fields(),
+              "the removed leg's own copy differs from the remove superblock beyond its own slot: "
+              '%s vs %s' % (tsb.describe(), sbs[legs[0]].describe()))
+
+    log('(g) %s fails, then an orderly stop: the orderly superblock goes to H only', legs[1])
+    c.dnv_mirror_fail_leg(MIRROR, legs[1])
+    st = wait_leg_state(c, MIRROR, legs[1], 'out', 10)
+    gx = st['durable_generation']
+    sbs = leg_sbs(x, legs, 'after the second exclusion')
+    check_sb(sbs[legs[0]], legs[0], 'the exclusion superblock', gen=gx, healthy={s0},
+             states={s1: OUT, s2: EMPTY})
+    check(sbs[legs[1]].generation == gr, 'the excluded leg %s received a superblock after its exclusion: '
+          '%s' % (legs[1], sbs[legs[1]].describe()))
+    term, inst = st['term'], st['instance'].lower()
+    pre = sbs
+    x.stop()
+    sbs = leg_sbs(x, legs, 'after the orderly stop')
+    o = sbs[legs[0]]
+    check_sb(o, legs[0], 'the orderly-stop superblock', healthy={s0}, states={s1: OUT, s2: EMPTY})
+    check(o.generation > gx and o.has_flag(sbdecode.FLAG_ORDERLY_STOP) and o.has_flag(sbdecode.FLAG_SAVED_MAPS),
+          'the superblock on %s after the orderly stop must be newer than %d and carry ORDERLY_STOP and '
+          'SAVED_MAPS (DESIGN 10 step 4): %s' % (legs[0], gx, o.describe()))
+    check(o.term == term and o.instance == inst, 'the orderly superblock carries term %d instance %s, the '
+          'mirror had term %s instance %s' % (o.term, o.instance, term, inst))
+    check((o.saved_term, o.saved_generation, o.saved_instance) == (o.term, o.generation, o.instance),
+          "the saved-map record must carry the orderly superblock's own key (DESIGN 10 step 4): %s"
+          % o.describe())
+    check(o.saved_maps_present & (1 << s1), 'the saved maps must hold the missed map of the out slot %d '
+          '(DESIGN 10 step 3): maps 0x%x' % (s1, o.saved_maps_present))
+    check(sbs[legs[1]].key == pre[legs[1]].key, 'the out leg %s received the orderly superblock: %s'
+          % (legs[1], sbs[legs[1]].describe()))
+    check(sbs[legs[2]].key == pre[legs[2]].key and sbs[legs[2]].state(s2) == REMOVED,
+          'the removed leg %s was written after its removal: %s' % (legs[2], sbs[legs[2]].describe()))
+
+    log('(h) clean start from the orderly superblock: the start superblock goes to S\'s healthy set only')
+    st = x.start(MIRROR, legs[:2])
+    check(not st['resync'].get('active'), 'a start after an orderly stop must be clean: %s'
+          % describe_status(st))
+    check(healthy_bdevs(st) == [legs[0]] and leg_state(st, legs[1]) == 'out',
+          'after the clean start: %s' % describe_status(st))
+    sbs = leg_sbs(x, legs[:2], 'after the clean start')
+    check_sb(sbs[legs[0]], legs[0], 'the clean start superblock', gen=st['durable_generation'],
+             healthy={s0}, states={s1: OUT})
+    check(sbs[legs[1]].key == pre[legs[1]].key, 'the out leg %s received the start superblock (6.3: it '
+          'goes to S\'s healthy set): %s' % (legs[1], sbs[legs[1]].describe()))
+    d.verify(c)
+
+
+# ---------------------------------------------------------------------------
+# Mutant catchers (tests 19-20; run_mutants.py)
+# ---------------------------------------------------------------------------
+
+def make_delay_leg(x, base, size_mb=None):
+    """A malloc bdev `base` under a delay bdev DL_<base>, every latency 0; returns DL_<base>.
+
+    bdev_delay_create (SPDK 26.09 schema): name, base_bdev_name and the four
+    latencies avg/p99 read/write, all required, in microseconds.
+    """
+    size_mb = size_mb or x.args.leg_mb
+    x.c.call('bdev_malloc_create', {'name': base, 'num_blocks': size_mb * MiB // common.LEG_BLOCK_SIZE,
+                                    'block_size': common.LEG_BLOCK_SIZE})
+    name = 'DL_' + base
+    x.c.call('bdev_delay_create', {'name': name, 'base_bdev_name': base,
+                                   'avg_read_latency': 0, 'p99_read_latency': 0,
+                                   'avg_write_latency': 0, 'p99_write_latency': 0})
+    log('leg %s: delay bdev over malloc %s (%d MiB), latencies 0', name, base, size_mb)
+    return name
+
+
+def set_write_latency(x, bdev, latency_us):
+    """Set the average and the p99 write latency of delay bdev `bdev` (microseconds).
+
+    Both are set, so every write pays the latency (the delay bdev sends one
+    IO in 100, at random, to the p99 queue). bdev_delay_update_latency takes
+    delay_bdev_name, latency_type (avg_read, p99_read, avg_write, p99_write)
+    and latency_us; IO already in flight completes with the old latency.
+    """
+    for kind in ('p99_write', 'avg_write'):
+        x.c.call('bdev_delay_update_latency', {'delay_bdev_name': bdev, 'latency_type': kind,
+                                               'latency_us': int(latency_us)})
+    log('write latency of %s (average and p99): %d us', bdev, latency_us)
+
+
+def write_leg_region_as_mirror(c, geo, leg, region, seed):
+    """Write mirror region `region` on leg `leg` directly (no mirror may hold the leg), stamped
+    as the mirror blocks it holds (dnvtest_io lba_offset = data offset), so a read through a
+    mirror decodes it as seed `seed`. Without lba_offset the blocks are stamped with their leg
+    LBA (they read as garbage through a mirror, which still differs from the other leg)."""
+    off = geo.data_off + geo.region_lba(region)
+    try:
+        done = 0
+        while done < geo.rb:
+            n = min(checker.MAX_IO_BLOCKS, geo.rb - done)
+            res = c.call('dnvtest_io', {'bdev': leg, 'op': 'write', 'offset_blocks': off + done,
+                                        'num_blocks': n, 'seed': int(seed), 'timeout_ms': 30000,
+                                        checker.LEG_DECODE_PARAM: geo.data_off})
+            check(status_ok(res), 'direct write of %d blocks at leg LBA %d on %s failed: %s'
+                  % (n, off + done, leg, describe_io(res)))
+            done += n
+    except Exception as e:  # noqa: BLE001
+        if not (common.is_rpc_error(e) and 'nvalid' in common.err_text(e)):
+            raise
+        log('WARNING: dnvtest_io refused "%s" (%s); writing leg LBAs instead (the region reads as '
+            'garbage through the mirror)', checker.LEG_DECODE_PARAM, common.err_text(e))
+        checker.write_leg_blocks(c, leg, off, geo.rb, seed)
+        return
+    finally:
+        c.call('dnvtest_close', {'bdev': leg})
+    log('wrote region %d of %s directly (leg LBA %d, %d blocks) as mirror blocks with seed %d',
+        region, leg, off, geo.rb, seed)
+
+
+def t19_ack_waits_for_exclusion(x):
+    """Ack waits for the exclusion (DESIGN 5.2 step 7), made observable with a slow surviving leg
+    (delay bdev): a write that failed on the other leg completes only after its data write and then
+    the exclusion superblock write to the slow leg, about twice that leg's write latency."""
+    c = x.c
+    lat_ms = 400
+    lat = lat_ms / 1000.0
+    deadline_ms = 5000   # well above 2 x lat_ms: the delay must not end in a deadline reset
+    slow = make_delay_leg(x, 'M0')
+    fast = x.make_legs(1, start=1)[0]
+    legs = [slow, fast]
+    x.create(MIRROR, legs, deadline_ms=deadline_ms)
+    d = x.models[MIRROR]
+    geo = d.geo
+    d.write_many(c, range(6))   # at latency 0
+    st0 = x.st()
+    gen0 = st0['durable_generation']
+    s0, s1 = slot_of(st0, slow), slot_of(st0, fast)
+    resets0 = int(leg_by_bdev(st0, slow).get('resets') or 0)
+    lba = geo.region_lba(7) + 3   # one block of a region the data model does not track
+    seed = SEEDS.one()
+    # Every write to the slow leg from now on pays lat_ms, superblock writes
+    # included (they are plain writes, dnv_legio_issue). This implementation
+    # reports a failed healthy leg to the owner only once every leg IO of the
+    # piece has ended (dnv_wpiece_all_ended), so the exclusion superblock write
+    # starts after the data write to the slow leg: >= 2 x lat_ms in all. The
+    # EARLY_ACK mutant completes the piece when the leg IO ends: about lat_ms.
+    set_write_latency(x, slow, lat_ms * 1000)
+    try:
+        x.inject(fast, 'write', 'failure', 1)
+        t0 = time.monotonic()
+        res = checker.io(c, MIRROR, 'write', lba, 1, seed, timeout_ms=30000)
+        el = time.monotonic() - t0
+        log('the write that failed on %s completed after %.3f s (write latency of %s: %d ms): %s',
+            fast, el, slow, lat_ms, describe_io(res))
+        # Read right after the acknowledgement, as in test 1 (reads pay no latency).
+        sb0 = leg_sb(x, slow)
+        sb1 = leg_sb(x, fast)
+        st = x.st()
+        log('right after the write: %s', describe_status(st))
+    finally:
+        try:
+            set_write_latency(x, slow, 0)
+        except Exception as e:  # noqa: BLE001 - do not hide the test's own failure
+            log('could not set the write latency of %s back to 0: %s', slow, common.err_text(e))
+    check(status_ok(res), 'a write that failed on one of two healthy legs must complete successfully: %s'
+          % describe_io(res))
+    check(el >= 1.8 * lat, 'the write completed after %.3f s, less than 1.8 x the %d ms write latency of '
+          'the surviving leg %s: it was acknowledged before the exclusion superblock, written to %s '
+          'after the data write, was durable (DESIGN 5.2 step 7; data write then superblock write is '
+          'at least %d ms)' % (el, lat_ms, slow, slow, 2 * lat_ms))
+    check(el < deadline_ms / 1000.0, 'the write took %.3f s, past the %d ms leg deadline' % (el, deadline_ms))
+    check_sb(sb0, slow, 'right after the write was acknowledged', healthy={s0}, states={s1: OUT})
+    check(sb0.generation > gen0, 'the superblock on %s right after the acknowledgement is generation %d, '
+          'not newer than %d: the write completed before the exclusion superblock was durable'
+          % (slow, sb0.generation, gen0))
+    check(sb1.generation <= gen0, 'the failed leg %s received the exclusion superblock (%s); DESIGN 6.3 '
+          'writes it to H - F only' % (fast, sb1.describe()))
+    check(leg_state(st, fast) in ('out', 'failing'), 'leg %s is %s right after the write completed'
+          % (fast, leg_state(st, fast)))
+    check(st['durable_generation'] > gen0, 'durable generation %s did not grow past %s when the write '
+          'completed' % (st['durable_generation'], gen0))
+    st = wait_leg_state(c, MIRROR, fast, 'out', 5)
+    check(healthy_bdevs(st) == [slow], 'healthy legs %s, expected [%s]' % (healthy_bdevs(st), slow))
+    resets = int(leg_by_bdev(st, slow).get('resets') or 0)
+    check(resets == resets0, 'the slow leg %s was reset (%d -> %d): the delay reached the deadline'
+          % (slow, resets0, resets))
+    got = checker.read_blocks(c, MIRROR, lba, 1)
+    check(got[0][1] == seed, 'the acknowledged block at %d reads seed %r, wrote %d' % (lba, got[0], seed))
+    d.verify(c)
+
+
+def t20_equalize_marks_out_leg(x):
+    """Equalize marks out legs (DESIGN_ISSUES 1, 13): a leg failed while a region where it differs
+    is unverified gets that region in its missed map when the region is equalized from the other
+    leg, so its catch-up copies it: afterwards the legs are equal and every read returns one version."""
+    c = x.c
+    legs = x.make_legs(2)
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    geo = d.geo
+    st = x.st()
+    sa, sb = slot_of(st, legs[0]), slot_of(st, legs[1])
+    # Region R: far from region 0, where the resync starts. A read goes to the
+    # healthy leg with the fewest reads in flight, starting the search at slot
+    # (region mod 4), and a tie keeps the first leg found (dnv_rpiece_issue):
+    # with R mod 4 = sb, reads of R one at a time go to B, the leg that held
+    # the other version.
+    base = min(40, geo.region_count - 4)
+    R = base + (sb - base) % 4
+    d.write_many(c, [1, 3, 6])
+    s1 = d.write(c, R)
+    x.delete()   # unclean: every region is unverified at the next start
+    s2 = SEEDS.one()
+    write_leg_region_as_mirror(c, geo, legs[1], R, s2)   # A holds s1 in R, B holds s2
+    st = x.start(MIRROR, legs, rate_mib_s=1)
+    log('after the unclean start: %s', describe_status(st))
+    check(st['resync'].get('active'), 'an unclean start must run a resync: %s' % describe_status(st))
+    check(st['resync'].get('source_slot') == sa, 'the resync source should be %s (slot %s): %s'
+          % (legs[0], sa, describe_status(st)))
+    checker.assert_legs_differ(c, st, R, legs)
+    # B goes out with an empty, known missed map (no write misses it).
+    c.dnv_mirror_fail_leg(MIRROR, legs[1])
+    st = wait_leg_state(c, MIRROR, legs[1], 'out', 10)
+    log('after the failure of %s: %s', legs[1], describe_status(st))
+    check(isinstance(leg_by_bdev(st, legs[1]).get('missed_regions'), int),
+          'a leg failed by dnv_mirror_fail_leg must have a known missed map: %r'
+          % leg_by_bdev(st, legs[1]).get('missed_regions'))
+    pos = st['resync'].get('position') or 0
+    check(st['resync'].get('active') and pos < R, 'the resync reached region %d (position %s) before %s '
+          'went out; the test needs R unverified when the leg fails' % (R, pos, legs[1]))
+    eq0 = counter(st, 'equalized_regions', 0) or 0
+    # The read of R parks until R is equalized (DESIGN 8.3); A is the only
+    # healthy leg, so nothing is copied and R is cleared. A correct mirror
+    # sets R in B's todo then (B may hold a version the equalize did not keep).
+    d.verify(c, [R])
+    st = x.st()
+    lg = leg_by_bdev(st, legs[1])
+    log('after the read of region %d: %s (equalized %s -> %s)', R, describe_status(st), eq0,
+        counter(st, 'equalized_regions'))
+    if (st['resync'].get('position') or 0) >= R:
+        log('note: the resync reached region %d meanwhile (position %s)', R, st['resync'].get('position'))
+    check(isinstance(lg.get('missed_regions'), int) and lg['missed_regions'] >= 1,
+          'region %d was equalized while %s was out, but the missed map of %s is still empty (%r): '
+          'equalizing a region must mark it in the todo bitmap of every non-healthy leg that has one '
+          '(DESIGN_ISSUES 1, 13), or the catch-up will not copy it'
+          % (R, legs[1], legs[1], lg.get('missed_regions')))
+    # The rest of the resync, then the catch-up, at full speed: fills share
+    # the resync's rate and every region equalized while B is out or filling
+    # is marked in its todo, so at 1 MiB/s the catch-up would chase the resync.
+    x.rate(MIRROR, 0)
+    st = wait_resync_done(c, MIRROR, 120)
+    log('resync done: %s', describe_status(st))
+    written = set(d.regions())
+    resp = x.responder(MIRROR, lambda _st: written)
+    cp0 = counter(st, 'copied_regions', 0) or 0
+    st = x.agent.readd_leg(c, MIRROR, legs[1], 120)
+    log('after the re-add: %s (copied %s -> %s)', describe_status(st), cp0, counter(st, 'copied_regions'))
+    check(not resp.requests, 'the re-add of %s asked for a data bitmap (%d requests): a leg with a known '
+          'missed map must catch up; a compare would hide what this test checks' % (legs[1], len(resp.requests)))
+    check(sorted(healthy_bdevs(st)) == sorted(legs), 'healthy %s' % healthy_bdevs(st))
+    # Both legs must hold s1 in R: compare them, and read R through the
+    # mirror many times (reads one at a time go to B, see R above).
+    mism = checker.compare_legs(c, st, d.regions(), legs)
+    io0 = common.iostat(c, legs)
+    reads = [checker.read_region_seeds(c, MIRROR, geo, R) for _i in range(24)]
+    io1 = common.iostat(c, legs)
+    served = dict((b, io1[b][3] - io0[b][3]) for b in legs)
+    log('reads of region %d: leg read ops %s', R, ', '.join('%s +%d' % (b, served[b]) for b in legs))
+    if not served[legs[1]]:
+        log('note: no read of region %d reached %s; the leg comparison decides', R, legs[1])
+    bad = [(i, seeds) for i, seeds in enumerate(reads) if any(s != s1 for s in seeds)]
+    problems = []
+    if mism:
+        problems.append('legs differ after the catch-up (%d regions): %s' % (len(mism), ' || '.join(mism[:3])))
+    if bad:
+        problems.append('%d of %d reads of region %d returned other data than seed %d (written through '
+                        'the mirror; %s held seed %d there), e.g. read %d: %s'
+                        % (len(bad), len(reads), R, s1, legs[1], s2, bad[0][0] + 1,
+                           checker.summarize_seeds(bad[0][1])))
+    check(not problems, '%s; %s kept its own version of region %d: the equalize of R while it was out '
+          'did not put R in its todo (DESIGN_ISSUES 1, 13)' % ('; '.join(problems), legs[1], R))
+    log('legs equal over %d regions and %d reads of region %d return seed %d', len(d.regions()),
+        len(reads), R, s1)
+    d.verify(c)
+
+
+TESTS = [
+    (1, 'write_failure_one_leg', t01_write_failure_one_leg),
+    (2, 'write_failure_all_legs', t02_write_failure_all_legs),
+    (3, 'read_failure', t03_read_failure),
+    (4, 'deadline', t04_deadline),
+    (5, 'readd_with_map', t05_readd_with_map),
+    (6, 'readd_without_map_and_add', t06_readd_without_map_and_add),
+    (7, 'replace', t07_replace),
+    (8, 'remove', t08_remove),
+    (9, 'unclean_start', t09_unclean_start),
+    (10, 'orderly_stop_clean_start', t10_orderly_stop_clean_start),
+    (11, 'refused_and_forced_start', t11_refused_and_forced_start),
+    (12, 'freeze', t12_freeze),
+    (13, 'lease_loss', t13_lease_loss),
+    (14, 'scrub', t14_scrub),
+    (15, 'load_with_faults', t15_load_with_faults),
+    (16, 'start_superblock_failure', t16_start_superblock_failure),
+    (17, 'anchor_rule', t17_anchor_rule),
+    (18, 'superblock_targets', t18_superblock_targets),
+    (19, 'ack_waits_for_exclusion', t19_ack_waits_for_exclusion),
+    (20, 'equalize_marks_out_leg', t20_equalize_marks_out_leg),
+]
+
+
+def run_module_test(fn, tdir, args):
+    ctx = ModuleCtx(tdir, args)
+    try:
+        fn(ctx)
+    except BaseException:
+        problems = ctx.close()
+        if problems:
+            log('process problems after the failure: %s', '; '.join(problems[:10]))
+        raise
+    problems = ctx.close()
+    check(not problems, 'process problems: %s' % '; '.join(problems[:5]))
+
+
+def select(only):
+    if not only:
+        return TESTS
+    want = set()
+    for tok in only.split(','):
+        tok = tok.strip()
+        if tok:
+            want.add(tok)
+    sel = [t for t in TESTS if str(t[0]) in want or t[1] in want]
+    if not sel:
+        raise SystemExit('no test matches --only %s' % only)
+    return sel
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--only', help='comma-separated test numbers or names')
+    ap.add_argument('--repeat', type=int, default=1)
+    ap.add_argument('--run-dir', help='results folder (default results/vm/<timestamp>/module)')
+    ap.add_argument('--cores', default='0x3', help='core mask of the test process')
+    ap.add_argument('--mem-mb', type=int, default=1536, help='hugepage memory of the test process')
+    ap.add_argument('--leg-mb', type=int, default=64, help='size of each malloc leg')
+    ap.add_argument('--log-flag', action='append', default=[], help='SPDK -L flag (repeatable)')
+    ap.add_argument('--duration', type=float, default=40.0, help='seconds of test 15')
+    ap.add_argument('--seed', type=int, default=int(time.time()), help='random seed of test 15')
+    ap.add_argument('--stop-on-fail', action='store_true')
+    ap.add_argument('--list', action='store_true')
+    ap.add_argument('--binary', help='dnv_tgt to run instead of build/bin/dnv_tgt (e.g. a module '
+                    'mutant, build/mutants/dnv_tgt_<name>; see run_mutants.py)')
+    args = ap.parse_args()
+    if args.list:
+        for num, name, fn in TESTS:
+            print('%2d %-28s %s' % (num, name, (fn.__doc__ or '').split('\n')[0]))
+        return 0
+    common.ensure_root()
+    common.rpc()
+    if args.binary:
+        spdk_proc.set_binary(args.binary)
+        if not os.access(spdk_proc.BIN, os.X_OK):
+            raise SystemExit('--binary %s is missing or not executable' % spdk_proc.BIN)
+        log('dnv_tgt binary: %s', spdk_proc.BIN)
+    run_dir = args.run_dir or common.new_run_dir('module')
+    os.makedirs(run_dir, exist_ok=True)
+    results = common.Results('module', run_dir)
+    sel = select(args.only)
+    spdk_proc.cleanup_stale()
+    log('module tests %s, %d repeat(s), results in %s, seed %d', [t[0] for t in sel], args.repeat,
+        run_dir, args.seed)
+    stop = False
+    try:
+        for rep in range(1, args.repeat + 1):
+            for num, name, fn in sel:
+                tdir = os.path.join(run_dir, '%02d_%s%s' % (num, name, '_r%d' % rep if args.repeat > 1 else ''))
+                log.set_file(os.path.join(tdir, 'test.log'))
+                log('=== module test %d %s (rep %d): %s', num, name, rep, ' '.join((fn.__doc__ or '').split()))
+                ok = common.run_test(results, name, rep, run_module_test, fn, tdir, args)
+                log.close()
+                if not ok and args.stop_on_fail:
+                    stop = True
+                    break
+            if stop:
+                break
+    finally:
+        log.close()
+        results.print_table()
+        common.chown_tree(run_dir)
+    return 1 if results.failures() else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

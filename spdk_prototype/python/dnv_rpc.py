@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+"""JSON-RPC client for SPDK applications and the dnv_mirror module.
+
+Standard library only. As a module::
+
+    from dnv_rpc import Client, RpcError, bitmap_from_regions
+
+    c = Client('/var/tmp/spdk.sock')
+    st = c.dnv_mirror_create('m0', ['nvme0n1', 'nvme1n1'], region_size=1 << 20,
+                             term=1, lease_group='pool1')
+    c.dnv_mirror_set_data_regions('m0', 0, st['region_count'],
+                                  bitmap_from_regions(st['region_count'], range(16)))
+
+As a command (works for any SPDK method)::
+
+    python3 dnv_rpc.py [-s SOCK] [-t TIMEOUT] METHOD [JSON_PARAMS]
+
+Errors from the server raise RpcError: .code is the JSON-RPC error code (a
+negative errno for an error from the mirror, -32602 for invalid parameters),
+.message its text. A call that gets no answer within the timeout raises
+TimeoutError. A Client is not thread-safe; use one per thread.
+"""
+
+import argparse
+import base64
+import json
+import operator
+import socket
+import sys
+import time
+
+__all__ = [
+    'DEFAULT_SOCK',
+    'RpcError',
+    'Client',
+    'bitmap_from_regions',
+    'regions_from_bitmap',
+    'main',
+]
+
+DEFAULT_SOCK = '/var/tmp/spdk.sock'
+
+# SPDK's JSON-RPC server reads a request into a fixed buffer
+# (SPDK_JSONRPC_RECV_BUF_SIZE = 256 KiB, spdk/lib/jsonrpc/jsonrpc_internal.h)
+# and closes the connection when a request does not fit, and it refuses a
+# request with more than SPDK_JSONRPC_MAX_VALUES = 8192 JSON values.
+SPDK_RECV_BUF_SIZE = 256 * 1024
+SPDK_MAX_VALUES = 8192
+
+# Raw bitmap bytes per dnv_mirror_set_data_regions piece: 144 KiB raw is
+# 192 KiB of base64, well inside the 256 KiB request buffer (a multiple of 3,
+# so no piece but the last carries base64 padding).
+BITMAP_PIECE_BYTES = 144 * 1024
+
+# Most regions one dnv_mirror_scrub call can carry (8192 JSON values per
+# request, less the request's own fields).
+MAX_SCRUB_REGIONS = 8000
+
+
+class RpcError(Exception):
+    """An error response from the server.
+
+    code: the JSON-RPC error code (negative errno from the mirror, or one of
+    the JSON-RPC codes such as -32602 invalid params, -32601 no such method).
+    message: the error text. data: the optional error data member.
+    """
+
+    def __init__(self, code, message, data=None, method=None):
+        self.code = code
+        self.message = message
+        self.data = data
+        self.method = method
+        text = '%s (code %s)' % (message, code)
+        if method:
+            text = '%s: %s' % (method, text)
+        super().__init__(text)
+
+
+def _params(**kwargs):
+    """The keyword arguments that are not None, as a params object."""
+    return {k: v for k, v in kwargs.items() if v is not None}
+
+
+class Client:
+    """A JSON-RPC 2.0 client over the SPDK application's Unix socket.
+
+    One connection is opened on the first call and reused; it is closed
+    after a timeout or a connection error (the next call reconnects).
+    timeout is in seconds per call; None or <= 0 waits forever.
+    """
+
+    def __init__(self, sock=DEFAULT_SOCK, timeout=60.0):
+        self.sock = sock
+        self.timeout = timeout if timeout is not None and timeout > 0 else None
+        self._id = 0
+        self._conn = None
+        self._buf = b''
+        self._decoder = json.JSONDecoder()
+
+    # -- connection ---------------------------------------------------
+
+    def close(self):
+        """Close the connection (the next call opens a new one)."""
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
+                self._buf = b''
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _remaining(deadline):
+        if deadline is None:
+            return None
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('timed out')
+        return left
+
+    def _connect(self, deadline):
+        if self._conn is None:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.settimeout(self._remaining(deadline))
+                s.connect(self.sock)
+            except BaseException:
+                s.close()
+                raise
+            self._conn = s
+            self._buf = b''
+        return self._conn
+
+    def _try_parse(self):
+        """One complete JSON value from the front of the buffer, or None."""
+        stripped = self._buf.lstrip()
+        if not stripped:
+            self._buf = b''
+            return None
+        try:
+            text = stripped.decode('utf-8')
+        except UnicodeDecodeError:
+            return None     # a multi-byte character cut in two: read more
+        try:
+            obj, end = self._decoder.raw_decode(text)
+        except ValueError:
+            return None     # not complete yet: read more
+        self._buf = text[end:].encode('utf-8')
+        return obj
+
+    def _read_response(self, deadline):
+        while True:
+            obj = self._try_parse()
+            if obj is not None:
+                return obj
+            self._conn.settimeout(self._remaining(deadline))
+            chunk = self._conn.recv(65536)
+            if not chunk:
+                raise ConnectionError('connection closed by %s before a complete response'
+                                      % self.sock)
+            self._buf += chunk
+
+    # -- calls --------------------------------------------------------
+
+    def call(self, method, params=None):
+        """Send one request and return its result.
+
+        params: a dict (or list), or None to send no params. Raises RpcError
+        on an error response, TimeoutError on timeout, OSError (for example
+        ConnectionError) when the socket fails.
+        """
+        self._id += 1
+        req_id = self._id
+        req = {'jsonrpc': '2.0', 'method': method, 'id': req_id}
+        if params is not None:
+            req['params'] = params
+        data = json.dumps(req).encode('utf-8')
+        deadline = None if self.timeout is None else time.monotonic() + self.timeout
+        try:
+            conn = self._connect(deadline)
+            conn.settimeout(self._remaining(deadline))
+            conn.sendall(data)
+            while True:
+                resp = self._read_response(deadline)
+                if isinstance(resp, dict) and resp.get('id') == req_id:
+                    break
+                # Not ours (cannot happen on a connection used in order): skip.
+        except (socket.timeout, TimeoutError):
+            self.close()
+            raise TimeoutError('%s: no response from %s within %s s'
+                               % (method, self.sock, self.timeout)) from None
+        except ConnectionError as e:
+            self.close()
+            if len(data) > SPDK_RECV_BUF_SIZE:
+                raise ConnectionError(
+                    '%s: request of %d bytes exceeds the SPDK JSON-RPC receive buffer '
+                    '(%d bytes); the server dropped the connection'
+                    % (method, len(data), SPDK_RECV_BUF_SIZE)) from e
+            raise
+        except BaseException:
+            self.close()
+            raise
+
+        err = resp.get('error')
+        if err is not None:
+            if isinstance(err, dict):
+                raise RpcError(err.get('code'), err.get('message', ''), err.get('data'), method)
+            raise RpcError(None, str(err), None, method)
+        return resp.get('result')
+
+    # -- dnv_mirror RPCs (DESIGN 13); sizes in bytes --------------------
+
+    def dnv_mirror_create(self, name, legs, region_size, term, lease_group, uuid=None,
+                          size=None, wipe=None, lease_ms=None, deadline_ms=None,
+                          rate_mib_s=None):
+        """Create a mirror on 1 to 3 empty legs; returns its status object."""
+        return self.call('dnv_mirror_create', _params(
+            name=name, legs=list(legs), region_size=region_size, term=term,
+            lease_group=lease_group, uuid=uuid, size=size, wipe=wipe, lease_ms=lease_ms,
+            deadline_ms=deadline_ms, rate_mib_s=rate_mib_s))
+
+    def dnv_mirror_start(self, name, legs, term, lease_group, force=None, lease_ms=None,
+                         deadline_ms=None, rate_mib_s=None):
+        """Start a mirror from its fenced legs (1 to 4); returns its status
+        object. A refused start raises RpcError naming the missing legs; a
+        forced start's status carries a "warning". A forced start needs a
+        fresh term, larger than every term on its legs (else -ESTALE)."""
+        return self.call('dnv_mirror_start', _params(
+            name=name, legs=list(legs), term=term, lease_group=lease_group, force=force,
+            lease_ms=lease_ms, deadline_ms=deadline_ms, rate_mib_s=rate_mib_s))
+
+    def dnv_mirror_stop(self, name):
+        """Orderly stop (saves the maps); returns True."""
+        return self.call('dnv_mirror_stop', _params(name=name))
+
+    def dnv_mirror_freeze(self, name=None, lease_group=None, term=None):
+        """Freeze one mirror by name, or every mirror of (lease_group, term)."""
+        return self.call('dnv_mirror_freeze', _params(name=name, lease_group=lease_group,
+                                                      term=term))
+
+    def dnv_mirror_delete(self, name):
+        """Close the legs and unregister without writing; returns True."""
+        return self.call('dnv_mirror_delete', _params(name=name))
+
+    def dnv_mirror_get(self, name=None):
+        """A list of status objects: every mirror, or just the named one."""
+        return self.call('dnv_mirror_get', _params(name=name) or None)
+
+    def dnv_mirror_add_leg(self, name, bdev, wipe=None):
+        """Add an empty leg (full copy over the data bitmap); returns True."""
+        return self.call('dnv_mirror_add_leg', _params(name=name, bdev=bdev, wipe=wipe))
+
+    def dnv_mirror_readd_leg(self, name, bdev):
+        """Bring back an out leg (catch-up or compare); returns True."""
+        return self.call('dnv_mirror_readd_leg', _params(name=name, bdev=bdev))
+
+    def dnv_mirror_replace_leg(self, name, old, new, deadline_s):
+        """Replace leg old (UUID or bdev name) by bdev new; returns True."""
+        return self.call('dnv_mirror_replace_leg', _params(name=name, old=old, new=new,
+                                                           deadline_s=deadline_s))
+
+    def dnv_mirror_remove_leg(self, name, leg):
+        """Remove a healthy or out leg (UUID or bdev name); returns True."""
+        return self.call('dnv_mirror_remove_leg', _params(name=name, leg=leg))
+
+    def dnv_mirror_fail_leg(self, name, leg):
+        """Fail a leg (UUID or bdev name); returns True."""
+        return self.call('dnv_mirror_fail_leg', _params(name=name, leg=leg))
+
+    def dnv_mirror_set_data_regions(self, name, token, region_count, bitmap,
+                                    piece_bytes=BITMAP_PIECE_BYTES):
+        """Give the data bitmap (bytes, bit i = byte i//8 bit i%8, LSB first).
+
+        token 0 narrows a resync; otherwise it must be the token of the
+        mirror's request (status data_bitmap.token). A bitmap longer than
+        piece_bytes is sent in pieces ("offset"/"more"), because SPDK cannot
+        receive a request over 256 KiB; the mirror sees one whole bitmap.
+        Returns True.
+        """
+        bitmap = bytes(bitmap)
+        if piece_bytes <= 0:
+            raise ValueError('piece_bytes must be positive')
+        if len(bitmap) <= piece_bytes:
+            return self.call('dnv_mirror_set_data_regions', _params(
+                name=name, token=token, region_count=region_count,
+                bitmap=base64.b64encode(bitmap).decode('ascii')))
+        result = None
+        for offset in range(0, len(bitmap), piece_bytes):
+            piece = bitmap[offset:offset + piece_bytes]
+            more = offset + len(piece) < len(bitmap)
+            result = self.call('dnv_mirror_set_data_regions', _params(
+                name=name, token=token, region_count=region_count,
+                bitmap=base64.b64encode(piece).decode('ascii'), offset=offset,
+                more=True if more else None))
+        return result
+
+    def dnv_mirror_scrub(self, name, action, rate_mib_s=None, regions=None):
+        """Scrub: action 'start', 'stop' or 'repair' (repair needs regions)."""
+        if regions is not None:
+            regions = [operator.index(r) for r in regions]
+            if len(regions) > MAX_SCRUB_REGIONS:
+                raise ValueError('at most %d regions per call (SPDK accepts %d JSON values '
+                                 'per request)' % (MAX_SCRUB_REGIONS, SPDK_MAX_VALUES))
+        return self.call('dnv_mirror_scrub', _params(name=name, action=action,
+                                                     rate_mib_s=rate_mib_s, regions=regions))
+
+    def dnv_mirror_set_options(self, name, rate_mib_s=None, deadline_ms=None):
+        """Change the rate cap (MiB/s, 0 = none) and/or the leg deadline."""
+        return self.call('dnv_mirror_set_options', _params(name=name, rate_mib_s=rate_mib_s,
+                                                           deadline_ms=deadline_ms))
+
+
+# -- data bitmap helpers --------------------------------------------------
+
+def _set_bit_range(bm, start, stop):
+    """Set bits [start, stop) of bytearray bm."""
+    while start < stop and start & 7:
+        bm[start >> 3] |= 1 << (start & 7)
+        start += 1
+    full_end = stop & ~7
+    if start < full_end:
+        bm[start >> 3:full_end >> 3] = b'\xff' * ((full_end - start) >> 3)
+        start = full_end
+    while start < stop:
+        bm[start >> 3] |= 1 << (start & 7)
+        start += 1
+
+
+def bitmap_from_regions(region_count, regions):
+    """A data bitmap of region_count bits with the given regions set.
+
+    regions: any iterable of region numbers (a range is filled fast). Bit i is
+    byte i//8, bit i%8 (LSB first); the result has ceil(region_count / 8)
+    bytes. Raises ValueError for a region outside [0, region_count).
+    """
+    region_count = operator.index(region_count)
+    if region_count < 0:
+        raise ValueError('region_count must not be negative')
+    bm = bytearray((region_count + 7) // 8)
+    if isinstance(regions, range) and regions.step == 1:
+        if len(regions) > 0:
+            if regions.start < 0 or regions.stop > region_count:
+                raise ValueError('regions %r outside [0, %d)' % (regions, region_count))
+            _set_bit_range(bm, regions.start, regions.stop)
+        return bytes(bm)
+    for r in regions:
+        r = operator.index(r)
+        if not 0 <= r < region_count:
+            raise ValueError('region %d outside [0, %d)' % (r, region_count))
+        bm[r >> 3] |= 1 << (r & 7)
+    return bytes(bm)
+
+
+def regions_from_bitmap(bitmap, region_count):
+    """The sorted list of regions set in a data bitmap (bits >= region_count
+    are ignored). Raises ValueError if the bitmap is too short."""
+    bitmap = bytes(bitmap)
+    region_count = operator.index(region_count)
+    need = (region_count + 7) // 8
+    if region_count < 0 or len(bitmap) < need:
+        raise ValueError('bitmap has %d bytes; %d regions need %d'
+                         % (len(bitmap), region_count, need))
+    out = []
+    for i in range(need):
+        byte = bitmap[i]
+        if byte:
+            base = i << 3
+            for j in range(8):
+                if (byte >> j) & 1 and base + j < region_count:
+                    out.append(base + j)
+    return out
+
+
+# -- command line ---------------------------------------------------------
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description='Call a JSON-RPC method of an SPDK application (any method, '
+                    'including the dnv_mirror_* calls) and print its result as JSON.')
+    ap.add_argument('-s', '--sock', default=DEFAULT_SOCK,
+                    help='Unix socket of the SPDK application (default %(default)s)')
+    ap.add_argument('-t', '--timeout', type=float, default=60.0,
+                    help='seconds to wait for the answer; 0 waits forever '
+                         '(default %(default)s)')
+    ap.add_argument('method', metavar='METHOD', help='method name, e.g. dnv_mirror_get')
+    ap.add_argument('params', metavar='JSON_PARAMS', nargs='?',
+                    help="params as a JSON object (or array); '-' reads them from stdin")
+    args = ap.parse_args(argv)
+
+    params = None
+    if args.params is not None:
+        text = sys.stdin.read() if args.params == '-' else args.params
+        try:
+            params = json.loads(text)
+        except ValueError as e:
+            ap.error('JSON_PARAMS is not valid JSON: %s' % e)
+        if not isinstance(params, (dict, list)):
+            ap.error('JSON_PARAMS must be a JSON object or array')
+
+    try:
+        with Client(args.sock, args.timeout) as client:
+            result = client.call(args.method, params)
+    except RpcError as e:
+        print(json.dumps({'code': e.code, 'message': e.message}, indent=2), file=sys.stderr)
+        return 1
+    except TimeoutError as e:
+        print('error: %s' % e, file=sys.stderr)
+        return 3
+    except OSError as e:
+        print('error: %s: %s' % (args.sock, e), file=sys.stderr)
+        return 3
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
