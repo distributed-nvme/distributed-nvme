@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+#
+# Allowed exceptions for scripts/check_portable.py. One per line, three tab-separated fields:
+#   string or token<TAB>file (relative to spdk_prototype/; fnmatch glob)<TAB>reason
+
+# Upstream SPDK text (blobstore/spdk/ is a copy of SPDK files; not ours to change)
+/home/user	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example (PYTHONPATH of an RPC plugin)
+192.168.0.2	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+192.168.0.123	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+192.168.1.0	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+192.168.7.1	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+192.168.7.2	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+10.0.0.1	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+10.0.0.2	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+10.0.0.3	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+10.169.204.201	blobstore/spdk/doc/jsonrpc.md.jinja2	SPDK documentation example address
+192.168.100.100	blobstore/spdk/schema/schema.yaml	SPDK RPC schema example address
+
+# The upstream report drafts: their reproducers run from the root of an SPDK checkout
+scripts/rpc.py	docs/upstream/*	SPDK's RPC client, run from the root of an SPDK checkout in a reproducer
+python/spdk/cli/bdev.py	docs/upstream/13-bdev-lvol-rename-during-removal.md	a file of SPDK's tree, cited in an upstream report

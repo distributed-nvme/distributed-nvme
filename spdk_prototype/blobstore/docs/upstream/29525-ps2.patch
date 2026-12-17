@@ -1,0 +1,79 @@
+From b6cd6a515d1865be081819588d9bbe3ea586308e Mon Sep 17 00:00:00 2001
+From: David Cheng <david.cheng@suse.com>
+Date: Fri, 16 Oct 2026 15:44:35 +0800
+Subject: [PATCH] lvol: enable batched dirty recovery
+
+Lvol stores are loaded by the lvol library, and in SPDK applications
+usually by vbdev_lvol examine, so users cannot set struct spdk_bs_opts
+fields such as recovery_qd. Without this change, dirty lvol stores
+always use serial recovery.
+
+Set recovery_qd to 16 in lvs_bs_opts_init(), as is already done for
+max_channel_ops. The blobstore default stays 0, so direct users of the
+blob API are not affected.
+
+Signed-off-by: David Cheng <david.cheng@suse.com>
+Change-Id: I41e895829ab8fb4b2bd0cfc9b737afc601f39771
+---
+
+diff --git a/changelog.d/lvol/batched_dirty_recovery.md b/changelog.d/lvol/batched_dirty_recovery.md
+new file mode 100644
+index 0000000..e0db441
+--- /dev/null
++++ b/changelog.d/lvol/batched_dirty_recovery.md
+@@ -0,0 +1,2 @@
++Lvol stores are now loaded with `recovery_qd` set to 16, so dirty lvol stores use
++batched blobstore recovery.
+diff --git a/lib/lvol/lvol.c b/lib/lvol/lvol.c
+index 18a2b8f..3d12016 100644
+--- a/lib/lvol/lvol.c
++++ b/lib/lvol/lvol.c
+@@ -14,6 +14,8 @@
+ 
+ /* Default blob channel opts for lvol */
+ #define SPDK_LVOL_BLOB_OPTS_CHANNEL_OPS 512
++/* Number of metadata reads in flight during dirty blobstore recovery */
++#define SPDK_LVOL_BLOB_OPTS_RECOVERY_QD 16
+ 
+ #define LVOL_NAME "name"
+ 
+@@ -415,6 +417,7 @@
+ {
+ 	spdk_bs_opts_init(opts, sizeof(*opts));
+ 	opts->max_channel_ops = SPDK_LVOL_BLOB_OPTS_CHANNEL_OPS;
++	opts->recovery_qd = SPDK_LVOL_BLOB_OPTS_RECOVERY_QD;
+ }
+ 
+ static void
+diff --git a/test/unit/lib/lvol/lvol.c/lvol_ut.c b/test/unit/lib/lvol/lvol.c/lvol_ut.c
+index 0bbc1f3..190db55 100644
+--- a/test/unit/lib/lvol/lvol.c/lvol_ut.c
++++ b/test/unit/lib/lvol/lvol.c/lvol_ut.c
+@@ -164,6 +164,8 @@
+ 	cb_fn(cb_arg, 0);
+ }
+ 
++static uint32_t g_bs_load_recovery_qd;
++
+ void
+ spdk_bs_load(struct spdk_bs_dev *dev, struct spdk_bs_opts *opts,
+ 	     spdk_bs_op_with_handle_complete cb_fn, void *cb_arg)
+@@ -171,6 +173,7 @@
+ 	struct lvol_ut_bs_dev *ut_dev = SPDK_CONTAINEROF(dev, struct lvol_ut_bs_dev, bs_dev);
+ 	struct spdk_blob_store *bs = NULL;
+ 
++	g_bs_load_recovery_qd = opts->recovery_qd;
+ 	if (ut_dev->load_status == 0) {
+ 		bs = ut_dev->bs;
+ 	}
+@@ -1230,7 +1233,10 @@
+ 	/* Fail on bs load */
+ 	dev.load_status = -1;
+ 	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
++	g_bs_load_recovery_qd = 0;
+ 	spdk_lvs_load(&dev.bs_dev, lvol_store_op_with_handle_complete, req);
++	/* lvstores are loaded with batched dirty recovery enabled. */
++	CU_ASSERT(g_bs_load_recovery_qd == SPDK_LVOL_BLOB_OPTS_RECOVERY_QD);
+ 	CU_ASSERT(g_lvserrno != 0);
+ 	CU_ASSERT(g_lvol_store == NULL);
+ 	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));

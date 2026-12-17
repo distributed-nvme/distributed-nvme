@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+$ dnv/perf/bin/spdk_nvme_perf -r trtype:TCP adrfam:IPv4 traddr:127.0.0.1 trsvcid:4420 subnqn:nqn.2026-12.io.dnvperf:raw:1 ns:1 hostnqn:nqn.2026-12.io.dnvperf:host.nvmeperf -q 32 -o 4096 -w randread -t 3 -c 0x80 -P 1 -L -s 512 -a 1
+[2026-12-09 10:00:00.000000] Starting SPDK v26.09 / DPDK 25.07.0 initialization...
+Initializing NVMe Controllers
+Attached to NVMe over Fabrics controller at 127.0.0.1:4420: nqn.2026-12.io.dnvperf:raw:1
+Associating TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvperf:raw:1) NSID 1 with lcore 7
+Initialization complete. Launching workers.
+========================================================
+                                                                                                          Latency(us)
+Device Information                                                                      :       IOPS      MiB/s    Average        min        max
+TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvperf:raw:1) NSID 1 from core  7:   52345.67     204.48     611.21      98.40    4012.77
+========================================================
+Total                                                                                   :   52345.67     204.48     611.21      98.40    4012.77
+
+Summary latency data for TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvper from core 7:
+=================================================================================
+  1.00000% :   301.248us
+ 10.00000% :   420.864us
+ 25.00000% :   501.760us
+ 50.00000% :   592.896us
+ 75.00000% :   690.176us
+ 90.00000% :   792.576us
+ 95.00000% :   880.640us
+ 98.00000% :  1015.808us
+ 99.00000% :  1146.880us
+ 99.50000% :  1318.912us
+ 99.90000% :  2015.232us
+ 99.99000% :  3260.416us
+ 99.99900% :  4014.080us
+ 99.99990% :  4014.080us
+ 99.99999% :  4014.080us
+
+(rc 0, 5.2 s)

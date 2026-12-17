@@ -1,0 +1,26 @@
+{
+ "spdx": "SPDX-License-Identifier: MIT; Copyright (c) 2026 dnv authors",
+ "note": "a hand-written perf.json for perf/tests/unit/test_drive_sanity.py: the raw case's rows of the drive-sanity check, the adapter's rows (variant blk4k) and another stack's rows far above the bar, and n/a rows",
+ "banner": null,
+ "numbers": "report",
+ "meta": {"layout_name": "aws-stage-a", "numbers": "report", "matrix": "aws-reduced",
+          "layout": {"name": "aws-stage-a",
+                     "devices": {"documented_iops": {"rand_read_4k": 400000, "rand_write_4k": 220000}}}},
+ "rows": [
+  {"stack": "raw", "config": "raw", "host": "-", "metric": "bring-up", "QD": "-", "variant": "", "IOPS": null, "n": 1, "note": ""},
+  {"stack": "raw", "config": "raw", "host": "fio", "metric": "fill-128k", "QD": 32, "variant": "", "IOPS": 16000.0, "n": 1, "note": ""},
+  {"stack": "raw", "config": "raw", "host": "fio", "metric": "rand-read-4k", "QD": 128, "variant": "", "IOPS": 108541.6, "n": 1, "note": ""},
+  {"stack": "raw", "config": "raw", "host": "fio", "metric": "rand-write-4k", "QD": 128, "variant": "", "IOPS": 89203.8, "n": 1, "note": ""},
+  {"stack": "raw", "config": "raw", "host": "spdk", "metric": "rand-read-4k", "QD": 128, "variant": "", "IOPS": 205000.0, "n": 1, "note": ""},
+  {"stack": "raw", "config": "raw", "host": "spdk", "metric": "rand-write-4k", "QD": 32, "variant": "", "IOPS": 52777.0, "n": 1, "note": ""},
+  {"stack": "raw", "config": "raw", "host": "spdk-pcie", "metric": "floor-rand-read-4k", "QD": 32, "variant": "", "IOPS": 251000.0, "n": 1, "note": ""},
+  {"stack": "raw", "config": "raw", "host": "spdk-pcie", "metric": "floor-rand-write-4k", "QD": 32, "variant": "", "IOPS": 121000.0, "n": 1, "note": ""},
+  {"stack": "raw", "config": "raw", "host": "fio-dev", "metric": "floor-rand-read-4k", "QD": 32, "variant": "", "IOPS": null, "n": 0, "note": "n/a: the kernel driver's floor of a pcie disk is the kernel case's"},
+  {"stack": "raw", "config": "raw", "host": "fio-dev", "metric": "floor-rand-write-4k", "QD": 32, "variant": "", "IOPS": null, "n": 0, "note": "n/a: the kernel driver's floor of a pcie disk is the kernel case's"},
+  {"stack": "raw", "config": "raw", "host": "fio", "metric": "rand-read-4k", "QD": 128, "variant": "blk4k", "IOPS": 950000.0, "n": 1, "note": "blk4k"},
+  {"stack": "raw", "config": "raw", "host": "spdk", "metric": "rand-write-4k", "QD": 128, "variant": "blk4k", "IOPS": 500000.0, "n": 1, "note": "blk4k"},
+  {"stack": "stock", "config": "stock", "host": "fio", "metric": "rand-read-4k", "QD": 128, "variant": "", "IOPS": 990000.0, "n": 1, "note": ""},
+  {"stack": "stock", "config": "stock", "host": "fio", "metric": "rand-write-4k", "QD": 128, "variant": "", "IOPS": 990000.0, "n": 1, "note": ""}
+ ],
+ "cases": []
+}

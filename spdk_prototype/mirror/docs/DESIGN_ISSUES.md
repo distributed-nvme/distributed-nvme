@@ -1,0 +1,573 @@
+# Design issues
+
+The implementation's readings of `mirror/design/`: the places where the design, read on its own,
+is unclear, incomplete or not buildable, what the code does there, and why. Each item names the
+design's sections it concerns (**Where**), the problem (**Problem**) and the code's choice
+(**Chosen**). Where the design states the rule itself, the item names the section and keeps the
+reasoning. None of these weakens a rule the model checked (superblock changes, the start rule,
+the anchor rule, a start being all or nothing).
+
+Items keep their numbers: the code, the tests and other documents cite them ("DESIGN_ISSUES 11",
+"design issue 20"). "DESIGN", "CONTRACTS" and "REQUIREMENTS" are the files of
+[mirror/design/](../design/README.md); F1 to F20 are the failure cases of REQUIREMENTS section 5.
+SPDK paths without a prefix mean SPDK's own tree.
+
+## 1. Fill during a resync can promote a leg that differs from the others
+
+- **Where:** DESIGN 8.1 (the equalize, step 4) and 9.3 (the copy loop,
+  step 2, and promotion), which state the rule below (F15). The model does
+  not model regions or fills during a resync.
+- **Problem:** after an unclean start, healthy legs may differ in an
+  unverified region R. Without the rule, a fill loop copies R to a filling
+  leg from "a healthy leg". If R is later equalized (from the resync
+  source), the healthy legs change to the source's version, but the filling
+  leg keeps the copy it got earlier, and R is then marked verified. After
+  promotion, two healthy legs differ in a verified region: one read can
+  return a version a later read does not (property P2 of
+  [model/README.md](../design/model/README.md), "no read goes back in time").
+  The same happens after a source change (8.4) between the copy and the
+  equalize.
+- **Chosen:** (a) equalizing a region sets that region in the todo bitmap
+  of every filling leg, so it is copied again after it became equal (item
+  13 widens this to every non-healthy leg that has a todo bitmap);
+  (b) a fill that reaches an unverified region equalizes it first, under
+  the equalize barrier, before copying or comparing. Promotion still needs
+  an empty todo bitmap, so a promoted leg never holds a version that differs
+  from the healthy legs in a verified region.
+
+## 2. Which legs a forced start makes healthy
+
+- **Where:** DESIGN 6.3 (the forced start's row: the given legs that S
+  calls healthy), 7.2 step 6 ("the given legs that S does not call healthy
+  marked out") and 7.4 ("It skips step 4"), which state the reading below.
+- **Problem:** a forced start that made every given leg healthy would
+  include legs S marks out. Such a leg is stale; if it became the lowest
+  healthy slot it would be the resync source and its old data would be
+  copied over newer data.
+- **Chosen:** a forced start only skips the rule of step 4; step 6 still
+  applies. The healthy set is (given legs) ∩ (S's healthy set); healthy
+  slots of S that were not given become out and are recorded in the forced
+  record. If no given leg is healthy in S, the forced start is refused
+  (`DNV_START_REFUSE_NO_HEALTHY`). A forced start is always treated as
+  unclean (resync, saved maps ignored), since the missing legs' superblocks
+  cannot be checked.
+
+## 3. "Refuse a leg" at start refuses the whole start
+
+- **Where:** DESIGN 7.2 steps 2 and 3 (a leg with no valid superblock,
+  with another array's UUID, or whose own superblock marks it removed is
+  refused), which state the reading below.
+- **Problem:** a start could instead go on without the refused leg.
+- **Chosen:** the whole start is refused and the error names the leg; the
+  agent can retry without it. This keeps a start all or nothing and never
+  makes the mirror decide which legs to use. A given leg whose UUID is not
+  in S's member table (its slot was emptied by a remove whose "removed"
+  copy did not land) is refused as removed. Two given legs with the same
+  leg UUID are refused.
+
+## 4. Leg block size
+
+- **Where:** DESIGN 3.1 and 7.1 step 1, which state the rule below.
+- **Chosen:** every leg must have a 4096-byte block size; others are
+  refused. The superblock relies on 4 KiB atomic writes, which a 512-byte
+  LBA leg does not promise.
+- **A 4096-byte leg on a translated 512-byte drive:** AWS's i4i
+  instance-store drives offer only 512-byte blocks, so on them each DN puts
+  `dnv_blk4k` between the drive and its lvol store
+  ([blk4k/design/DESIGN.md](../../blk4k/design/DESIGN.md)).
+  The side, and the leg the mirror sees over NVMe/TCP, then have 4096-byte
+  blocks and pass this check, but the drive still promises only one
+  512-byte block (its AWUPF and NAWUPF are 0). The leg's own Identify
+  data says more: its namespace announces one 4096-byte block as the
+  atomic write unit, because the target derives it from the physical
+  block size, the adapter's 4096 passed up through the store and the
+  lvol (DESIGN.md 3.1 there); that announcement is the assumption of
+  row 52 below, not the drive's promise (section 9 there). A superblock
+  write of such a leg rests on two things: the adapter turns each 4096-byte block into
+  exactly one write of eight 512-byte blocks starting on a multiple of
+  eight, never split, merged or moved at SPDK's bdev level (DESIGN 3.3
+  there; the NVMe driver's own splits below it are its section 4.7); and
+  AWS's torn write prevention, the promise that such a 4 KiB write is
+  all-or-nothing on these drives ([docs/DECISIONS.md](../../docs/DECISIONS.md)
+  row 52). No power-loss or crash-consistency result is claimed on such
+  drives (row 52). The drives read
+  ([docs/MEASURED_VALUES.md](../../docs/MEASURED_VALUES.md) section 1.1): the
+  controller has no SGL support, the namespace NOIOB 0 and one format of
+  512-byte blocks, MDTS 128 KiB, and AWS's torn write prevention fields
+  (bytes 640 to 647 of the namespace's Identify data) a unit of 128 KiB,
+  a granularity of 4 KiB and a boundary of 1 GiB, which no 4 KiB block at
+  a multiple of 4096 bytes crosses. With those, the NVMe driver's splits
+  do not cut such a write on the DN path: every iovec of a write that
+  reaches the adapter starts on a 4 KiB page and is whole 4096 bytes
+  long (the target's buffers, cut above the adapter only at multiples of
+  4096 bytes), so the split by buffer layout finds nothing to cut, and
+  the split at the transfer limit cuts at multiples of 128 KiB from a
+  start on a multiple of eight (DESIGN.md 4.7 and 9 there).
+  The rule above holds for such a leg as for any other. A reader tells
+  such a leg by the adapter's status (`base_block_size` 512, `factor` 8)
+  on the DN.
+
+## 5. Create with `wipe` must invalidate slot A
+
+- **Where:** DESIGN 7.1 step 3 (generation 1 goes to slot B), which states
+  the rule below.
+- **Problem:** with `wipe`, slot A may still hold a valid superblock of an
+  old array with a larger key; the leg's superblock would then be the old
+  one and every later start would refuse the leg (foreign array).
+- **Chosen:** create writes zeros over slot A of every leg before it writes
+  generation 1 to slot B; both writes must succeed on every leg.
+
+## 6. Two counts per bucket instead of one
+
+- **Where:** DESIGN 4 (the barrier table), 9.3 and 12 (copy and scrub
+  barriers let reads go on) and 14 rule 1, which state the two counts.
+- **Problem:** if reads counted in the same counter, a copy barrier that waits
+  for the count to reach zero could be starved by a steady stream of
+  reads, which keep going under that barrier.
+- **Chosen:** separate write and read counts; rule 1 of DESIGN 14 holds for
+  each. COPY/SCRUB wait for writes, EQUALIZE for both.
+
+## 7. Unverified marks set by failing writes are kept apart from the start map
+
+- **Where:** DESIGN 4 (the unverified and the failed-write bitmaps), 8.2
+  (the data bitmap clears regions), 14 rule 5 (only the owner clears, under
+  the barrier), which state the two bitmaps.
+- **Problem:** narrowing the unverified map with the data bitmap clears
+  many bits without taking each region's barrier; with one map, a write
+  that fails on every healthy leg at the same moment could have its mark
+  cleared (lost).
+- **Chosen:** two bitmaps; marks from failing writes go to a separate map
+  that is never narrowed and is cleared only under the equalize barrier.
+
+## 8. A failed write can be seen by a concurrent read and then lost (accepted)
+
+- **Where:** DESIGN 5.2 step 8, 8.3; REQUIREMENTS 6 lists it among the
+  costs accepted on purpose.
+- **Problem:** a write that fails on every healthy leg may still have landed
+  on one of them (for example a write ended by the deadline's reset after
+  the DN wrote it). A read issued while that write is in flight can return
+  the new data from that leg; the region is then equalized from the source,
+  which may hold the old data, and a later read returns the old data. The
+  write was never acknowledged, so no acknowledged write is lost, but one
+  read saw data a later read does not.
+- **Chosen:** as designed; decision row 86 of
+  [docs/DECISIONS.md](../../docs/DECISIONS.md) accepts it
+  ([open_questions.md](../../open_questions.md) B13). The data checker
+  treats a block whose write failed as indeterminate until its next
+  successful write.
+
+## 9. Stuck superblock writer retries the same set
+
+- **Where:** DESIGN 6.4, 6.5 ("the mirror holds its writes and its lease
+  runs out"), which state the rule below.
+- **Chosen:** while stuck, the writer retries the same healthy set (never
+  fewer legs) every second until it succeeds or the mirror freezes. A retry
+  to the same set is as safe as the first attempt; it lets a transient
+  error clear before the lease runs out.
+
+## 10. Smaller readings
+
+- **Lease flag of an unknown group:** `dnv_mirror_lease_flag` creates the
+  lease object on first use (flag 2, not serving: issue 20) so the gate
+  can ask before or after the mirrors start; objects are never freed
+  (11.2).
+- **Resync source in later superblocks:** every superblock carries the
+  current source while a resync runs and 255 after it ended; no extra write
+  is made when the resync ends (DESIGN 8.5).
+- **Orderly stop failure:** the orderly superblock is a single attempt; on
+  a failure the stop logic writes the saved maps again (new key) to the
+  remaining healthy legs and tries again, as DESIGN 10 says.
+- **Saved maps of non-members:** only legs in the durable member table get
+  a saved map; a new leg still filling at the stop is not a member and must
+  be added again (DESIGN 10).
+- **Filling leg at an orderly stop:** its remaining todo regions are saved
+  as its missed map, so a later re-add does a catch-up (copy) over them,
+  even if the fill was a compare. Correct, possibly more writes (DESIGN 10).
+- **Status time of a failure** (a leg's `failure.time`, DESIGN 13, which
+  names no clock): wall-clock milliseconds.
+- **Remove of a filling leg:** refused (-EBUSY), as DESIGN 9.5 says: a
+  remove takes a healthy or an out leg. Replace rolls back its own filling
+  leg internally.
+- **Data bitmap answers** must carry the current token; an older token is
+  refused with -ESTALE, and the agent asks again (DESIGN 13).
+
+## 11. A partly written remove can block every later start
+
+- **Where:** DESIGN 6.3 (the remove's row) and 9.5, which state the order
+  below (F16), and 14 rule 6.
+- **Problem:** if X's own "removed" copy were written together with the
+  remove superblock, a crash after it landed on X but on none of H − X
+  would leave a start that is given X refusing it (its own copy says
+  removed) and a start without X refusing too (the older superblock on
+  H − X still names X healthy). Only a forced start would get out.
+- **Chosen:** the removed leg's own copy is written only after the remove
+  superblock is durable on H − X (same contents, a second step). A crash
+  between the two leaves X with its older superblock, which is no longer a
+  member of S, so a start with X refuses it as removed (item 3) and a start
+  without X works. The model's `remove-no-tombstone` result (no violation)
+  shows the "removed" copy is not needed for safety, so delaying it cannot
+  weaken a checked rule.
+- **DESIGN 14 rule 6:** the removed leg's own copy may still be in
+  flight while the next generation is written to H − X, the one overlap
+  that rule allows. The two writes never
+  share a leg and the removed leg never receives a later generation, so the
+  overlap is harmless; serializing it would hold exclusions (and host
+  writes) behind a write whose result is ignored.
+
+## 12. SPDK's JSON-RPC request limits and the data bitmap
+
+- **Where:** DESIGN 13 (`dnv_mirror_set_data_regions` with a base64
+  bitmap), which states the limits and the pieces (`offset`, `more`).
+- **Problem:** SPDK's JSON-RPC server reads a request into a fixed 256 KiB
+  buffer and allows 8192 JSON values. A 4 TiB mirror with 1 MiB regions has
+  a 512 KiB bitmap (683 KiB in base64), which cannot be sent in one call.
+- **Chosen:** `dnv_mirror_set_data_regions` also accepts the bitmap in
+  chunks (see `python/README.md`); a scrub repair list above 8000 regions
+  must be split by the caller.
+
+## 13. Readings of the write path, membership and shutdown
+
+- **A write that failed only on a leg being removed** waits for the remove
+  superblock (the leg-set word's decided generation), like any exclusion;
+  otherwise it could be acknowledged while the durable superblock still
+  names the removed leg healthy (DESIGN 9.5).
+- **Counts of a partly failed write** (io.c) are held until every owner
+  reply is in, not dropped when the last leg IO ends (DESIGN 5.2 step 7,
+  14 rule 8): until the owner has excluded the failed leg it still counts
+  as healthy, and an equalize could otherwise read it and copy its old data
+  over the write.
+- **Equalize marks the todo of every non-healthy leg that has one** (out
+  and failing legs too, not only filling ones): a leg excluded while R was
+  unverified may hold a version the equalize did not keep (DESIGN 8.1
+  step 4).
+- **Abandoned promotion:** when the add superblock fails, writes stay held
+  until a later superblock (without the leg) is durable, since the failed
+  attempt may sit on some old healthy legs naming the leg healthy (DESIGN
+  9.3, promotion).
+- **FORCED flag** is carried by every later superblock together with the
+  forced record (DESIGN 7.4).
+- **Never-member legs** (a new leg whose add failed) are written as empty
+  slots, never as out members (DESIGN 6.3, 9.4).
+- **Shutdown:** the module finishes asynchronously (`async_fini`) after
+  every mirror is gone (DESIGN 6.1); `dnv_mirror_rpc_shutdown()`
+  (`mirror/module/include/dnv_mirror.h`) answers RPCs still waiting for the
+  module before SPDK frees its RPC server, which the design does not cover
+  ([INTEGRATION_NOTES.md](INTEGRATION_NOTES.md), "Shutdown").
+
+## 14. Equalize must wait until an exclusion or source change is durable
+
+- **Where:** DESIGN 8.1, 8.3, 8.4 (a lost source is replaced by the lowest
+  healthy slot, recorded with a superblock change) and 14 rule 9, which
+  state the rule below (F17).
+- **Problem:** if the source leg fails and the new source were used at
+  once, an equalize could clear a region (and a read return the new
+  source's version) before the superblock that excludes the old source is
+  durable. After a crash in that window the next start still sees the old source as
+  healthy, makes it the source again (7.2 step 6: the lowest healthy slot),
+  and equalizes the region back: one read saw a version a later read loses
+  (F2). The same holds for an exclusion or removal of any leg with a lower
+  slot than the source.
+- **Chosen:** an equalize starts (and clears bits) only when the durable
+  generation has reached the leg-set word's decided generation, so the
+  healthy set it works on is the one a restart would use, and, during a
+  resync, only while its source is the one the durable superblock records,
+  or else that superblock's lowest healthy slot (`eq_restart_agrees` in
+  `dnv_mirror_fill.c`). Reads of the region stay parked meanwhile (one
+  superblock write; if the writer is stuck, the lease runs out).
+
+## 15. A forced start needs a strictly larger term
+
+- **Where:** DESIGN 7.2 step 2 (refuse a smaller term), 7.4 (a forced
+  start's term is larger than every term on its legs, F19) and 9.3 (the
+  re-add's age check), which state the rule below.
+- **Problem:** with the same term, a left-out leg can hold a superblock of
+  the same term with a larger generation than the forced lineage will
+  reach; at the next start it outranks the forced lineage, and writes the
+  forced instance acknowledged are lost although the force was meant to
+  lose only the left-out legs' writes.
+- **Chosen:** a forced start is refused (-ESTALE) unless its term is
+  larger than every term on the given legs (the agent takes a fresh term
+  from etcd, CONTRACTS 5 item 4). A re-add is refused (-ESTALE) when the
+  probed leg's own superblock is not older than the mirror's durable
+  superblock.
+
+## 16. A saved missed map is bound to the leg's lineage
+
+- **Where:** DESIGN 3.4 (the conditions for using saved maps) and 9.3,
+  which state the rule below (F20).
+- **Problem:** after an orderly stop with leg C out, another lineage (an
+  operator's forced start from C) can write C. If the conditions checked
+  only the healthy legs, a later clean start would load C's saved map, and
+  a re-add would catch up only those regions, promoting C with the other
+  lineage's data elsewhere.
+- **Chosen:** a map loaded at a clean start is used only if the returning
+  leg's own superblock is older than the orderly stop's key; otherwise the
+  leg's history is unknown and it gets a full compare.
+
+## 17. Held writes make the lease run out even when a superblock IO hangs
+
+- **Where:** DESIGN 6.5, 11.1, which state the rule below (F18).
+- **Problem:** if a superblock IO never ends (its leg's reset never
+  completes), the writer cannot finish and writes stay parked, but every
+  healthy leg still has contact, so by contact alone the lease would never
+  be lost.
+- **Chosen:** the lease is also lost when a superblock write has been in
+  flight for more than a lease plus a deadline, or when writes have been
+  held (decided generation above the durable one) for a whole lease.
+
+## 18. Nothing is written after a stop
+
+- **Where:** DESIGN 10 and 11.3, which state the rule below.
+- **Chosen:** STOPPED is a write-forbidden state like FROZEN and DELETING; a late
+  deadline or probe after an orderly stop cannot write a superblock over
+  the orderly-stop superblock.
+
+## 19. A leg is not closed from inside its own reset's callback (SPDK v26.09)
+
+- **Where:** DESIGN 5.7 (a leg past its deadline is reset with
+  `spdk_bdev_reset`), 9.1 and `bdev.h` REMOVE (the owner closes the
+  descriptor of a leg being removed); the owner file closes a leg once its
+  channels are detached and no superblock IO or reset of the file still
+  uses it.
+- **Problem:** it shows when a leg's controller gives up reconnecting while
+  the deadline's reset of that leg runs, for example on a CN cut off from
+  every leg (the lab's `takeover` (d) at four slices).
+  SPDK v26.09's `bdev_reset_complete()`
+  (`spdk-26.09/lib/bdev/bdev.c`) calls the reset's callback and then, if the
+  bdev is being removed and no descriptor is open, unregisters the bdev's
+  io_device. When the callback itself closed the last descriptor,
+  `spdk_bdev_close()` has unregistered it already (the reset was no longer
+  in progress), and the second unregister finds no io_device: an assertion
+  in a debug build ("io_device ... not found", the process aborts), an error
+  line in a release one. A reset callback that runs the close step closes
+  the leg there whenever the leg's detach has finished first.
+- **Chosen:** the reset callback does not run the close step; the owner
+  poller (every 100 us) closes the leg, outside SPDK's reset completion. The
+  close comes at most one poll after the callback; it writes nothing, and
+  no rule the model checked depends on its moment. `owner_ut`'s
+  `test_removed_during_reset` holds it (its mock refuses a close of a leg
+  inside that leg's reset callback). The same SPDK sequence would hit any
+  module that closes a base descriptor from a reset's callback: `dnv_concat`,
+  `dnv_gate` and `dnv_stripe` do not.
+
+## 20. The lease flag's third value: held, but not serving
+
+- **Where:** DESIGN 11.1 and 11.2 (the lease flag), 10 (the agent calls
+  `dnv_mirror_stop` only after the gate has drained, the store has
+  unloaded and the concat is gone), 13 (the status), CONTRACTS 5 item 6
+  (the new primary's wait of one lease and a margin after its last fence
+  confirmation) and 6 item 1 (the gate fails host IO once the lease is
+  lost), and REQUIREMENTS F10 (a deposed primary answers reads of
+  unallocated space without any leg IO).
+- **Problem:** a new primary skips that wait on evidence that the old
+  primary's stack stopped in order (decision row 139 of
+  [docs/DECISIONS.md](../../docs/DECISIONS.md); the start's outcome
+  below). A clean start shows that the mirror was stopped in
+  order; it does not show that the old node's gates let go.
+  `dnv_mirror_stop` checks only the mirror's run state, and the order of
+  DESIGN 10 is the agent's duty. A store left loaded over stopped mirrors
+  would still answer reads of unallocated space, and with the flag at 0
+  its gates would pass them: the F10 hazard the wait guards against.
+- **Chosen** (row 139): the flag
+  (`mirror/module/include/dnv_mirror.h`, `DNV_MIRROR_LEASE_*`) has three
+  values: 0, held, and at least one mirror of the lease object (group and
+  term) is RUNNING; 1, lost, for ever; 2, held, but no mirror of
+  the object is RUNNING. A new object starts at 2. The flag moves 2 -> 0
+  when a mirror of the object enters RUNNING, and 0 -> 2 when the last
+  RUNNING one leaves RUNNING for any other state (STOPPING, STOPPED, FROZEN,
+  DELETING), so it reads 2 before an orderly stop writes its saved maps and
+  superblock. Both moves are a compare-and-swap from the expected value, so
+  neither starts from 1; losing the lease is an exchange to 1, from 0 or
+  from 2. So when no mirror of a pool runs on a node, the gates given that
+  pool's lease there are silent, whatever the node's agent did, and a lost
+  lease stays lost. The flag is per pool and term, not per volume: while any
+  mirror of the pool runs on the node, it reads 0.
+- **Counting:** the mirrors of one object sit on two owner threads, so
+  the running count and the 0 <-> 2 moves change together under one mutex
+  (the one that guards the list of objects). A loss takes no mutex: it
+  comes before a move's compare-and-swap, which then fails, or after it,
+  and the flag ends at 1 either way. A mirror counts only while RUNNING:
+  every run-state store after the allocation goes through one function on
+  the owner thread, which uncounts the mirror before it stores any other
+  state and counts it after it stores RUNNING. DELETING is stored from any
+  state (a create or start that fails before or after RUNNING, a bdev
+  registration that fails after it, delete, destruct), so each mirror
+  keeps a "counted" mark, touched only on its owner thread: it is counted
+  once when it enters RUNNING and uncounted once, at the first other
+  state stored after that.
+- **What reads it:**
+  - The gate, on every host IO
+    ([gate/design/DESIGN.md](../../gate/design/DESIGN.md) 4): 1 fails
+    every IO with ANA Inaccessible; 2 fails with ANA
+    Inaccessible an IO bound for the base, as with no base, keeps an IO
+    that queues (a suspend, a hold) and checks it again at its replay, and
+    holds a base error as usual. Its poller's walk of held IO, the answer
+    of `dnv_gate_set_lease` and its status `lease.lost` act on 1 only.
+    With 2 the gate never completes an IO with success; an IO already
+    below it ends as it ends (21). With 0 the gate's cost is one read of
+    the flag and a compare with 0.
+  - `dnv_lease_lost()` means exactly 1. So a group that is not serving
+    still takes creates and starts, and the lease check, which also runs
+    while a mirror stops, does not freeze a stopping mirror whose group
+    reads 2 (were 2 read as lost, the last mirror of a group to stop would
+    freeze itself and never write its orderly-stop superblock). The log
+    lines of a lease loss (a mirror's, and a freeze by group's) fire from
+    0 and from 2.
+  - The status: `lease.held` is true when the flag is not 1, and
+    `lease.serving` when the flag is 0. Both come from one
+    read of the flag, so the pair never shows a value the flag did not
+    have.
+- **The start's outcome in the status** (row 139): the
+  decision of DESIGN 7.2 step 5 (S has ORDERLY_STOP and every healthy
+  leg's own superblock has S's key; a forced start never) is kept for the
+  life of the instance and shown as the top-level boolean `clean_start`,
+  right after `forced`, in the answers of `dnv_mirror_create`,
+  `dnv_mirror_start` and `dnv_mirror_get`: true only for an instance
+  whose `dnv_mirror_start` decided clean; false after a create, an unclean
+  start and a forced start. It is read from `dnv_start_decide`'s decision,
+  which it does not alter. Every
+  start writes a superblock with ORDERLY_STOP cleared to every healthy
+  leg, or fails, so a clean start shows that the instance that last ran
+  the mirror stopped it in order and that nothing started it since; it
+  does not say which node or term that instance had. The lab's agent
+  skips the wait only when every mirror of the pool runs under the new
+  term with `clean_start` true, after a fence pass that confirmed every
+  leg (`lab/dnvlab/cn.py`, step 13); a pool's first bring-up (its mirrors
+  are created), a takeover (its starts are unclean) and a forced start
+  keep it (row 139). In a planned handover the instances behind those clean
+  starts are the old primary's, stopped by its release; once the last of
+  them stopped, no mirror of the pool runs there, and by the third value
+  the old node's gates fail what would reach the store.
+- **A freeze by name:** `dnv_mirror_freeze` by name (not by group) of the
+  only running mirror of a group moves the group's flag to 2, so a gate
+  above it fails an IO bound for the base at once with ANA Inaccessible
+  (3/0x02). With the flag left at 0, the IO would reach the frozen mirror
+  and fail there (Internal Device Error, 0/0x06, at the gate), and the gate
+  would hold it on error until the hold's deadline failed it (3/0x02 by
+  default), or, with hold-on-error off, pass 0/0x06 up. A freeze by group
+  sets 1. The lab freezes only by group, and the mirror harness's freezes
+  by name have no gate above them: nothing in the tree depends on the
+  0/0x06 answer. Whether to keep it is the owner's choice
+  ([open_questions.md](../../open_questions.md) A4).
+- **Checked rules:** the flag lives in memory only; nothing of it is
+  written to or read from a leg. It touches no superblock change, the
+  start rule, the anchor rule, the all-or-nothing start, or the mirror's IO
+  path (`dnv_mirror_io.c`). The model's lease ("a new primary
+  opens its gate only when every older primary has crashed, frozen or
+  stopped", [model/README.md](../design/model/README.md)) is what a
+  skipped wait must establish; the third value makes "stopped" hold at
+  the old node's gates, in the data plane and not only by the agent's
+  order. Whether the agent's evidence (every mirror started clean under
+  the new term) shows it for every older primary is open: two paths
+  defeat it ([open_questions.md](../../open_questions.md) A1).
+- **Tests:** the lease objects are in a unit of their own,
+  `mirror/module/dnv_mirror_lease.c`, which the CUnit program `lease_ut`
+  builds alone. Among its 10 tests: one object per group and term,
+  starting at 2; 2 -> 0 -> 2, each mirror counted once; lost is final from
+  0 and from 2; two mirrors; a loss against both moves, in forced orders
+  and with two owner threads at once; the status's pair, which
+  `dnv_lease_status()` in the same unit takes from one read of the flag
+  (0: held and serving; 2: held, not serving; 1 or no object: neither),
+  in every state and while 16000 losses land under another thread's
+  looks, none of which may see a torn pair (`dnv_mirror_core.c`'s status
+  calls it).
+  The gate's unit test row 5a covers its side. The plumbing through
+  `dnv_mirror_core.c` and the RPC has no unit test program; the
+  performance kit's case `x_stale_read`, part 3 (every mirror stopped
+  under a live gate; [perf/README.md](../../perf/README.md)), is its test
+  on a running stack (`lab/dnvlab/hazard.py`). Its expected result: no
+  stale read through the old primary after its last mirror stop, while
+  its gate, read after the stops, is still active with its base and its
+  lease not lost.
+- **The design's texts:** DESIGN 11.2 (the flag's three values, the
+  object created at 2) and 13 (`lease.serving` and `clean_start` in the
+  status), CONTRACTS 5 item 6 (the wait is skipped only on the evidence
+  above) and 6 item 1 (the flag 2 fails host IO bound for the base) follow
+  this item.
+
+## 21. How late a deposed primary's flag is set, and two limits (accepted)
+
+- **Where:** DESIGN 11.1 and 11.2 (the old primary has frozen by the time
+  the new one serves, REQUIREMENTS F10), 5.7 (the leg deadline) and
+  CONTRACTS 5 item 6 (the new primary opens one lease plus a margin after
+  its last fence confirmation). The design gives no bound for when the old
+  primary's flag is set, and no relation that the leg deadline must keep
+  with the lease.
+- **The bound, from the code:** the old primary's flag is set no later
+  than T + L + P + J. T is when it processed its last successful leg
+  completion (no later than the last fence confirmation), L the lease, P
+  the lease check's period, max(L/16, 10 ms) (`dnv_lease_poll` in
+  `dnv_mirror_core.c`), and J that poller's lateness, which the code does
+  not bound. The leg deadline D does not add to it. Until the flag is
+  set, a host command that needs no leg IO can still complete there
+  (F10).
+- **The probe bound:** an idle healthy leg is probed at the first lease
+  check after a quarter lease without contact, and a hung probe ends at
+  its deadline, which the deadline poller (every 0.1 s, DESIGN 5.7) sees:
+  by L/4 + P + D + 0.1 s. That must stay below L, or one probe that hangs
+  to its deadline outlives the lease: the leg's contact turns a whole
+  lease old before the deadline has acted. With P = L/16 this needs
+  D + 0.1 s < 11 L / 16, which is stronger than D < L.
+- **The margin** M covers P and J as well as clock rate and network delay
+  (CONTRACTS 5 item 6): the new primary opens no earlier than T + L + M. It
+  tolerates a stall of the old primary of up to M - P (the second limit
+  below). At the lab's and the kit's timers (decision row 140) and at the
+  module's fallbacks with the same margin, with J left out:
+
+| L / D / M | Flag set by | New primary opens | Stall tolerated, M - P | D below 11 L / 16 - 0.1 s |
+|---|---|---|---|---|
+| 4 / 2 / 3 s (the lab's and the kit's, row 140) | T + 4.25 s | T + 7 s | 2.75 s | 2 s below 2.65 s |
+| 10 / 3 / 3 s (the module's fallbacks) | T + 10.625 s | T + 13 s | 2.375 s | 3 s below 6.775 s |
+
+- **Two limits, recorded and not built** (decision row 141;
+  [open_questions.md](../../open_questions.md) B12). Both hold at any
+  timers; they do not come from the timer values.
+  1. **IO already below the gate when the flag is set is not checked
+     again.** Leg-free IO waiting below it (the lvol's retry after
+     -ENOMEM, a frozen blob's queue, the stripe's wait for memory) still
+     completes, with success, once what it waits behind ends. Behind a
+     write hung on a filling leg that can be as late as the flag + D +
+     0.1 s: 2.1 s at the lab's timers, 3.1 s at the fallbacks. The same holds when
+     the flag moves to 2 (issue 20). Closing it would add a second read
+     of the flag to every IO's completion.
+  2. **The flag is set by a poller, and contact is stamped when a
+     completion is processed** (`dnv_legio_done` in `dnv_mirror_io.c`),
+     not when the IO was sent. A whole-process stall of the old primary
+     that ends later than M - P after the last fence confirmation, with
+     successful completions waiting in its sockets, stamps contact at
+     the stall's end; its flag is then set up to L + P + J after that,
+     and the two primaries can overlap.
+- **Chosen:** recorded, not built (row 141); the module does nothing about
+  either limit. The module checks no relation between its timers, and its
+  fallbacks for a call that gives none are 10 s and 3 s
+  (`DNV_DEFAULT_LEASE_MS`, `DNV_DEFAULT_DEADLINE_MS`). The agent passes the
+  pool's values at create and start; the lab's timer rule (`timer_problems`
+  in `lab/dnvlab/failover.py`, run at the start of every failover case of
+  the lab and the kit) holds D + 0.1 s < 11 L / 16 and M >= L / 16 + 0.5 s
+  (row 140) besides its other checks. No checked rule is touched.
+
+## 22. Replace takes `wipe`, as create and add do
+
+- **Where:** DESIGN 9.6 (replace: add Y as in 9.4, then remove X), 9.4
+  (add refuses a leg that holds a superblock unless `wipe` is given) and 13
+  (the RPC table, which gives `wipe` to create and add only, not to
+  replace).
+- **Problem:** a recycled side can hold an old superblock (a leg of an
+  earlier mirror on the same DN extent). Add's probe refuses such a leg with
+  -EEXIST, and a replace without `wipe` inherits the refusal, so an agent
+  could replace a leg only onto a side that its own prefill had cleared.
+- **Chosen:** `dnv_mirror_replace_leg` takes an optional `wipe` (default
+  false) and hands it to the add of the new leg; it changes nothing else of
+  the replace. Without `wipe` the refusal over a superblock holds. With it, the
+  probe's zeroing of both superblock slots runs as for an add (only when a
+  superblock was found, before the leg becomes a write target), so no rule
+  the model checked is touched; the model covers replace as add then remove
+  and does not model `wipe`. As for add, the stop check and the re-check of
+  the old leg run after the zero write: a replace refused there has already
+  wiped the new leg. Decision row 84 of
+  [docs/DECISIONS.md](../../docs/DECISIONS.md) holds the rule, and the
+  lab's agent passes `wipe` on every replace (row 133). `wipe` also wipes a
+  bdev whose superblock names an out, detached member of the same mirror
+  ([open_questions.md](../../open_questions.md) A14).
+  `fill_ut`'s `t_replace_wipe` and the harness's module test 29
+  (`replace_wipe`) hold it.

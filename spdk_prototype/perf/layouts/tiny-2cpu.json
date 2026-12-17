@@ -1,0 +1,24 @@
+{
+ "spdx": "SPDX-License-Identifier: MIT; Copyright (c) 2026 dnv authors",
+ "layout": 1,
+ "name": "tiny-2cpu",
+ "numbers": "discard",
+ "checks": "lane",
+ "note": "a 2-vCPU machine (CPUs 0 and 1, one core) with 7.5 GiB: every CN and DN on CPU 1, fio alone on CPU 0, the only shape the fio-CPU rule accepts there; functional runs only, numbers discarded; 3648 MB of hugepages for every process at once (scripts/vm-setup.sh --hugepages-exact 1824); the machine entry gives the perf preflight its minimums (the small-machine allowance); 4 GiB image disks: a DN's own store keeps 4079 MiB of data clusters, and a pool of 1 GiB data groups takes 1050 MiB of it on each leg's DN at metadata ratio 100 (x_unclean's last point), 1034 MiB at 10 and 25",
+ "machine": {"cpus": 2, "mem_mib": 7000},
+ "processes": {
+  "cn_a": {"role": "cn", "cores": [1], "mem_mb": 1024, "port": 4420},
+  "cn_b": {"role": "cn", "cores": [1], "mem_mb": 1024, "port": 4430},
+  "dn1": {"role": "dn", "cores": [1], "mem_mb": 768, "port": 4421,
+          "disk": {"kind": "aio-file", "size_gib": 4}},
+  "dn2": {"role": "dn", "cores": [1], "mem_mb": 768, "port": 4422,
+          "disk": {"kind": "aio-file", "size_gib": 4}}
+ },
+ "nvme_perf": {"cores": [0], "mem_mb": 64},
+ "fio": {"cpus": [0], "ioengine": "io_uring"},
+ "kernel_stack": {"mode": "skip"},
+ "sizes": {"volume_gib": 1, "data_gib": 1, "slice_gib_unclean": 1, "verify_mib": 64},
+ "timing": {"ramp_s": 1, "runtime_s": 3, "reps": 3, "reps_variants": 1,
+            "rebuild_cap_mib_s": 64},
+ "matrix": "failover"
+}

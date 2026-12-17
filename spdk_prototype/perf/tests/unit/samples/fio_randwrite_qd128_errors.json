@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+{
+  "fio version" : "fio-3.36",
+  "jobs" : [
+    {
+      "jobname" : "rand-write-4k-qd128",
+      "groupid" : 0,
+      "error" : 5,
+      "total_err" : 3,
+      "elapsed" : 4,
+      "read" : {"io_bytes" : 0, "bw_bytes" : 0, "iops" : 0.0, "runtime" : 0, "total_ios" : 0,
+                "short_ios" : 0, "drop_ios" : 0, "clat_ns" : {"min" : 0, "max" : 0, "mean" : 0.0}},
+      "write" : {
+        "io_bytes" : 983040000, "bw_bytes" : 327680000, "iops" : 80000.0, "runtime" : 3000,
+        "total_ios" : 240000, "short_ios" : 0, "drop_ios" : 0,
+        "clat_ns" : {"min" : 200000, "max" : 20000000, "mean" : 1600000.0,
+                     "percentile" : {"50.000000" : 1531904, "99.000000" : 3489792,
+                                     "99.900000" : 9764864}}
+      },
+      "trim" : {"io_bytes" : 0, "bw_bytes" : 0, "iops" : 0.0, "runtime" : 0, "total_ios" : 0,
+                "short_ios" : 0, "drop_ios" : 0, "clat_ns" : {"min" : 0, "max" : 0, "mean" : 0.0}},
+      "usr_cpu" : 8.0,
+      "sys_cpu" : 40.0
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+$ dnv/perf/bin/spdk_nvme_perf -r trtype:TCP adrfam:IPv4 traddr:127.0.0.1 trsvcid:4421 subnqn:nqn.2026-12.io.dnvperf:raw:1 ns:1 hostnqn:nqn.2026-12.io.dnvperf:host.nvmeperf -q 32 -o 4096 -w randread -t 3 -c 0x80 -P 1 -L -s 512 -a 1
+[2026-12-09 14:14:22.959029] nvme_qpair.c: 914:spdk_nvme_qpair_process_completions: *ERROR*: [nqn.2026-12.io.dnvperf:host.nvmeperf,nqn.2026-12.io.dnvperf:raw:1,127.0.0.1,cntlid:3,qid:1,qpair:0x645aba7810e0,DISCONNECTED] CQ transport error -6 (No such device or address)
+Initializing NVMe Controllers
+Attached to NVMeoF Controller at TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvperf:raw:1)
+Associating TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvperf:raw:1) NSID 1 with lcore 7
+Initialization complete. Launching workers.
+========================================================
+                                                                                                                Latency(us)
+Device Information                                                          :       IOPS      MiB/s    Average        min        max
+TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvperf:raw:1) NSID 1 from core  7:  102932.97     402.08     310.89     101.09    1475.33
+========================================================
+Total                                                                       :  102932.97     402.08     310.89     101.09    1475.33
+
+Summary latency data for TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.d from core 7:
+=================================================================================
+  1.00000% :   228.772us
+ 10.00000% :   263.860us
+ 25.00000% :   282.105us
+ 50.00000% :   307.368us
+ 75.00000% :   335.439us
+ 90.00000% :   364.912us
+ 95.00000% :   381.754us
+ 98.00000% :   407.018us
+ 99.00000% :   429.474us
+ 99.50000% :   471.579us
+ 99.90000% :   572.632us
+ 99.99000% :  1139.649us
+ 99.99900% :  1308.070us
+ 99.99990% :  1482.105us
+ 99.99999% :  1482.105us
+
+
+(rc 0, 4.2 s)

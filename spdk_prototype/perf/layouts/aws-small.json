@@ -1,0 +1,29 @@
+{
+ "spdx": "SPDX-License-Identifier: MIT; Copyright (c) 2026 dnv authors",
+ "layout": 1,
+ "name": "aws-small",
+ "numbers": "discard",
+ "checks": "lane",
+ "note": "the small AWS instance (8 vCPUs, 64 GiB): the lane's shape and sizes except two CPUs, image-file disks of 4096-byte blocks (no dnv_blk4k), main's kernel stack on loop devices over files (smoke); numbers discarded; 6400 MB of hugepages for every process at once; the kernel host's 2 queues group its CPUs by physical core here (queue 0: 0-1,4-5; queue 1: 2-3,6-7, CPU n and n+4 one core), so dn2 shares CPU 4 with dn1 (as dn3 and dn4 share 6) and fio takes 3 and 5, one CPU in each queue's group (the lane's 1 is the CN core sweep's, and 4 and 5 were the DNs')",
+ "processes": {
+  "cn_a": {"role": "cn", "cores": [0], "mem_mb": 1024, "port": 4420},
+  "cn_b": {"role": "cn", "cores": [2], "mem_mb": 1024, "port": 4430},
+  "dn1": {"role": "dn", "cores": [4], "mem_mb": 768, "port": 4421,
+          "disk": {"kind": "aio-file", "size_gib": 4}},
+  "dn2": {"role": "dn", "cores": [4], "mem_mb": 768, "port": 4422,
+          "disk": {"kind": "aio-file", "size_gib": 4}},
+  "dn3": {"role": "dn", "cores": [6], "mem_mb": 768, "port": 4423,
+          "disk": {"kind": "aio-file", "size_gib": 4}},
+  "dn4": {"role": "dn", "cores": [6], "mem_mb": 768, "port": 4424,
+          "disk": {"kind": "aio-file", "size_gib": 4}},
+  "host": {"role": "host", "cores": [7], "mem_mb": 768}
+ },
+ "nvme_perf": {"cores": [7], "mem_mb": 512},
+ "fio": {"cpus": [3, 5], "ioengine": "io_uring"},
+ "kernel_stack": {"mode": "smoke"},
+ "cn_core_sweep": {"counts": [1, 2], "cores": [0, 1]},
+ "sizes": {"volume_gib": 1, "data_gib": 2, "slice_gib_unclean": 2, "verify_mib": 64},
+ "timing": {"ramp_s": 1, "runtime_s": 3, "reps": 1, "reps_variants": 1,
+            "rebuild_cap_mib_s": 64},
+ "matrix": "lane"
+}

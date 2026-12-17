@@ -1,0 +1,33 @@
+{
+ "spdx": "SPDX-License-Identifier: MIT; Copyright (c) 2026 dnv authors",
+ "layout": 1,
+ "name": "aws-rehearsal",
+ "numbers": "discard",
+ "checks": "full",
+ "note": "the rehearsal on the AWS Stage A box: aws-stage-a's processes, drives (512-byte drives under dnv_blk4k) and checks (checks full) at small sizes and short points, a CN core sweep of 1 and 8 cores; numbers discarded, never quoted; its kernel phase on the drives (full), its SPDK phase with the layout that phase saved",
+ "processes": {
+  "cn_a": {"role": "cn", "cores": "auto:8", "mem_mb": 4096, "port": 4420},
+  "cn_b": {"role": "cn", "cores": "auto:2", "mem_mb": 4096, "port": 4430},
+  "dn1": {"role": "dn", "cores": "auto:2", "mem_mb": 2048, "port": 4421,
+          "disk": {"kind": "pcie", "select": "instance-store:0", "blk4k": true}},
+  "dn2": {"role": "dn", "cores": "auto:2", "mem_mb": 2048, "port": 4422,
+          "disk": {"kind": "pcie", "select": "instance-store:1", "blk4k": true}},
+  "dn3": {"role": "dn", "cores": "auto:2", "mem_mb": 2048, "port": 4423,
+          "disk": {"kind": "pcie", "select": "instance-store:2", "blk4k": true}},
+  "dn4": {"role": "dn", "cores": "auto:2", "mem_mb": 2048, "port": 4424,
+          "disk": {"kind": "pcie", "select": "instance-store:3", "blk4k": true}},
+  "host": {"role": "host", "cores": "auto:1", "mem_mb": 1024}
+ },
+ "nvme_perf": {"cores": "auto:8", "mem_mb": 2048},
+ "fio": {"cpus": "auto:8", "ioengine": "io_uring"},
+ "kernel_stack": {"mode": "full", "dn_port_base": 4521, "cn_port": 4529, "port_id_base": 9101},
+ "devices": {"select_model": "Amazon EC2 NVMe Instance Storage", "precondition": "range",
+             "unclean_select": "instance-store:4", "unclean_blk4k": true,
+             "documented_iops": {"rand_read_4k": 400000, "rand_write_4k": 220000}},
+ "cpufreq": {"governor": "performance"},
+ "cn_core_sweep": {"counts": [1, 8]},
+ "sizes": {"volume_gib": 4, "data_gib": 8, "slice_gib_unclean": 8, "verify_mib": 128},
+ "timing": {"ramp_s": 1, "runtime_s": 5, "reps": 1, "reps_variants": 1,
+            "rebuild_cap_mib_s": 500, "est_mib_s": 1500},
+ "matrix": "aws-reduced"
+}

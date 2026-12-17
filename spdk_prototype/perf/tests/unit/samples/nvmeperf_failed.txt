@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+Initializing NVMe Controllers
+[2026-12-09 10:00:00.000000] nvme_fabric.c: 600:nvme_fabric_qpair_connect_poll: *ERROR*: Connect command failed, rc -5, trtype:TCP adrfam:IPv4 traddr:127.0.0.1 trsvcid:4420 subnqn:nqn.2026-12.io.dnvperf:raw:1
+spdk_nvme_probe() failed for transport address '127.0.0.1'
+WARNING: Some requested NVMe devices were skipped
+No valid NVMe controllers or AIO or URING devices found

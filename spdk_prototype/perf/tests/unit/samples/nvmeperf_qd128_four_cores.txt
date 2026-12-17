@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 dnv authors
+Initializing NVMe Controllers
+Attached to NVMe over Fabrics controller at 127.0.0.1:4420: nqn.2024-01.io.dnvlab:p1
+Initialization complete. Launching workers.
+========================================================
+                                                                                    Latency(us)
+Device Information                                                     :       IOPS      MiB/s    Average        min        max
+TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvlab:p1) NSID 1 from core  1:   20000.00      78.12    1600.00     200.00    9000.00
+TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvlab:p1) NSID 1 from core  2:   21000.00      82.03    1523.81     210.00    8000.00
+TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvlab:p1) NSID 1 from core  3:   19000.00      74.22    1684.21     190.00    9500.00
+TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvlab:p1) NSID 1 from core  4:   20500.00      80.08    1560.98     205.00    8500.00
+========================================================
+Total                                                                  :   80500.00     314.45    1590.06     190.00    9500.00
+
+Summary latency data for TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvlab from core 1:
+=================================================================================
+ 50.00000% :  1500.000us
+ 99.00000% :  3000.000us
+ 99.90000% :  6000.000us
+
+Summary latency data for TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvlab from core 2:
+=================================================================================
+ 50.00000% :  1450.000us
+ 99.00000% :  3200.000us
+ 99.90000% :  5500.000us
+
+Summary latency data for TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvlab from core 3:
+=================================================================================
+ 50.00000% :  1600.000us
+ 99.00000% :  3100.000us
+ 99.90000% :  7000.000us
+
+Summary latency data for TCP (addr:127.0.0.1 subnqn:nqn.2026-12.io.dnvlab from core 4:
+=================================================================================
+ 50.00000% :  1520.000us
+ 99.00000% :  2900.000us
+ 99.90000% :  6500.000us
+

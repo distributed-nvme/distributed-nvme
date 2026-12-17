@@ -1,0 +1,95 @@
+From 5eecb9af8d0f1c267f25f85f05761dee86a37f99 Mon Sep 17 00:00:00 2001
+From: David Cheng <david.cheng@suse.com>
+Date: Fri, 16 Oct 2026 14:29:19 +0800
+Subject: [PATCH] blob: preserve earlier errors in sequence-to-batch completion
+
+When a batch created with bs_sequence_to_batch() completes from
+bs_batch_completion(), the batch callback receives the status of the
+last I/O instead of the accumulated set->bserrno. If an earlier I/O in
+the batch failed and the last one succeeded, the callback is told the
+whole batch succeeded and goes on to consume a buffer that was never
+filled.
+
+bs_batch_close() already passes set->bserrno when the batch completes
+there; do the same in bs_batch_completion().
+
+Signed-off-by: David Cheng <david.cheng@suse.com>
+Change-Id: I843767a1c47b45cf89f1851a51394e238ce4b1ae
+---
+
+diff --git a/lib/blob/request.c b/lib/blob/request.c
+index 07774c4..7612a1c 100644
+--- a/lib/blob/request.c
++++ b/lib/blob/request.c
+@@ -325,7 +325,8 @@
+ 	if (set->u.batch.outstanding_ops == 0 && set->u.batch.batch_closed) {
+ 		if (set->u.batch.cb_fn) {
+ 			set->cb_args.cb_fn = bs_sequence_completion;
+-			set->u.batch.cb_fn((spdk_bs_sequence_t *)set, set->u.batch.cb_arg, bserrno);
++			/* A successful last I/O must not hide an earlier batch failure. */
++			set->u.batch.cb_fn((spdk_bs_sequence_t *)set, set->u.batch.cb_arg, set->bserrno);
+ 		} else {
+ 			bs_request_set_complete(set);
+ 		}
+diff --git a/test/unit/lib/blob/blob.c/blob_ut.c b/test/unit/lib/blob/blob.c/blob_ut.c
+index 9c55cec..f78e3f5 100644
+--- a/test/unit/lib/blob/blob.c/blob_ut.c
++++ b/test/unit/lib/blob/blob.c/blob_ut.c
+@@ -4127,6 +4127,49 @@
+ }
+ 
+ static void
++blob_batch_result(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
++{
++	int *result = cb_arg;
++
++	*result = bserrno;
++}
++
++static void
++blob_batch_read_error(void)
++{
++	struct spdk_bs_request_set set = {};
++	int result = -1;
++
++	bs_sequence_to_batch(&set, blob_batch_result, &result);
++	set.u.batch.outstanding_ops = 2;
++	bs_batch_close(&set);
++	bs_batch_completion(NULL, &set, -EIO);
++	CU_ASSERT(result == -1);
++	bs_batch_completion(NULL, &set, 0);
++	CU_ASSERT(result == -EIO);
++
++	/* A successful single-page retry clears the previous error. */
++	set.u.sequence.cb_fn = blob_batch_result;
++	set.u.sequence.cb_arg = &result;
++	bs_sequence_completion(NULL, &set, 0);
++	CU_ASSERT(set.bserrno == 0);
++	bs_sequence_to_batch(&set, blob_batch_result, &result);
++	set.u.batch.outstanding_ops = 2;
++	bs_batch_completion(NULL, &set, 0);
++	bs_batch_completion(NULL, &set, 0);
++	bs_batch_close(&set);
++	CU_ASSERT(result == 0);
++
++	/* Also preserve errors when all I/Os complete before batch_close(). */
++	bs_sequence_to_batch(&set, blob_batch_result, &result);
++	set.u.batch.outstanding_ops = 2;
++	bs_batch_completion(NULL, &set, -EIO);
++	bs_batch_completion(NULL, &set, 0);
++	bs_batch_close(&set);
++	CU_ASSERT(result == -EIO);
++}
++
++static void
+ blob_flags(void)
+ {
+ 	struct spdk_blob_store *bs = g_bs;
+@@ -10610,6 +10653,7 @@
+ 		CU_ADD_TEST(suite, blob_serialize_test);
+ 		CU_ADD_TEST(suite_bs, blob_crc);
+ 		CU_ADD_TEST(suite, super_block_crc);
++		CU_ADD_TEST(suite, blob_batch_read_error);
+ 		CU_ADD_TEST(suite_blob, blob_dirty_shutdown);
+ 		CU_ADD_TEST(suite_bs, blob_flags);
+ 		CU_ADD_TEST(suite_bs, bs_version);

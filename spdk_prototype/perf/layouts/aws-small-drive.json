@@ -1,0 +1,22 @@
+{
+ "spdx": "SPDX-License-Identifier: MIT; Copyright (c) 2026 dnv authors",
+ "layout": 1,
+ "name": "aws-small-drive",
+ "numbers": "discard",
+ "checks": "lane",
+ "note": "the small AWS instance's instance-store drive (8 vCPUs): one DN on it (userspace NVMe, picked by model, under dnv_blk4k), one CN, the host process; small sizes, short points; numbers discarded; for raw and dnv_legs1 (--only raw,dnv_legs1): the other cases need more DNs, a second CN or the kernel driver; 3840 MB of hugepages for every process at once",
+ "processes": {
+  "cn_a": {"role": "cn", "cores": [1], "mem_mb": 1024, "port": 4420},
+  "dn1": {"role": "dn", "cores": [2], "mem_mb": 1024, "port": 4421,
+          "disk": {"kind": "pcie", "select": "instance-store:0", "blk4k": true}},
+  "host": {"role": "host", "cores": [3], "mem_mb": 768}
+ },
+ "nvme_perf": {"cores": [3], "mem_mb": 1024},
+ "fio": {"cpus": [5, 6], "ioengine": "io_uring"},
+ "kernel_stack": {"mode": "skip"},
+ "devices": {"select_model": "Amazon EC2 NVMe Instance Storage", "precondition": "none"},
+ "sizes": {"volume_gib": 4, "data_gib": 8, "slice_gib_unclean": 2, "verify_mib": 64},
+ "timing": {"ramp_s": 1, "runtime_s": 5, "reps": 1, "reps_variants": 1,
+            "rebuild_cap_mib_s": 200, "est_mib_s": 1000},
+ "matrix": "lane"
+}
