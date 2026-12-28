@@ -1,0 +1,102 @@
+{
+  "name": "cn_lvol_busy",
+  "doc": "An lvol busy with a hydrate over a slow source (a delay bdev of the test build): its delete answers EBUSY as -32603 text, its store's unload EBUSY, which the agent retries; the hydrate then ends with every cluster allocated.",
+  "role": "cn",
+  "build": "test",
+  "setup": {"files": [{"name": "src", "size_mib": 4}, {"name": "base", "size_mib": 32}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "src", "filename": "${file.src}", "block_size": 4096},
+      "expect": {"result": "src"}
+    },
+    {
+      "note": "the clone source's reads take 250 ms",
+      "method": "bdev_delay_create",
+      "params": {
+        "name": "src-slow",
+        "base_bdev_name": "src",
+        "avg_read_latency": 250000,
+        "p99_read_latency": 250000,
+        "avg_write_latency": 0,
+        "p99_write_latency": 0
+      },
+      "expect": {"result": "src-slow"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "base", "filename": "${file.base}", "block_size": 4096},
+      "expect": {"result": "base"}
+    },
+    {
+      "method": "bdev_lvol_create_lvstore",
+      "params": {
+        "bdev_name": "base",
+        "lvs_name": "dnv-0000000000000001-000000000000000e-0000000000000001",
+        "cluster_sz": 1048576,
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "method": "bdev_lvol_clone_bdev",
+      "params": {
+        "bdev": "src-slow",
+        "lvs_name": "dnv-0000000000000001-000000000000000e-0000000000000001",
+        "clone_name": "c3-0000000000000081"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "note": "a hydrate over the slow source",
+      "method": "bdev_lvol_hydrate",
+      "params": {
+        "name": "dnv-0000000000000001-000000000000000e-0000000000000001/c3-0000000000000081",
+        "start_cluster": 0,
+        "num_clusters": 4
+      },
+      "background": "hydrate"
+    },
+    {"sleep_ms": 300},
+    {
+      "note": "busy with the hydrate: EBUSY, as -32603 text",
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-000000000000000e-0000000000000001/c3-0000000000000081"},
+      "expect": {"error": {"code": -32603, "errno": "EBUSY"}}
+    },
+    {
+      "note": "the store's unload is refused while a hydrate runs: retry",
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000e-0000000000000001"},
+      "expect": {"error": {"errno": "EBUSY"}}
+    },
+    {
+      "join": "hydrate",
+      "expect": {
+        "result": {"cluster_size": 1048576, "start_cluster": 0, "num_clusters": 4, "unallocated_clusters": 0}
+      }
+    },
+    {
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-000000000000000e-0000000000000001/c3-0000000000000081"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_delete_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000e-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {"method": "bdev_delay_delete", "params": {"name": "src-slow"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "base"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "src"}, "expect": {"result": true}}
+  ],
+  "cleanup": [
+    {
+      "method": "bdev_lvol_delete_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000e-0000000000000001"}
+    },
+    {"method": "bdev_delay_delete", "params": {"name": "src-slow"}},
+    {"method": "bdev_aio_delete", "params": {"name": "base"}},
+    {"method": "bdev_aio_delete", "params": {"name": "src"}}
+  ]
+}

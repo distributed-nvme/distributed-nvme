@@ -1,0 +1,201 @@
+{
+  "name": "dn_disk",
+  "doc": "A DN agent's disk: bdev_aio_create over a file, the dnv_blk4k adapter over a 512-byte disk, their bdev_get_bdevs and bdev_get_iostat rows, and the refusals (an aio create's error is a row; a lookup or delete of what is not there is not found).",
+  "role": "dn",
+  "setup": {"files": [{"name": "disk", "size_mib": 64}, {"name": "disk4k", "size_mib": 32}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dk",
+        "filename": "${file.disk}",
+        "block_size": 512
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dk"}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {
+        "result": [
+          {
+            "name": "dnv-0000000000000001-00000000000000d1-dk",
+            "product_name": "AIO disk",
+            "block_size": 512,
+            "num_blocks": 131072,
+            "uuid": {"$type": "uuid"},
+            "claimed": false,
+            "supported_io_types": {"read": true, "write": true},
+            "driver_specific": {"aio": {"filename": "${file.disk}"}}
+          }
+        ]
+      },
+      "save": {"disk_uuid": "[0].uuid"}
+    },
+    {
+      "note": "the bdev layer adds the UUID as an alias",
+      "method": "bdev_get_bdevs",
+      "params": {"name": "${disk_uuid}"},
+      "expect": {
+        "result": [{"name": "dnv-0000000000000001-00000000000000d1-dk", "aliases": ["${disk_uuid}"]}]
+      }
+    },
+    {
+      "note": "a taken name",
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dk",
+        "filename": "${file.disk}",
+        "block_size": 512
+      },
+      "expect": {"error": {"errno": "EEXIST"}}
+    },
+    {
+      "note": "no such file: any error is a row",
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d9-dk",
+        "filename": "${work}/no-such-file.img",
+        "block_size": 512
+      },
+      "expect": {"error": {"errno": "ENOENT"}}
+    },
+    {
+      "note": "a regular file gives no block size of its own",
+      "method": "bdev_aio_create",
+      "params": {"name": "dnv-0000000000000001-00000000000000d9-dk", "filename": "${file.disk4k}"},
+      "expect": {"error": {"errno": "EINVAL"}}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000d9-dk"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "method": "dnv_blk4k_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-da",
+        "base": "dnv-0000000000000001-00000000000000d1-dk"
+      },
+      "expect": {"result": {"$present": true}}
+    },
+    {
+      "method": "dnv_blk4k_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-da"},
+      "expect": {
+        "result": [
+          {
+            "name": "dnv-0000000000000001-00000000000000d1-da",
+            "uuid": {"$type": "uuid"},
+            "base": "dnv-0000000000000001-00000000000000d1-dk",
+            "base_removed": false,
+            "base_block_size": 512,
+            "base_num_blocks": 131072,
+            "factor": 8,
+            "block_size": 4096,
+            "num_blocks": 16384
+          }
+        ]
+      }
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-da"},
+      "expect": {"result": [{"product_name": "dnv_blk4k", "block_size": 4096, "num_blocks": 16384}]}
+    },
+    {
+      "note": "the adapter claims its base",
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": [{"claimed": true}]}
+    },
+    {
+      "method": "bdev_get_iostat",
+      "params": {"names": ["dnv-0000000000000001-00000000000000d1-da"]},
+      "expect": {
+        "result": {
+          "tick_rate": {"$type": "number"},
+          "bdevs": [
+            {
+              "name": "dnv-0000000000000001-00000000000000d1-da",
+              "num_read_ops": {"$ge": 0},
+              "num_write_ops": {"$ge": 0}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "note": "a taken name: any error is a row",
+      "method": "dnv_blk4k_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-da",
+        "base": "dnv-0000000000000001-00000000000000d1-dk"
+      },
+      "expect": {"error": {"errno": "EEXIST"}}
+    },
+    {
+      "note": "no base",
+      "method": "dnv_blk4k_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d9-da",
+        "base": "dnv-0000000000000001-00000000000000d9-dk"
+      },
+      "expect": {"error": {"errno": "ENODEV"}}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d2-dk",
+        "filename": "${file.disk4k}",
+        "block_size": 4096
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d2-dk"}
+    },
+    {
+      "note": "a base of 4096-byte blocks",
+      "method": "dnv_blk4k_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d2-da",
+        "base": "dnv-0000000000000001-00000000000000d2-dk"
+      },
+      "expect": {"error": {"errno": "EINVAL", "contains": "512-byte"}}
+    },
+    {
+      "method": "dnv_blk4k_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000d2-da"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "method": "dnv_blk4k_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-da"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_blk4k_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-da"},
+      "expect": {"error": {"class": "not_found"}}
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d2-dk"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {"method": "bdev_get_bdevs", "expect": {"result": []}}
+  ],
+  "cleanup": [
+    {"method": "dnv_blk4k_delete", "params": {"name": "dnv-0000000000000001-00000000000000d1-da"}},
+    {"method": "bdev_aio_delete", "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"}},
+    {"method": "bdev_aio_delete", "params": {"name": "dnv-0000000000000001-00000000000000d2-dk"}}
+  ]
+}

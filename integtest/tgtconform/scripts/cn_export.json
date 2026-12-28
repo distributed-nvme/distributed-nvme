@@ -1,0 +1,250 @@
+{
+  "name": "cn_export",
+  "doc": "A CN agent's host-facing subsystem: the user's NQN with ANA reporting, a namespace over its gate in its own ANA group (the gate's base the volume's lvol, in a slice store on a one-leg mirror, as the product stacks it: a base with no volatile write cache), the listener added inaccessible and set optimized and back (the ANA states per group), the user's host; the namespace claims the gate, whose delete is refused (EBUSY) until the namespace goes.",
+  "role": "cn",
+  "setup": {"files": [{"name": "leg", "size_mib": 33}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg", "filename": "${file.leg}", "block_size": 4096},
+      "expect": {"result": "leg"}
+    },
+    {
+      "note": "the slice's one-leg mirror, in the pool's lease group",
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000b-0000000000000001",
+        "legs": ["leg"],
+        "region_size": 1048576,
+        "term": 1,
+        "lease_group": "dnv-0000000000000001-000000000000000b",
+        "size": 33554432
+      },
+      "expect": {"result": {"state": "running", "size": 33554432}}
+    },
+    {
+      "method": "bdev_lvol_create_lvstore",
+      "params": {
+        "bdev_name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000b-0000000000000001",
+        "lvs_name": "dnv-0000000000000001-000000000000000b-0000000000000001",
+        "cluster_sz": 1048576,
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "note": "the volume, the gate's base",
+      "method": "bdev_lvol_create",
+      "params": {
+        "lvol_name": "c3-0000000000000061",
+        "size_in_mib": 16,
+        "thin_provision": true,
+        "lvs_name": "dnv-0000000000000001-000000000000000b-0000000000000001",
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "method": "dnv_gate_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000b-0000000000000061",
+        "num_blocks": 4096,
+        "block_size": 4096,
+        "uuid": "62f1a7c3-5d4e-4b2a-9c8d-7e6f5a4b3c2d",
+        "base": "dnv-0000000000000001-000000000000000b-0000000000000001/c3-0000000000000061",
+        "lease_group": "dnv-0000000000000001-000000000000000b",
+        "lease_term": 1
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000c1-c6-000000000000000b-0000000000000061"}
+    },
+    {
+      "note": "the user's subsystem: ANA reporting, the cntlr's cntlid range",
+      "method": "nvmf_create_subsystem",
+      "params": {
+        "nqn": "nqn.2016-06.io.example:pool5-ss1",
+        "serial_number": "0000000000000051",
+        "model_number": "dnv",
+        "ana_reporting": true,
+        "max_namespaces": 4,
+        "min_cntlid": 10000,
+        "max_cntlid": 14999
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "the namespace over its gate, in its own ANA group",
+      "method": "nvmf_subsystem_add_ns",
+      "params": {
+        "nqn": "nqn.2016-06.io.example:pool5-ss1",
+        "namespace": {
+          "bdev_name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000b-0000000000000061",
+          "nsid": 1,
+          "uuid": "62f1a7c3-5d4e-4b2a-9c8d-7e6f5a4b3c2d",
+          "nguid": "62F1A7C35D4E4B2A9C8D7E6F5A4B3C2D",
+          "anagrpid": 1
+        }
+      },
+      "expect": {"result": 1}
+    },
+    {
+      "note": "a standby's listener",
+      "method": "nvmf_subsystem_add_listener",
+      "params": {
+        "nqn": "nqn.2016-06.io.example:pool5-ss1",
+        "listen_address": {"trtype": "TCP", "adrfam": "ipv4", "traddr": "${addr}", "trsvcid": "${port3}"},
+        "ana_state": "inaccessible"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_subsystem_get_listeners",
+      "params": {"nqn": "nqn.2016-06.io.example:pool5-ss1"},
+      "expect": {
+        "result": [
+          {
+            "address": {"trtype": "TCP", "adrfam": "IPv4", "traddr": "${addr}", "trsvcid": "${port3}"},
+            "ana_states": {"$has": {"ana_group": 1, "ana_state": "inaccessible"}}
+          }
+        ]
+      }
+    },
+    {
+      "note": "the primary's",
+      "method": "nvmf_subsystem_listener_set_ana_state",
+      "params": {
+        "nqn": "nqn.2016-06.io.example:pool5-ss1",
+        "listen_address": {"trtype": "TCP", "adrfam": "ipv4", "traddr": "${addr}", "trsvcid": "${port3}"},
+        "ana_state": "optimized",
+        "anagrpid": 1
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_subsystem_get_listeners",
+      "params": {"nqn": "nqn.2016-06.io.example:pool5-ss1"},
+      "expect": {"result": [{"ana_states": {"$has": {"ana_group": 1, "ana_state": "optimized"}}}]}
+    },
+    {
+      "method": "nvmf_subsystem_add_host",
+      "params": {
+        "nqn": "nqn.2016-06.io.example:pool5-ss1",
+        "host": "nqn.2014-08.org.nvmexpress:uuid:5b0c3a1e-9f8d-4e7c-b6a5-4d3c2b1a0f9e"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_get_subsystems",
+      "params": {"nqn": "nqn.2016-06.io.example:pool5-ss1"},
+      "expect": {
+        "result": [
+          {
+            "nqn": "nqn.2016-06.io.example:pool5-ss1",
+            "subtype": "NVMe",
+            "allow_any_host": false,
+            "hosts": [{"nqn": "nqn.2014-08.org.nvmexpress:uuid:5b0c3a1e-9f8d-4e7c-b6a5-4d3c2b1a0f9e"}],
+            "serial_number": "0000000000000051",
+            "model_number": "dnv",
+            "max_namespaces": 4,
+            "min_cntlid": 10000,
+            "max_cntlid": 14999,
+            "listen_addresses": [
+              {"trtype": "TCP", "adrfam": "IPv4", "traddr": "${addr}", "trsvcid": "${port3}"}
+            ],
+            "namespaces": [
+              {
+                "nsid": 1,
+                "bdev_name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000b-0000000000000061",
+                "uuid": "62f1a7c3-5d4e-4b2a-9c8d-7e6f5a4b3c2d",
+                "nguid": "62F1A7C35D4E4B2A9C8D7E6F5A4B3C2D",
+                "anagrpid": 1
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "note": "the namespace claims its gate",
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000b-0000000000000061"},
+      "expect": {"result": [{"claimed": true}]}
+    },
+    {
+      "note": "a gate that is a namespace is not deleted",
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000b-0000000000000061"},
+      "expect": {"error": {"errno": "EBUSY"}}
+    },
+    {
+      "method": "nvmf_subsystem_get_controllers",
+      "params": {"nqn": "nqn.2016-06.io.example:pool5-ss1"},
+      "expect": {"result": []}
+    },
+    {
+      "note": "a planned handover's flip",
+      "method": "nvmf_subsystem_listener_set_ana_state",
+      "params": {
+        "nqn": "nqn.2016-06.io.example:pool5-ss1",
+        "listen_address": {"trtype": "TCP", "adrfam": "ipv4", "traddr": "${addr}", "trsvcid": "${port3}"},
+        "ana_state": "inaccessible",
+        "anagrpid": 1
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_subsystem_remove_host",
+      "params": {
+        "nqn": "nqn.2016-06.io.example:pool5-ss1",
+        "host": "nqn.2014-08.org.nvmexpress:uuid:5b0c3a1e-9f8d-4e7c-b6a5-4d3c2b1a0f9e"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_subsystem_remove_ns",
+      "params": {"nqn": "nqn.2016-06.io.example:pool5-ss1", "nsid": 1},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000b-0000000000000061"},
+      "expect": {"result": [{"claimed": false}]}
+    },
+    {
+      "method": "nvmf_delete_subsystem",
+      "params": {"nqn": "nqn.2016-06.io.example:pool5-ss1"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000b-0000000000000061"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000b-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000b-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg"}, "expect": {"result": true}}
+  ],
+  "cleanup": [
+    {"method": "nvmf_delete_subsystem", "params": {"nqn": "nqn.2016-06.io.example:pool5-ss1"}},
+    {
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000b-0000000000000061"}
+    },
+    {
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000b-0000000000000001", "abandon": true}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000b-0000000000000001"}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg"}}
+  ]
+}

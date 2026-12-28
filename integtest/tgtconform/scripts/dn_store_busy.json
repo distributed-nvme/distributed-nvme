@@ -1,0 +1,103 @@
+{
+  "name": "dn_store_busy",
+  "doc": "A store's load refused while another load of the same disk runs: the fork answers EBUSY, which a DN retries at its next pass. The first load reads through a delay bdev of the test build whose reads take 500 ms, so that it lasts while the second comes; it then ends with the store loaded.",
+  "role": "dn",
+  "build": "test",
+  "setup": {"files": [{"name": "disk", "size_mib": 32}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "disk", "filename": "${file.disk}", "block_size": 4096},
+      "expect": {"result": "disk"}
+    },
+    {
+      "method": "bdev_delay_create",
+      "params": {
+        "name": "disk-slow",
+        "base_bdev_name": "disk",
+        "avg_read_latency": 0,
+        "p99_read_latency": 0,
+        "avg_write_latency": 0,
+        "p99_write_latency": 0
+      },
+      "expect": {"result": "disk-slow"}
+    },
+    {
+      "method": "bdev_lvol_create_lvstore",
+      "params": {
+        "bdev_name": "disk-slow",
+        "lvs_name": "dnv-0000000000000001-00000000000000d2",
+        "cluster_sz": 4194304,
+        "clear_method": "none",
+        "num_md_pages_per_cluster_ratio": 100
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"lvs_uuid": ""}
+    },
+    {
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d2"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "from now on the disk's reads take 500 ms",
+      "method": "bdev_delay_update_latency",
+      "params": {"delay_bdev_name": "disk-slow", "latency_type": "p99_read", "latency_us": 500000},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_delay_update_latency",
+      "params": {"delay_bdev_name": "disk-slow", "latency_type": "avg_read", "latency_us": 500000},
+      "expect": {"result": true}
+    },
+    {
+      "note": "a load that reads slowly",
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "disk-slow"},
+      "background": "load"
+    },
+    {"sleep_ms": 200},
+    {
+      "note": "another load of the same disk meanwhile: EBUSY, which a DN retries at its next pass",
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "disk-slow"},
+      "expect": {"error": {"code": -16, "errno": "EBUSY"}}
+    },
+    {
+      "join": "load",
+      "expect": {
+        "result": {
+          "uuid": "${lvs_uuid}",
+          "name": "dnv-0000000000000001-00000000000000d2",
+          "base_bdev": "disk-slow",
+          "lvols_found": 0,
+          "lvols_opened": 0
+        }
+      }
+    },
+    {
+      "method": "bdev_delay_update_latency",
+      "params": {"delay_bdev_name": "disk-slow", "latency_type": "avg_read", "latency_us": 0},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_delay_update_latency",
+      "params": {"delay_bdev_name": "disk-slow", "latency_type": "p99_read", "latency_us": 0},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_delete_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d2"},
+      "expect": {"result": true}
+    },
+    {"method": "bdev_delay_delete", "params": {"name": "disk-slow"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "disk"}, "expect": {"result": true}}
+  ],
+  "cleanup": [
+    {"method": "bdev_delay_update_latency", "params": {"delay_bdev_name": "disk-slow", "latency_type": "avg_read", "latency_us": 0}},
+    {"method": "bdev_delay_update_latency", "params": {"delay_bdev_name": "disk-slow", "latency_type": "p99_read", "latency_us": 0}},
+    {"method": "bdev_lvol_delete_lvstore", "params": {"lvs_name": "dnv-0000000000000001-00000000000000d2"}},
+    {"method": "bdev_delay_delete", "params": {"name": "disk-slow"}},
+    {"method": "bdev_aio_delete", "params": {"name": "disk"}}
+  ]
+}

@@ -1,0 +1,246 @@
+{
+  "name": "dn_store",
+  "doc": "A DN agent's store and side lvols: a load before any create (EILSEQ on an empty disk; ENODEV and EEXIST, which a DN retries), the store made with its cluster and metadata ratio, thick sides, the store and lvol listings with the fork's counters, used and allocated clusters, unload and load again, grow, and the deletes with their not-found answers.",
+  "role": "dn",
+  "setup": {"files": [{"name": "disk", "size_mib": 128}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dk",
+        "filename": "${file.disk}",
+        "block_size": 4096
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dk"}
+    },
+    {
+      "note": "a store is loaded before it is created: an empty disk holds none",
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"error": {"code": -84, "errno": "EILSEQ"}}
+    },
+    {
+      "note": "no such bdev: a DN retries at its next pass",
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "dnv-0000000000000001-00000000000000d9-dk"},
+      "expect": {"error": {"code": -19, "errno": "ENODEV"}}
+    },
+    {
+      "method": "bdev_lvol_create_lvstore",
+      "params": {
+        "bdev_name": "dnv-0000000000000001-00000000000000d1-dk",
+        "lvs_name": "dnv-0000000000000001-00000000000000d1",
+        "cluster_sz": 4194304,
+        "clear_method": "none",
+        "num_md_pages_per_cluster_ratio": 100
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"lvs_uuid": ""}
+    },
+    {
+      "method": "bdev_lvol_get_lvstores",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {
+        "result": [
+          {
+            "uuid": "${lvs_uuid}",
+            "name": "dnv-0000000000000001-00000000000000d1",
+            "base_bdev": "dnv-0000000000000001-00000000000000d1-dk",
+            "block_size": 4096,
+            "cluster_size": 4194304,
+            "total_data_clusters": {"$gt": 0, "$le": 32},
+            "free_clusters": {"$gt": 0},
+            "total_md_pages": {"$gt": 0},
+            "used_md_pages": {"$ge": 1},
+            "max_growable_size": {"$type": "number"},
+            "md_size": {"$type": "number"}
+          }
+        ]
+      },
+      "save": {"free": "[0].free_clusters"}
+    },
+    {
+      "note": "the store's load answers EEXIST while it is loaded",
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"error": {"errno": "EEXIST"}}
+    },
+    {
+      "note": "a side: thick, 2 clusters",
+      "method": "bdev_lvol_create",
+      "params": {
+        "lvol_name": "d4-0000000000000005-0000000000000006",
+        "size_in_mib": 8,
+        "lvs_name": "dnv-0000000000000001-00000000000000d1",
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"side_uuid": ""}
+    },
+    {
+      "method": "bdev_lvol_create",
+      "params": {
+        "lvol_name": "d4-0000000000000005-0000000000000006",
+        "size_in_mib": 8,
+        "lvs_name": "dnv-0000000000000001-00000000000000d1",
+        "clear_method": "none"
+      },
+      "expect": {"error": {"errno": "EEXIST"}}
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {
+        "result": [
+          {
+            "alias": "dnv-0000000000000001-00000000000000d1/d4-0000000000000005-0000000000000006",
+            "uuid": "${side_uuid}",
+            "name": "d4-0000000000000005-0000000000000006",
+            "is_thin_provisioned": false,
+            "is_snapshot": false,
+            "is_clone": false,
+            "is_esnap_clone": false,
+            "is_degraded": false,
+            "num_allocated_clusters": 2,
+            "lvs": {"name": "dnv-0000000000000001-00000000000000d1", "uuid": "${lvs_uuid}"}
+          }
+        ]
+      }
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1/d4-0000000000000005-0000000000000006"},
+      "expect": {
+        "result": [
+          {
+            "name": "${side_uuid}",
+            "aliases": {"$has": "dnv-0000000000000001-00000000000000d1/d4-0000000000000005-0000000000000006"},
+            "product_name": "Logical Volume",
+            "block_size": 4096,
+            "num_blocks": 2048,
+            "driver_specific": {"lvol": {"lvol_store_uuid": "${lvs_uuid}", "thin_provision": false}}
+          }
+        ]
+      }
+    },
+    {
+      "method": "bdev_lvol_get_lvstores",
+      "params": {"uuid": "${lvs_uuid}"},
+      "expect": {
+        "result": [{"name": "dnv-0000000000000001-00000000000000d1", "free_clusters": {"$lt": "${free}"}}]
+      }
+    },
+    {
+      "note": "the store's metadata cluster and the side's two",
+      "method": "bdev_lvol_get_lvstore_used_clusters",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {
+        "result": {
+          "uuid": "${lvs_uuid}",
+          "name": "dnv-0000000000000001-00000000000000d1",
+          "cluster_size": 4194304,
+          "used_clusters": 3,
+          "ranges": [[0, 3]],
+          "more": false
+        }
+      }
+    },
+    {
+      "method": "bdev_lvol_get_allocated_clusters",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1/d4-0000000000000005-0000000000000006"},
+      "expect": {
+        "result": {
+          "uuid": "${side_uuid}",
+          "cluster_size": 4194304,
+          "num_clusters": 2,
+          "allocated_clusters": 2,
+          "ranges": [[0, 2]],
+          "more": false
+        }
+      }
+    },
+    {
+      "method": "bdev_lvol_grow_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_get_lvstores",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "note": "an unload of what is gone: ENODEV",
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {"error": {"code": -19, "errno": "ENODEV"}}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": [{"claimed": false}]}
+    },
+    {
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {
+        "result": {
+          "uuid": "${lvs_uuid}",
+          "name": "dnv-0000000000000001-00000000000000d1",
+          "base_bdev": "dnv-0000000000000001-00000000000000d1-dk",
+          "lvols_found": 1,
+          "lvols_opened": 1
+        }
+      }
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_uuid": "${lvs_uuid}"},
+      "expect": {
+        "result": [
+          {
+            "uuid": "${side_uuid}",
+            "name": "d4-0000000000000005-0000000000000006",
+            "num_allocated_clusters": 2
+          }
+        ]
+      }
+    },
+    {
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1/d4-0000000000000005-0000000000000006"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "a delete of what is gone is not found",
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1/d4-0000000000000005-0000000000000006"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {"result": []}
+    },
+    {
+      "method": "bdev_lvol_delete_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {"result": true}
+    },
+    {"method": "bdev_lvol_get_lvstores", "expect": {"result": []}},
+    {
+      "method": "bdev_aio_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    }
+  ],
+  "cleanup": [
+    {"method": "bdev_lvol_delete_lvstore", "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"}},
+    {"method": "bdev_aio_delete", "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"}}
+  ]
+}

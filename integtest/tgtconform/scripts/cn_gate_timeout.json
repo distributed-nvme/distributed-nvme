@@ -1,0 +1,153 @@
+{
+  "name": "cn_gate_timeout",
+  "doc": "A gate's suspend whose drain outlasts its deadline (a write held by a delay bdev of the test build under the gate, over the volume's lvol in a slice store on a one-leg mirror, so that the base reports no volatile write cache): ETIMEDOUT, after which the release goes on and the agent polls for no_base.",
+  "role": "cn",
+  "build": "test",
+  "setup": {"files": [{"name": "leg", "size_mib": 33}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg", "filename": "${file.leg}", "block_size": 4096},
+      "expect": {"result": "leg"}
+    },
+    {
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000d-0000000000000001",
+        "legs": ["leg"],
+        "region_size": 1048576,
+        "term": 1,
+        "lease_group": "dnv-0000000000000001-000000000000000d",
+        "size": 33554432
+      },
+      "expect": {"result": {"state": "running", "size": 33554432}}
+    },
+    {
+      "method": "bdev_lvol_create_lvstore",
+      "params": {
+        "bdev_name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000d-0000000000000001",
+        "lvs_name": "dnv-0000000000000001-000000000000000d-0000000000000001",
+        "cluster_sz": 1048576,
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "method": "bdev_lvol_create",
+      "params": {
+        "lvol_name": "c3-0000000000000071",
+        "size_in_mib": 16,
+        "thin_provision": true,
+        "lvs_name": "dnv-0000000000000001-000000000000000d-0000000000000001",
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "note": "the base's writes take 3 s; a delay bdev reports its base's write cache, none",
+      "method": "bdev_delay_create",
+      "params": {
+        "name": "vol-slow",
+        "base_bdev_name": "dnv-0000000000000001-000000000000000d-0000000000000001/c3-0000000000000071",
+        "avg_read_latency": 0,
+        "p99_read_latency": 0,
+        "avg_write_latency": 3000000,
+        "p99_write_latency": 3000000
+      },
+      "expect": {"result": "vol-slow"}
+    },
+    {
+      "method": "dnv_gate_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000d-0000000000000071",
+        "num_blocks": 4096,
+        "block_size": 4096,
+        "base": "vol-slow"
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000c1-c6-000000000000000d-0000000000000071"}
+    },
+    {
+      "note": "a write in flight at the base",
+      "method": "dnvtest_io",
+      "params": {
+        "bdev": "dnv-0000000000000001-00000000000000c1-c6-000000000000000d-0000000000000071",
+        "op": "write",
+        "offset_blocks": 0,
+        "num_blocks": 1,
+        "seed": 9,
+        "async": true
+      },
+      "expect": {"result": {"id": {"$type": "number"}}},
+      "save": {"io": "id"}
+    },
+    {"sleep_ms": 300},
+    {
+      "note": "the drain outlasts the deadline: ETIMEDOUT, the release goes on",
+      "method": "dnv_gate_suspend",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000d-0000000000000071",
+        "deadline_ms": 500,
+        "action": "fail",
+        "nvme_sct": 3,
+        "nvme_sc": 2
+      },
+      "expect": {"error": {"errno": "ETIMEDOUT"}}
+    },
+    {
+      "note": "the agent polls for no_base",
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000d-0000000000000071"},
+      "expect": {"result": [{"state": "no_base", "base": null}]},
+      "wait_ms": 30000
+    },
+    {
+      "method": "dnvtest_io_status",
+      "params": {"id": "${io}"},
+      "expect": {"result": {"done": true}},
+      "wait_ms": 30000
+    },
+    {
+      "method": "dnvtest_close",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000c1-c6-000000000000000d-0000000000000071"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000d-0000000000000071"},
+      "expect": {"result": true}
+    },
+    {"method": "bdev_delay_delete", "params": {"name": "vol-slow"}, "expect": {"result": true}},
+    {
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000d-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000d-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg"}, "expect": {"result": true}}
+  ],
+  "cleanup": [
+    {
+      "method": "dnvtest_close",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000c1-c6-000000000000000d-0000000000000071"}
+    },
+    {"sleep_ms": 4000},
+    {
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000d-0000000000000071"}
+    },
+    {"method": "bdev_delay_delete", "params": {"name": "vol-slow"}},
+    {
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000d-0000000000000001", "abandon": true}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000d-0000000000000001"}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg"}}
+  ]
+}

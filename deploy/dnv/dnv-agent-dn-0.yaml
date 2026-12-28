@@ -1,0 +1,52 @@
+# dnv: an example of the settings of one disk node agent, instance 0 of
+# deploy/systemd/dnv-agent-dn@.service, which reads them with --config. Install
+# one copy for each instance as /etc/dnv/dnv-agent-dn-<name>.yaml, mode 0644,
+# and put your own values in place of the example ones, whose addresses are
+# from 192.0.2.0/24. Each key is a flag of "dnv-agent dn" ("dnv-agent dn
+# --help" lists them all, with their defaults); a flag given on the command
+# line wins over an environment variable DNV_AGENT_<KEY> (the key in capitals,
+# dashes as underscores), and both win over this file. The unit gives the agent
+# its local store; this file names none. Keep the name's ending, .yaml: dnv
+# reads a settings file in the format its ending names and refuses an ending it
+# does not know, such as .conf.
+#
+# The node check reads the same file: dnv-agent check dn --config
+# /etc/dnv/dnv-agent-dn-<name>.yaml.
+#
+# The disk this agent gives the cluster, and its kind. A disk of kind aio is a
+# file or a block device, which the machine's DN-role dnv_tgt opens: name a
+# block device by a link that does not move at a reboot, under
+# /dev/disk/by-id/, not as /dev/nvme1n1 or /dev/sdb. A disk of kind pcie is an
+# NVMe drive that dnv_tgt drives itself, named by its PCI address, such as
+# 0000:01:00.0: list it in DNV_PCIE_DRIVES of /etc/dnv/node.env, which binds
+# it to vfio-pci, and with -A in DNV_TGT_PCI of /etc/dnv/dnv-tgt-dn.env, which
+# lets the process take it. A disk that holds no store of dnv gets one at
+# the node's first converge after "dnvctl dn create", and what it held is
+# lost.
+disk: /dev/disk/by-id/your-disk
+disk-kind: aio
+# The disk's blocks are 4096 bytes, or 512 bytes with the adapter this key
+# puts between the disk and the store; the agent refuses a disk of another
+# block size, naming this key where it would fit.
+# blk4k: true
+# The address and port the agent listens on for the gateway and the worker,
+# which "dnvctl dn create --addr" names: an address on the back network,
+# which hosts must not reach (architecture.md [D19]; the operations doc's
+# "The networks").
+grpc-address: 192.0.2.21:29900
+# The NVMe/TCP listener the controller nodes connect to, which the machine's
+# DN-role dnv_tgt serves for this agent and "dnvctl dn create" repeats with
+# --tr-addr and --tr-svc-id: an address of this machine on the back network
+# too. Each agent of this machine takes its own gRPC port and its own
+# NVMe/TCP port: instance 1 could take grpc-address port 29901 and tr-svc-id
+# 4302.
+tr-type: tcp
+adr-fam: ipv4
+tr-addr: 192.0.2.21
+tr-svc-id: "4301"
+# The RPC socket of the machine's DN-role dnv_tgt, which every disk node agent
+# of the machine shares. The default is the socket dnv-tgt@dn.service gives
+# the process.
+# tgt-socket: /run/dnv-tgt-dn/tgt.sock
+# How much it logs: debug, info or warn.
+# log-level: info

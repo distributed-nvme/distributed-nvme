@@ -1,0 +1,343 @@
+{
+  "name": "cn_gate",
+  "doc": "A CN agent's namespace gate: create with no base and the pool's lease, the refusal of a base with a volatile write cache (an aio bdev), attach to the volume's lvol (in a slice store on the group's one-leg mirror, as the product stacks it), suspend and resume, the modes, the options, set_lease (lost false while the group's mirror runs, true once the group's lease is lost by a freeze), and the release a resume ends with ENODEV when the closed base is gone (its store abandoned, as the deposed teardown does), which counts as released; the refusals of create and of a lookup.",
+  "role": "cn",
+  "setup": {"files": [{"name": "leg", "size_mib": 33}, {"name": "wc", "size_mib": 16}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg", "filename": "${file.leg}", "block_size": 4096},
+      "expect": {"result": "leg"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "wc", "filename": "${file.wc}", "block_size": 4096},
+      "expect": {"result": "wc"}
+    },
+    {
+      "method": "dnv_gate_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "num_blocks": 4096,
+        "block_size": 4096,
+        "uuid": "0d8b0c1e-7e4b-4c43-9b5e-2b8f3a1c6d71",
+        "lease_group": "dnv-0000000000000001-0000000000000007",
+        "lease_term": 3
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {
+        "result": [
+          {
+            "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+            "uuid": "0d8b0c1e-7e4b-4c43-9b5e-2b8f3a1c6d71",
+            "block_size": 4096,
+            "num_blocks": 4096,
+            "state": "no_base",
+            "mode": {"mode": "pass", "by": "rpc"},
+            "base": null,
+            "hold": null,
+            "lease": {"group": "dnv-0000000000000001-0000000000000007", "term": 3, "lost": false}
+          }
+        ]
+      }
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {
+        "result": [
+          {"product_name": "dnv_gate", "uuid": "0d8b0c1e-7e4b-4c43-9b5e-2b8f3a1c6d71", "num_blocks": 4096}
+        ]
+      }
+    },
+    {
+      "method": "dnv_gate_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "num_blocks": 4096
+      },
+      "expect": {"error": {"errno": "EEXIST"}}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000019"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "note": "an aio bdev reports a volatile write cache: refused, as no gate reports one",
+      "method": "dnv_gate_attach",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "base": "wc"
+      },
+      "expect": {
+        "error": {
+          "code": -22,
+          "errno": "EINVAL",
+          "message": "wc has a volatile write cache, and a gate reports none"
+        }
+      }
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "wc"},
+      "expect": {"result": [{"claimed": false}]}
+    },
+    {
+      "note": "the group's mirror runs",
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000007-0000000000000001",
+        "legs": ["leg"],
+        "region_size": 1048576,
+        "term": 3,
+        "lease_group": "dnv-0000000000000001-0000000000000007",
+        "size": 33554432
+      },
+      "expect": {"result": {"state": "running", "lease": {"held": true, "serving": true}}}
+    },
+    {
+      "method": "bdev_lvol_create_lvstore",
+      "params": {
+        "bdev_name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000007-0000000000000001",
+        "lvs_name": "dnv-0000000000000001-0000000000000007-0000000000000001",
+        "cluster_sz": 1048576,
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "note": "the volume, which reports no volatile write cache",
+      "method": "bdev_lvol_create",
+      "params": {
+        "lvol_name": "c3-0000000000000011",
+        "size_in_mib": 16,
+        "thin_provision": true,
+        "lvs_name": "dnv-0000000000000001-0000000000000007-0000000000000001",
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "method": "dnv_gate_attach",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "base": "dnv-0000000000000001-0000000000000007-0000000000000001/c3-0000000000000011"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {
+        "result": [
+          {
+            "state": "active",
+            "base": {
+              "name": "dnv-0000000000000001-0000000000000007-0000000000000001/c3-0000000000000011",
+              "read_only": false
+            },
+            "in_flight": 0
+          }
+        ]
+      }
+    },
+    {
+      "method": "dnv_gate_suspend",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "deadline_ms": 10000,
+        "action": "resume"
+      },
+      "expect": {"result": {"queued": 0, "drain_ms": {"$ge": 0}}}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {
+        "result": [
+          {
+            "state": "suspended",
+            "base": null,
+            "closed_base": {"name": "dnv-0000000000000001-0000000000000007-0000000000000001/c3-0000000000000011"}
+          }
+        ]
+      }
+    },
+    {
+      "method": "dnv_gate_resume",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {"result": {"replayed": 0}}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {
+        "result": [
+          {
+            "state": "active",
+            "base": {"name": "dnv-0000000000000001-0000000000000007-0000000000000001/c3-0000000000000011"},
+            "counters": {"suspends": 1}
+          }
+        ]
+      }
+    },
+    {
+      "method": "dnv_gate_set_mode",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "mode": "fail_all",
+        "nvme_sct": 3,
+        "nvme_sc": 2
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {"result": [{"mode": {"mode": "fail_all", "by": "rpc", "nvme_sct": 3, "nvme_sc": 2}}]}
+    },
+    {
+      "method": "dnv_gate_set_mode",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "mode": "pass"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_gate_set_options",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "hold_on_error": true,
+        "hold_deadline_ms": 10000,
+        "hold_sc": 2,
+        "queue_limit": 1024
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {
+        "result": [
+          {
+            "mode": {"mode": "pass"},
+            "hold_on_error": {"enabled": true, "deadline_ms": 10000, "sc": 2},
+            "queue_limit": 1024
+          }
+        ]
+      }
+    },
+    {
+      "note": "the group's mirror runs: the lease is not lost",
+      "method": "dnv_gate_set_lease",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "lease_group": "dnv-0000000000000001-0000000000000007",
+        "lease_term": 3
+      },
+      "expect": {"result": {"lost": false}}
+    },
+    {
+      "note": "a freeze of the group loses its lease for ever",
+      "method": "dnv_mirror_freeze",
+      "params": {"lease_group": "dnv-0000000000000001-0000000000000007", "term": 3},
+      "expect": {"result": true}
+    },
+    {
+      "note": "the answer the agent reads: lost",
+      "method": "dnv_gate_set_lease",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "lease_group": "dnv-0000000000000001-0000000000000007",
+        "lease_term": 3
+      },
+      "expect": {"result": {"lost": true}}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {
+        "result": [{"lease": {"group": "dnv-0000000000000001-0000000000000007", "term": 3, "lost": true}}]
+      }
+    },
+    {
+      "method": "dnv_gate_set_lease",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "clear": true
+      },
+      "expect": {"result": {"lost": false}}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {"result": [{"lease": null}]}
+    },
+    {
+      "note": "a release: the base closed by a suspend",
+      "method": "dnv_gate_suspend",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "deadline_ms": 10000,
+        "action": "resume"
+      },
+      "expect": {"result": {"queued": 0}}
+    },
+    {
+      "note": "the deposed teardown abandons the store on the frozen mirror: the closed base goes",
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000007-0000000000000001", "abandon": true},
+      "expect": {"result": true}
+    },
+    {
+      "note": "the closed base is gone: ENODEV, which counts as released",
+      "method": "dnv_gate_resume",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {"error": {"errno": "ENODEV"}}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {"result": [{"state": "suspended", "base": null}]}
+    },
+    {
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000007-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "wc"}, "expect": {"result": true}}
+  ],
+  "cleanup": [
+    {
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"}
+    },
+    {
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000007-0000000000000001", "abandon": true}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000007-0000000000000001"}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "wc"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg"}}
+  ]
+}

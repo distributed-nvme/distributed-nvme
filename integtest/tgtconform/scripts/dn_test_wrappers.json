@@ -1,0 +1,158 @@
+{
+  "name": "dn_test_wrappers",
+  "doc": "The test build's hooks a DN test agent uses: the error and delay wrappers over a side (create, the fault RPCs, delete; a delete of what is gone is not found, which counts as done), the passthru claim, and dnvtest_read_raw, which the CN lineage check reads raw blocks with.",
+  "role": "dn",
+  "build": "test",
+  "setup": {"files": [{"name": "side", "size_mib": 16}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dk",
+        "filename": "${file.side}",
+        "block_size": 4096
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dk"}
+    },
+    {
+      "method": "bdev_error_create",
+      "params": {"base_name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "EE_dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {
+        "result": [
+          {
+            "name": "EE_dnv-0000000000000001-00000000000000d1-dk",
+            "product_name": "Error Injection Disk",
+            "block_size": 4096,
+            "num_blocks": 4096
+          }
+        ]
+      }
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_dnv-0000000000000001-00000000000000d1-dk",
+        "io_type": "write",
+        "error_type": "failure",
+        "num": 1
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_dnv-0000000000000001-00000000000000d1-dk",
+        "io_type": "all",
+        "error_type": "failure",
+        "num": 0
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_error_delete",
+      "params": {"name": "EE_dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "not found on delete counts as done",
+      "method": "bdev_error_delete",
+      "params": {"name": "EE_dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "method": "bdev_delay_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006",
+        "base_bdev_name": "dnv-0000000000000001-00000000000000d1-dk",
+        "avg_read_latency": 0,
+        "p99_read_latency": 0,
+        "avg_write_latency": 0,
+        "p99_write_latency": 0
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006"}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006"},
+      "expect": {"result": [{"product_name": "delay", "block_size": 4096, "num_blocks": 4096}]}
+    },
+    {
+      "method": "bdev_delay_update_latency",
+      "params": {
+        "delay_bdev_name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006",
+        "latency_type": "avg_write",
+        "latency_us": 1000
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_delay_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_delay_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "method": "bdev_passthru_create",
+      "params": {"name": "labhold", "base_bdev_name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": "labhold"}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": [{"claimed": true}]}
+    },
+    {"method": "bdev_passthru_delete", "params": {"name": "labhold"}, "expect": {"result": true}},
+    {
+      "method": "bdev_passthru_delete",
+      "params": {"name": "labhold"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "note": "a fresh file reads as zeros",
+      "method": "dnvtest_read_raw",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000d1-dk", "offset_blocks": 0, "num_blocks": 1},
+      "expect": {
+        "result": {
+          "status": "success",
+          "nvme_sct": 0,
+          "nvme_sc": 0,
+          "data": {"$type": "string", "$len": 5464}
+        }
+      }
+    },
+    {
+      "method": "dnvtest_read_raw",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000d1-dk", "offset_blocks": 0, "num_blocks": 17},
+      "expect": {"error": {"code": -32602, "contains": "num_blocks must be 1 to 16"}}
+    },
+    {
+      "method": "dnvtest_close",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    }
+  ],
+  "cleanup": [
+    {"method": "bdev_error_delete", "params": {"name": "EE_dnv-0000000000000001-00000000000000d1-dk"}},
+    {
+      "method": "bdev_delay_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006"}
+    },
+    {"method": "bdev_passthru_delete", "params": {"name": "labhold"}},
+    {"method": "dnvtest_close", "params": {"bdev": "dnv-0000000000000001-00000000000000d1-dk"}},
+    {"method": "bdev_aio_delete", "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"}}
+  ]
+}

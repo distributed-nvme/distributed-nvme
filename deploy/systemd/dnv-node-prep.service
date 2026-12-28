@@ -1,0 +1,39 @@
+# dnv: prepares a machine for dnv_tgt, once per boot, before either role's
+# process starts (deploy/systemd/dnv-tgt@.service, which pulls this unit in
+# and starts after it): it sets the count of 2 MiB hugepages and binds the
+# pcie drives of the disk node role to vfio-pci, as /etc/dnv/node.env says.
+#
+# Install as /etc/systemd/system/dnv-node-prep.service, with the script
+# deploy/dnv/dnv-node-prep.sh as /usr/local/bin/dnv-node-prep.sh (mode 0755)
+# and its settings as /etc/dnv/node.env, made from deploy/dnv/node.env, on
+# every machine that runs a dnv_tgt.
+#
+# The kit enables nothing. "systemctl enable dnv-node-prep" runs it at every
+# boot; a start of either dnv-tgt@ instance runs it too, when it is not
+# active: it has not run yet, or its last run failed. After a change of
+# /etc/dnv/node.env, "systemctl restart dnv-node-prep" runs it again: it
+# changes only what differs from the settings, so a second run with the same
+# settings changes nothing. It never unbinds a drive whose block devices are
+# mounted, used for swap, held by another device or carry the signature of a
+# member of a ZFS pool, a btrfs, an LVM volume group or a RAID array, and it
+# refuses every change when one setting is wrong. When the kernel finds too
+# few free 2 MiB pages, a run drops the page cache and compacts memory, up to
+# five times, before it fails. A failed run fails the unit, which "systemctl
+# --failed" lists; the dnv_tgt instances still start, and a process whose
+# memory or drive is missing then fails its own start. Each automatic restart
+# of such a process runs this unit again, until the instance's start limit
+# leaves it failed (5 starts within 300 seconds, dnv-tgt@.service).
+#
+# Log: the journal.
+[Unit]
+Description=dnv node preparation for dnv_tgt (hugepages, vfio-pci)
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/dnv/node.env
+ExecStart=/usr/local/bin/dnv-node-prep.sh
+
+[Install]
+WantedBy=multi-user.target

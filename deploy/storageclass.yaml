@@ -1,0 +1,21 @@
+# An example storage class (csi.md, The volume model): one class names one
+# dnv cluster, the legs of every group's mirror (1 to 3, 1 being no
+# redundancy) and the cntlr count of every pool. A claim of this class
+# becomes one storage pool with one thin device and one namespace, its size
+# a whole number of the cluster's store clusters. Volumes are thin: a claim
+# reserves the extents of its metadata group and of a first data group of
+# about one eighth of its size, and grows a data group at a time as it is
+# written, up to the data groups that hold its size, so the cluster can be
+# over-committed.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: dnv
+provisioner: csi.dnv.io
+parameters:
+  cluster: default
+  legs: "2"
+  cntlrs: "2"
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+allowVolumeExpansion: false

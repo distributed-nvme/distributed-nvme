@@ -1,0 +1,3320 @@
+syntax = "proto3";
+
+option go_package = "github.com/distributed-nvme/distributed-nvme/pb";
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+message AgentReply {
+    uint32 code = 1;
+    string details = 2;
+}
+
+// ObsStamp says which observation an agent's reply answers from
+// (architecture.md, Live-state reporting). Every time is by the node's
+// clock, so a difference of two of them never holds a clock difference
+// between machines.
+message ObsStamp {
+    // When the reading of the observation ended. Unset: the agent holds no
+    // observation of the object yet.
+    google.protobuf.Timestamp obs_time = 1;
+    // The trace id of the call whose converge or read made the observation.
+    string obs_trace_id = 2;
+    // The agent's clock when it answered.
+    google.protobuf.Timestamp answer_time = 3;
+    // When the converge of the object that runs now began. Unset: none runs.
+    google.protobuf.Timestamp converge_start = 4;
+    // When the agent process began to serve, the start of its startup pass:
+    // the worker measures a start series' hold from it, and logs a new value
+    // on a round's reply as the agent's restart (dnv-worker.md HL8).
+    google.protobuf.Timestamp agent_start_time = 5;
+    // The node's dnv_tgt process of the agent's role started since the
+    // agent's local store last saved an instance: the instance dnv_tgt_get_info
+    // answers differs from the one the store holds, or the agent saw it
+    // change while it ran. True for the rest of the agent process's life
+    // once seen. The worker applies no start hold to such an agent
+    // (dnv-worker.md HL8): the node's data plane holds nothing of what it
+    // served.
+    bool data_plane_restarted = 7;
+}
+
+// BdevIoStat is one bdev's counters as dnv_tgt's bdev_get_iostat answers
+// them when the agent reads them: running counts since the bdev appeared,
+// never rates, and its latencies in ticks of tick_rate per second. A person
+// compares two reads to see a bdev's load; no decision of dnv reads them.
+message BdevIoStat {
+    // The bdev read.
+    string bdev_name = 1;
+    // Why the read failed, cut to the row text cap; empty when it answered.
+    // A failed read carries no counters.
+    string read_error = 2;
+    // Ticks per second of the latency counters.
+    uint64 tick_rate = 3;
+    uint64 bytes_read = 4;
+    uint64 num_read_ops = 5;
+    uint64 bytes_written = 6;
+    uint64 num_write_ops = 7;
+    uint64 bytes_unmapped = 8;
+    uint64 num_unmap_ops = 9;
+    uint64 bytes_copied = 10;
+    uint64 num_copy_ops = 11;
+    uint64 read_latency_ticks = 12;
+    uint64 max_read_latency_ticks = 13;
+    uint64 min_read_latency_ticks = 14;
+    uint64 write_latency_ticks = 15;
+    uint64 max_write_latency_ticks = 16;
+    uint64 min_write_latency_ticks = 17;
+    uint64 unmap_latency_ticks = 18;
+    uint64 max_unmap_latency_ticks = 19;
+    uint64 min_unmap_latency_ticks = 20;
+    uint64 copy_latency_ticks = 21;
+    uint64 max_copy_latency_ticks = 22;
+    uint64 min_copy_latency_ticks = 23;
+    // The failed IOs by SPDK's status name, where dnv_tgt counts them.
+    map<string, uint32> io_error = 24;
+}
+
+// CntlrIoStat is what an inspect call of a cntlr reads beside its
+// observation: the counters of each leg's bdev and of each namespace's gate,
+// read at the call. No check round and no syncup reply carries it.
+message CntlrIoStat {
+    map<uint64, BdevIoStat> leg_id_to_io_stat = 1;
+    map<uint64, BdevIoStat> ns_id_to_io_stat = 2;
+}
+
+message NodeSelector {
+    repeated string black_list = 1;
+    repeated string white_list = 2;
+}
+
+message NvmeTrConf {
+    string tr_type = 1;
+    string adr_fam = 2;
+    string tr_addr = 3;
+    string tr_svc_id = 4;
+}
+
+// A list of NVMe/TCP addresses, as a map value.
+message NvmeTrConfList {
+    repeated NvmeTrConf nvme_tr_conf_list = 1;
+}
+
+// A list of host NQNs, as a map value.
+message HostNqnList {
+    repeated string host_nqn_list = 1;
+}
+
+message QosRatio {
+    bool strict = 1;
+    uint64 bytes_per_iops = 2;
+    uint64 bytes_per_bps = 3;
+}
+
+// How the primary of a clone's pool copies the clone's has-data clusters
+// from its source (Clone.hydrate_conf).
+message HydrateConf {
+    // Clusters per copy call.
+    uint32 batch = 1;
+    // Milliseconds between two copy calls.
+    uint32 pause_ms = 2;
+}
+
+// The lvol store of each slice: one store per slice on the slice's concat
+// of mirrors, its metadata region on concat member 0, the metadata group's
+// mirror.
+message StoreConf {
+    // The store's cluster size in bytes: its unit of allocation, of the
+    // zero-on-allocate and of every has-data bitmap of the pool's volumes.
+    uint64 cluster_size = 1;
+    // Metadata pages per 100 clusters of the slice's largest size, which
+    // sizes the metadata group (model's geometry).
+    uint32 md_ratio = 2;
+    // The data use, in percent of the store's data clusters, at which the
+    // sp worker appends a data group (dnv-worker.md AR6). 0 means "unset"
+    // and is resolved once, on the create request (architecture.md, Common
+    // validation): to the cluster's stored value for a storage pool, else
+    // to the default. A 0 read back out of etcd is refused as an invalid
+    // conf. 1 - 100 is a mark; above 100 turns the growth off.
+    uint32 low_water_mark_pct = 3;
+    // The most data groups a slice holds: the growth the store's metadata
+    // region and its max_growable_size are sized for.
+    uint32 max_data_groups = 4;
+}
+
+// The stripe of a volume over the pool's slices (a dnv_stripe on the
+// primary), used when the pool has more than one slice.
+message StripeConf {
+    // The stripe unit in bytes, a power of two.
+    uint64 unit = 1;
+}
+
+// Every group of a pool is one dnv mirror over its legs.
+message RedundMirror {
+    // The legs of each group, 1 to 3; one leg is no redundancy.
+    uint32 leg_cnt = 1;
+    // The mirror's region size in bytes: the unit of its resync, fill and
+    // scrub, a power of two above the store's cluster size.
+    uint64 region_size = 2;
+}
+
+message RedundConf {
+    oneof redund_kind {
+        RedundMirror redund_mirror = 3;
+    }
+}
+
+// The timers of a pool's mirrors and gates, fixed at the pool's creation:
+// no call changes them.
+message LeaseConf {
+    // The mirrors' lease: a deposed primary's mirrors stop serving within it
+    // of their last leg contact.
+    uint32 lease_ms = 1;
+    // The mirrors' leg deadline: a leg IO that has not completed within it
+    // fails the leg.
+    uint32 deadline_ms = 2;
+    // What a new primary waits beyond the lease, from its own receipt of the
+    // last leg confirmation, before it serves an unclean start.
+    uint32 margin_ms = 3;
+    // How long a namespace's gate holds an IO that failed below it before it
+    // fails it to the host.
+    uint32 hold_ms = 4;
+}
+
+message BdevConf {
+    RedundConf redund_conf = 3;
+    StoreConf store_conf = 5;
+    StripeConf stripe_conf = 6;
+    LeaseConf lease_conf = 7;
+    // The cap, in MiB/s, of each mirror's fill (a new leg's copy, a re-add's
+    // catch-up or compare) and of its scrub; 0 means no cap.
+    uint32 fill_rate_mib_s = 8;
+}
+
+// For all EventThreshold fields, 0 means using the
+// default value.
+message EventThreshold {
+    // How many seconds to wait before selecting a
+    // new primary.
+    uint32 primary_unhealthy = 1;
+    // How many seconds to wait before allocating a
+    // new cntlr and delete the old one.
+    uint32 cntlr_unhealthy = 2;
+    // How long the SIDE must have been unhealthy
+    // before its leg is repaired; the leg only has
+    // to be unhealthy, for any duration
+    // (dnv-worker.md AR8).
+    uint32 side_unhealthy = 3;
+    // How long the LEG must have been unhealthy
+    // before it is repaired (dnv-worker.md AR8).
+    uint32 leg_unhealthy = 4;
+}
+
+message SidePointer {
+    uint64 sp_id = 1;
+    uint64 leg_id = 2;
+    uint64 side_id = 3;
+}
+
+message CntlrPointer {
+    uint64 sp_id = 1;
+    uint64 cntlr_id = 2;
+}
+
+// The DN-resident part of a leg: a thick lvol of the DN's store, exported
+// over NVMe/TCP in one subsystem per leg.
+message Side {
+    uint64 side_id = 1;
+    // The disk node's address and port, its DnConf key.
+    string addr_port = 2;
+    // The disk node's NVMe/TCP listener, copied from its DnConf at the
+    // side's allocation: where the cntlrs connect to the leg.
+    NvmeTrConf nvme_tr_conf = 4;
+    uint64 err_epoch = 5;
+    // Set by the sp worker once the side's disk node reports the side's lvol
+    // ready (SideInfo.ready); a side is exported only once it is set.
+    bool provisioned = 6;
+    // The disk node's dn_id, set at the side's allocation.
+    uint64 dn_id = 7;
+}
+
+// One copy of a group: one leg of its mirror, on one side.
+message Leg {
+    uint64 leg_id = 1;
+    uint32 leg_idx = 2;
+    // Exactly one side.
+    repeated Side side_list = 3;
+    uint64 err_epoch = 4;
+    // A test lever: no gateway call writes it, only the test drivers that
+    // plant a desired state. The test build of the cn agent (build tag
+    // dnvtest) neither adds nor re-adds the leg to its mirror while it is
+    // set, and reports the leg PENDING; the product agent ignores it.
+    bool hold = 7;
+    // The mirror's UUID of the leg's slot, as the primary reported it
+    // (MirrorInfo.Slot, in CntlrInfo.grp_id_to_mirror_info), written by the
+    // sp worker; empty until then. The primary finds by it a slot whose leg
+    // bdev is gone.
+    string uuid = 8;
+}
+
+// A unit of pool space on disk nodes: one dnv mirror over its legs on the
+// primary. A slice's metadata group is member 0 of the slice's concat and
+// holds the store's metadata region; its data groups follow.
+message Group {
+    uint64 grp_id = 1;
+    // The extents of each leg's side.
+    uint64 ext_cnt = 2;
+    repeated Leg leg_list = 5;
+    // The name of the group's repair, whatever its stage, empty while it
+    // has none: one repair per group, checked in the transaction that
+    // creates one without a scan, and the link a cntlr finds the group's
+    // repair by in its request. CreateRepair sets it, and FinishRepair,
+    // CancelRepair and the drains clear it with the Repair key.
+    string rep_name = 7;
+    // An operator's forced start of the group's mirror, unset while none
+    // stands: ForceStartGroup writes it, in the transaction that gives the
+    // pool's primary a new term, and withdraws it on a cancel; the sp worker
+    // clears it once the primary reports the mirror running at a term at or
+    // past the mark's revision. The primary acts on it only when its
+    // revision is the request's term, once per (group, term).
+    ForcedStart forced_start = 9;
+    // The operator's take-over of the group from the sp worker, false while
+    // none stands: UpdateGroupOperatorInCharge sets and clears it, and while
+    // it is set the worker creates no repair of the group, asks for no scrub
+    // of it and withdraws no grow of it, and CreateRepair refuses a name with
+    // the reserved prefix.
+    bool operator_in_charge = 10;
+    // Set once the group's mirror is created: the sp worker sets it from a
+    // report of the primary that shows the mirror running, and nothing
+    // clears it. The primary never creates a mirror for a group that carries
+    // it; it starts it.
+    bool created = 11;
+    // The group's scrub schedule (dnv-worker.md AR16): written by the sp
+    // worker alone. A record without it reads as a group never scheduled.
+    ScrubSchedule scrub = 12;
+    // When GrowSlice appended the group, in Unix seconds, whoever asked for
+    // the grow; zero for a group a pool's create made. The status read
+    // times a grow that waits from it.
+    uint64 grow_epoch = 13;
+    // The mirror's data size in bytes, a whole number of regions and of
+    // clusters; for a metadata group it is the store's metadata region
+    // (md_size). Each side holds the mirror's superblock area and the data.
+    uint64 data_size = 15;
+    // A person's confirmations of the wipe of a leg the lineage rule holds
+    // (ConfirmLegWipe): the primary removes such a leg from the mirror and
+    // adds it back with wipe when the leg's superblock carries the confirmed
+    // forced-start record, and holds it otherwise.
+    repeated LineageOk lineage_ok_list = 16;
+}
+
+// The schedule of one group's scrub (Group.scrub; dnv-worker.md AR16).
+message ScrubSchedule {
+    // When the group's next scrub is due, in Unix seconds; zero while the
+    // sp worker has not scheduled the group yet.
+    uint64 next_epoch = 1;
+    // Set while the sp worker asks the primary to run the scrub, to the time
+    // it asked; the primary runs the mirror's scrub for it and reports it
+    // done (MirrorInfo.Scrub.done_epoch, in CntlrInfo.grp_id_to_mirror_info).
+    // Zero when no scrub is asked for.
+    uint64 request_epoch = 2;
+    // The time the sp worker ended the group's last request that the
+    // primary's reading named done, in Unix seconds. Zero while no request
+    // has ended so.
+    uint64 done_epoch = 3;
+    // The time the sp worker ended the group's last request at its bound,
+    // the scrub not having reached its end, in Unix seconds; zero once a
+    // request the primary's reading named done has ended, and before any
+    // request ended at the bound.
+    uint64 bound_epoch = 4;
+}
+
+// The mark of a forced start (Group.forced_start): the legs the primary
+// starts the group's mirror from with force, the SpRev revision the write of
+// the mark committed, which is the pool's new term, and the refusals the
+// operator chose to pass. The start is given leg_id and every leg of
+// extra_leg_id_list, each a leg of the group's leg_list or the new leg of
+// its open repair or migration, each named once; the mirror keeps healthy
+// those of them its newest superblock calls healthy and leaves every other
+// leg out.
+message ForcedStart {
+    // The named leg.
+    uint64 leg_id = 1;
+    uint64 revision = 2;
+    // The kinds of refusal the start passes (ForceStartGroupRequest.
+    // override_list), each named once.
+    repeated ForcedStartOverride override_list = 4;
+    // The further legs the start is given beside the named leg; empty for a
+    // start from the named leg alone.
+    repeated uint64 extra_leg_id_list = 5;
+}
+
+// The kind of a forced-start refusal an operator may choose to pass.
+enum ForcedStartOverride {
+    // Names no refusal.
+    FORCED_START_OVERRIDE_NONE = 0;
+    // A leg the start leaves out holds a newer superblock (a larger term,
+    // then generation) than every leg the start is given, or cannot be read
+    // and was healthy while a given leg was out: the start may lose writes
+    // acknowledged on it.
+    FORCED_START_OVERRIDE_OLDER_LEG = 1;
+    // A leg the start is given is the new leg of the group's open repair or
+    // migration: its copy may not have ended.
+    FORCED_START_OVERRIDE_COPY_TARGET = 4;
+}
+
+// One refusal of a forced start that an override passes, as the dry run
+// lists it (ForcedStartDryRun.refusal_list).
+message ForcedStartRefusal {
+    ForcedStartOverride override = 1;
+    // What the refusal says, cut to the row text cap.
+    string text = 2;
+    // The request's override_list names its kind, so the start goes on over
+    // it.
+    bool overridden = 3;
+}
+
+// A person's confirmation of the wipe of one leg (Group.lineage_ok_list):
+// the forced-start record the leg's superblock carries, as the primary
+// reported it held (CntlrInfo.HeldLeg), and the SpRev revision the write of
+// the confirmation committed.
+message LineageOk {
+    uint64 leg_id = 1;
+    uint64 forced_term = 2;
+    uint64 forced_generation = 3;
+    uint64 revision = 4;
+}
+
+message Namespace {
+    uint64 ns_id = 1;
+    uint32 ns_idx = 2;
+    uint64 td_id = 3;
+    string dev_uuid = 4;
+    string dev_nguid = 5;
+    // The namespace is parked: its listener's ANA group inaccessible, its
+    // gate failing every IO.
+    bool suspended = 6;
+}
+
+// The layers a pool keeps on its nodes: each level keeps what the one above
+// it keeps, less one layer.
+enum SpLevel {
+    // Every layer, volumes readable and writable.
+    SP_LEVEL_READWRITE = 0;
+    // Every user-facing namespace reads; its gate fails writes. Enforced on
+    // the CN only.
+    SP_LEVEL_READONLY = 16;
+    // As SP_LEVEL_READONLY, and no clone hydrates.
+    SP_LEVEL_NO_CLONE = 32;
+    // No slice store, no stripe, no volume: the subsystems, namespaces,
+    // legs and mirrors stay; hosts wait on a path status.
+    SP_LEVEL_NO_STORE = 48;
+    // As SP_LEVEL_NO_STORE without the mirrors: the legs stay connected.
+    SP_LEVEL_NO_MIRROR = 64;
+    // As SP_LEVEL_NO_MIRROR.
+    SP_LEVEL_NO_MIGRATION = 80;
+    // As SP_LEVEL_NO_MIGRATION without the legs: the disk nodes export no
+    // side; the subsystems and namespaces stay.
+    SP_LEVEL_NO_SIDE = 96;
+    // Nothing but the side lvols and the fence records on the disk nodes.
+    SP_LEVEL_DISABLE = 112;
+}
+
+enum ResStatus {
+    // UNKNOWN means can't get response from dn/cn
+    RES_STATUS_UNKNOWN = 0;
+    // MISSING means dn/cn has not created it; the row's reason marks a
+    // resource the sp_level suppresses, and a clone's source this node does
+    // not read as ready; the worker's settle waits for neither
+    // (architecture.md, Live-state reporting)
+    RES_STATUS_MISSING = 1;
+    // ERROR means dn/cn tried to create it but failed
+    RES_STATUS_ERROR = 2;
+    // OK means OK
+    RES_STATUS_OK = 3;
+    // PROVISIONING means deliberately not created / being prepared;
+    // healthy; no action needed
+    RES_STATUS_PROVISIONING = 4;
+    // PENDING means waiting on something else before it can be judged or
+    // built: a fence whose old controllers are not gone yet, a host removal
+    // whose controllers are not gone yet, a mirror start that waits for legs,
+    // a lease wait, a held leg, a snapshot take that waits for its barrier.
+    // A poll that outlives the call goes on in a background waiter of the
+    // object, and the row stays PENDING until its result is reported. It
+    // sets no health epoch, and the worker reads it as "not yet", never as
+    // a failure (dnv-worker.md HL2).
+    RES_STATUS_PENDING = 5;
+}
+
+// Why a row reads as it does, where a control-plane decision needs the cause
+// and not only the status: the decision reads this field, never an English
+// sentence in details (architecture.md, Live-state reporting).
+enum ResReason {
+    // No reason given: every row but the ones a value below names.
+    RES_REASON_NONE = 0;
+    // The sp_level suppresses the resource: the cn agent sets it on every
+    // RES_STATUS_MISSING row its level suppresses, and the dn agent on a
+    // side's export row at SP_LEVEL_NO_SIDE and above, on both channels, and
+    // the worker's settle reads such a row as built (dnv-worker.md HL2).
+    RES_REASON_SP_LEVEL = 3;
+    // This node does not read a clone's source as ready: the cn agent sets
+    // it on the clone's RES_STATUS_MISSING rows from its own reading of the
+    // source. It names this node's reading, not a fault proven on the
+    // source's own node. The worker's settle reads such a row as built.
+    RES_REASON_SOURCE_FAULT = 4;
+    // The object is there and differs from what the desired state wants in a
+    // way a converge rewrites and that leaves no primary without its
+    // optimized path, as a listener's ANA state that differs from the wanted
+    // one, the wanted one not optimized. Set on a RES_STATUS_OK row whose
+    // details say what differs; the object's verdict names the row, so the
+    // worker re-sends its Syncup*. The worker's health reads the status
+    // alone, so the row is healthy.
+    RES_REASON_DIFFERS = 5;
+    // A namespace's gate is parked (Namespace.suspended): set on its
+    // RES_STATUS_OK row, on both channels.
+    RES_REASON_PARKED = 6;
+    // A host-facing subsystem row of a cntlr whose NQN the stored request of
+    // another cntlr of its node also names, set on both channels, its details
+    // naming the other cntlrs' pools: RES_STATUS_PENDING for the cntlr that
+    // built the subsystem, or that has no namespace under the NQN, and
+    // RES_STATUS_ERROR for any other, whose health epoch then follows as for
+    // any error row, so the worker's cntlr replacement moves it. No health
+    // rule reads the reason; the verdict never names the row, which no
+    // re-send changes.
+    RES_REASON_SHARED_NQN = 14;
+    // A created volume's lvol is not listed in a slice's store: its data is
+    // gone from that slice. Set on the RES_STATUS_ERROR lvol row; the agent
+    // never creates the lvol again.
+    RES_REASON_VOLUME_LOST = 15;
+    // A volume not yet created whose lvol name a slice's store lists as an
+    // lvol that is not an empty plain lvol: the agent does not adopt it.
+    // Set on the RES_STATUS_ERROR lvol row.
+    RES_REASON_VOLUME_NOT_ADOPTED = 16;
+    // A slice whose store the record says is created and whose load fails:
+    // the agent never creates a store over it. Set on the RES_STATUS_ERROR
+    // store row, its details the load's error.
+    RES_REASON_STORE_LOAD_FAILED = 17;
+    // A store with no free cluster: writes that allocate fail with Capacity
+    // Exceeded. Set on the store's row, which reads RES_STATUS_OK.
+    RES_REASON_NO_SPACE = 18;
+    // A store whose metadata pages in use reach the warning mark of its
+    // total: snapshots and volumes the store can still hold run short. Set
+    // on the store's row, which reads RES_STATUS_OK.
+    RES_REASON_MD_PAGES_LOW = 19;
+    // A mirror whose lease is not held: the cntlr is deposed and tears its
+    // stack down. Set on the mirror's row.
+    RES_REASON_LEASE_LOST = 20;
+    // A leg the lineage rule holds: its superblock carries a forced-start
+    // record no confirmation of the request names. Set on the leg's
+    // RES_STATUS_PENDING row; the worker repairs no such leg.
+    RES_REASON_LINEAGE_HELD = 21;
+    // The node's dnv_tgt restarted under the term the cntlr's stack was
+    // built under: the cntlr keeps the standby shape until a request at a
+    // higher term comes. Set on the cntlr's RES_STATUS_ERROR rows; the
+    // failover moves the pool (dnv-worker.md AR5).
+    RES_REASON_DATA_PLANE_RESTARTED = 22;
+}
+
+message ResInfo {
+    string res_name = 1;
+    ResStatus status = 2;
+    string details = 3;
+    uint64 epoch = 4;
+    // RES_REASON_NONE on every row but the ones ResReason names. A change of
+    // the reason alone does not move epoch, as a change of details alone
+    // does not.
+    ResReason reason = 5;
+}
+
+// The node's dnv_tgt process as its dnv_tgt_get_info answers it.
+message DataPlaneInfo {
+    string version = 1;
+    uint32 api_version = 2;
+    // A UUID made at each start of the process.
+    string instance = 3;
+}
+
+// The typed fields of one lvol store, as bdev_lvol_get_lvstores answers
+// them.
+message StoreInfo {
+    uint64 cluster_size = 1;
+    uint64 total_data_clusters = 2;
+    uint64 free_clusters = 3;
+    uint64 used_md_pages = 4;
+    uint64 total_md_pages = 5;
+    // The store's metadata region in bytes; zero for a disk node's store.
+    uint64 md_size = 6;
+    uint64 max_growable_size = 7;
+}
+
+// The fence of one pool on one disk node, as its dn agent holds it: the
+// pool's term and the host NQN of the primary of that term, and whether the
+// agent has confirmed it: every other host removed from the pool's leg
+// subsystems on the node, every controller of another host and every older
+// controller of this host gone, then this host admitted.
+message FenceInfo {
+    uint64 term = 1;
+    string host_nqn = 2;
+    bool confirmed = 3;
+}
+
+message DnInfo {
+    // The disk node's counts of its store (StoreInfo), in extents: numbers
+    // beside the rows, and no row themselves, so they carry no status and
+    // no epoch and neither set nor clear an err_epoch (dnv-worker.md HL1).
+    // The agent sends them only beside an OK lvstore_info row; otherwise the
+    // field is absent, so an unknown count never reads as zero. The dn role
+    // compares free_ext_cnt with the record's DnConf.free_ext_cnt. The names
+    // are DnConf's, so the agent's numbers and the record's print under one
+    // key.
+    message DiskCounts {
+        // The store's data clusters: one cluster is one extent.
+        uint64 total_ext_cnt = 1;
+        // The store's free clusters.
+        uint64 free_ext_cnt = 2;
+    }
+    // The disk bdev, and its blk4k adapter where the agent has one.
+    ResInfo disk_info = 1;
+    // The agent's NVMe/TCP listener.
+    ResInfo listener_info = 3;
+    DiskCounts disk_counts = 4;
+    // The agent's local store: RES_STATUS_ERROR, with the latest refused
+    // write's error, from a save the disk refused until a later save or
+    // probe holds; RES_STATUS_OK otherwise. Filled on both channels; the
+    // worker reads it for the node's health (dnv-worker.md HL1).
+    ResInfo local_store_info = 6;
+    // The disk node's lvol store.
+    ResInfo lvstore_info = 7;
+    // The store's typed fields, beside an OK lvstore_info row.
+    StoreInfo lvstore = 8;
+    // The node's DN-role dnv_tgt, absent while the agent cannot read it.
+    DataPlaneInfo data_plane = 9;
+}
+
+message CnInfo {
+    // The agent's host-facing NVMe/TCP listener.
+    ResInfo listener_info = 1;
+    // The agent's local store, as DnInfo.local_store_info says.
+    ResInfo local_store_info = 6;
+    // The node's CN-role dnv_tgt, absent while the agent cannot read it.
+    DataPlaneInfo data_plane = 8;
+}
+
+message SideInfo {
+    // The side's lvol in the disk node's store.
+    ResInfo side_info = 1;
+    // The side's leg subsystem: its namespace, its listener and its admitted
+    // host.
+    ResInfo export_info = 11;
+    // The fence of the side's pool on this node.
+    FenceInfo fence = 12;
+    // The side's lvol stands with the size the request gives: the sp worker
+    // sets Side.provisioned from it.
+    bool ready = 13;
+}
+
+// The state of a dnv mirror on a node, as dnv_mirror_get answers it.
+enum MirrorState {
+    // No mirror of the group on the node.
+    MIRROR_STATE_NONE = 0;
+    MIRROR_STATE_STARTING = 1;
+    MIRROR_STATE_RUNNING = 2;
+    MIRROR_STATE_STOPPING = 3;
+    MIRROR_STATE_FROZEN = 4;
+    MIRROR_STATE_DELETING = 5;
+    MIRROR_STATE_STOPPED = 6;
+}
+
+// The state of one slot of a mirror.
+enum MirrorSlotState {
+    // The slot holds no leg.
+    MIRROR_SLOT_STATE_EMPTY = 0;
+    // A member the durable superblock names healthy.
+    MIRROR_SLOT_STATE_HEALTHY = 1;
+    // A member being excluded: its exclusion is not durable yet.
+    MIRROR_SLOT_STATE_FAILING = 2;
+    // A member that receives nothing.
+    MIRROR_SLOT_STATE_OUT = 3;
+    // A leg that receives every write while its fill runs.
+    MIRROR_SLOT_STATE_FILLING = 4;
+    // A leg being removed.
+    MIRROR_SLOT_STATE_REMOVED = 5;
+}
+
+// The kind of a mirror slot's fill.
+enum FillMode {
+    FILL_MODE_NONE = 0;
+    // A re-add copying the regions the leg missed.
+    FILL_MODE_CATCHUP = 1;
+    // A re-add comparing the regions that hold data.
+    FILL_MODE_COMPARE = 2;
+    // A new leg's copy of the regions that hold data.
+    FILL_MODE_COPY = 3;
+}
+
+// Why a mirror failed a leg.
+enum LegFailReason {
+    LEG_FAIL_REASON_NONE = 0;
+    LEG_FAIL_REASON_WRITE_ERROR = 1;
+    LEG_FAIL_REASON_READ_ERROR = 2;
+    // A leg IO did not complete within the leg deadline.
+    LEG_FAIL_REASON_DEADLINE = 3;
+    // The leg's bdev went away.
+    LEG_FAIL_REASON_REMOVE_EVENT = 4;
+    LEG_FAIL_REASON_NO_CHANNEL = 5;
+    // A dnv_mirror_fail_leg call.
+    LEG_FAIL_REASON_RPC = 6;
+    LEG_FAIL_REASON_SB_WRITE = 7;
+    LEG_FAIL_REASON_PROBE = 8;
+    // An IO of the fill or scrub failed.
+    LEG_FAIL_REASON_FILL_IO = 9;
+    // No contact within a lease.
+    LEG_FAIL_REASON_LEASE = 10;
+    // Left out by a forced start.
+    LEG_FAIL_REASON_FORCED_OUT = 11;
+    // Not healthy, or not given, at the mirror's start.
+    LEG_FAIL_REASON_ABSENT_AT_START = 12;
+    // A reason the agent does not know.
+    LEG_FAIL_REASON_OTHER = 13;
+}
+
+// One dnv mirror's typed status, as the node that holds it reads it with
+// dnv_mirror_get: the fields the worker's health, its reactions and the
+// gateway's proofs read, never a status text.
+message MirrorInfo {
+    message Lease {
+        // The lease flag allows the mirror's IO.
+        bool held = 1;
+        // The flag says the mirror serves.
+        bool serving = 2;
+    }
+    message Resync {
+        bool active = 1;
+        // Regions compared so far, of total.
+        uint64 done = 2;
+        uint64 total = 3;
+    }
+    message Scrub {
+        bool active = 1;
+        // Regions scrubbed so far, of total.
+        uint64 done = 2;
+        uint64 total = 3;
+        // Regions whose legs differ, of the last or the running scrub.
+        uint64 mismatches = 4;
+        // The request_epoch of the group's scrub (Group.scrub) whose scrub
+        // this agent process started and saw end, while the cntlr's request
+        // still carries that request; zero otherwise. The sp worker ends the
+        // request once a reading names it (dnv-worker.md AR16). Kept in
+        // memory alone, so an agent restart forgets it.
+        uint64 done_epoch = 5;
+        // The regions whose legs differ, as the mirror records them: the
+        // first ones it met, up to its record's cap; mismatches counts them
+        // all. A report gives the list for one group of the pool alone, the
+        // one whose scrub the request asks for (Group.scrub.request_epoch
+        // set; one scrub at a time per pool, dnv-worker.md AR16); every
+        // other mirror's reading carries the count and no list, so that the
+        // widest report stays within the gRPC message limit.
+        repeated uint64 mismatch_region_list = 6;
+    }
+    message Fill {
+        FillMode mode = 1;
+        // Regions filled so far, of total.
+        uint64 done = 2;
+        uint64 total = 3;
+    }
+    message Failure {
+        LegFailReason reason = 1;
+        // The NVMe status of the IO that failed the leg, where one did.
+        uint32 nvme_sct = 2;
+        uint32 nvme_sc = 3;
+    }
+    message Slot {
+        uint32 slot = 1;
+        // The leg whose bdev or reported UUID the slot holds; zero for a
+        // slot that names no leg of the request.
+        uint64 leg_id = 2;
+        // The mirror's UUID of the slot's leg.
+        string uuid = 3;
+        MirrorSlotState state = 4;
+        // Absent while no fill runs.
+        Fill fill = 5;
+        // Absent while the leg has not failed.
+        Failure failure = 6;
+        // The regions an out leg missed, which a re-add copies (a catch-up);
+        // zero for a leg that missed none.
+        uint64 missed_regions = 7;
+        // The mirror keeps no map of what the out leg missed: a re-add
+        // compares every region that holds data.
+        bool missed_unknown = 8;
+    }
+    MirrorState state = 1;
+    uint64 term = 2;
+    uint64 generation = 3;
+    // The instance's start decided clean: the instance that last ran the
+    // mirror stopped it in order and nothing started it since.
+    bool clean_start = 4;
+    // The instance was started with force.
+    bool forced = 5;
+    Lease lease = 6;
+    Resync resync = 7;
+    Scrub scrub = 8;
+    // Every slot that holds a leg, by slot.
+    repeated Slot slot_list = 9;
+}
+
+// The state of a dnv gate, as dnv_gate_get answers it.
+enum GateState {
+    // No gate on the node.
+    GATE_STATE_NONE = 0;
+    // The gate has no base: every IO fails with a path status.
+    GATE_STATE_NO_BASE = 1;
+    GATE_STATE_ACTIVE = 2;
+    // The gate holds IO that failed below it.
+    GATE_STATE_HELD = 3;
+    GATE_STATE_SUSPENDING = 4;
+    GATE_STATE_SUSPENDED = 5;
+    GATE_STATE_RESUMING = 6;
+    GATE_STATE_RELEASING = 7;
+}
+
+// The mode of a dnv gate.
+enum GateMode {
+    GATE_MODE_NONE = 0;
+    GATE_MODE_PASS = 1;
+    GATE_MODE_FAIL_WRITES = 2;
+    GATE_MODE_FAIL_ALL = 3;
+}
+
+message CntlrInfo {
+    // The primary's verdict on one repair, given only while the group's
+    // mirror runs on the primary (no entry otherwise): whether the repair's
+    // new leg holds a slot of the mirror, filling or healthy, and whether
+    // the replace is whole, the new leg healthy and the bad leg gone from
+    // the mirror. Fields, not rows: no health rule reads them.
+    message RepairInfo {
+        bool started = 1;
+        // Why the primary does not add the repair's new leg, empty when
+        // nothing holds the add back. Text for people and for the sp worker's
+        // log; no rule reads it.
+        string refusal = 3;
+        bool whole = 6;
+    }
+    // One volume's objects on the primary: its lvol in each slice's store,
+    // by slice id, and its stripe over them, for a pool of more than one
+    // slice.
+    message VolumeInfo {
+        map<uint64, ResInfo> slice_id_to_lvol = 1;
+        ResInfo stripe_info = 2;
+    }
+    // A gate's typed status.
+    message GateInfo {
+        GateMode mode = 1;
+        GateState state = 2;
+        // The namespace is parked by the held request and its gate failed and
+        // drained every IO under that request: the reply's revision names the
+        // request. Only then does the agent answer a has-data read of the
+        // namespace's volume.
+        bool parked_drained = 3;
+    }
+    // A clone's typed status on its pool's primary, in clusters of the
+    // destination pool.
+    message CloneInfo {
+        // Has-data clusters the clone's lvols hold, of total.
+        uint64 hydrated = 1;
+        uint64 total = 2;
+        // Every slice's lvol of the clone is detached from its source: the
+        // volume needs the source no more. The sp worker latches the clone
+        // from it, and DeleteClone without force proves the copy by it.
+        bool detached = 3;
+        // A slice's lvol opened without its source: its reads of clusters
+        // not copied fail until the source is back.
+        bool degraded = 4;
+    }
+    // A leg the lineage rule holds: its superblock carries this forced-start
+    // record, which no confirmation of the request names.
+    message HeldLeg {
+        uint64 leg_id = 1;
+        uint64 grp_id = 2;
+        uint64 forced_term = 3;
+        uint64 forced_generation = 4;
+    }
+    map<uint64, ResInfo> ss_id_to_subsystem = 1;
+    map<uint64, ResInfo> ns_id_to_namespace = 2;
+    // Each leg's bdev_nvme controller to its side's subsystem.
+    map<uint64, ResInfo> leg_id_to_leg = 11;
+    map<uint64, ResInfo> xfer_id_to_subsystem = 13;
+    map<uint64, ResInfo> xfer_id_to_namespace = 14;
+    // Each clone's source: its controller to the source's subsystem, and its
+    // member views over several slices.
+    map<uint64, ResInfo> clone_id_to_source = 15;
+    // The verdicts by rep_id.
+    map<uint64, RepairInfo> rep_id_to_repair_info = 19;
+    // A standby's: its sweep left a mirror, a concat, a store, a stripe or a
+    // gate with a base of the cntlr, so a promotion would serve nothing until
+    // the removal goes through. Not a row, so it moves no health epoch; the
+    // failover passes over such a standby (dnv-worker.md AR5).
+    bool stack_left = 21;
+    // Each group's mirror: its row, and its typed status.
+    map<uint64, ResInfo> grp_id_to_mirror = 22;
+    map<uint64, MirrorInfo> grp_id_to_mirror_info = 23;
+    // Each slice's concat of its groups' mirrors.
+    map<uint64, ResInfo> slice_id_to_concat = 24;
+    // Each slice's store: its row, and its typed fields, which the sp
+    // worker's growth (dnv-worker.md AR6) and the gateway's space read.
+    map<uint64, ResInfo> slice_id_to_store = 25;
+    map<uint64, StoreInfo> slice_id_to_store_info = 26;
+    map<uint64, VolumeInfo> td_id_to_volume = 27;
+    // Each namespace's gate: its row, and its typed status.
+    map<uint64, ResInfo> ns_id_to_gate = 28;
+    map<uint64, GateInfo> ns_id_to_gate_info = 29;
+    // Each transfer's gate: its row, and its typed status.
+    map<uint64, ResInfo> xfer_id_to_gate = 30;
+    map<uint64, GateInfo> xfer_id_to_gate_info = 31;
+    map<uint64, CloneInfo> clone_id_to_clone_info = 32;
+    // The term the cntlr serves at: the primary's term file names it served
+    // after the lease wait or its skip, and its listener's ANA state is
+    // optimized for every attached namespace that is not parked; zero while
+    // either does not hold. A planned handover starts only once the primary
+    // reports it for its term, and the old primary's flip waits until the
+    // new primary reports it for the new term.
+    uint64 term_served = 33;
+    // The term of the request in HOLD whose release has ended on this
+    // cntlr: the listener kept, the gates queueing, every layer below them
+    // released, and the term file holding the request's term, which is
+    // written only once the release has ended. It is the pool's new term:
+    // the new primary's primary_revision, and this cntlr's demoted_revision
+    // while that is set; the worker's demotion hold waits until the value
+    // equals it. Zero while the held request carries no release in HOLD or
+    // its release has not ended. Derived from the held request and the term
+    // file, so an agent restart keeps it.
+    uint64 released = 34;
+    // The legs the lineage rule holds, by leg id.
+    repeated HeldLeg held_leg_list = 35;
+}
+
+// One clone bitmap chunk's address: the source slice the chunk describes and
+// the chunk's index within that slice's bitmap.
+message BmChunkId {
+    uint32 src_slice_idx = 1;
+    uint32 bm_idx = 2;
+}
+
+message BitmapInfo {
+    uint64 res_id = 1;
+    repeated BmChunkId chunk_id_list = 3;
+}
+
+message DnBinConf {
+    // The extent size in bytes, a power of two: a disk node's unit of space
+    // and its store's cluster size.
+    uint64 extent_size = 1;
+    uint32 bin0_shift = 2;
+    uint32 bin1_shift = 3;
+    uint32 bin2_shift = 4;
+    uint32 bin3_shift = 5;
+}
+
+message AllocConf {
+    uint32 dn_batch_size = 1;
+    uint32 cn_batch_size = 2;
+}
+
+message HealthCheckConf {
+    uint32 dn_interval = 1;
+    uint32 cn_interval = 2;
+    uint32 side_interval = 3;
+    uint32 cntlr_interval = 4;
+}
+
+// The scrub of a cluster's groups (dnv-worker.md AR16).
+message ScrubConf {
+    // The days from one scrub of a group to the next; zero turns the scrub
+    // off. CreateCluster stores the default when the request carries no
+    // ScrubConf, and refuses a value above the bound.
+    uint32 interval_days = 1;
+}
+
+// The hold of an agent that answers that it is starting (dnv-worker.md
+// HL8).
+message StartHoldConf {
+    // The seconds from an agent's start during which the worker holds its
+    // verdict on a starting reply; zero turns the hold off. CreateCluster
+    // stores the default when the request carries none, and refuses a value
+    // above the bound.
+    uint32 seconds = 1;
+}
+
+// {dnv_prefix} cluster_conf {cluster_name}
+message ClusterConf {
+    uint64 creation_epoch = 1;
+    QosRatio qos_ratio = 2;
+    BdevConf bdev_conf = 3;
+    DnBinConf dn_bin_conf = 4;
+    AllocConf alloc_conf = 5;
+    HealthCheckConf health_check_conf = 6;
+    ScrubConf scrub_conf = 7;
+    StartHoldConf start_hold_conf = 8;
+}
+
+// {dnv_prefix} dn_global {cluster_id}
+message DnGlobal {
+    uint64 next_id = 1;
+    repeated uint32 shard_bucket = 2;
+}
+
+// {dnv_prefix} cn_global {cluster_id}
+message CnGlobal {
+    uint64 next_id = 1;
+    repeated uint32 shard_bucket = 2;
+}
+
+// {dnv_prefix} sp_global {cluster_id}
+message SpGlobal {
+    uint64 next_id = 1;
+    repeated uint32 shard_bucket = 2;
+}
+
+// {dnv_prefix} dn_rev {shard_code} {cluster_id} {dn_id}
+message DnRev {
+    string addr_port = 1;
+    uint64 revision = 2;
+}
+
+// {dnv_prefix} cn_rev {shard_code} {cluster_id} {cn_id}
+message CnRev {
+    string addr_port = 1;
+    uint64 revision = 2;
+}
+
+// {dnv_prefix} sp_rev {shard_code} {cluster_id} {sp_id}
+message SpRev {
+    string sp_name = 1;
+    uint64 revision = 2;
+}
+
+// {dnv_prefix} dn_conf {cluster_id} {addr_port}
+message DnConf {
+    uint64 dn_id = 1;
+    uint32 shard_code = 2;
+    bool disabled = 3;
+    uint64 err_epoch = 4;
+    NvmeTrConf nvme_tr_conf = 5;
+    string location = 6;
+    repeated SidePointer side_ptr_list = 7;
+    uint64 total_ext_cnt = 8;
+    uint64 free_ext_cnt = 9;
+    // The host name the node's agent reported at the node's create
+    // (GetDnSizeReply.host_name), empty when the read failed, and for
+    // localhost, localhost.localdomain and (none).
+    string host_name = 11;
+    // Set by the dn role once the node's agent reports its store
+    // (DnInfo.lvstore_info OK), before any side is placed on the node, and
+    // never cleared: carried in SyncupDnRequest, it forbids the agent to
+    // create a store over a disk whose store does not load.
+    bool formatted = 12;
+}
+
+// {dnv_prefix} cn_conf {cluster_id} {addr_port}
+message CnConf {
+    uint64 cn_id = 1;
+    uint32 shard_code = 2;
+    bool disabled = 3;
+    uint64 err_epoch = 4;
+    NvmeTrConf nvme_tr_conf = 5;
+    string location = 6;
+    repeated CntlrPointer cntlr_ptr_list = 7;
+    uint64 total_ext_cnt = 8;
+    uint64 free_ext_cnt = 9;
+}
+
+// {dnv_prefix} dn_capacity {cluster_id} {bin_idx} {free_ext_cnt} {addr_port}
+message DnCapacity {
+    string location = 1;
+}
+
+// {dnv_prefix} cn_capacity {cluster_id} {free_ext_cnt} {addr_port}
+message CnCapacity {
+    string location = 1;
+}
+
+// {dnv_prefix} cdc {cluster_id} {shard_code} {sp_id} {ss_id}
+message CdcEntry {
+    string nqn = 1;
+    repeated NvmeTrConf nvme_tr_conf_list = 2;
+    repeated string allowed_hosts = 3;
+}
+
+// {dnv_prefix} sp_conf {cluster_id} {sp_name}
+message SpConf {
+    uint64 sp_id = 1;
+    uint32 shard_code = 2;
+    uint64 next_id = 3;
+    BdevConf bdev_conf = 5;
+    EventThreshold event_threshold = 6;
+    repeated uint32 cntlid_slot_list = 7;
+    SpLevel sp_level = 8;
+    bool deleting = 9;
+    repeated uint64 cntlr_id_list = 10;
+    repeated uint64 slice_id_list = 11;
+    repeated string td_name_list = 12;
+    repeated string nqn_list = 13;
+    repeated string clone_name_list = 14;
+    repeated string xfer_name_list = 15;
+    repeated string migr_name_list = 16;
+    // The names of the pool's repairs: the list LoadSp checks the Repair
+    // keys against, changed in the transaction that puts or deletes the key
+    // it names.
+    repeated string repair_name_list = 17;
+}
+
+// The stage of a planned handover on the cntlr that hands its primary role
+// over (Cntlr.release_phase; dnv-worker.md RW22). The cntlr's request
+// carries release HOLD in HOLD_SENT and RELEASED, FLIP in FLIP_DUE, and none
+// in NONE.
+enum ReleasePhase {
+    // No handover of this cntlr's role is under way: none started, or the
+    // last one ended when a report answering a request that carries FLIP
+    // showed every gate of the cntlr with no base (CntlrInfo.GateInfo), or
+    // when, the new primary serving the pool's term, the cntlr's rounds had
+    // gone unanswered for cntlr_unhealthy.
+    RELEASE_PHASE_NONE = 0;
+    // The failover's transaction made the cntlr a standby whose request
+    // carries release HOLD.
+    RELEASE_PHASE_HOLD_SENT = 1;
+    // The cntlr reported its stack released at the pool's new term
+    // (CntlrInfo.released).
+    RELEASE_PHASE_RELEASED = 2;
+    // The new primary serves the new term (CntlrInfo.term_served): the
+    // cntlr's request carries release FLIP.
+    RELEASE_PHASE_FLIP_DUE = 3;
+}
+
+// {dnv_prefix} cntlr {cluster_id} {sp_id} {cntlr_id}
+message Cntlr {
+    string addr_port = 1;
+    NvmeTrConf nvme_tr_conf = 2;
+    // The slot of the cntlr's cntlid range on its host-facing subsystems.
+    uint32 cntlid_slot = 3;
+    bool primary = 4;
+    bool disabled = 5;
+    uint64 err_epoch = 6;
+    // settling is true from the moment this cntlr becomes primary (or,
+    // still primary, is re-enabled) until the worker first observes it
+    // clean in that role with its stack built — no row outside
+    // leg_id_to_leg PROVISIONING, or MISSING but for the sp_level's or the
+    // source fault's reason (dnv-worker.md HL2) — or a failover demotes it.
+    // AR5 holds a settling primary to cntlr_unhealthy instead of
+    // primary_unhealthy when that is the longer. A record without it reads
+    // false = settled.
+    bool settling = 7;
+    // The pool revision of the failover that made this cntlr a standby,
+    // written in the failover's own transaction (model.Failover), zero when
+    // none is pending: the sp worker runs its demotion hold from it even
+    // when no child of its handed this cntlr its primary plan, as after a
+    // restart or a handoff (dnv-worker.md RW22), and clears it, in a write
+    // that bumps no revision, once that hold ends, or once the fence round
+    // that follows it ends (dnv-worker.md RW24). A failover that makes
+    // the cntlr the primary again clears it too. The worker's alone: the
+    // cntlr's request leaves it out.
+    uint64 demoted_revision = 8;
+    // The pool revision of the transaction that made this cntlr the primary
+    // under its current term: the pool's create for its first primary, a
+    // failover, a planned handover, a re-promotion of the same primary, a
+    // forced start, or the replacement that created it as the primary
+    // (model.ReplaceCntlr). Never
+    // zero for a primary, zero for a standby. It is the pool's term: every
+    // cntlr's request carries it (SyncupCntlrRequest.term), the primary's
+    // host NQN carries it, and the disk nodes fence the pool's legs by it.
+    uint64 primary_revision = 9;
+    // The pool revision of the replacement that created this cntlr as the
+    // primary in place of a primary it deleted (model.ReplaceCntlr), and
+    // that primary's cntlr id; both zero when none is pending. The sp
+    // worker runs its demotion hold for the deleted primary from them
+    // when no child of its was handed that primary's plan, as after a
+    // restart or a handoff (dnv-worker.md RW22), and clears them, in a
+    // write that bumps no revision, once that hold and its fence round
+    // end. A failover clears them on the cntlr it demotes and on the one
+    // it promotes. The worker's alone: the cntlr's request leaves them out.
+    uint64 replaced_revision = 10;
+    uint64 replaced_cntlr_id = 11;
+    // The stage of a planned handover of this cntlr's primary role, stored
+    // in the transactions that move it, so that a worker that takes the
+    // pool's shard over mid-handover resumes from it and sends the same
+    // release again (SyncupCntlrRequest.release). An operator's disable of
+    // a healthy primary starts a handover, the one way the role leaves a
+    // healthy primary, a replacement of one by hand included: the worker
+    // replaces only an unhealthy cntlr, which is taken over. The cntlr's
+    // record stays, as a standby's, for the whole handover: DeleteCntlr and
+    // the worker's replacement refuse the cntlr until its phase is NONE
+    // again. The worker's alone: the cntlr's request leaves it out.
+    ReleasePhase release_phase = 12;
+}
+
+// {dnv_prefix} slice {cluster_id} {sp_id} {slice_id}
+message Slice {
+    uint32 slice_idx = 1;
+    // Exactly one group: the store's metadata region, concat member 0.
+    repeated Group meta_grp_list = 2;
+    // The slice's data groups, concat members 1 on, in order.
+    repeated Group data_grp_list = 3;
+    // Set once the slice's store is created: the sp worker sets it from a
+    // report of the primary that shows the store, and nothing clears it.
+    // The primary creates a store only on a slice that does not carry it.
+    bool store_created = 4;
+    // The largest size in bytes the slice's store is created to grow to:
+    // the metadata group and max_data_groups data groups, fixed at the
+    // pool's creation (model's geometry).
+    uint64 max_growable_size = 5;
+}
+
+// {dnv_prefix} thin_device {cluster_id} {sp_id} {td_name}
+message ThinDevice {
+    uint64 td_id = 1;
+    uint64 size = 4;
+    // created is set exactly once by the sp-worker, when the primary has
+    // reported this td's lvol in every slice of the SP; it is never cleared.
+    // It gates snapshot creation and origin deletion, and tells the cn agent
+    // that the lvols exist in every slice: a created volume whose lvol is
+    // missing is lost, never made again, and a snapshot volume's namespace is
+    // attached only once it is set.
+    bool created = 5;
+    // The td this td is a snapshot of; zero for a volume that is no
+    // snapshot.
+    uint64 origin_td_id = 7;
+}
+
+// {dnv_prefix} subsystem {cluster_id} {sp_id} {nqn}
+message Subsystem {
+    uint64 ss_id = 1;
+    string serial = 2;
+    string model = 3;
+    repeated Namespace ns_list = 4;
+    repeated string allowed_hosts = 5;
+}
+
+// {dnv_prefix} clone {cluster_id} {sp_id} {clone_name}
+message Clone {
+    uint64 clone_id = 1;
+    // The source's addresses as the caller gives them, for a source outside
+    // this cluster; the worker derives the paths to a transfer of this
+    // cluster from its pool's cntlrs (SyncupCntlrRequest.
+    // clone_id_to_src_paths).
+    repeated NvmeTrConf src_tr_conf_list = 2;
+    string src_nqn = 3;
+    uint32 src_ns_idx = 4;
+    // The source's geometry, which maps a has-data bitmap of the source,
+    // per source slice in source clusters, onto the volume: its slices, its
+    // stripe unit and its store's cluster size, in bytes.
+    uint32 src_slice_cnt = 5;
+    uint64 src_stripe_unit = 6;
+    uint64 src_cluster_size = 7;
+    uint64 dst_td_id = 8;
+    bool auto_resume = 10;
+    // The clone-delete latch: DeleteClone sets it and returns, or the sp
+    // worker sets it once the primary reports the clone detached, and the sp
+    // coordinator drains the chunk keys (dnv-worker.md, The clone drain).
+    bool deleting = 12;
+    HydrateConf hydrate_conf = 15;
+}
+
+// {dnv_prefix} clone_bitmap {cluster_id} {sp_id} {clone_name} {src_slice_idx} {bm_idx}
+message CloneBitmap {
+    // One bit per cluster of the source slice: set where the source holds no
+    // data (never written, so the copy skips it); a cluster that no chunk
+    // covers, or whose bit is clear, is copied.
+    bytes bitmap = 1;
+}
+
+// {dnv_prefix} transfer {cluster_id} {sp_id} {xfer_name}
+// The transfer's namespace carries a uuid and an nguid made from the
+// cluster, pool and transfer ids (common.XferNsIdentity), not the origin's,
+// since a Linux host refuses a namespace whose uuid or nguid another
+// subsystem of the machine holds.
+message Transfer {
+    uint64 xfer_id = 1;
+    string ori_nqn = 2;
+    uint32 ori_ns_idx = 3;
+    // The hosts the caller admits; the worker adds the clone-source host
+    // NQNs of every cntlr of each pool of this cluster that clones from the
+    // transfer (SyncupCntlrRequest.xfer_id_to_clone_hosts).
+    repeated string allowed_hosts = 4;
+    bool auto_suspend = 5;
+}
+
+// The stage of a migration's copy (Migration.state), written by the sp
+// worker from the primary's report of the group's mirror (MirrorInfo, in
+// CntlrInfo.grp_id_to_mirror_info). COPYING moves to WHOLE once a report
+// shows the mirror running with the new leg healthy and no slot holding the
+// old leg, and to ABORTED once a report answering a request that carries
+// the abort flag shows the mirror running with no slot holding the new leg.
+// No stage follows those two.
+enum MigrState {
+    // The primary's mirror copies the new leg, or has not added it yet.
+    MIGR_STATE_COPYING = 0;
+    // The new leg is a healthy member of the mirror and the old leg has left
+    // it: FinishMigration may free the old side.
+    MIGR_STATE_WHOLE = 1;
+    // The abort flag is set and the new leg has left the mirror, or never
+    // joined it: the migration's record and the new leg's side may go.
+    MIGR_STATE_ABORTED = 2;
+}
+
+// {dnv_prefix} migration {cluster_id} {sp_id} {migr_name}
+// The move of one leg to another disk node: a new leg on the destination,
+// which the primary's mirror takes in the old leg's place by its replace,
+// the copy running through the primary.
+message Migration {
+    uint64 migr_id = 1;
+    // The side of the leg the migration moves.
+    uint64 src_side_id = 2;
+    // The side of the new leg, on the destination disk node.
+    uint64 dst_side_id = 3;
+    // The new leg, a full Leg record with its one side, which lives here
+    // until FinishMigration puts it in the old leg's place; its leg_id is the
+    // migration's new leg id.
+    Leg new_leg = 8;
+    // Written by the sp worker alone (MigrState).
+    MigrState state = 9;
+    // Set by CancelMigration on a COPYING migration, and never cleared: the
+    // primary takes the new leg out of the mirror while its copy runs, or
+    // leaves it once the replace has made it healthy, which ends the
+    // migration WHOLE instead.
+    bool try_to_abort = 10;
+}
+
+// The stage of a repair. CreateRepair writes CREATED; the sp worker moves a
+// CREATED repair to STARTED once the primary reports that the new leg holds
+// a slot of the group's mirror, and a repair to ABORTED once a report
+// answering a request that carries the abort flag gives the verdict that
+// the new leg holds no slot of the running mirror (CntlrInfo.RepairInfo).
+// FinishRepair takes a STARTED repair whose replace is whole, CancelRepair
+// an ABORTED one, and TryToAbortRepair a CREATED or a STARTED one.
+enum RepStage {
+    REP_STAGE_CREATED = 0;
+    REP_STAGE_STARTED = 1;
+    REP_STAGE_ABORTED = 2;
+}
+
+// {dnv_prefix} repair {cluster_id} {sp_id} {rep_name}
+// The replacement of a bad leg of a slice's group by a new leg, which the
+// primary's mirror takes in the bad leg's place by its replace.
+message Repair {
+    uint64 rep_id = 1;
+    // The group the repair repairs, found in the slice slice_id names. A
+    // group never moves to another slice, so it stays true for the repair's
+    // life.
+    uint64 grp_id = 2;
+    RepStage rep_stage = 3;
+    // The leg that takes the bad leg's place at FinishRepair: a full Leg
+    // record with its one side, which lives here until then, its ids from
+    // SpConf.next_id and the next free leg_idx of the group.
+    repeated Leg new_leg_list = 4;
+    // The leg of the group's leg_list the repair replaces. It stays in
+    // leg_list until FinishRepair, which frees its side.
+    repeated uint64 bad_leg_id_list = 5;
+    // Set by TryToAbortRepair, and never cleared: the primary takes the new
+    // leg out of the mirror while its copy runs, or leaves it once the
+    // replace has made it healthy, so that the repair ends whole instead.
+    bool try_to_abort = 6;
+    uint64 slice_id = 7;
+}
+
+// {dnv_prefix} sp_id_to_name {cluster_id} {sp_id}
+message SpName {
+    string sp_name = 1;
+}
+
+// {dnv_prefix} worker {role} {seed}
+message WorkerReg {
+    // The writer's unix seconds at the put. Informational: liveness is judged
+    // by the observer's own clock since the put it last saw, never by
+    // comparing this with local time.
+    uint64 epoch = 1;
+}
+
+message CreateClusterRequest {
+    string cluster_name = 1;
+    QosRatio qos_ratio = 2;
+    BdevConf bdev_conf = 3;
+    DnBinConf dn_bin_conf = 4;
+    AllocConf alloc_conf = 5;
+    HealthCheckConf health_check_conf = 6;
+    // Absent: the default interval; present: as given, zero for no scrub.
+    ScrubConf scrub_conf = 7;
+    // Absent: the default hold; present: as given, zero for no hold.
+    StartHoldConf start_hold_conf = 8;
+}
+
+message CreateClusterReply {
+    uint64 cluster_id = 1;
+}
+
+message DeleteClusterRequest {
+    string cluster_name = 1;
+}
+
+message DeleteClusterReply {
+    uint64 cluster_id = 1;
+}
+
+message GetClusterRequest {
+    string cluster_name = 1;
+}
+
+message GetClusterReply {
+    string cluster_name = 1;
+    uint64 cluster_id = 2;
+    ClusterConf cluster_conf = 3;
+    DnGlobal dn_global = 4;
+    CnGlobal cn_global = 5;
+    SpGlobal sp_global = 6;
+}
+
+message ListClustersRequest {
+    uint32 count = 1;
+    string page_token = 2;
+}
+
+message ListClustersReply {
+    repeated string cluster_name = 1;
+    string page_token = 2;
+}
+
+message AdvanceClusterIdsRequest {
+    string cluster_name = 1;
+}
+
+message AdvanceClusterIdsReply {
+    uint64 cluster_id = 1;
+    uint32 sp_cnt = 2;
+}
+
+message GetClusterCapacityRequest {
+    string cluster_name = 1;
+    // The pool shape the space answer is for: the legs of a group, the
+    // cntlrs and the slices of a pool. Zero takes what CreateStoragePool
+    // takes for it: the legs of the cluster's stored bdev_conf, and the
+    // default cntlr and slice counts.
+    uint32 leg_cnt = 2;
+    uint32 cntlr_cnt = 3;
+    uint32 slice_cnt = 4;
+}
+
+// CapacityLimit is the limit a cluster reaches first for pools of one shape,
+// judged in this order: the pool ceiling, too few controller nodes, too few
+// disk nodes, disk nodes in too few locations, then whichever side holds
+// less: disk space or the controller nodes' budgets; when no pool of the
+// shape fits, the side that has no room.
+enum CapacityLimit {
+    CAPACITY_LIMIT_UNSPECIFIED = 0;
+    CAPACITY_LIMIT_POOL_CEILING = 1;
+    CAPACITY_LIMIT_CN_COUNT = 2;
+    CAPACITY_LIMIT_DN_COUNT = 3;
+    CAPACITY_LIMIT_DN_LOCATIONS = 4;
+    CAPACITY_LIMIT_DN_SPACE = 5;
+    CAPACITY_LIMIT_CN_BUDGET = 6;
+}
+
+// ClusterSpace is GetClusterCapacity's answer for one pool shape, computed
+// from the records the reply's entries copy: an estimate, as those records
+// are. Raw is every record's extents, charged the extents its pointers hold,
+// free the free extents of the nodes a scan can offer; every byte count is
+// extents times the cluster's extent size.
+message ClusterSpace {
+    // The request's counts, zeros resolved.
+    uint32 leg_cnt = 1;
+    uint32 cntlr_cnt = 2;
+    uint32 slice_cnt = 3;
+    uint64 dn_raw_bytes = 4;
+    uint64 dn_charged_bytes = 5;
+    uint64 dn_free_bytes = 6;
+    uint64 cn_raw_bytes = 7;
+    uint64 cn_charged_bytes = 8;
+    uint64 cn_free_bytes = 9;
+    // The group space pools of this shape can still place, one copy: zero
+    // when a count limit is reached or when no pool of the shape fits.
+    uint64 placeable_bytes = 10;
+    // The largest first data group, in extents, a new pool of this shape
+    // can get: sure to get when every disk node is a location of its own.
+    uint64 largest_init_ext_cnt = 11;
+    CapacityLimit limit = 12;
+    // The cluster's pools, those being deleted included.
+    uint32 pool_cnt = 13;
+}
+
+// DnCapacityEntry is one disk node's recorded counts and flags as
+// GetClusterCapacity reads them off its DnConf: no computed member, and the
+// side pointers reduced to their count.
+message DnCapacityEntry {
+    string location = 1;
+    bool disabled = 2;
+    uint64 err_epoch = 3;
+    uint64 total_ext_cnt = 4;
+    uint64 free_ext_cnt = 5;
+    uint32 side_cnt = 6;
+}
+
+// CnCapacityEntry is the controller-node twin of DnCapacityEntry, read off a
+// CnConf, its cntlr pointers reduced to their count.
+message CnCapacityEntry {
+    string location = 1;
+    bool disabled = 2;
+    uint64 err_epoch = 3;
+    uint64 total_ext_cnt = 4;
+    uint64 free_ext_cnt = 5;
+    uint32 cntlr_cnt = 6;
+}
+
+message GetClusterCapacityReply {
+    string cluster_name = 1;
+    uint64 extent_size = 2;
+    map<string, DnCapacityEntry> addr_port_to_dn = 3;
+    map<string, CnCapacityEntry> addr_port_to_cn = 4;
+    // The space answer for the request's pool shape. Always set by a
+    // gateway that knows it; a reader treats its absence as an error.
+    ClusterSpace space = 5;
+}
+
+// GetClusterStatusRequest asks for one page of the status read: the pools
+// are paged as ListStoragePools pages them.
+message GetClusterStatusRequest {
+    string cluster_name = 1;
+    uint32 count = 2;
+    string page_token = 3;
+}
+
+// StatusKind is why the status read lists a row.
+enum StatusKind {
+    // Never sent.
+    STATUS_KIND_NONE = 0;
+    // A record a pool's or a node's records name is absent from etcd: a key
+    // the pool's lists name, a node record a side or a cntlr points at, a
+    // pool's or a node's revision key, or a pool's id-to-name record, which
+    // may also name another pool; or a node record that does not decode.
+    STATUS_KIND_LOST_RECORD = 1;
+    // The read holds no state of the pool to judge it by: records that do
+    // not load, an id-to-name record not read, no primary, a primary whose
+    // node record is absent, a primary's agent that did not answer, holds
+    // no state of the cntlr, is starting, answers a code other than OK and
+    // leftover, sends no report or holds no observation of the cntlr yet,
+    // an observation older than the worker accepts, or a report behind the
+    // pool's revision while the primary's health epoch is set, which is a
+    // syncup still on its way or one its agent refuses or fails, the read
+    // cannot tell which. Its status is RES_STATUS_UNKNOWN.
+    STATUS_KIND_REPORT = 2;
+    // The pool as a whole: being deleted, a level above read-write, its
+    // primary disabled, or a stored conf the worker refuses.
+    STATUS_KIND_POOL = 3;
+    // A slice's store out of data clusters or short of metadata pages.
+    STATUS_KIND_SPACE = 4;
+    // A grow of a slice past its mark that the worker cannot run.
+    STATUS_KIND_GROW = 5;
+    // A row of the primary's report that reads RES_STATUS_ERROR.
+    STATUS_KIND_ROW = 6;
+    // A health epoch the worker set.
+    STATUS_KIND_HEALTH = 7;
+    // A group's reading or mark: a mirror not whole, a leg the lineage rule
+    // holds, the operator in charge, a forced-start mark, a scrub that
+    // found mismatches.
+    STATUS_KIND_GROUP = 8;
+    // An open repair.
+    STATUS_KIND_REPAIR = 9;
+    // A migration that waits for its finish, whose copy fails, or whose
+    // primary gives no reading of its copy.
+    STATUS_KIND_MIGRATION = 10;
+    // A clone being deleted or waiting for its source.
+    STATUS_KIND_CLONE = 11;
+    // A worker role with no registration, or a registration not refreshed
+    // by the gateway's clock.
+    STATUS_KIND_WORKER = 13;
+    // The rows a pool's cap left out: how many, and where to read them.
+    STATUS_KIND_MORE = 14;
+}
+
+// StatusRow is one thing the status read finds wrong. The id and name fields
+// name the object for a script, each zero or empty where it does not apply;
+// object says the same for people.
+message StatusRow {
+    // The pool the row belongs to, empty for a cluster row.
+    string sp_name = 1;
+    StatusKind kind = 2;
+    string object = 3;
+    // The status of the report row the row shows; RES_STATUS_UNKNOWN on a
+    // row the read has no reading for (every STATUS_KIND_REPORT row, and a
+    // migration's whose primary gives no reading of its copy); absent where
+    // the row shows no report row.
+    optional ResStatus status = 4;
+    ResReason reason = 5;
+    string text = 6;
+    // How long the thing has been so, where a time records it; absent
+    // otherwise.
+    google.protobuf.Duration age = 7;
+    uint64 cntlr_id = 8;
+    uint64 slice_id = 9;
+    uint64 grp_id = 10;
+    uint64 leg_id = 11;
+    uint64 side_id = 12;
+    // The name of a thin device, a repair, a migration, a clone or a
+    // transfer the row names, a subsystem's NQN, or a worker role.
+    string obj_name = 13;
+    // The node the row names or reaches.
+    string addr_port = 14;
+}
+
+// GetClusterStatusReply is one page of the status read: the cluster rows on
+// the first page, then each read pool's rows in key order.
+message GetClusterStatusReply {
+    string cluster_name = 1;
+    repeated StatusRow row_list = 2;
+    string page_token = 3;
+    // The pools this page read.
+    uint32 sp_cnt = 4;
+    // The gateway's clock when the read began, which the ages of health
+    // epochs and worker registrations are taken against.
+    google.protobuf.Timestamp read_time = 5;
+}
+
+// ListWorkersRequest names nothing: the worker registry is cluster-independent,
+// so the read takes no cluster_name.
+message ListWorkersRequest {}
+
+// RoleWorkers is one role's registrations as stored, keyed by the seed out of
+// each WorkerReg key.
+message RoleWorkers {
+    map<string, WorkerReg> seed_to_reg = 1;
+}
+
+// ListWorkersReply carries every role of common.WorkerRole*, each present even
+// when it has no registration, keyed by the role out of the key.
+message ListWorkersReply {
+    map<string, RoleWorkers> role_to_workers = 1;
+}
+
+message CreateDiskNodeRequest {
+    string cluster_name = 1;
+    string addr_port = 2;
+    NvmeTrConf nvme_tr_conf = 3;
+    string location = 4;
+    bool disabled = 5;
+}
+
+message CreateDiskNodeReply {
+    uint64 dn_id = 1;
+}
+
+message DeleteDiskNodeRequest {
+    string cluster_name = 1;
+    string addr_port = 2;
+    DnRev dn_rev = 3;
+    // Skip the agent's proof that the node is clean: the node goes with
+    // whatever its agent still holds. A node that still hosts a side is
+    // refused all the same.
+    bool force = 4;
+}
+
+message DeleteDiskNodeReply {
+    uint64 dn_id = 1;
+}
+
+message GetDiskNodeRequest {
+    string cluster_name = 1;
+    string addr_port = 2;
+}
+
+message GetDiskNodeReply {
+    string addr_port = 1;
+    DnConf dn_conf = 2;
+    DnRev dn_rev = 3;
+}
+
+message ListDiskNodesRequest {
+    string cluster_name = 1;
+    uint32 count = 2;
+    string page_token = 3;
+}
+
+message ListDiskNodesReply {
+    repeated string addr_port = 1;
+    string page_token = 2;
+}
+
+message UpdateDiskNodeDisabledRequest {
+    string cluster_name = 1;
+    string addr_port = 2;
+    DnRev dn_rev = 3;
+    bool disabled = 4;
+}
+
+message UpdateDiskNodeDisabledReply {
+    uint64 dn_id = 1;
+}
+
+message InspectDiskNodeRequest {
+    string cluster_name = 1;
+    string addr_port = 2;
+}
+
+message InspectDiskNodeReply {
+    uint64 applied_revision = 1;
+    DnInfo dn_info = 2;
+    // The stamp of the agent's reply, passed through.
+    ObsStamp obs_stamp = 3;
+    // The observation's age when the agent answered: its answer time less
+    // its observation time. Unset while the agent holds no observation.
+    google.protobuf.Duration obs_age = 4;
+    // The disk bdev's counters the agent read at the call, passed through.
+    BdevIoStat disk_io_stat = 6;
+}
+
+message CreateControllerNodeRequest {
+    string cluster_name = 1;
+    string addr_port = 2;
+    NvmeTrConf nvme_tr_conf = 3;
+    string location = 4;
+    bool disabled = 5;
+}
+
+message CreateControllerNodeReply {
+    uint64 cn_id = 1;
+}
+
+message DeleteControllerNodeRequest {
+    string cluster_name = 1;
+    string addr_port = 2;
+    CnRev cn_rev = 3;
+    // As DeleteDiskNodeRequest.force: a node that still hosts a cntlr is
+    // refused all the same.
+    bool force = 4;
+}
+
+message DeleteControllerNodeReply {
+    uint64 cn_id = 1;
+}
+
+message GetControllerNodeRequest {
+    string cluster_name = 1;
+    string addr_port = 2;
+}
+
+message GetControllerNodeReply {
+    string addr_port = 1;
+    CnConf cn_conf = 2;
+    CnRev cn_rev = 3;
+}
+
+message ListControllerNodesRequest {
+    string cluster_name = 1;
+    uint32 count = 2;
+    string page_token = 3;
+}
+
+message ListControllerNodesReply {
+    repeated string addr_port = 1;
+    string page_token = 2;
+}
+
+message UpdateControllerNodeDisabledRequest {
+    string cluster_name = 1;
+    string addr_port = 2;
+    CnRev cn_rev = 3;
+    bool disabled = 4;
+}
+
+message UpdateControllerNodeDisabledReply {
+    uint64 cn_id = 1;
+}
+
+message InspectControllerNodeRequest {
+    string cluster_name = 1;
+    string addr_port = 2;
+}
+
+message InspectControllerNodeReply {
+    uint64 applied_revision = 1;
+    CnInfo cn_info = 2;
+    // The stamp of the agent's reply, passed through.
+    ObsStamp obs_stamp = 3;
+    // The observation's age when the agent answered: its answer time less
+    // its observation time. Unset while the agent holds no observation.
+    google.protobuf.Duration obs_age = 4;
+}
+
+message CreateStoragePoolRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    BdevConf bdev_conf = 3;
+    EventThreshold event_threshold = 4;
+    repeated uint32 cntlid_slot_list = 5;
+    uint32 cntlr_cnt = 6;
+    uint32 slice_cnt = 7;
+    // The extents of each leg's side of the first data group of each slice.
+    uint64 init_ext_cnt = 8;
+    NodeSelector cn_selector = 9;
+    NodeSelector dn_selector = 10;
+}
+
+message CreateStoragePoolReply {
+    uint64 sp_id = 1;
+}
+
+message DeleteStoragePoolRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+}
+
+message DeleteStoragePoolReply {
+    uint64 sp_id = 1;
+}
+
+message GetStoragePoolRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+}
+
+message GetStoragePoolReply {
+    string sp_name = 1;
+    SpConf sp_conf = 2;
+    SpRev sp_rev = 3;
+    repeated Cntlr cntlr_list = 4;
+    repeated Slice slice_list = 5;
+}
+
+message ListStoragePoolsRequest {
+    string cluster_name = 1;
+    uint32 count = 2;
+    string page_token = 3;
+}
+
+message ListStoragePoolsReply {
+    repeated string sp_name = 1;
+    string page_token = 2;
+}
+
+message UpdateStoragePoolCntlidSlotListRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    repeated uint32 cntlid_slot_list = 4;
+}
+
+message UpdateStoragePoolCntlidSlotListReply {
+    uint64 sp_id = 1;
+}
+
+message UpdateStoragePoolLevelRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    SpLevel sp_level = 4;
+}
+
+message UpdateStoragePoolLevelReply {
+    uint64 sp_id = 1;
+}
+
+message FindStoragePoolNamesRequest {
+    string cluster_name = 1;
+    repeated uint64 sp_id_list = 2;
+}
+
+message FindStoragePoolNamesReply {
+    map<uint64, string> sp_id_to_name = 1;
+}
+
+// GrowSlice appends a data group to a slice; a slice's metadata group never
+// grows.
+message GrowSliceRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    uint64 slice_id = 4;
+    uint64 ext_cnt = 5;
+    NodeSelector dn_selector = 7;
+}
+
+message GrowSliceReply {
+    uint64 slice_id = 1;
+    uint64 grp_id = 2;
+}
+
+// WithdrawGrow takes back the newest data group of a slice, a grown group no
+// mirror was ever created from.
+message WithdrawGrowRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    uint64 slice_id = 4;
+    // The group to take back, which must be the slice's newest data group.
+    uint64 grp_id = 6;
+}
+
+message WithdrawGrowReply {
+    uint64 slice_id = 1;
+    uint64 grp_id = 2;
+}
+
+message CreateCntlrRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    uint32 cntlid_slot = 4;
+    NodeSelector cn_selector = 5;
+}
+
+message CreateCntlrReply {
+    uint64 cntlr_id = 1;
+}
+
+message DeleteCntlrRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    uint64 cntlr_id = 4;
+}
+
+message DeleteCntlrReply {
+    uint64 cntlr_id = 1;
+}
+
+message UpdateCntlrEnabledRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    uint64 cntlr_id = 4;
+    bool enabled = 5;
+}
+
+message UpdateCntlrEnabledReply {
+    uint64 cntlr_id = 1;
+    bool enabled = 2;
+}
+
+message InspectCntlrRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    uint64 cntlr_id = 3;
+}
+
+message InspectCntlrReply {
+    uint64 applied_revision = 1;
+    CntlrInfo cntlr_info = 2;
+    // The stamp of the agent's reply, passed through.
+    ObsStamp obs_stamp = 3;
+    // The observation's age when the agent answered: its answer time less
+    // its observation time. Unset while the agent holds no observation.
+    google.protobuf.Duration obs_age = 4;
+    // The counters the agent read at the call, passed through.
+    CntlrIoStat io_stat = 6;
+}
+
+message InspectSideRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    uint64 side_id = 3;
+}
+
+message InspectSideReply {
+    uint64 applied_revision = 1;
+    SideInfo side_info = 2;
+    // The stamp of the agent's reply, passed through.
+    ObsStamp obs_stamp = 3;
+    // The observation's age when the agent answered: its answer time less
+    // its observation time. Unset while the agent holds no observation.
+    google.protobuf.Duration obs_age = 4;
+}
+
+// SliceSpace is one slice's space as InspectStoragePool reads it: the data
+// space its data groups give its store, from the records, and what the
+// primary's typed fields of that store say it holds and uses.
+message SliceSpace {
+    uint64 slice_id = 1;
+    uint32 slice_idx = 2;
+    uint32 data_grp_cnt = 3;
+    // The data groups' data sizes summed.
+    uint64 data_bytes = 4;
+    // Whether the primary's report holds the typed fields of the slice's
+    // store; the four sizes below are zero when it does not.
+    bool read = 5;
+    // From those fields: the store's data clusters and its clusters in use,
+    // in bytes, and its metadata pages and pages in use, in bytes.
+    uint64 store_data_bytes = 6;
+    uint64 used_data_bytes = 7;
+    uint64 store_meta_bytes = 8;
+    uint64 used_meta_bytes = 9;
+}
+
+// PoolSpace is a storage pool's space as InspectStoragePool reads it.
+message PoolSpace {
+    repeated SliceSpace slice_list = 1;
+    // The pool's thin devices, snapshots included, and their sizes summed:
+    // what its volumes may hold.
+    uint32 td_cnt = 2;
+    uint64 virtual_bytes = 3;
+    // The slices' data space and their data in use summed; a slice the
+    // report does not give adds no use.
+    uint64 data_bytes = 4;
+    uint64 used_data_bytes = 5;
+    // virtual_bytes over data_bytes as a whole percent, rounded down; zero
+    // when data_bytes is.
+    uint64 overcommit_pct = 6;
+    // The extents every group of every slice holds: what each cntlr of the
+    // pool takes from its controller node's budget.
+    uint64 footprint_ext_cnt = 7;
+}
+
+message InspectStoragePoolRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+}
+
+message InspectStoragePoolReply {
+    // The cntlr whose controller node answered.
+    uint64 primary_cntlr_id = 1;
+    // The revision the agent held when its observation's reading started.
+    uint64 applied_revision = 2;
+    // The stamp of the agent's reply, passed through.
+    ObsStamp obs_stamp = 3;
+    // The observation's age when the agent answered: its answer time less
+    // its observation time. Unset while the agent holds no observation.
+    google.protobuf.Duration obs_age = 4;
+    PoolSpace space = 5;
+}
+
+message CreateThinDeviceRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string td_name = 4;
+    // The name of the td to take a snapshot of; empty for a new volume.
+    string ori_name = 5;
+    uint64 size = 6;
+}
+
+message CreateThinDeviceReply {
+    uint64 td_id = 1;
+}
+
+message DeleteThinDeviceRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string td_name = 4;
+}
+
+message DeleteThinDeviceReply {
+    uint64 td_id = 1;
+}
+
+message ListThinDevicesRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+}
+
+message ListThinDevicesReply {
+    map<string, ThinDevice> name_to_td = 1;
+}
+
+message CreateSubsystemRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string nqn = 4;
+    repeated string allowed_hosts = 5;
+    // Take an NQN another storage pool of the cluster holds a subsystem of,
+    // as the destination pool of a move does. Without it the gateway refuses
+    // such an NQN; with it the gateway still refuses while a controller node
+    // holds a cntlr of both pools, as on such a node no cntlr changes the
+    // subsystem and the other pool's cntlr builds nothing of it; an NQN two
+    // other pools hold is refused either way.
+    bool share_nqn = 6;
+}
+
+message CreateSubsystemReply {
+    uint64 ss_id = 1;
+}
+
+message DeleteSubsystemRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string nqn = 4;
+}
+
+message DeleteSubsystemReply {
+    uint64 ss_id = 1;
+}
+
+message ListSubsystemsRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+}
+
+message ListSubsystemsReply {
+    map<string, Subsystem> nqn_to_subsystem = 1;
+}
+
+message UpdateSubsystemHostsRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string nqn = 4;
+    repeated string allowed_hosts = 5;
+}
+
+message UpdateSubsystemHostsReply {
+    uint64 ss_id = 1;
+}
+
+message CreateNamespaceRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string nqn = 4;
+    uint32 ns_idx = 5;
+    string dev_uuid = 6;
+    string dev_nguid = 7;
+    bool suspended = 8;
+    string td_name = 9;
+}
+
+message CreateNamespaceReply {
+    uint64 ns_id = 1;
+}
+
+message DeleteNamespaceRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string nqn = 4;
+    uint32 ns_idx = 5;
+}
+
+message DeleteNamespaceReply {
+    uint64 ns_id = 1;
+}
+
+message UpdateNamespaceDevRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string nqn = 4;
+    uint32 ns_idx = 5;
+    string td_name = 6;
+}
+
+message UpdateNamespaceDevReply {
+    uint64 ns_id = 1;
+}
+
+message UpdateNamespaceSuspendedRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string nqn = 4;
+    uint32 ns_idx = 5;
+    bool suspended = 6;
+}
+
+message UpdateNamespaceSuspendedReply {
+    uint64 ns_id = 1;
+}
+
+message CreateCloneRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string clone_name = 4;
+    repeated NvmeTrConf src_tr_conf = 5;
+    string src_nqn = 6;
+    uint32 src_ns_idx = 7;
+    uint32 src_slice_cnt = 8;
+    uint64 src_stripe_unit = 9;
+    uint64 src_cluster_size = 10;
+    string dst_td_name = 11;
+    bool auto_resume = 13;
+    // Absent: the defaults.
+    HydrateConf hydrate_conf = 14;
+}
+
+message CreateCloneReply {
+    uint64 clone_id = 1;
+}
+
+message DeleteCloneRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string clone_name = 4;
+    // Delete a clone the primary does not report detached: the volume loses
+    // every cluster not copied yet.
+    bool force = 5;
+}
+
+message DeleteCloneReply {
+    uint64 clone_id = 1;
+}
+
+message GetCloneRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    string clone_name = 3;
+}
+
+message GetCloneReply {
+    Clone clone = 1;
+}
+
+message UpdateCloneTrConfRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string clone_name = 4;
+    repeated NvmeTrConf src_tr_conf = 5;
+}
+
+message UpdateCloneTrConfReply {
+    uint64 clone_id = 1;
+}
+
+message AppendCloneBitmapRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string clone_name = 4;
+    uint32 src_slice_idx = 5;
+    uint32 bm_idx = 6;
+    bytes bitmap = 7;
+    // The page's byte offset inside the chunk, sent by a caller that may
+    // send a page again: present, the page is appended only at the chunk's
+    // current length, and a page whose bytes already stand at the offset it
+    // names changes nothing; absent, the page is appended wherever the chunk
+    // ends.
+    optional uint32 offset = 8;
+    // The first cluster of the source slice the page covers, as the bitmap
+    // read that gave it names it (GetThinDeviceBitmapReply.start_cluster):
+    // present, the gateway works out bm_idx and the offset from it and
+    // refuses a request that also sends either; absent, the request's
+    // bm_idx and offset place the page.
+    optional uint64 src_start_cluster = 9;
+}
+
+message AppendCloneBitmapReply {
+    uint64 clone_id = 1;
+}
+
+message CreateTransferRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string xfer_name = 4;
+    string ori_nqn = 5;
+    uint32 ori_ns_idx = 6;
+    repeated string allowed_hosts = 7;
+    bool auto_suspend = 8;
+}
+
+message CreateTransferReply {
+    uint64 xfer_id = 1;
+}
+
+message DeleteTransferRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string xfer_name = 4;
+    bool force = 5;
+}
+
+message DeleteTransferReply {
+    uint64 xfer_id = 1;
+}
+
+message GetTransferRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    string xfer_name = 3;
+}
+
+message GetTransferReply {
+    Transfer xfer = 1;
+}
+
+message UpdateTransferHostsRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string xfer_name = 4;
+    repeated string allowed_hosts = 5;
+}
+
+message UpdateTransferHostsReply {
+    uint64 xfer_id = 1;
+}
+
+message CreateMigrationRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string migr_name = 4;
+    uint64 src_side_id = 5;
+    NodeSelector dn_selector = 6;
+}
+
+message CreateMigrationReply {
+    uint64 migr_id = 1;
+    uint64 new_leg_id = 2;
+}
+
+// FinishMigration takes a migration whose state is MIGR_STATE_WHOLE.
+message FinishMigrationRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string migr_name = 4;
+}
+
+message FinishMigrationReply {
+    uint64 migr_id = 1;
+}
+
+// CancelMigration takes a migration whose state is MIGR_STATE_COPYING and
+// sets its abort flag (Migration.try_to_abort), writing nothing when the
+// flag is set already: the primary takes the new leg out of the mirror, or,
+// when the replace has already made the new leg healthy, keeps it, and the
+// migration ends WHOLE. It also takes a MIGR_STATE_ABORTED one, which it
+// deletes, freeing the new leg's side, by the write the sp worker makes for
+// an ABORTED migration itself. It refuses a WHOLE one.
+message CancelMigrationRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string migr_name = 4;
+}
+
+message CancelMigrationReply {
+    uint64 migr_id = 1;
+}
+
+message GetMigrationRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    string migr_name = 3;
+}
+
+message GetMigrationReply {
+    Migration migr = 1;
+    // The group's mirror as the primary's latest report reads it, its slots
+    // showing the new leg's fill; absent when the primary gives no reading.
+    MirrorInfo mirror = 2;
+    // The stamp of that report.
+    ObsStamp obs_stamp = 3;
+}
+
+message CreateRepairRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string rep_name = 4;
+    uint64 grp_id = 5;
+    repeated uint64 bad_leg_id_list = 6;
+    NodeSelector dn_selector = 8;
+}
+
+message CreateRepairReply {
+    uint64 rep_id = 1;
+    uint64 new_leg_id = 2;
+}
+
+message FinishRepairRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string rep_name = 4;
+}
+
+message FinishRepairReply {
+    uint64 rep_id = 1;
+}
+
+message CancelRepairRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string rep_name = 4;
+}
+
+message CancelRepairReply {
+    uint64 rep_id = 1;
+}
+
+message TryToAbortRepairRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    string rep_name = 4;
+}
+
+message TryToAbortRepairReply {
+    uint64 rep_id = 1;
+}
+
+message GetRepairRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    string rep_name = 3;
+}
+
+message GetRepairReply {
+    string rep_name = 1;
+    Repair repair = 2;
+}
+
+message ListRepairsRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+}
+
+message ListRepairsReply {
+    map<string, Repair> name_to_repair = 1;
+}
+
+message ForceStartGroupRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    uint64 grp_id = 4;
+    // The leg the group's mirror starts from; zero with cancel.
+    uint64 leg_id = 5;
+    // Withdraw the group's mark instead of writing one.
+    bool cancel = 6;
+    // The kinds of refusal the start passes, each named once, none NONE.
+    // Empty with cancel.
+    repeated ForcedStartOverride override_list = 8;
+    // Further legs of the group the start is given beside leg_id, each named
+    // once and none of them leg_id (ForcedStart.extra_leg_id_list); empty
+    // with cancel, and for a start from leg_id alone.
+    repeated uint64 extra_leg_id_list = 9;
+}
+
+message ForceStartGroupReply {
+    uint64 grp_id = 1;
+    // The revision the mark carries (ForcedStart.revision), the pool's new
+    // term; zero for a cancel.
+    uint64 revision = 2;
+}
+
+message UpdateGroupOperatorInChargeRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    uint64 grp_id = 4;
+    // The value the group's operator_in_charge takes: true sets it, false
+    // clears it.
+    bool operator_in_charge = 5;
+}
+
+message UpdateGroupOperatorInChargeReply {
+    uint64 grp_id = 1;
+}
+
+// ConfirmLegWipe writes a person's confirmation of the wipe of a leg the
+// lineage rule holds into its group (Group.lineage_ok_list): the
+// forced-start record the primary reports the leg held by.
+message ConfirmLegWipeRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    SpRev sp_rev = 3;
+    uint64 grp_id = 4;
+    uint64 leg_id = 5;
+    uint64 forced_term = 6;
+    uint64 forced_generation = 7;
+}
+
+message ConfirmLegWipeReply {
+    uint64 grp_id = 1;
+    // The revision the confirmation carries (LineageOk.revision).
+    uint64 revision = 2;
+}
+
+message InspectGroupRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    uint64 grp_id = 3;
+    // With a leg id, the reply says what a forced start from that leg, and
+    // from the legs of extra_leg_id_list beside it, would do (the dry run),
+    // passing the refusals override_list names, as ForceStartGroupRequest's
+    // fields of the same names; both lists empty with no leg id.
+    uint64 leg_id = 4;
+    repeated ForcedStartOverride override_list = 6;
+    repeated uint64 extra_leg_id_list = 7;
+}
+
+// One leg of a group as InspectGroup shows it: the primary's read of the
+// leg, and what etcd and the primary's latest report say of the leg.
+message InspectedLeg {
+    InspectedMember member = 1;
+    // The disk node of the leg's side, and the leg's and that side's health
+    // epochs, from the pool's records.
+    string addr_port = 2;
+    uint64 leg_err_epoch = 3;
+    uint64 side_err_epoch = 4;
+    // The leg's row in the primary's latest report, absent when the report
+    // holds none.
+    ResInfo row = 5;
+}
+
+message InspectGroupReply {
+    uint64 grp_id = 1;
+    // The primary cntlr the gateway asked.
+    uint64 cntlr_id = 2;
+    repeated InspectedLeg leg_list = 4;
+    // Set only when the request names a leg.
+    ForcedStartDryRun dry_run = 6;
+    // The stamp of the primary's report the rows come from.
+    ObsStamp obs_stamp = 7;
+    // The revision of the request the primary holds, which its legs and
+    // the dry run are read from, and the pool's revision at the gateway's
+    // read: below it, a newer request is on its way, which the start acts
+    // on.
+    uint64 applied_revision = 8;
+    uint64 sp_revision = 9;
+    // The group's mirror on the primary, absent when none is there.
+    MirrorInfo mirror = 10;
+}
+
+message GetThinDeviceBitmapRequest {
+    string cluster_name = 1;
+    string sp_name = 2;
+    string td_name = 3;
+    uint32 slice_idx = 4;
+    // The range of the slice's store clusters the bitmap covers.
+    uint64 start_cluster = 5;
+    uint64 cluster_cnt = 6;
+}
+
+message GetThinDeviceBitmapReply {
+    // One bit per cluster of the range: set where the volume's lvol of the
+    // slice holds no data in the cluster (never written, so a copy may skip
+    // it).
+    bytes bitmap = 1;
+    // The request's slice and first cluster, so that the reply alone names
+    // the place of its bitmap, which a clone's AppendCloneBitmap takes as
+    // src_slice_idx and src_start_cluster.
+    uint32 slice_idx = 2;
+    uint64 start_cluster = 3;
+}
+
+message CheckControllerNodeRestoreRequest {
+    string cluster_name = 1;
+    // The controller node whose agent is asked: one the restored state
+    // names, or one added after the backup, which it does not.
+    string addr_port = 2;
+}
+
+// RestoreVerdict is what an etcd restore does to one pool a controller node
+// holds a cntlr of, judged from the desired state its agent holds of that
+// cntlr and the restored state; a pool is read from its row with the highest
+// held revision.
+enum RestoreVerdict {
+    RESTORE_VERDICT_UNSPECIFIED = 0;
+    // The agent holds the restored revision of the cntlr: what this cntlr
+    // was told does not change.
+    RESTORE_VERDICT_SAME = 1;
+    // The agent holds a newer revision over the same set of sides as the
+    // restored layout, and none of MAY_BREAK's causes holds: the restore
+    // loses every change since, the thin devices of lost_td_list among
+    // them, and the layout stands.
+    RESTORE_VERDICT_OLDER = 2;
+    // As OLDER, and the held set of sides differs from the restored one,
+    // so the pool may break: with every place a side sits counted by its
+    // side id, a side made after the backup (a grow, a repair, a migration)
+    // gives a higher largest side id, since side ids only grow, and a side
+    // removed after it (a finished or cancelled migration or repair, a
+    // withdrawn grow) a smaller count. Two changes that keep the set of
+    // sides also read MAY_BREAK: a held role of the cntlr other than the
+    // restored one, and a namespace the restored state holds and does not
+    // park that the held request parks or does not hold
+    // (Pool.break_reason_list).
+    RESTORE_VERDICT_MAY_BREAK = 3;
+    // The restored state has no pool of this sp_id: the pool and every thin
+    // device the agent holds of it are lost.
+    RESTORE_VERDICT_NEW = 4;
+    // The restored node holds a cntlr of the pool the agent does not hold:
+    // deleted, or moved to another node, after the backup, and it comes
+    // back; or the agent holds no node of the cluster. A pool was deleted
+    // only when every row of its sp_id on every node reads NOT_HELD and
+    // every one of those nodes is held at or above its reply's
+    // restored_revision: a node held below it was never told of a cntlr
+    // the backup names.
+    RESTORE_VERDICT_NOT_HELD = 5;
+    // The agent holds an older revision than the restored one: the cntlr
+    // was behind the pool at the backup and was not told since, or the
+    // agent's store was put back from an older copy; an agent that lost its
+    // store holds nothing and reads NOT_HELD until the worker sends it the
+    // current state again. Nothing can be compared.
+    RESTORE_VERDICT_BEHIND = 6;
+    // The agent's node names the cntlr, but the agent holds no request of
+    // it: its file was skipped at the reload, or the request never came, as
+    // for a cntlr made just before the failure, whose pointer the node's
+    // request carries before its first syncup, which the worker holds until
+    // the pool's sides apply the state (dnv-worker.md RW14).
+    RESTORE_VERDICT_NOT_LOADED = 7;
+    // A record of the restored pool the check reads is missing or does not
+    // decode.
+    RESTORE_VERDICT_RECORD_LOST = 8;
+}
+
+message CheckControllerNodeRestoreReply {
+    // A controller node of the cluster the agent holds.
+    message HeldCn {
+        uint64 cn_id = 1;
+        uint64 revision = 2;
+    }
+    // A thin device the agent holds that the restored pool lacks.
+    message LostTd {
+        uint64 td_id = 1;
+        uint64 size = 4;
+        bool created = 5;
+        uint64 origin_td_id = 7;
+    }
+    // A thin device of the restored pool the agent does not hold, deleted
+    // after the backup: its record comes back. One whose lvols the primary's
+    // sweep deleted comes back lost. ListThinDevices lists it with this
+    // td_id.
+    message ReturningTd {
+        uint64 td_id = 1;
+    }
+    message Pool {
+        uint64 sp_id = 1;
+        uint64 cntlr_id = 2;
+        // The held node the cntlr is under, or, for a cntlr only the
+        // restored node names (NOT_HELD, or RECORD_LOST when its pool's
+        // records are lost), the restored node's.
+        uint64 cn_id = 3;
+        RestoreVerdict verdict = 4;
+        // Empty when the restored state names no pool of sp_id.
+        string sp_name = 5;
+        uint64 held_revision = 6;
+        uint64 restored_revision = 7;
+        bool primary = 8;
+        // The restored node at addr_port names this cntlr under cn_id.
+        bool cntlr_in_restored_state = 9;
+        // The NQNs of the pool's subsystems the agent holds: a Kubernetes
+        // volume's carries its name.
+        repeated string nqn_list = 10;
+        uint64 held_max_side_id = 11;
+        uint64 restored_max_side_id = 12;
+        repeated LostTd lost_td_list = 13;
+        repeated ReturningTd returning_td_list = 14;
+        // The sides of the held and of the restored layout, counted as
+        // StoredCntlr.side_cnt counts them; the restored count only for a
+        // pool held at a newer revision.
+        uint64 held_side_cnt = 15;
+        uint64 restored_side_cnt = 16;
+        // Why the row reads MAY_BREAK: one text for each cause, in the order
+        // of the RestoreVerdict comment, each cut to the row text cap.
+        // Empty for every other verdict.
+        repeated string break_reason_list = 18;
+    }
+    // Empty when the agent holds no controller node of the cluster.
+    repeated HeldCn held_cn_list = 1;
+    // The restored node at addr_port; zero when the restored state has
+    // none.
+    uint64 restored_cn_id = 2;
+    uint64 restored_revision = 3;
+    repeated Pool pool_list = 4;
+}
+
+service Gateway {
+    rpc CreateCluster(CreateClusterRequest) returns (CreateClusterReply) {}
+    rpc DeleteCluster(DeleteClusterRequest) returns (DeleteClusterReply) {}
+    rpc GetCluster(GetClusterRequest) returns (GetClusterReply) {}
+    rpc ListClusters(ListClustersRequest) returns (ListClustersReply) {}
+    rpc AdvanceClusterIds(AdvanceClusterIdsRequest) returns (AdvanceClusterIdsReply) {}
+    rpc GetClusterCapacity(GetClusterCapacityRequest) returns (GetClusterCapacityReply) {}
+    rpc GetClusterStatus(GetClusterStatusRequest) returns (GetClusterStatusReply) {}
+
+    rpc ListWorkers(ListWorkersRequest) returns (ListWorkersReply) {}
+
+    rpc CreateDiskNode(CreateDiskNodeRequest) returns (CreateDiskNodeReply) {}
+    rpc DeleteDiskNode(DeleteDiskNodeRequest) returns (DeleteDiskNodeReply) {}
+    rpc GetDiskNode(GetDiskNodeRequest) returns (GetDiskNodeReply) {}
+    rpc ListDiskNodes(ListDiskNodesRequest) returns (ListDiskNodesReply) {}
+    rpc UpdateDiskNodeDisabled(UpdateDiskNodeDisabledRequest) returns (UpdateDiskNodeDisabledReply) {}
+    rpc InspectDiskNode(InspectDiskNodeRequest) returns (InspectDiskNodeReply) {}
+
+    rpc CreateControllerNode(CreateControllerNodeRequest) returns (CreateControllerNodeReply) {}
+    rpc DeleteControllerNode(DeleteControllerNodeRequest) returns (DeleteControllerNodeReply) {}
+    rpc GetControllerNode(GetControllerNodeRequest) returns (GetControllerNodeReply) {}
+    rpc ListControllerNodes(ListControllerNodesRequest) returns (ListControllerNodesReply) {}
+    rpc UpdateControllerNodeDisabled(UpdateControllerNodeDisabledRequest) returns (UpdateControllerNodeDisabledReply) {}
+    rpc InspectControllerNode(InspectControllerNodeRequest) returns (InspectControllerNodeReply) {}
+
+    rpc CreateStoragePool(CreateStoragePoolRequest) returns (CreateStoragePoolReply) {}
+    rpc DeleteStoragePool(DeleteStoragePoolRequest) returns (DeleteStoragePoolReply) {}
+    rpc GetStoragePool(GetStoragePoolRequest) returns (GetStoragePoolReply) {}
+    rpc ListStoragePools(ListStoragePoolsRequest) returns (ListStoragePoolsReply) {}
+    rpc UpdateStoragePoolCntlidSlotList(UpdateStoragePoolCntlidSlotListRequest) returns (UpdateStoragePoolCntlidSlotListReply) {}
+    rpc UpdateStoragePoolLevel(UpdateStoragePoolLevelRequest) returns (UpdateStoragePoolLevelReply) {}
+    rpc FindStoragePoolNames(FindStoragePoolNamesRequest) returns (FindStoragePoolNamesReply) {}
+
+    rpc GrowSlice(GrowSliceRequest) returns (GrowSliceReply) {}
+    rpc WithdrawGrow(WithdrawGrowRequest) returns (WithdrawGrowReply) {}
+
+    rpc CreateCntlr(CreateCntlrRequest) returns (CreateCntlrReply) {}
+    rpc DeleteCntlr(DeleteCntlrRequest) returns (DeleteCntlrReply) {}
+    rpc UpdateCntlrEnabled(UpdateCntlrEnabledRequest) returns (UpdateCntlrEnabledReply) {}
+
+    rpc InspectCntlr(InspectCntlrRequest) returns (InspectCntlrReply) {}
+    rpc InspectSide(InspectSideRequest) returns (InspectSideReply) {}
+    rpc InspectStoragePool(InspectStoragePoolRequest) returns (InspectStoragePoolReply) {}
+
+    rpc CreateThinDevice(CreateThinDeviceRequest) returns (CreateThinDeviceReply) {}
+    rpc DeleteThinDevice(DeleteThinDeviceRequest) returns (DeleteThinDeviceReply) {}
+    rpc ListThinDevices(ListThinDevicesRequest) returns (ListThinDevicesReply) {}
+
+    rpc CreateSubsystem(CreateSubsystemRequest) returns (CreateSubsystemReply) {}
+    rpc DeleteSubsystem(DeleteSubsystemRequest) returns (DeleteSubsystemReply) {}
+    rpc ListSubsystems(ListSubsystemsRequest) returns (ListSubsystemsReply) {}
+    rpc UpdateSubsystemHosts(UpdateSubsystemHostsRequest) returns (UpdateSubsystemHostsReply) {}
+
+    rpc CreateNamespace(CreateNamespaceRequest) returns (CreateNamespaceReply) {}
+    rpc DeleteNamespace(DeleteNamespaceRequest) returns (DeleteNamespaceReply) {}
+    rpc UpdateNamespaceDev(UpdateNamespaceDevRequest) returns (UpdateNamespaceDevReply) {}
+    rpc UpdateNamespaceSuspended(UpdateNamespaceSuspendedRequest) returns (UpdateNamespaceSuspendedReply) {}
+
+    rpc CreateClone(CreateCloneRequest) returns (CreateCloneReply) {}
+    rpc DeleteClone(DeleteCloneRequest) returns (DeleteCloneReply) {}
+    rpc GetClone(GetCloneRequest) returns (GetCloneReply) {}
+    rpc UpdateCloneTrConf(UpdateCloneTrConfRequest) returns (UpdateCloneTrConfReply) {}
+    rpc AppendCloneBitmap(AppendCloneBitmapRequest) returns (AppendCloneBitmapReply) {}
+
+    rpc CreateTransfer(CreateTransferRequest) returns (CreateTransferReply) {}
+    rpc DeleteTransfer(DeleteTransferRequest) returns (DeleteTransferReply) {}
+    rpc GetTransfer(GetTransferRequest) returns (GetTransferReply) {}
+    rpc UpdateTransferHosts(UpdateTransferHostsRequest) returns (UpdateTransferHostsReply) {}
+
+    rpc CreateMigration(CreateMigrationRequest) returns (CreateMigrationReply) {}
+    rpc FinishMigration(FinishMigrationRequest) returns (FinishMigrationReply) {}
+    rpc CancelMigration(CancelMigrationRequest) returns (CancelMigrationReply) {}
+    rpc GetMigration(GetMigrationRequest) returns (GetMigrationReply) {}
+
+    rpc CreateRepair(CreateRepairRequest) returns (CreateRepairReply) {}
+    rpc FinishRepair(FinishRepairRequest) returns (FinishRepairReply) {}
+    rpc CancelRepair(CancelRepairRequest) returns (CancelRepairReply) {}
+    rpc TryToAbortRepair(TryToAbortRepairRequest) returns (TryToAbortRepairReply) {}
+    rpc GetRepair(GetRepairRequest) returns (GetRepairReply) {}
+    rpc ListRepairs(ListRepairsRequest) returns (ListRepairsReply) {}
+    rpc ForceStartGroup(ForceStartGroupRequest) returns (ForceStartGroupReply) {}
+    rpc UpdateGroupOperatorInCharge(UpdateGroupOperatorInChargeRequest) returns (UpdateGroupOperatorInChargeReply) {}
+    rpc ConfirmLegWipe(ConfirmLegWipeRequest) returns (ConfirmLegWipeReply) {}
+    rpc InspectGroup(InspectGroupRequest) returns (InspectGroupReply) {}
+
+    rpc GetThinDeviceBitmap(GetThinDeviceBitmapRequest) returns (GetThinDeviceBitmapReply) {}
+
+    rpc CheckControllerNodeRestore(CheckControllerNodeRestoreRequest) returns (CheckControllerNodeRestoreReply) {}
+}
+
+message GetDnSizeRequest {
+    uint64 cluster_id = 1;
+    uint64 dn_id = 2;
+}
+
+message GetDnSizeReply {
+    // The disk's size in bytes.
+    uint64 size = 1;
+    // The machine's host name, read on every call; empty when the read
+    // failed. A disk node created with no location takes it as its location.
+    string host_name = 2;
+}
+
+message SyncupDnRequest {
+    uint64 cluster_id = 1;
+    uint64 dn_id = 2;
+    uint64 revision = 3;
+    repeated SidePointer side_pointer_list = 4;
+    // The cluster's extent size: the cluster size of the node's store.
+    uint64 extent_size = 5;
+    // DnConf.formatted: the node reported its store once. The agent creates
+    // a store only while it is false; once it is true a store that does not
+    // load is an error row.
+    bool formatted = 6;
+    // DnConf.nvme_tr_conf: the NVMe/TCP listener the record gives the node,
+    // which the cntlrs connect to; the agent's own listener must match it.
+    NvmeTrConf nvme_tr_conf = 7;
+}
+
+message SyncupDnReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    DnInfo dn_info = 3;
+    ObsStamp obs_stamp = 4;
+    // When the agent saved the request to its local store. Every reply that
+    // accepts the request carries it; one that refuses the request carries
+    // none, a refusal for a save that failed included (architecture.md,
+    // Live-state reporting).
+    google.protobuf.Timestamp save_time = 5;
+}
+
+// The fence a pool's leg subsystems on a disk node admit: the pool's term
+// and the host NQN the primary of that term connects with.
+message Fence {
+    uint64 term = 1;
+    string host_nqn = 2;
+}
+
+message SyncupSideRequest {
+    message SideConf {
+        // The side's lvol is ext_cnt extents of the node's extent size.
+        uint64 ext_cnt = 1;
+        // The pool's level: the side is exported only below
+        // SP_LEVEL_NO_SIDE.
+        SpLevel sp_level = 5;
+        // Side.provisioned: the side is exported only once it is set.
+        bool provisioned = 6;
+        // The pool's current fence, absent only while the pool has no
+        // primary. The highest term among the held sides of a pool on the
+        // node applies to all of them.
+        Fence fence = 8;
+        // The group of the side's leg.
+        uint64 grp_id = 9;
+    }
+    uint64 cluster_id = 1;
+    uint64 dn_id = 2;
+    SidePointer side_pointer = 3;
+    uint64 revision = 4;
+    SideConf side_conf = 5;
+}
+
+message SyncupSideReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    SideInfo side_info = 3;
+    ObsStamp obs_stamp = 5;
+    // As SyncupDnReply.save_time.
+    google.protobuf.Timestamp save_time = 6;
+}
+
+message GetDnInfoRequest {
+    uint64 cluster_id = 1;
+    uint64 dn_id = 2;
+    // Read the disk bdev's counters at the call, into the reply's
+    // disk_io_stat. Only InspectDiskNode sets it.
+    bool read_io_stats = 3;
+}
+
+message GetDnInfoReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    DnInfo dn_info = 3;
+    ObsStamp obs_stamp = 4;
+    // Set only for a request with read_io_stats, of the disk node the agent
+    // holds.
+    BdevIoStat disk_io_stat = 6;
+}
+
+message GetSideInfoRequest {
+    uint64 cluster_id = 1;
+    uint64 dn_id = 2;
+    SidePointer side_pointer = 3;
+}
+
+message GetSideInfoReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    SideInfo side_info = 3;
+    ObsStamp obs_stamp = 4;
+}
+
+message CheckDnRequest {
+    uint64 cluster_id = 1;
+    uint64 dn_id = 2;
+    uint64 revision = 3;
+    bool show_info = 4;
+    // The trace id of the worker round that sent this request: the stream's
+    // metadata carries only the id of the round that opened it, so each
+    // round names its own here and the agent runs the round under it. Empty
+    // keeps the stream's id.
+    string trace_id = 5;
+}
+
+message CheckDnReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    DnInfo dn_info = 3;
+    ObsStamp obs_stamp = 4;
+}
+
+message CheckSideRequest {
+    uint64 cluster_id = 1;
+    uint64 dn_id = 2;
+    SidePointer side_pointer = 3;
+    uint64 revision = 4;
+    bool show_info = 5;
+    // As CheckDnRequest.trace_id.
+    string trace_id = 6;
+}
+
+message CheckSideReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    SideInfo side_info = 3;
+    ObsStamp obs_stamp = 4;
+}
+
+service DiskNodeAgent {
+    rpc GetDnSize(GetDnSizeRequest) returns (GetDnSizeReply) {}
+    rpc SyncupDn(SyncupDnRequest) returns (SyncupDnReply) {}
+    rpc SyncupSide(SyncupSideRequest) returns (SyncupSideReply) {}
+    rpc GetDnInfo(GetDnInfoRequest) returns (GetDnInfoReply) {}
+    rpc GetSideInfo(GetSideInfoRequest) returns (GetSideInfoReply) {}
+    rpc CheckDn(stream CheckDnRequest) returns (stream CheckDnReply) {}
+    rpc CheckSide(stream CheckSideRequest) returns (stream CheckSideReply) {}
+}
+
+message GetCnSizeRequest {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+}
+
+message GetCnSizeReply {
+    uint64 size = 1;
+    // The machine's host name, as GetDnSizeReply's. A controller node
+    // created with no location takes it as its location.
+    string host_name = 2;
+}
+
+message SyncupCnRequest {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+    uint64 revision = 3;
+    repeated CntlrPointer cntlr_pointer_list = 4;
+    QosRatio qos_ratio = 5;
+}
+
+message SyncupCnReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    CnInfo cn_info = 3;
+    ObsStamp obs_stamp = 4;
+    // As SyncupDnReply.save_time.
+    google.protobuf.Timestamp save_time = 5;
+}
+
+// What a cntlr's release does when the cntlr's request makes it a standby in
+// a planned handover (Cntlr.release_phase).
+enum ReleaseMode {
+    // No release: a cntlr that held a primary stack under an older term tears
+    // it down as deposed.
+    RELEASE_MODE_NONE = 0;
+    // Keep the listener optimized, suspend every gate with a queue and a
+    // deadline, and release every layer below the gates, on the stack of the
+    // term the cntlr served; then write the request's term to the term file
+    // and report it released (CntlrInfo.released).
+    RELEASE_MODE_HOLD = 1;
+    // Set the listener inaccessible and fail the gates' queued IO with the
+    // path status: the gates end with no base.
+    RELEASE_MODE_FLIP = 2;
+}
+
+message SyncupCntlrRequest {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+    CntlrPointer cntlr_pointer = 3;
+    uint64 revision = 4;
+    BdevConf bdev_conf = 5;
+    SpLevel sp_level = 6;
+    // The cntlr's record: its role, its slot and its listener.
+    Cntlr cntlr = 7;
+    // The pool's slices by slice id, their groups, legs and sides embedded;
+    // a group carries its forced-start mark, its lineage confirmations and
+    // its scrub request.
+    map<string, Slice> id_to_slice = 8;
+    repeated ThinDevice td_list = 9;
+    map<string, Subsystem> nqn_to_subsystem = 10;
+    repeated Clone clone_list = 11;
+    repeated Transfer xfer_list = 12;
+    // The pool's repairs by name. The cntlr finds a group's repair through
+    // Group.rep_name.
+    map<string, Repair> name_to_repair = 14;
+    // The pool's term: the primary_revision of the pool's current primary,
+    // sent to every cntlr of the pool, standbys included. An agent refuses a
+    // request whose term is below its term file's.
+    uint64 term = 17;
+    // A primary's: the fence each leg's side confirmed at this term and the
+    // host NQN of this cntlr for it, and nothing older. The primary attaches
+    // only the legs it names. Derived from the sides' reports when the
+    // request is built, so it changes at an equal revision: the worker sends
+    // the request again whenever a side's report adds or drops a
+    // confirmation, and again after a send of such a change that failed,
+    // never taking the revision for proof that the agent holds it; the agent
+    // saves and applies again a request of an equal revision.
+    map<uint64, Fence> leg_id_to_fence = 18;
+    // A standby's, in a planned handover, from its Cntlr.release_phase;
+    // NONE otherwise.
+    ReleaseMode release = 19;
+    // The pool's migrations by name. The cntlr finds a migration's group
+    // through its src_side_id.
+    map<string, Migration> name_to_migration = 20;
+    // The hosts each transfer's subsystem admits beside its allowed_hosts:
+    // the clone-source host NQN of every cntlr of each pool of the cluster
+    // that clones from the transfer. Derived from other pools' records when
+    // the request is built: every transaction that changes them (a clone of
+    // the transfer created or deleted, a cntlr of the cloning pool created
+    // or deleted) bumps this pool's revision too, and a change the request
+    // still shows at an equal revision is handled as leg_id_to_fence's is.
+    map<uint64, HostNqnList> xfer_id_to_clone_hosts = 21;
+    // The paths to each clone's source: for a transfer of a pool of this
+    // cluster, the listeners of that pool's current cntlrs; for any other
+    // source, the clone's src_tr_conf_list. Derived from the source pool's
+    // records when the request is built: every transaction that creates or
+    // deletes a cntlr of the source pool bumps this pool's revision too,
+    // and a change the request still shows at an equal revision is handled
+    // as leg_id_to_fence's is.
+    map<uint64, NvmeTrConfList> clone_id_to_src_paths = 22;
+}
+
+message SyncupCntlrReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    CntlrInfo cntlr_info = 3;
+    repeated BitmapInfo bm_info_list = 4;
+    ObsStamp obs_stamp = 5;
+    // As SyncupDnReply.save_time.
+    google.protobuf.Timestamp save_time = 6;
+}
+
+message PushCloneBitmapRequest {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+    CntlrPointer cntlr_pointer = 3;
+    uint64 clone_id = 4;
+    uint32 src_slice_idx = 5;
+    uint32 bm_idx = 6;
+    bytes bitmap = 7;
+}
+
+message PushCloneBitmapReply {
+    AgentReply agent_reply = 1;
+}
+
+message GetCnInfoRequest {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+}
+
+message GetCnInfoReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    CnInfo cn_info = 3;
+    ObsStamp obs_stamp = 4;
+}
+
+message GetCntlrInfoRequest {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+    CntlrPointer cntlr_pointer = 3;
+    // Read each leg's and each namespace's gate's counters at the call, into
+    // the reply's io_stat. Only InspectCntlr sets it.
+    bool read_io_stats = 4;
+}
+
+message GetCntlrInfoReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    CntlrInfo cntlr_info = 3;
+    ObsStamp obs_stamp = 4;
+    // Set only for a request with read_io_stats, of a cntlr the agent holds.
+    CntlrIoStat io_stat = 6;
+}
+
+// GetThinDeviceBmRequest asks the primary which clusters of one slice's lvol
+// of a volume hold data; refused unless every namespace of the volume is
+// parked and drained.
+message GetThinDeviceBmRequest {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+    uint64 sp_id = 3;
+    uint64 cntlr_id = 4;
+    uint64 td_id = 5;
+    uint32 slice_idx = 6;
+    uint64 start_cluster = 7;
+    uint64 cluster_cnt = 8;
+}
+
+message GetThinDeviceBmReply {
+    bytes bitmap = 1;
+}
+
+// A leg's role in its group as the primary derives it from its request:
+// every change of a group's legs is a repair's or a migration's, the new leg
+// taking the place of one leg of the group, by the mirror's replace, or by
+// an add and a remove in the order the mirror's slots allow.
+enum LegRole {
+    LEG_ROLE_NONE = 0;
+    // A leg of the group's leg_list.
+    LEG_ROLE_MEMBER = 1;
+    // The new leg of the group's repair or migration, which takes another
+    // leg's place in the mirror.
+    LEG_ROLE_JOINING = 2;
+    // The new leg of a repair or a migration whose abort is asked for: it
+    // leaves the mirror while its copy runs; once the replace has made it
+    // healthy it stays.
+    LEG_ROLE_LEAVING = 3;
+}
+
+// The state of one slot in a superblock's member table.
+enum SuperblockMemberState {
+    SUPERBLOCK_MEMBER_STATE_EMPTY = 0;
+    SUPERBLOCK_MEMBER_STATE_HEALTHY = 1;
+    SUPERBLOCK_MEMBER_STATE_OUT = 2;
+    SUPERBLOCK_MEMBER_STATE_REMOVED = 3;
+}
+
+// A leg's mirror superblock, as dnv_mirror_read_superblock decodes it: the
+// leg's valid slot with the larger key (term, then generation).
+message LegSuperblock {
+    message Member {
+        uint32 slot = 1;
+        string leg_uuid = 2;
+        SuperblockMemberState state = 3;
+    }
+    // The mirror's array UUID.
+    string array_uuid = 1;
+    // This leg's UUID in the array.
+    string leg_uuid = 2;
+    uint64 term = 3;
+    uint64 generation = 4;
+    // The mirror was stopped in order with this superblock.
+    bool orderly_stop = 5;
+    // A forced start of the array's lineage wrote the record below.
+    bool forced = 6;
+    // The member table, every slot that holds a leg.
+    repeated Member member_list = 7;
+    // The forced-start record: the term and generation of the forced
+    // start, and the mask of the healthy slots it left out; zero without
+    // one.
+    uint64 forced_term = 8;
+    uint64 forced_generation = 9;
+    uint32 forced_left_out_mask = 10;
+}
+
+// One leg of a group as the primary reads it for InspectGrp: a leg of the
+// group's leg_list, or the new leg of its repair or migration.
+message InspectedMember {
+    uint64 leg_id = 1;
+    // The leg's bdev is attached on the node, so its superblock is read; a
+    // leg the converge would attach first reads false.
+    bool available = 3;
+    // Why the superblock read did not answer, or why no read was made: ""
+    // when it answered.
+    string read_error = 4;
+    // The read found a valid superblock, in superblock.
+    bool has_superblock = 5;
+    LegRole role = 14;
+    // For a joining leg: the leg it takes the place of.
+    uint64 replaces_leg_id = 15;
+    LegSuperblock superblock = 16;
+}
+
+// What a forced start from the legs a mark names would do, with no call to
+// the mirror made.
+message ForcedStartDryRun {
+    // Why the start would not run, "" when it would: a refusal no override
+    // passes, as a mirror of the group that runs.
+    string refusal = 1;
+    // Every refusal an override passes that the start's checks met, passed
+    // or not, in the order they meet them.
+    repeated ForcedStartRefusal refusal_list = 5;
+    // The legs the start leaves out: their slots become out, and each comes
+    // back by a full compare.
+    repeated uint64 left_out_leg_id_list = 6;
+}
+
+message InspectGrpRequest {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+    uint64 sp_id = 3;
+    uint64 cntlr_id = 4;
+    uint64 grp_id = 5;
+    // With a leg id, the reply also says what a forced start from that leg,
+    // and from the legs of extra_leg_id_list beside it, would do, passing
+    // the refusals override_list names.
+    uint64 leg_id = 6;
+    repeated ForcedStartOverride override_list = 8;
+    repeated uint64 extra_leg_id_list = 9;
+}
+
+message InspectGrpReply {
+    repeated InspectedMember member_list = 2;
+    // Set only when the request names a leg.
+    ForcedStartDryRun dry_run = 3;
+    // The group's mirror on the node, absent when none is there.
+    MirrorInfo mirror = 4;
+}
+
+message CheckCnRequest {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+    uint64 revision = 3;
+    bool show_info = 4;
+    // As CheckDnRequest.trace_id.
+    string trace_id = 5;
+}
+
+message CheckCnReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    CnInfo cn_info = 3;
+    ObsStamp obs_stamp = 4;
+}
+
+message CheckCntlrRequest {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+    CntlrPointer cntlr_pointer = 3;
+    uint64 revision = 4;
+    bool show_info = 5;
+    // As CheckDnRequest.trace_id.
+    string trace_id = 6;
+}
+
+message CheckCntlrReply {
+    AgentReply agent_reply = 1;
+    uint64 revision = 2;
+    CntlrInfo cntlr_info = 3;
+    ObsStamp obs_stamp = 4;
+}
+
+// GetCnStoreRequest asks a cn agent for the desired state it holds; a cn_id
+// of zero asks for every controller node of the cluster it holds.
+message GetCnStoreRequest {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+}
+
+message GetCnStoreReply {
+    // One cntlr the agent holds, summed up from its held SyncupCntlrRequest.
+    message StoredCntlr {
+        CntlrPointer cntlr_pointer = 1;
+        uint64 revision = 2;
+        bool primary = 3;
+        repeated ThinDevice td_list = 4;
+        // The keys of the request's nqn_to_subsystem.
+        repeated string nqn_list = 5;
+        // The largest side id of every leg of the groups of id_to_slice and
+        // of the new legs of each repair of name_to_repair and of each
+        // migration of name_to_migration.
+        uint64 max_side_id = 6;
+        // The sides of those legs.
+        uint64 side_cnt = 7;
+        // The ns_id of every namespace of nqn_to_subsystem the request keeps
+        // parked, in order.
+        repeated uint64 parked_ns_id_list = 9;
+        // The ns_id of every namespace of nqn_to_subsystem, in order: a
+        // namespace of the restored state that it lacks was deleted since
+        // the backup.
+        repeated uint64 ns_id_list = 10;
+    }
+    // One controller node the agent holds, from its held SyncupCnRequest:
+    // cntlr_list sums up the cntlrs its pointer list names that the agent
+    // holds a request of.
+    message StoredCn {
+        uint64 cn_id = 1;
+        uint64 revision = 2;
+        repeated CntlrPointer cntlr_pointer_list = 3;
+        repeated StoredCntlr cntlr_list = 4;
+    }
+    AgentReply agent_reply = 1;
+    repeated StoredCn cn_list = 2;
+}
+
+service ControllerNodeAgent {
+    rpc GetCnSize(GetCnSizeRequest) returns (GetCnSizeReply) {}
+    rpc SyncupCn(SyncupCnRequest) returns (SyncupCnReply) {}
+    rpc SyncupCntlr(SyncupCntlrRequest) returns (SyncupCntlrReply) {}
+    rpc PushCloneBitmap(PushCloneBitmapRequest) returns (PushCloneBitmapReply) {}
+    rpc GetCnInfo(GetCnInfoRequest) returns (GetCnInfoReply) {}
+    rpc GetCntlrInfo(GetCntlrInfoRequest) returns (GetCntlrInfoReply) {}
+    rpc GetThinDeviceBm(GetThinDeviceBmRequest) returns (GetThinDeviceBmReply) {}
+    rpc InspectGrp(InspectGrpRequest) returns (InspectGrpReply) {}
+    rpc CheckCn(stream CheckCnRequest) returns (stream CheckCnReply) {}
+    rpc CheckCntlr(stream CheckCntlrRequest) returns (stream CheckCntlrReply) {}
+    rpc GetCnStore(GetCnStoreRequest) returns (GetCnStoreReply) {}
+}
+
+// The agents' local-store records beside the syncup requests they store;
+// never sent over any RPC. Each record of one pool or cntlr names its object
+// by its content; TgtInstance, one per agent store, names none.
+
+// The dn agent's fence of one pool on its node: the file
+// fence-{cluster}-{dn}-{sp}, written before any fence call to dnv_tgt with
+// confirmed false, and again with confirmed true once the fence is
+// confirmed. After a dnv_tgt restart the pool's exports admit only a
+// confirmed host of it. Deleted once nothing of the pool is left on the
+// node.
+message PoolFence {
+    uint64 cluster_id = 1;
+    uint64 dn_id = 2;
+    uint64 sp_id = 3;
+    uint64 term = 4;
+    string host_nqn = 5;
+    bool confirmed = 6;
+}
+
+// The term a cn agent builds a cntlr's primary stack under: the file
+// term-{cluster}-{cn}-{sp}-{cntlr}, written before any call under a higher
+// term; under a request in HOLD, written only once the release of the old
+// term's stack has ended (CntlrInfo.released). An agent never serves an
+// older term again.
+message StackTerm {
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+    CntlrPointer cntlr_pointer = 3;
+    // The pool's term (Cntlr.primary_revision) the stack is built under.
+    uint64 term = 4;
+    // The term is served: the lease wait, or its skip, ended under it.
+    bool served = 5;
+    // The instance of the node's dnv_tgt the term was entered under: a stack
+    // of another instance is gone with its process.
+    string instance = 6;
+}
+
+// What a cn agent created of one pool before the report of it reached the
+// record: the file made-{cluster}-{cn}-{sp}, written after each create and
+// before the agent builds on the object or reports it, so that the agent
+// never creates the same object twice.
+message MadeObjects {
+    // A volume's lvol in one slice's store.
+    message Lvol {
+        uint64 slice_id = 1;
+        uint64 td_id = 2;
+    }
+    // A snapshot volume taken in every slice under a term.
+    message Snapshot {
+        uint64 td_id = 1;
+        uint64 term = 2;
+    }
+    // A forced start of a group's mirror tried under a term, written before
+    // the call: never a second attempt for the same pair.
+    message ForcedAttempt {
+        uint64 grp_id = 1;
+        uint64 term = 2;
+    }
+    uint64 cluster_id = 1;
+    uint64 cn_id = 2;
+    uint64 sp_id = 3;
+    // The groups whose mirror the agent created.
+    repeated uint64 grp_id_list = 4;
+    // The slices whose store the agent created.
+    repeated uint64 slice_id_list = 5;
+    repeated Lvol lvol_list = 6;
+    repeated Snapshot snapshot_list = 7;
+    repeated ForcedAttempt forced_attempt_list = 8;
+}
+
+// The instance of the node's dnv_tgt of the agent's role that the agent last
+// converged under completely: the file tgt-dn or tgt-cn. A different instance
+// at the agent's start or during its run is a restart of the data plane.
+message TgtInstance {
+    string instance = 1;
+}

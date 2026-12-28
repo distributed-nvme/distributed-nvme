@@ -1,0 +1,94 @@
+# dnv: the controller node agent (architecture.md, Components: invocation
+# reference). Run one on a machine: the machine's one CN-role dnv_tgt serves
+# one controller node agent, since two would build one host-facing subsystem
+# (dataplane.md DP1).
+#
+# Install as /etc/systemd/system/dnv-agent-cn.service, with the program as
+# /usr/local/bin/dnv-agent and its settings as /etc/dnv/dnv-agent-cn.yaml,
+# made from deploy/dnv/dnv-agent-cn.yaml. The agent drives the machine's
+# CN-role dnv_tgt, dnv-tgt@cn.service (deploy/systemd/dnv-tgt@.service),
+# through its socket. Its local store is the default folder, /var/lib/dnv,
+# which this unit names and makes. An agent that ran before with a store in
+# another folder finds this one empty and starts as after a lost store:
+# before its first start under this unit, with the agent stopped, move its
+# files, those whose names start with cn-, cntlr-, clone-bm-, term- or made-
+# and the file tgt-cn, into /var/lib/dnv.
+#
+# The agent and its dnv_tgt live apart: this unit wants dnv-tgt@cn.service
+# and starts after it, so a start of the agent, an automatic restart
+# included, starts that process too when it does not run, and a stop of the
+# two together, as at shutdown, stops the agent first. Nothing more ties them:
+# a stop or a restart of the agent leaves dnv_tgt serving the hosts' IO, and
+# a stop or a restart of dnv_tgt leaves the agent running. A stop of dnv_tgt
+# fails over every pool whose primary is on the machine, so hand its
+# primaries over first; in the next process the agent builds no primary
+# under the term it held, and its pool fails over (dataplane.md DP4, DP5;
+# cnagent.md CN39). Never add Requires=, BindsTo= or PartOf= on
+# dnv-tgt@cn.service: each would restart or stop the one with the other.
+#
+# The kit enables nothing, and advises to enable this unit:
+# "systemctl start dnv-agent-cn" starts the agent; "systemctl enable
+# dnv-agent-cn" also starts it at boot, once the network is up, with the
+# machine's dnv_tgt. After a reboot that process is a new instance with
+# nothing built, and the agent's stamp says that the node's data plane
+# restarted, so the worker fails each primary on the node over at the usual
+# time where its pool has a standby, though the agent answers that it is
+# starting, or promotes it again under a new term where it has none
+# (dnagent.md SH33, dnv-worker.md HL8, AR5). The cost of leaving it off: after
+# a reboot the agent stays stopped until you start it, each primary on the
+# node fails over where its pool has a standby, and once the node's cntlrs
+# have been unhealthy for the pool's cntlr_unhealthy, 600 seconds at the
+# default, the worker replaces each of them on another controller node
+# (dnv-worker.md AR5, AR7).
+#
+# Order: every worker stops before any agent does, and the workers start
+# last, once the agents have started again and their startup passes have
+# ended (architecture.md, Upgrade in lockstep; the operations doc's "Upgrade
+# dnv"). On a machine that also runs dnv-worker.service,
+# "Before=dnv-worker.service" makes systemd stop the worker first when the
+# two stop together, as at shutdown. When they start together, as at boot,
+# it starts the worker's process after the agent's, not after the agent's
+# startup pass: a new worker drives nothing for its first --vote-grace-time
+# seconds (dnv-worker.md VW7), and it holds its verdicts on an agent that
+# answers that it is starting for up to the start hold (dnv-worker.md HL8).
+# Across machines, at an upgrade, and for a unit started or stopped alone,
+# you keep the order yourself.
+#
+# Stop: systemd sends SIGTERM to the agent's main process alone
+# (KillMode=mixed). The agent ends its background work as part of its own
+# stop, the child processes it started included, and waits for them
+# (dnagent.md SH27); a SIGTERM that systemd sent them at once would end them
+# under the agent, which would read that as their failure. Once the agent has
+# exited, systemd sends SIGKILL to what of the unit is left, so that no child
+# outlives the unit into the next start. Send the agent no second signal: a
+# second one ends it at once, without that stop. Restart=on-failure starts
+# again an agent that exited with an error, such as one whose gRPC address
+# this machine does not hold yet, 5 seconds after it exited (RestartSec=5s):
+# a wait that keeps an agent which fails again and again within systemd's
+# default start limit, 5 starts in 10 seconds, past which systemd starts it
+# no more. The cost: the wait is longer than a controller node that holds a
+# primary may stay unanswered, so after a crash of the agent each primary on
+# the node can fail over where its pool has a standby, though its dnv_tgt
+# serves on throughout (the operations doc's "A planned restart of an
+# agent").
+#
+# Log: the journal. Keep the journal on another filesystem than the store,
+# or cap its size (SystemMaxUse= in journald.conf): an agent that cannot
+# write its store refuses the worker's syncups, a failover's among them (the
+# operations doc's "The logs").
+[Unit]
+Description=dnv controller node agent
+Wants=network-online.target dnv-tgt@cn.service
+After=network-online.target dnv-tgt@cn.service
+Before=dnv-worker.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/dnv-agent cn --config /etc/dnv/dnv-agent-cn.yaml --local-store /var/lib/dnv
+StateDirectory=dnv
+KillMode=mixed
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

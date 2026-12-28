@@ -1,0 +1,86 @@
+# dnv: dnv_tgt, the SPDK data plane of one role of this machine, as a
+# template: dnv-tgt@dn.service serves every disk node agent of the machine,
+# dnv-tgt@cn.service its controller node agent (dataplane.md). A machine with
+# both roles runs both instances, since zero-on-allocate is a setting of the
+# whole process.
+#
+# Install as /etc/systemd/system/dnv-tgt@.service, with the program as
+# /usr/local/bin/dnv_tgt, and for each instance <role>, dn or cn:
+#   - its start-up config as /etc/dnv/dnv-tgt-<role>.json, a copy of
+#     deploy/dnv/dnv-tgt-<role>.json;
+#   - its settings as /etc/dnv/dnv-tgt-<role>.env, made from
+#     deploy/dnv/dnv-tgt-<role>.env: the core mask (-m), the hugepage memory
+#     in MiB (-s) and the PCI devices the process may take (one -A per pcie
+#     drive of a disk node, else --no-pci);
+#   - the node preparation, deploy/systemd/dnv-node-prep.service with
+#     /etc/dnv/node.env, which reserves the hugepages and binds the pcie drives
+#     to vfio-pci. This unit pulls it in and starts after it.
+#
+# The start-up config holds the settings of the role, in SPDK's --json
+# format: socket zero copy off, bdev examine off, zero-on-allocate (on for a
+# controller node, off for a disk node), the duplicate-host policy
+# restrict_per_listener, the NVMe/TCP transport with its queue caps, and for
+# a disk node the higher subsystem limit, for a controller node the leg
+# controllers' timeout and retry options. SPDK runs its start-up calls,
+# starts its framework, then runs the rest, so the file holds no
+# framework_start_init. Keep the role's settings as shipped: they are part of
+# what the agents rely on. The controller node keeps SPDK's iobuf pools; a
+# controller node that raises its gates' queue limits adds to its copy a
+# subsystem "iobuf" with iobuf_set_options {large_pool_count,
+# small_pool_count}.
+#
+# The RPC socket is /run/dnv-tgt-<role>/tgt.sock, in a runtime directory of
+# the instance's own, so that the stop of one role's process never removes
+# the other's socket; the agents of the role connect to it, as root. There is
+# no PrivateTmp=: SPDK keeps its JSON loader's socket, its core locks and its
+# PCI locks in /var/tmp, which the two roles' processes must share. Their core
+# masks must not overlap.
+#
+# The kit enables nothing. "systemctl start dnv-tgt@dn" starts the disk node
+# role's process; "systemctl enable dnv-tgt@dn" also starts it at boot. The
+# same with cn.
+#
+# Stop: systemd sends SIGTERM, and dnv_tgt ends its modules' waiting calls,
+# stops the target and exits; after 60 seconds (TimeoutStopSec=60) systemd
+# kills it. A stop of the disk node role takes every leg of the machine out
+# until the controller nodes add them again, so stop one disk node machine at
+# a time, so that no mirror loses two legs. A stop of the controller node role
+# fails over every pool whose primary is on the machine: hand its primaries
+# over first. Restart=on-failure starts again a process that exited with an
+# error, 5 seconds after it exited (RestartSec=5s); each start is a new
+# data-plane instance, which the agents tell from the old one. An instance
+# started 5 times within 300 seconds (StartLimitBurst=5,
+# StartLimitIntervalSec=300) is not started again but left failed, which
+# "systemctl --failed" lists: a setting that keeps the process from running
+# would otherwise restart it, and run the node preparation that each start
+# pulls in, forever. Every start counts, a "systemctl restart" too; once the
+# cause is fixed, "systemctl reset-failed dnv-tgt@<role>" clears the count.
+#
+# The agents' units, deploy/systemd/dnv-agent-dn@.service and
+# dnv-agent-cn.service, want the instance of their role and start after it
+# (Wants=, After=): an agent's start starts the process too when it does not
+# run, and a stop of the two together, as at shutdown, stops the agent first.
+# Never bind an agent's unit to this one with Requires=, BindsTo= or PartOf=:
+# an agent's restart must not restart dnv_tgt, and a restart of dnv_tgt must
+# not restart an agent.
+#
+# Log: the journal.
+[Unit]
+Description=dnv data plane, dnv_tgt of the %i role
+Wants=dnv-node-prep.service
+After=dnv-node-prep.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/dnv/dnv-tgt-%i.env
+ExecStart=/usr/local/bin/dnv_tgt --json /etc/dnv/dnv-tgt-%i.json -r /run/dnv-tgt-%i/tgt.sock -m ${DNV_TGT_CPUMASK} -s ${DNV_TGT_MEM_MB} $DNV_TGT_PCI
+RuntimeDirectory=dnv-tgt-%i
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,74 @@
+{
+  "name": "product_build",
+  "doc": "The product build carries no test RPC: the fault and wrapper bdevs, the dnvtest RPCs and the stock modules the test build adds answer method not found (-32601), which a test agent tells from a refusal; dnv_tgt_get_info is there as in every build.",
+  "role": "dn",
+  "build": "product",
+  "setup": {},
+  "steps": [
+    {"method": "dnv_tgt_get_info", "expect": {"result": {"api_version": 1, "instance": {"$type": "uuid"}}}},
+    {
+      "method": "rpc_get_methods",
+      "expect": {
+        "result": {
+          "$includes": [
+            "dnv_tgt_get_info",
+            "dnv_mirror_read_superblock",
+            "dnv_gate_create",
+            "dnv_concat_create",
+            "dnv_stripe_create",
+            "dnv_blk4k_create",
+            "bdev_aio_create",
+            "bdev_nvme_attach_controller",
+            "bdev_lvol_hydrate",
+            "nvmf_create_subsystem"
+          ],
+          "$none": {
+            "$in": [
+              "bdev_error_create",
+              "bdev_delay_create",
+              "bdev_passthru_create",
+              "dnvtest_io",
+              "dnvtest_read_raw",
+              "bdev_raid_create",
+              "bdev_malloc_create",
+              "bdev_null_create",
+              "bdev_split_create"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "method": "bdev_error_create",
+      "params": {"base_name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"error": {"code": -32601, "class": "method_missing"}}
+    },
+    {
+      "method": "bdev_error_delete",
+      "params": {"name": "EE_dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"error": {"code": -32601, "class": "method_missing"}}
+    },
+    {
+      "method": "bdev_delay_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006",
+        "base_bdev_name": "dnv-0000000000000001-00000000000000d1-dk",
+        "avg_read_latency": 0,
+        "p99_read_latency": 0,
+        "avg_write_latency": 0,
+        "p99_write_latency": 0
+      },
+      "expect": {"error": {"code": -32601, "class": "method_missing"}}
+    },
+    {
+      "method": "bdev_delay_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006"},
+      "expect": {"error": {"code": -32601, "class": "method_missing"}}
+    },
+    {
+      "method": "dnvtest_read_raw",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000d1-dk", "offset_blocks": 0, "num_blocks": 1},
+      "expect": {"error": {"code": -32601, "class": "method_missing"}}
+    }
+  ]
+}

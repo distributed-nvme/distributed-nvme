@@ -1,0 +1,15 @@
+# integtest/flakes.txt — the flake record (layout.md, Directory tree): one
+# entry per Go test or suite stage that fails now and then, so that a failure
+# of one of them is read as what it is before it is read as a regression of
+# the change under test. A text file, not a doc, so that it may carry dates.
+#
+# Each entry is one line of five fields joined by " | ": the test, the date
+# it was first seen failing, the date it was last seen failing, how to run
+# it alone, and its cause, or "unknown". A line leaves the record in the
+# commit that fixes its cause. Run a Go test of it alone under the memory cap
+# of the race target's machine; a count of runs and how many failed goes
+# into the cause field when one is measured.
+#
+# test | first seen | last seen | run alone | cause
+worker TestWholeWorkerFaultSchedule/seed_9 | 2026-11-20 | 2026-11-20 | DNV_FAULT_SEED=9 DNV_FAULT_STEPS=30 go test -count=1 -run '^TestWholeWorkerFaultSchedule$' ./worker/ | the final convergence broke: cn 2 got a syncup after both pools read converged, a cntlr of the second pool replaced with every fault cleared; likely a check round answered late under load (ten seeds in parallel beside other lanes' runs), which the records cannot show, since the fake keeps a round's request and no time; 1 in 9 runs of 20 seeds at 30 to 60 steps, one of them cut short after 10 seeds by seed 17's panic, a fault of the schedule's create-repair step since fixed, seen at 30
+integtest/csi_test.sh unstage, the stage "host0 is cut off from every controller node; then the pod writes 16 MiB over its file, with no fsync" (trace_id it-csi-unstage-02) | 2026-12-02 | 2026-12-02 | bash integtest/csi_test.sh --only unstage --cp <cp> --cn <cn0> --cn <cn1> --cn <cn2> --dn <dn0> --dn <dn1> --dn <dn2> --dn <dn3> --host <host0> --host <host1> | unknown: "timed out after 15s waiting for: pod wu to write", the pod's write of 16 MiB with no fsync, under the cut of host0 from every controller node, did not mark itself done within WAIT_SHORT; likely the write held behind a journal commit of the file system that waits on the cut device, not shown; 1 in 20 runs of the case on 2026-12-02, the first of them

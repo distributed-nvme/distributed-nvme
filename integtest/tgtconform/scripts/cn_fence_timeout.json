@@ -1,0 +1,194 @@
+{
+  "name": "cn_fence_timeout",
+  "doc": "The fence's timeout: with a CN write held at the DN (a delay bdev of the test build under the leg's namespace), nvmf_subsystem_remove_host answers -32603 \"Timeout reached during host removal\" once its timeout_ms runs out, the host is off the list already, and the DN's controller goes only once the write has ended, which the agent polls for and never confirms before.",
+  "role": "cn",
+  "build": "test",
+  "setup": {"peer": true, "files": [{"name": "side", "size_mib": 17, "on": "dn"}]},
+  "steps": [
+    {
+      "on": "dn",
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dk",
+        "filename": "${file.side}",
+        "block_size": 4096
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dk"}
+    },
+    {
+      "note": "the side's writes take 4 s: a write the fence must wait for",
+      "on": "dn",
+      "method": "bdev_delay_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dl-000000000000000c-0000000000000008",
+        "base_bdev_name": "dnv-0000000000000001-00000000000000d1-dk",
+        "avg_read_latency": 0,
+        "p99_read_latency": 0,
+        "avg_write_latency": 4000000,
+        "p99_write_latency": 4000000
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dl-000000000000000c-0000000000000008"}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_create_subsystem",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000c:0000000000000008",
+        "serial_number": "0000000000000008",
+        "model_number": "dnv",
+        "min_cntlid": 10000,
+        "max_cntlid": 14999
+      },
+      "expect": {"result": true}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_subsystem_add_ns",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000c:0000000000000008",
+        "namespace": {
+          "bdev_name": "dnv-0000000000000001-00000000000000d1-dl-000000000000000c-0000000000000008",
+          "nsid": 1
+        }
+      },
+      "expect": {"result": 1}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_subsystem_add_listener",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000c:0000000000000008",
+        "listen_address": {"trtype": "TCP", "adrfam": "ipv4", "traddr": "${addr}", "trsvcid": "${port}"}
+      },
+      "expect": {"result": true}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_subsystem_add_host",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000c:0000000000000008",
+        "host": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000c:0000000000000007:5"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_nvme_attach_controller",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000c-0000000000000008",
+        "trtype": "TCP",
+        "adrfam": "ipv4",
+        "traddr": "${addr}",
+        "trsvcid": "${port}",
+        "subnqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000c:0000000000000008",
+        "hostnqn": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000c:0000000000000007:5",
+        "ctrlr_loss_timeout_sec": 30,
+        "reconnect_delay_sec": 1,
+        "fast_io_fail_timeout_sec": 0
+      },
+      "expect": {"result": ["dnv-0000000000000001-00000000000000c1-c9-000000000000000c-0000000000000008n1"]}
+    },
+    {
+      "note": "a write in flight at the DN",
+      "method": "dnvtest_io",
+      "params": {
+        "bdev": "dnv-0000000000000001-00000000000000c1-c9-000000000000000c-0000000000000008n1",
+        "op": "write",
+        "offset_blocks": 0,
+        "num_blocks": 1,
+        "seed": 7,
+        "async": true
+      },
+      "expect": {"result": {"id": {"$type": "number"}}},
+      "save": {"io": "id"}
+    },
+    {"sleep_ms": 300},
+    {
+      "note": "a controller of the host remains: a timeout, never a confirmation; the agent polls",
+      "on": "dn",
+      "method": "nvmf_subsystem_remove_host",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000c:0000000000000008",
+        "host": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000c:0000000000000007:5",
+        "timeout_ms": 1000
+      },
+      "expect": {
+        "error": {
+          "code": -32603,
+          "class": "remove_host_timeout",
+          "message": "Timeout reached during host removal"
+        }
+      }
+    },
+    {
+      "note": "the host is off the list already",
+      "on": "dn",
+      "method": "nvmf_get_subsystems",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000c:0000000000000008"},
+      "expect": {"result": [{"hosts": []}]}
+    },
+    {
+      "note": "the poll: the controller goes once its write ended",
+      "on": "dn",
+      "method": "nvmf_subsystem_get_controllers",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000c:0000000000000008"},
+      "expect": {"result": []},
+      "wait_ms": 30000
+    },
+    {
+      "method": "dnvtest_io_status",
+      "params": {"id": "${io}"},
+      "expect": {"result": {"done": true}},
+      "wait_ms": 30000
+    },
+    {
+      "method": "dnvtest_close",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000c1-c9-000000000000000c-0000000000000008n1"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_nvme_detach_controller",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000c-0000000000000008"},
+      "expect": {"result": true}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_delete_subsystem",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000c:0000000000000008"},
+      "expect": {"result": true}
+    },
+    {
+      "on": "dn",
+      "method": "bdev_delay_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-000000000000000c-0000000000000008"},
+      "expect": {"result": true}
+    },
+    {
+      "on": "dn",
+      "method": "bdev_aio_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    }
+  ],
+  "cleanup": [
+    {
+      "method": "dnvtest_close",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000c1-c9-000000000000000c-0000000000000008n1"}
+    },
+    {
+      "method": "bdev_nvme_detach_controller",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000c-0000000000000008"}
+    },
+    {"sleep_ms": 5000},
+    {
+      "on": "dn",
+      "method": "nvmf_delete_subsystem",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000c:0000000000000008"}
+    },
+    {
+      "on": "dn",
+      "method": "bdev_delay_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-000000000000000c-0000000000000008"}
+    },
+    {"on": "dn", "method": "bdev_aio_delete", "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"}}
+  ]
+}

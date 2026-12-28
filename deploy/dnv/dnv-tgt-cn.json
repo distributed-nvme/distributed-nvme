@@ -1,0 +1,63 @@
+{
+  "subsystems": [
+    {
+      "subsystem": "sock",
+      "config": [
+        {
+          "method": "sock_impl_set_options",
+          "params": {
+            "impl_name": "posix",
+            "enable_zerocopy_send_server": false,
+            "enable_zerocopy_send_client": false
+          }
+        }
+      ]
+    },
+    {
+      "subsystem": "bdev",
+      "config": [
+        {
+          "method": "bdev_set_options",
+          "params": {
+            "bdev_auto_examine": false
+          }
+        },
+        {
+          "method": "bdev_lvol_set_options",
+          "params": {
+            "zero_on_allocate": true
+          }
+        },
+        {
+          "method": "bdev_nvme_set_options",
+          "params": {
+            "timeout_us": 0,
+            "action_on_timeout": "none",
+            "bdev_retry_count": 0,
+            "tcp_connect_timeout_ms": 3000
+          }
+        }
+      ]
+    },
+    {
+      "subsystem": "nvmf",
+      "config": [
+        {
+          "method": "nvmf_set_config",
+          "params": {
+            "dup_host_policy": "restrict_per_listener"
+          }
+        },
+        {
+          "method": "nvmf_create_transport",
+          "params": {
+            "trtype": "TCP",
+            "max_queue_depth": 128,
+            "max_io_qpairs_per_ctrlr": 8,
+            "in_capsule_data_size": 4096
+          }
+        }
+      ]
+    }
+  ]
+}

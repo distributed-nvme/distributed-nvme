@@ -1,0 +1,187 @@
+{
+  "name": "dn_startup",
+  "doc": "A DN-role dnv_tgt started with deploy/dnv/dnv-tgt-dn.json: dnv_tgt_get_info, the role's settings in framework_get_config for sock, bdev, nvmf and iobuf, the TCP transport, and the start-up-only methods refused once the framework runs.",
+  "role": "dn",
+  "setup": {},
+  "steps": [
+    {
+      "note": "what the agent reads first when it connects",
+      "method": "dnv_tgt_get_info",
+      "expect": {
+        "result": {
+          "version": {"$type": "string"},
+          "api_version": 1,
+          "spdk_version": {"$contains": "SPDK v26.09"},
+          "instance": {"$type": "uuid"},
+          "pid": {"$type": "number", "$gt": 0},
+          "start_time": {"$type": "number", "$gt": 0}
+        }
+      },
+      "save": {"instance": "instance", "pid": "pid", "start_time": "start_time"}
+    },
+    {
+      "note": "one instance per process",
+      "method": "dnv_tgt_get_info",
+      "expect": {"result": {"instance": "${instance}", "pid": "${pid}", "start_time": "${start_time}"}}
+    },
+    {
+      "note": "any params refused, an empty object too",
+      "method": "dnv_tgt_get_info",
+      "params": {},
+      "expect": {"error": {"code": -32602, "message": "dnv_tgt_get_info method requires no parameters"}}
+    },
+    {
+      "method": "spdk_get_version",
+      "expect": {"result": {"version": {"$contains": "SPDK v26.09"}, "fields": {"major": 26, "minor": 9}}}
+    },
+    {"method": "framework_wait_init", "expect": {"result": true}},
+    {
+      "method": "framework_get_subsystems",
+      "expect": {
+        "result": {
+          "$includes": [
+            {"subsystem": "iobuf"},
+            {"subsystem": "sock"},
+            {"subsystem": "bdev"},
+            {"subsystem": "nvmf"}
+          ]
+        }
+      }
+    },
+    {
+      "method": "framework_get_config",
+      "params": {"name": "sock"},
+      "expect": {
+        "result": {
+          "$has": {
+            "method": "sock_impl_set_options",
+            "params": {
+              "impl_name": "posix",
+              "enable_zerocopy_send_server": false,
+              "enable_zerocopy_send_client": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "framework_get_config",
+      "params": {"name": "bdev"},
+      "expect": {
+        "result": {
+          "$includes": [
+            {"method": "bdev_set_options", "params": {"bdev_auto_examine": false}},
+            {"method": "bdev_lvol_set_options", "params": {"zero_on_allocate": false}}
+          ]
+        }
+      }
+    },
+    {
+      "method": "framework_get_config",
+      "params": {"name": "nvmf"},
+      "expect": {
+        "result": {
+          "$includes": [
+            {"method": "nvmf_set_config", "params": {"dup_host_policy": "restrict_per_listener"}},
+            {"method": "nvmf_set_max_subsystems", "params": {"max_subsystems": 4096}},
+            {
+              "method": "nvmf_create_transport",
+              "params": {
+                "trtype": "TCP",
+                "max_queue_depth": 128,
+                "max_io_qpairs_per_ctrlr": 32,
+                "in_capsule_data_size": 4096
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "method": "framework_get_config",
+      "params": {"name": "iobuf"},
+      "expect": {
+        "result": {
+          "$has": {
+            "method": "iobuf_set_options",
+            "params": {
+              "small_pool_count": {"$type": "number", "$gt": 0},
+              "large_pool_count": {"$type": "number", "$gt": 0}
+            }
+          }
+        }
+      }
+    },
+    {
+      "note": "an unknown subsystem",
+      "method": "framework_get_config",
+      "params": {"name": "nosuch"},
+      "expect": {"error": {"code": -32602, "class": "not_found", "contains": "Subsystem 'nosuch' not found"}}
+    },
+    {
+      "method": "nvmf_get_transports",
+      "expect": {
+        "result": [
+          {
+            "trtype": "TCP",
+            "max_queue_depth": 128,
+            "max_io_qpairs_per_ctrlr": 32,
+            "in_capsule_data_size": 4096
+          }
+        ]
+      }
+    },
+    {
+      "note": "the start-up config made it",
+      "method": "nvmf_create_transport",
+      "params": {"trtype": "TCP"},
+      "expect": {"error": {"code": -32603, "message": "Transport type 'TCP' already exists"}}
+    },
+    {
+      "note": "start-up only, refused once the framework runs",
+      "method": "sock_impl_set_options",
+      "params": {"impl_name": "posix", "enable_zerocopy_send_server": false},
+      "expect": {
+        "error": {
+          "code": -1,
+          "class": "wrong_state",
+          "contains": "may only be called before framework is initialized"
+        }
+      }
+    },
+    {
+      "method": "bdev_set_options",
+      "params": {"bdev_auto_examine": false},
+      "expect": {"error": {"code": -1, "class": "wrong_state"}}
+    },
+    {
+      "method": "nvmf_set_config",
+      "params": {"dup_host_policy": "restrict_per_listener"},
+      "expect": {"error": {"code": -1, "class": "wrong_state"}}
+    },
+    {
+      "method": "nvmf_set_max_subsystems",
+      "params": {"max_subsystems": 4096},
+      "expect": {"error": {"code": -1, "class": "wrong_state"}}
+    },
+    {
+      "method": "iobuf_set_options",
+      "params": {"small_pool_count": 8192},
+      "expect": {"error": {"code": -1, "class": "wrong_state"}}
+    },
+    {"method": "framework_start_init", "expect": {"error": {"code": -1, "class": "wrong_state"}}},
+    {
+      "note": "start-up or run time; the same value",
+      "method": "bdev_lvol_set_options",
+      "params": {"zero_on_allocate": false},
+      "expect": {"result": true}
+    },
+    {
+      "method": "framework_get_config",
+      "params": {"name": "bdev"},
+      "expect": {
+        "result": {"$has": {"method": "bdev_lvol_set_options", "params": {"zero_on_allocate": false}}}
+      }
+    }
+  ]
+}

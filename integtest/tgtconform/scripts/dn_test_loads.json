@@ -1,0 +1,162 @@
+{
+  "name": "dn_test_loads",
+  "doc": "The test build's journaled loads and their check, which the cases drive IO and verify data with: dnvtest_load_start over a disk (a second start of the same name EEXIST, bad sizes -32602), dnvtest_load_status until it has done IO, dnvtest_load_stop with its counters, after which the name is unknown (ENOENT), and dnvtest_verify of the load's journal against the disk; dnvtest_close then drops the descriptor the load opened. The journal lies in the run's work folder.",
+  "role": "dn",
+  "build": "test",
+  "setup": {"files": [{"name": "disk", "size_mib": 16}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "dnv-0000000000000001-00000000000000d3-dk", "filename": "${file.disk}", "block_size": 4096},
+      "expect": {"result": "dnv-0000000000000001-00000000000000d3-dk"}
+    },
+    {
+      "note": "a load needs a queue depth of 1 or more",
+      "method": "dnvtest_load_start",
+      "params": {
+        "name": "conform",
+        "bdev": "dnv-0000000000000001-00000000000000d3-dk",
+        "offset_blocks": 0,
+        "num_blocks": 1024,
+        "qd": 0,
+        "write_pct": 50,
+        "seed_base": 1000
+      },
+      "expect": {"error": {"code": -32602, "contains": "qd 1.."}}
+    },
+    {
+      "note": "half writes over the first 4 MiB, which held zeros when it began",
+      "method": "dnvtest_load_start",
+      "params": {
+        "name": "conform",
+        "bdev": "dnv-0000000000000001-00000000000000d3-dk",
+        "offset_blocks": 0,
+        "num_blocks": 1024,
+        "qd": 4,
+        "write_pct": 50,
+        "seed_base": 1000,
+        "journal": "${work}/dn_test_loads.journal",
+        "io_blocks": 1,
+        "assume_zero": true
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnvtest_load_start",
+      "params": {
+        "name": "conform",
+        "bdev": "dnv-0000000000000001-00000000000000d3-dk",
+        "offset_blocks": 1024,
+        "num_blocks": 1024,
+        "qd": 1,
+        "write_pct": 0,
+        "seed_base": 0
+      },
+      "expect": {"error": {"errno": "EEXIST", "contains": "is running"}}
+    },
+    {
+      "method": "dnvtest_load_status",
+      "params": {"name": "conform"},
+      "expect": {
+        "result": {
+          "name": "conform",
+          "bdev": "dnv-0000000000000001-00000000000000d3-dk",
+          "state": "running",
+          "ios": {"$ge": 200},
+          "violations": 0
+        }
+      },
+      "wait_ms": 30000
+    },
+    {
+      "method": "dnvtest_load_stop",
+      "params": {"name": "conform", "timeout_ms": 30000},
+      "expect": {
+        "result": {
+          "name": "conform",
+          "state": "stopped",
+          "stuck": false,
+          "inflight": 0,
+          "ios": {"$ge": 200},
+          "writes": {"$gt": 0},
+          "reads": {"$gt": 0},
+          "write_failures": 0,
+          "read_failures": 0,
+          "submit_failures": 0,
+          "violations": 0,
+          "violation_samples": [],
+          "journal_errors": 0,
+          "last_seed": {"$gt": 1000}
+        }
+      }
+    },
+    {
+      "note": "a stopped load is gone",
+      "method": "dnvtest_load_status",
+      "params": {"name": "conform"},
+      "expect": {"error": {"errno": "ENOENT", "contains": "no load conform"}}
+    },
+    {
+      "method": "dnvtest_load_stop",
+      "params": {"name": "conform"},
+      "expect": {"error": {"errno": "ENOENT"}}
+    },
+    {
+      "method": "dnvtest_verify",
+      "params": {
+        "bdev": "dnv-0000000000000001-00000000000000d3-dk",
+        "offset_blocks": 0,
+        "num_blocks": 0,
+        "journal": "${work}/dn_test_loads.journal"
+      },
+      "expect": {"error": {"code": -32602, "contains": "num_blocks must be 1 to"}}
+    },
+    {
+      "note": "every block holds its last acknowledged write, or zeros",
+      "method": "dnvtest_verify",
+      "params": {
+        "bdev": "dnv-0000000000000001-00000000000000d3-dk",
+        "offset_blocks": 0,
+        "num_blocks": 1024,
+        "journal": "${work}/dn_test_loads.journal"
+      },
+      "expect": {
+        "result": {
+          "status": "success",
+          "checked": 1024,
+          "ok": 1024,
+          "lost": 0,
+          "back_in_time": 0,
+          "garbage": 0,
+          "unexpected": 0,
+          "read_failures": 0,
+          "unreadable": 0,
+          "journal_lines": {"$gt": 0},
+          "journal_bad_lines": 0,
+          "journal_violations": 0
+        }
+      }
+    },
+    {
+      "note": "the load's descriptor was cached",
+      "method": "dnvtest_close",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000d3-dk"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnvtest_close",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000d3-dk"},
+      "expect": {"result": false}
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d3-dk"},
+      "expect": {"result": true}
+    }
+  ],
+  "cleanup": [
+    {"method": "dnvtest_load_stop", "params": {"name": "conform", "timeout_ms": 30000}},
+    {"method": "dnvtest_close", "params": {"bdev": "dnv-0000000000000001-00000000000000d3-dk"}},
+    {"method": "bdev_aio_delete", "params": {"name": "dnv-0000000000000001-00000000000000d3-dk"}}
+  ]
+}

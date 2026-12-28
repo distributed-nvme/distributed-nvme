@@ -1,0 +1,309 @@
+{
+  "name": "cn_legs",
+  "doc": "A CN agent's legs over NVMe/TCP from the DN-role process of the run: the DN exports a leg and admits the cntlr's host; the CN attaches it with its host NQN and the leg options, reads its controller and the namespace bdev, reads the leg's superblock over the fabric, adds a second path; the DN's fence removes the host (true once no controller remains) and the CN's paths go down, then come back once admitted again; an attach the DN refuses (any error is a row), bdev_nvme_set_options refused with a controller attached (EPERM), and the not-found answers of get and detach (-EINVAL \"does not exist\" for get_controllers).",
+  "role": "cn",
+  "setup": {"peer": true, "files": [{"name": "side", "size_mib": 17, "on": "dn"}]},
+  "steps": [
+    {
+      "on": "dn",
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dk",
+        "filename": "${file.side}",
+        "block_size": 4096
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dk"}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_create_subsystem",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
+        "serial_number": "0000000000000008",
+        "model_number": "dnv",
+        "min_cntlid": 10000,
+        "max_cntlid": 14999
+      },
+      "expect": {"result": true}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_subsystem_add_ns",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
+        "namespace": {
+          "bdev_name": "dnv-0000000000000001-00000000000000d1-dk",
+          "nsid": 1,
+          "uuid": "9a3b5c7d-1e2f-4a6b-8c9d-0e1f2a3b4c5d",
+          "nguid": "9A3B5C7D1E2F4A6B8C9D0E1F2A3B4C5D"
+        }
+      },
+      "expect": {"result": 1}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_subsystem_add_listener",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
+        "listen_address": {"trtype": "TCP", "adrfam": "ipv4", "traddr": "${addr}", "trsvcid": "${port}"}
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "the fence admits the cntlr's host of this term",
+      "on": "dn",
+      "method": "nvmf_subsystem_add_host",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
+        "host": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:3"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "a leg, with the cntlr's host NQN",
+      "method": "bdev_nvme_attach_controller",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008",
+        "trtype": "TCP",
+        "adrfam": "ipv4",
+        "traddr": "${addr}",
+        "trsvcid": "${port}",
+        "subnqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
+        "hostnqn": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:3",
+        "ctrlr_loss_timeout_sec": 30,
+        "reconnect_delay_sec": 1,
+        "fast_io_fail_timeout_sec": 0
+      },
+      "expect": {"result": ["dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008n1"]}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008n1"},
+      "expect": {
+        "result": [
+          {
+            "name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008n1",
+            "product_name": "NVMe disk",
+            "block_size": 4096,
+            "num_blocks": 4352,
+            "uuid": "9a3b5c7d-1e2f-4a6b-8c9d-0e1f2a3b4c5d"
+          }
+        ]
+      }
+    },
+    {
+      "method": "bdev_nvme_get_controllers",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008"},
+      "expect": {
+        "result": [
+          {
+            "name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008",
+            "ctrlrs": [
+              {
+                "state": "enabled",
+                "cntlid": {"$ge": 10000, "$le": 14999},
+                "trid": {
+                  "trtype": "TCP",
+                  "adrfam": "IPv4",
+                  "traddr": "${addr}",
+                  "trsvcid": "${port}",
+                  "subnqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008"
+                },
+                "host": {"nqn": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:3"}
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "note": "the DN sees the CN's controller",
+      "on": "dn",
+      "method": "nvmf_subsystem_get_controllers",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008"},
+      "expect": {
+        "result": [
+          {
+            "cntlid": {"$ge": 10000, "$le": 14999},
+            "hostnqn": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:3",
+            "hostid": {"$type": "string"}
+          }
+        ]
+      },
+      "wait_ms": 10000
+    },
+    {
+      "note": "the CN's options are start-up settings once a controller is attached",
+      "method": "bdev_nvme_set_options",
+      "params": {"timeout_us": 0, "action_on_timeout": "none", "bdev_retry_count": 0},
+      "expect": {"error": {"code": -1, "errno": "EPERM", "contains": "already attached"}}
+    },
+    {
+      "note": "a leg's superblock read over NVMe-oF: a fresh side holds none",
+      "method": "dnv_mirror_read_superblock",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008n1"},
+      "expect": {
+        "result": {
+          "bdev": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008n1",
+          "slots": [{"slot": 0, "valid": false}, {"slot": 1, "valid": false}]
+        }
+      }
+    },
+    {
+      "note": "a host the DN does not admit: any error is a row",
+      "method": "bdev_nvme_attach_controller",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000009",
+        "trtype": "TCP",
+        "adrfam": "ipv4",
+        "traddr": "${addr}",
+        "trsvcid": "${port}",
+        "subnqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
+        "hostnqn": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:2",
+        "ctrlr_loss_timeout_sec": 30,
+        "reconnect_delay_sec": 1,
+        "fast_io_fail_timeout_sec": 0
+      },
+      "expect": {"error": {}}
+    },
+    {
+      "note": "-EINVAL \"does not exist\": not found, for this lookup alone",
+      "method": "bdev_nvme_get_controllers",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000009"},
+      "expect": {"error": {"code": -22, "class": "not_found", "contains": "does not exist"}}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_subsystem_add_listener",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
+        "listen_address": {"trtype": "TCP", "adrfam": "ipv4", "traddr": "${addr}", "trsvcid": "${port2}"}
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "a second path to the same subsystem, as a clone source takes one per source cntlr",
+      "method": "bdev_nvme_attach_controller",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008",
+        "trtype": "TCP",
+        "adrfam": "ipv4",
+        "traddr": "${addr}",
+        "trsvcid": "${port2}",
+        "subnqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
+        "hostnqn": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:3",
+        "ctrlr_loss_timeout_sec": 30,
+        "reconnect_delay_sec": 1,
+        "fast_io_fail_timeout_sec": 0,
+        "multipath": "multipath"
+      },
+      "expect": {"result": ["dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008n1"]}
+    },
+    {
+      "method": "bdev_nvme_get_controllers",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008"},
+      "expect": {
+        "result": [
+          {
+            "name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008",
+            "ctrlrs": {"$len": 2, "$all": {"state": "enabled"}}
+          }
+        ]
+      },
+      "wait_ms": 10000
+    },
+    {
+      "note": "the fence: true once no controller of the host remains",
+      "on": "dn",
+      "method": "nvmf_subsystem_remove_host",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
+        "host": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:3",
+        "timeout_ms": 10000
+      },
+      "expect": {"result": true}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_subsystem_get_controllers",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008"},
+      "expect": {"result": []}
+    },
+    {
+      "note": "the CN loses its paths",
+      "method": "bdev_nvme_get_controllers",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008"},
+      "expect": {
+        "result": [{"ctrlrs": {"$all": {"state": {"$in": ["resetting", "reconnect_is_delayed", "failed"]}}}}]
+      },
+      "wait_ms": 10000
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_subsystem_add_host",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
+        "host": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:3"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "admitted again: the paths reconnect",
+      "method": "bdev_nvme_get_controllers",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008"},
+      "expect": {"result": [{"ctrlrs": {"$len": 2, "$all": {"state": "enabled"}}}]},
+      "wait_ms": 20000
+    },
+    {
+      "method": "bdev_nvme_detach_controller",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_nvme_get_controllers",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008"},
+      "expect": {"error": {"class": "not_found"}}
+    },
+    {
+      "note": "not found counts as done",
+      "method": "bdev_nvme_detach_controller",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008"},
+      "expect": {"error": {"class": "not_found"}}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_subsystem_get_controllers",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008"},
+      "expect": {"result": []},
+      "wait_ms": 10000
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_delete_subsystem",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008"},
+      "expect": {"result": true}
+    },
+    {
+      "on": "dn",
+      "method": "bdev_aio_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    }
+  ],
+  "cleanup": [
+    {
+      "method": "bdev_nvme_detach_controller",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008"}
+    },
+    {
+      "method": "bdev_nvme_detach_controller",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000009"}
+    },
+    {
+      "on": "dn",
+      "method": "nvmf_delete_subsystem",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008"}
+    },
+    {"on": "dn", "method": "bdev_aio_delete", "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"}}
+  ]
+}

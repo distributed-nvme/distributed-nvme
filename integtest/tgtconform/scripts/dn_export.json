@@ -1,0 +1,207 @@
+{
+  "name": "dn_export",
+  "doc": "A DN agent's leg export: the leg subsystem with its serial, model and cntlid range, its namespace with a fixed UUID and NGUID, its TCP listener and the cntlr's host; the listing, listeners and controllers; the fence's host removal (true at once with no controller; a host already off answers -32603 \"Internal error\", which is no timeout); and the deletes with their not-found answers.",
+  "role": "dn",
+  "setup": {"files": [{"name": "side", "size_mib": 16}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dk",
+        "filename": "${file.side}",
+        "block_size": 4096
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dk"}
+    },
+    {
+      "method": "nvmf_create_subsystem",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008",
+        "serial_number": "0000000000000008",
+        "model_number": "dnv",
+        "min_cntlid": 10000,
+        "max_cntlid": 14999
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "a taken NQN",
+      "method": "nvmf_create_subsystem",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008",
+        "serial_number": "0000000000000008",
+        "model_number": "dnv"
+      },
+      "expect": {"error": {"code": -32603, "contains": "Unable to create subsystem"}}
+    },
+    {
+      "method": "nvmf_subsystem_add_ns",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008",
+        "namespace": {
+          "bdev_name": "dnv-0000000000000001-00000000000000d1-dk",
+          "nsid": 1,
+          "uuid": "6f1d2c3b-4a59-4e68-8a7b-9c0d1e2f3a4b",
+          "nguid": "6F1D2C3B4A594E688A7B9C0D1E2F3A4B"
+        }
+      },
+      "expect": {"result": 1}
+    },
+    {
+      "method": "nvmf_subsystem_add_listener",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008",
+        "listen_address": {"trtype": "TCP", "adrfam": "ipv4", "traddr": "${addr}", "trsvcid": "${port}"}
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_subsystem_add_host",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008",
+        "host": "nqn.2024-01.io.dnv:6:0000000000000001:0000000000000005:0000000000000007:3"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_get_subsystems",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008"},
+      "expect": {
+        "result": [
+          {
+            "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008",
+            "subtype": "NVMe",
+            "listen_addresses": [
+              {"trtype": "TCP", "adrfam": "IPv4", "traddr": "${addr}", "trsvcid": "${port}"}
+            ],
+            "allow_any_host": false,
+            "hosts": [{"nqn": "nqn.2024-01.io.dnv:6:0000000000000001:0000000000000005:0000000000000007:3"}],
+            "serial_number": "0000000000000008",
+            "model_number": "dnv",
+            "min_cntlid": 10000,
+            "max_cntlid": 14999,
+            "namespaces": [
+              {
+                "nsid": 1,
+                "bdev_name": "dnv-0000000000000001-00000000000000d1-dk",
+                "uuid": "6f1d2c3b-4a59-4e68-8a7b-9c0d1e2f3a4b",
+                "nguid": "6F1D2C3B4A594E688A7B9C0D1E2F3A4B"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "note": "every subsystem: the discovery subsystem and the leg",
+      "method": "nvmf_get_subsystems",
+      "expect": {
+        "result": {
+          "$includes": [
+            {"subtype": "Discovery"},
+            {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008"}
+          ],
+          "$len": 2
+        }
+      }
+    },
+    {
+      "method": "nvmf_subsystem_get_listeners",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008"},
+      "expect": {
+        "result": [
+          {"address": {"trtype": "TCP", "adrfam": "IPv4", "traddr": "${addr}", "trsvcid": "${port}"}}
+        ]
+      }
+    },
+    {
+      "method": "nvmf_subsystem_get_controllers",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008"},
+      "expect": {"result": []}
+    },
+    {
+      "note": "the fence: no controller of the host, so true at once",
+      "method": "nvmf_subsystem_remove_host",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008",
+        "host": "nqn.2024-01.io.dnv:6:0000000000000001:0000000000000005:0000000000000007:3",
+        "timeout_ms": 2000
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "a host already off: Internal error, not a timeout; the agent reads the host list again",
+      "method": "nvmf_subsystem_remove_host",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008",
+        "host": "nqn.2024-01.io.dnv:6:0000000000000001:0000000000000005:0000000000000007:3"
+      },
+      "expect": {"error": {"code": -32603, "message": "Internal error"}}
+    },
+    {
+      "method": "nvmf_get_subsystems",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008"},
+      "expect": {"result": [{"hosts": []}]}
+    },
+    {
+      "note": "a host removal on a subsystem that is gone is not found",
+      "method": "nvmf_subsystem_remove_host",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000009",
+        "host": "nqn.2024-01.io.dnv:6:0000000000000001:0000000000000005:0000000000000007:3"
+      },
+      "expect": {"error": {"code": -32602, "class": "not_found"}}
+    },
+    {
+      "method": "nvmf_subsystem_remove_listener",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008",
+        "listen_address": {"trtype": "TCP", "adrfam": "ipv4", "traddr": "${addr}", "trsvcid": "${port}"}
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_subsystem_get_listeners",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008"},
+      "expect": {"result": []}
+    },
+    {
+      "method": "nvmf_subsystem_remove_ns",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008", "nsid": 1},
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_get_subsystems",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008"},
+      "expect": {"result": [{"namespaces": []}]}
+    },
+    {
+      "method": "nvmf_delete_subsystem",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "a delete of what is gone: not found counts as gone",
+      "method": "nvmf_delete_subsystem",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008"},
+      "expect": {"error": {"code": -32602, "class": "not_found", "contains": "not found"}}
+    },
+    {
+      "method": "nvmf_get_subsystems",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008"},
+      "expect": {"error": {"code": -32602, "class": "not_found"}}
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    }
+  ],
+  "cleanup": [
+    {
+      "method": "nvmf_delete_subsystem",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000008"}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"}}
+  ]
+}

@@ -1,0 +1,105 @@
+# dnv: the disk node agent of one disk, as a template: one instance for each
+# disk, dnv-agent-dn@<name>.service, where <name> is a short name you choose,
+# such as 0 or 1 (architecture.md, Components: invocation reference).
+#
+# Install as /etc/systemd/system/dnv-agent-dn@.service, with the program as
+# /usr/local/bin/dnv-agent and, for each instance, its settings as
+# /etc/dnv/dnv-agent-dn-<name>.yaml, made from deploy/dnv/dnv-agent-dn-0.yaml.
+# Every instance of the machine drives the machine's one DN-role dnv_tgt,
+# dnv-tgt@dn.service (deploy/systemd/dnv-tgt@.service), through its socket.
+# Each instance needs its own disk, gRPC address and NVMe/TCP port, which its
+# settings name, and its own local store, the folder /var/lib/dnv-dn-<name>,
+# which this unit names and makes: two disk node agents must never share a
+# store, and the folder lies outside the default store /var/lib/dnv, which a
+# controller node agent may use. An agent that ran before with a store in
+# another folder, such as /var/lib/dnv, finds this one empty and starts as
+# after a lost store: before its first start under this unit, with the agent
+# stopped, move its files, those whose names start with dn-, side- or fence-
+# and the file tgt-dn, into /var/lib/dnv-dn-<name>.
+#
+# The instances of one machine share its DN-role dnv_tgt, so give them one
+# location: create each disk node with no --location, which takes the
+# machine's host name, or with one location for all of the machine's disk
+# nodes. A stop of that process takes every leg of the machine out at once,
+# and a shared location keeps the legs of a new group, and the new leg of a
+# repair or a migration, off the machines of the group's legs while another
+# location has a free disk node (architecture.md, Components: invocation
+# reference; dataplane.md DP5). A one-machine test cluster has no such guard,
+# whatever its locations (for a pool of two legs per group it gives each disk
+# node a location of its own: the operations doc's "Choose a node's
+# location", step 4): a stop of its dnv_tgt takes out every leg of every
+# group.
+#
+# The agent and its dnv_tgt live apart: this unit wants dnv-tgt@dn.service
+# and starts after it, so a start of the agent, an automatic restart
+# included, starts that process too when it does not run, and a stop of the
+# two together, as at shutdown, stops the agent first. Nothing more ties them:
+# a stop or a restart of the agent leaves dnv_tgt serving every leg of the
+# machine, and a stop or a restart of dnv_tgt leaves the agent running, which
+# reports what fails while no process answers and builds its objects again in
+# the next one from its store (dataplane.md DP4, DP20). Never add Requires=,
+# BindsTo= or PartOf= on dnv-tgt@dn.service: each would restart or stop the
+# one with the other.
+#
+# The kit enables nothing, and advises to enable this unit:
+# "systemctl start dnv-agent-dn@<name>" starts one instance; "systemctl
+# enable dnv-agent-dn@<name>" also starts it at boot, once the network is up,
+# with the machine's dnv_tgt. After a reboot that process is a new instance
+# with nothing built; the agent says so in its stamp, builds the exports of
+# its sides again from its store, and the primaries add its legs again
+# (dnagent.md SH33, DN25). A disk node holds no primary, so its start at boot
+# delays no failover. The cost of leaving it off: after a reboot the instance
+# stays stopped until you start it. Once its sides have been unhealthy for
+# the pool's side_unhealthy, 600 seconds at the default, the worker repairs
+# each leg they hold onto another disk node, a copy of the whole leg, where
+# the leg's group keeps another healthy leg (dnv-worker.md AR8). In a pool of
+# one leg per group nothing replaces the leg, and each group with a leg on
+# the instance's disk serves no IO until the instance is back.
+#
+# Order: every worker stops before any agent does, and the workers start
+# last, once the agents have started again and their startup passes have
+# ended (architecture.md, Upgrade in lockstep; the operations doc's "Upgrade
+# dnv"). On a machine that also runs dnv-worker.service,
+# "Before=dnv-worker.service" makes systemd stop the worker first when the
+# two stop together, as at shutdown. When they start together, as at boot,
+# it starts the worker's process after the agent's, not after the agent's
+# startup pass: a new worker drives nothing for its first --vote-grace-time
+# seconds (dnv-worker.md VW7), and it holds its verdicts on an agent that
+# answers that it is starting for up to the start hold (dnv-worker.md HL8).
+# Across machines, at an upgrade, and for a unit started or stopped alone,
+# you keep the order yourself.
+#
+# Stop: systemd sends SIGTERM to the agent's main process alone
+# (KillMode=mixed). The agent ends its background work as part of its own
+# stop, the child processes it started included, and waits for them
+# (dnagent.md SH27); a SIGTERM that systemd sent them at once would end them
+# under the agent, which would read that as their failure. Once the agent has
+# exited, systemd sends SIGKILL to what of the unit is left, so that no child
+# outlives the unit into the next start. Send the agent no second signal: a
+# second one ends it at once, without that stop. Restart=on-failure starts
+# again an agent that exited with an error, such as one whose gRPC address
+# this machine does not hold yet, 5 seconds after it exited (RestartSec=5s):
+# a wait that keeps an agent which fails again and again within systemd's
+# default start limit, 5 starts in 10 seconds, past which systemd starts it
+# no more.
+#
+# Log: the journal. Keep the journal on another filesystem than the store,
+# or cap its size (SystemMaxUse= in journald.conf): an agent that cannot
+# write its store refuses the worker's syncups (the operations doc's "The
+# logs").
+[Unit]
+Description=dnv disk node agent %i
+Wants=network-online.target dnv-tgt@dn.service
+After=network-online.target dnv-tgt@dn.service
+Before=dnv-worker.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/dnv-agent dn --config /etc/dnv/dnv-agent-dn-%i.yaml --local-store /var/lib/dnv-dn-%i
+StateDirectory=dnv-dn-%i
+KillMode=mixed
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,585 @@
+{
+  "name": "cn_stack",
+  "doc": "A CN agent's slice stack on local legs: single-leg mirrors, the concat (the refusal of a member with a volatile write cache, an aio bdev; create, get, append for growth, delete; not found counts as gone), the slice store (a load before the create answers EILSEQ; md_size and max_growable_size; grow), a thin volume, its hidden snapshot and a clone (the snapshot refusals ENODEV, EEXIST and EINVAL; a delete of a snapshot with clones answers EPERM as -32603 text), a clone over a source bdev hydrated and detached, the used and allocated clusters, and an unload over frozen mirrors that answers EIO (unloaded, not clean).",
+  "role": "cn",
+  "setup": {
+    "files": [
+      {"name": "leg_md", "size_mib": 17},
+      {"name": "leg_d0", "size_mib": 17},
+      {"name": "leg_d1", "size_mib": 17},
+      {"name": "src", "size_mib": 8}
+    ]
+  },
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg_md", "filename": "${file.leg_md}", "block_size": 4096},
+      "expect": {"result": "leg_md"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg_d0", "filename": "${file.leg_d0}", "block_size": 4096},
+      "expect": {"result": "leg_d0"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg_d1", "filename": "${file.leg_d1}", "block_size": 4096},
+      "expect": {"result": "leg_d1"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "src", "filename": "${file.src}", "block_size": 4096},
+      "expect": {"result": "src"}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "src"},
+      "expect": {"result": [{"uuid": {"$type": "uuid"}}]},
+      "save": {"src_uuid": "[0].uuid"}
+    },
+    {
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000001",
+        "legs": ["leg_md"],
+        "region_size": 1048576,
+        "term": 1,
+        "lease_group": "dnv-0000000000000001-0000000000000008",
+        "size": 16777216
+      },
+      "expect": {"result": {"state": "running", "size": 16777216}}
+    },
+    {
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000002",
+        "legs": ["leg_d0"],
+        "region_size": 1048576,
+        "term": 1,
+        "lease_group": "dnv-0000000000000001-0000000000000008",
+        "size": 16777216
+      },
+      "expect": {"result": {"state": "running", "size": 16777216}}
+    },
+    {
+      "note": "an aio bdev reports a volatile write cache: refused, as no concat offers a flush",
+      "method": "dnv_concat_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001",
+        "members": ["src"],
+        "alignment": 1048576
+      },
+      "expect": {
+        "error": {
+          "code": -22,
+          "errno": "EINVAL",
+          "message": "src has a volatile write cache, and a concat offers no flush"
+        }
+      }
+    },
+    {
+      "method": "dnv_concat_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001",
+        "members": [
+          "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000001",
+          "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000002"
+        ],
+        "alignment": 1048576,
+        "uuid": "7c5e1a3f-2b4d-4e6f-8a9b-0c1d2e3f4a5b"
+      },
+      "expect": {
+        "result": {
+          "name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001",
+          "uuid": "7c5e1a3f-2b4d-4e6f-8a9b-0c1d2e3f4a5b",
+          "block_size": 4096,
+          "size": 33554432,
+          "alignment": 1048576,
+          "members": [
+            {
+              "index": 0,
+              "bdev": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000001",
+              "offset": 0,
+              "size": 16777216
+            },
+            {
+              "index": 1,
+              "bdev": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000002",
+              "offset": 16777216,
+              "size": 16777216
+            }
+          ]
+        }
+      }
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001"},
+      "expect": {"result": [{"product_name": "dnv_concat", "num_blocks": 8192}]}
+    },
+    {
+      "method": "dnv_concat_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001",
+            "size": 33554432
+          }
+        ]
+      }
+    },
+    {
+      "method": "dnv_concat_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000009"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "method": "dnv_concat_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001",
+        "members": ["dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000001"],
+        "alignment": 1048576
+      },
+      "expect": {"error": {"errno": "EEXIST"}}
+    },
+    {
+      "note": "a slice store is loaded before it is created: EILSEQ, there is none",
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001"},
+      "expect": {"error": {"code": -84, "errno": "EILSEQ"}}
+    },
+    {
+      "note": "metadata on member 0, room to grow",
+      "method": "bdev_lvol_create_lvstore",
+      "params": {
+        "bdev_name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001",
+        "lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001",
+        "cluster_sz": 1048576,
+        "clear_method": "none",
+        "md_size": 16777216,
+        "max_growable_size": 67108864
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"lvs_uuid": ""}
+    },
+    {
+      "method": "bdev_lvol_get_lvstores",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "uuid": "${lvs_uuid}",
+            "base_bdev": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001",
+            "cluster_size": 1048576,
+            "block_size": 4096,
+            "md_size": 16777216,
+            "max_growable_size": {"$ge": 67108864},
+            "total_data_clusters": 16,
+            "free_clusters": 16,
+            "total_md_pages": {"$gt": 0},
+            "used_md_pages": {"$ge": 1}
+          }
+        ]
+      }
+    },
+    {
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000003",
+        "legs": ["leg_d1"],
+        "region_size": 1048576,
+        "term": 1,
+        "lease_group": "dnv-0000000000000001-0000000000000008",
+        "size": 16777216
+      },
+      "expect": {"result": {"state": "running", "size": 16777216}}
+    },
+    {
+      "note": "growth: a member at the tail",
+      "method": "dnv_concat_append",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001",
+        "member": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000003"
+      },
+      "expect": {
+        "result": {
+          "size": 50331648,
+          "members": {
+            "$len": 3,
+            "$has": {
+              "index": 2,
+              "bdev": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000003",
+              "offset": 33554432
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "bdev_lvol_grow_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_get_lvstores",
+      "params": {"uuid": "${lvs_uuid}"},
+      "expect": {"result": [{"total_data_clusters": 32}]}
+    },
+    {
+      "note": "a volume: thin",
+      "method": "bdev_lvol_create",
+      "params": {
+        "lvol_name": "c3-0000000000000021",
+        "size_in_mib": 8,
+        "thin_provision": true,
+        "lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001",
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"v1": ""}
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "name": "c3-0000000000000021",
+            "uuid": "${v1}",
+            "is_thin_provisioned": true,
+            "num_allocated_clusters": 0
+          }
+        ]
+      }
+    },
+    {
+      "note": "the hidden snapshot",
+      "method": "bdev_lvol_snapshot",
+      "params": {
+        "lvol_name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000021",
+        "snapshot_name": "cb-0000000000000021"
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"s1": ""}
+    },
+    {
+      "note": "a taken name: a refusal",
+      "method": "bdev_lvol_snapshot",
+      "params": {
+        "lvol_name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000021",
+        "snapshot_name": "cb-0000000000000021"
+      },
+      "expect": {"error": {"code": -32602, "errno": "EEXIST"}}
+    },
+    {
+      "note": "no such volume: a refusal",
+      "method": "bdev_lvol_snapshot",
+      "params": {
+        "lvol_name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000029",
+        "snapshot_name": "cb-0000000000000029"
+      },
+      "expect": {"error": {"code": -19, "errno": "ENODEV"}}
+    },
+    {
+      "note": "a name beyond the lvol limit: a refusal",
+      "method": "bdev_lvol_snapshot",
+      "params": {
+        "lvol_name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000021",
+        "snapshot_name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      },
+      "expect": {"error": {"code": -32602, "errno": "EINVAL"}}
+    },
+    {
+      "method": "bdev_lvol_clone",
+      "params": {
+        "snapshot_name": "dnv-0000000000000001-0000000000000008-0000000000000001/cb-0000000000000021",
+        "clone_name": "c3-0000000000000022"
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"v2": ""}
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001"},
+      "expect": {
+        "result": {
+          "$len": 3,
+          "$includes": [
+            {"name": "c3-0000000000000021", "is_clone": true, "is_snapshot": false},
+            {"name": "cb-0000000000000021", "uuid": "${s1}", "is_snapshot": true},
+            {"name": "c3-0000000000000022", "is_clone": true, "is_thin_provisioned": true}
+          ]
+        }
+      }
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/cb-0000000000000021"},
+      "expect": {
+        "result": [
+          {
+            "driver_specific": {
+              "lvol": {
+                "snapshot": true,
+                "clones": {"$includes": ["c3-0000000000000021", "c3-0000000000000022"]}
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "note": "a snapshot with two clones: EPERM, as -32603 text",
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/cb-0000000000000021"},
+      "expect": {"error": {"code": -32603, "errno": "EPERM"}}
+    },
+    {
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000022"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "a clone over a source bdev",
+      "method": "bdev_lvol_clone_bdev",
+      "params": {
+        "bdev": "src",
+        "lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001",
+        "clone_name": "c3-0000000000000023"
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"v3": ""}
+    },
+    {
+      "method": "bdev_lvol_get_allocated_clusters",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000023"},
+      "expect": {
+        "result": {
+          "uuid": "${v3}",
+          "cluster_size": 1048576,
+          "num_clusters": 8,
+          "allocated_clusters": 0,
+          "external_snapshot": "${src_uuid}",
+          "is_degraded": false,
+          "ranges": [],
+          "more": false
+        }
+      }
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001"},
+      "expect": {"result": {"$has": {"name": "c3-0000000000000023", "is_esnap_clone": true}}}
+    },
+    {
+      "method": "bdev_lvol_hydrate",
+      "params": {
+        "name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000023",
+        "start_cluster": 0,
+        "num_clusters": 8
+      },
+      "expect": {
+        "result": {"cluster_size": 1048576, "start_cluster": 0, "num_clusters": 8, "unallocated_clusters": 0}
+      }
+    },
+    {
+      "method": "bdev_lvol_get_allocated_clusters",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000023"},
+      "expect": {"result": {"allocated_clusters": 8, "ranges": [[0, 8]], "external_snapshot": "${src_uuid}"}}
+    },
+    {
+      "note": "the guard names the source by its UUID, not its bdev name",
+      "method": "bdev_lvol_detach_parent_bdev",
+      "params": {
+        "name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000023",
+        "parent": "src"
+      },
+      "expect": {"error": {"code": -22, "errno": "EINVAL"}}
+    },
+    {
+      "method": "bdev_lvol_detach_parent_bdev",
+      "params": {
+        "name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000023",
+        "parent": "${src_uuid}"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "detached already: a retry whose first answer was lost",
+      "method": "bdev_lvol_detach_parent_bdev",
+      "params": {
+        "name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000023",
+        "parent": "${src_uuid}"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_get_allocated_clusters",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000023"},
+      "expect": {"result": {"allocated_clusters": 8, "external_snapshot": null}}
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001"},
+      "expect": {
+        "result": {"$has": {"name": "c3-0000000000000023", "is_esnap_clone": false, "is_clone": false}}
+      }
+    },
+    {
+      "note": "a clone onto a volume made before it: an empty thin lvol, then its parent set",
+      "method": "bdev_lvol_create",
+      "params": {
+        "lvol_name": "c3-0000000000000024",
+        "size_in_mib": 8,
+        "thin_provision": true,
+        "lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001"
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"v4": ""}
+    },
+    {
+      "method": "bdev_lvol_set_parent_bdev",
+      "params": {
+        "lvol_name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000024",
+        "parent_name": "src"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_get_allocated_clusters",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000024"},
+      "expect": {
+        "result": {
+          "uuid": "${v4}",
+          "num_clusters": 8,
+          "allocated_clusters": 0,
+          "external_snapshot": "${src_uuid}",
+          "is_degraded": false
+        }
+      }
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001"},
+      "expect": {
+        "result": {"$has": {"name": "c3-0000000000000024", "is_esnap_clone": true, "is_clone": false}}
+      }
+    },
+    {
+      "note": "its parent already: a refusal",
+      "method": "bdev_lvol_set_parent_bdev",
+      "params": {
+        "lvol_name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000024",
+        "parent_name": "src"
+      },
+      "expect": {"error": {"code": -32602, "errno": "EEXIST"}}
+    },
+    {
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000024"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_get_lvstore_used_clusters",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001"},
+      "expect": {
+        "result": {"uuid": "${lvs_uuid}", "cluster_size": 1048576, "used_clusters": {"$ge": 8}, "more": false}
+      }
+    },
+    {
+      "method": "bdev_lvol_hydrate",
+      "params": {
+        "name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000029",
+        "start_cluster": 0,
+        "num_clusters": 1
+      },
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000023"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000021"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "no clone left: the snapshot goes",
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/cb-0000000000000021"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "the mirrors under the store freeze",
+      "method": "dnv_mirror_freeze",
+      "params": {"lease_group": "dnv-0000000000000001-0000000000000008", "term": 1},
+      "expect": {"result": true}
+    },
+    {
+      "note": "the store's clean state cannot be written: EIO, unloaded but not clean",
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001"},
+      "expect": {"error": {"code": -5, "errno": "EIO"}}
+    },
+    {"method": "bdev_lvol_get_lvstores", "expect": {"result": []}},
+    {
+      "method": "dnv_concat_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "not found counts as gone",
+      "method": "dnv_concat_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001"},
+      "expect": {"error": {"class": "not_found"}}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000002"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000003"},
+      "expect": {"result": true}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg_md"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg_d0"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg_d1"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "src"}, "expect": {"result": true}}
+  ],
+  "cleanup": [
+    {
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001", "abandon": true}
+    },
+    {
+      "method": "dnv_concat_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c1-0000000000000008-0000000000000001"}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000001"}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000002"}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000008-0000000000000003"}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg_md"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg_d0"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg_d1"}},
+    {"method": "bdev_aio_delete", "params": {"name": "src"}}
+  ]
+}

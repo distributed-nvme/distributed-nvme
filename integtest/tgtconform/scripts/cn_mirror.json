@@ -1,0 +1,699 @@
+{
+  "name": "cn_mirror",
+  "doc": "A CN agent's mirror over local legs: the superblock read of a fresh bdev, create, status, options, the data bitmap, scrub, a leg failed and re-added, removed, added and replaced, the orderly stop and the start (refused with healthy legs missing, which is pending, and, naming the leg the agent leaves out next time, for a removed leg with ENOENT, an unreadable one with EIO and another array's with EINVAL), freeze and delete, a start and a create under the term the freeze lost (EPERM naming the lease); and the refusals of re-add (EALREADY; EINVAL with no usable superblock and for another array's leg; ESTALE for a leg holding the newest superblock; EPERM for a leg removed from this one), remove (EBUSY: the last healthy leg, which the agent never removes, and a filling leg, which is pending) and add (ENOSPC with every slot taken).",
+  "role": "cn",
+  "setup": {
+    "files": [
+      {"name": "leg0", "size_mib": 17},
+      {"name": "leg1", "size_mib": 17},
+      {"name": "leg2", "size_mib": 17},
+      {"name": "leg3", "size_mib": 17},
+      {"name": "leg4", "size_mib": 17},
+      {"name": "leg5", "size_mib": 17}
+    ]
+  },
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg0", "filename": "${file.leg0}", "block_size": 4096},
+      "expect": {"result": "leg0"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg1", "filename": "${file.leg1}", "block_size": 4096},
+      "expect": {"result": "leg1"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg2", "filename": "${file.leg2}", "block_size": 4096},
+      "expect": {"result": "leg2"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg3", "filename": "${file.leg3}", "block_size": 4096},
+      "expect": {"result": "leg3"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg4", "filename": "${file.leg4}", "block_size": 4096},
+      "expect": {"result": "leg4"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg5", "filename": "${file.leg5}", "block_size": 4096},
+      "expect": {"result": "leg5"}
+    },
+    {
+      "note": "a fresh leg: no superblock in either slot",
+      "method": "dnv_mirror_read_superblock",
+      "params": {"bdev": "leg0"},
+      "expect": {
+        "result": {
+          "bdev": "leg0",
+          "slots": [
+            {"slot": 0, "valid": false, "reason": {"$type": "string"}, "unsupported": false},
+            {"slot": 1, "valid": false, "reason": {"$type": "string"}, "unsupported": false}
+          ]
+        }
+      }
+    },
+    {
+      "method": "dnv_mirror_read_superblock",
+      "params": {"bdev": "no-such-bdev"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg1"],
+        "region_size": 1048576,
+        "term": 3,
+        "lease_group": "dnv-0000000000000001-0000000000000005",
+        "uuid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427",
+        "size": 16777216,
+        "wipe": true,
+        "lease_ms": 4000,
+        "deadline_ms": 2000
+      },
+      "expect": {
+        "result": {
+          "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+          "uuid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427",
+          "state": "running",
+          "term": 3,
+          "instance": {"$type": "uuid"},
+          "region_size": 1048576,
+          "region_count": 16,
+          "block_size": 4096,
+          "size": 16777216,
+          "forced": false,
+          "clean_start": false,
+          "legs": {
+            "$len": 4,
+            "$includes": [
+              {"slot": 0, "bdev": "leg0", "state": "healthy", "uuid": {"$type": "uuid"}},
+              {"slot": 1, "bdev": "leg1", "state": "healthy", "uuid": {"$type": "uuid"}},
+              {"slot": 2, "state": "empty"}
+            ]
+          },
+          "lease": {
+            "group": "dnv-0000000000000001-0000000000000005",
+            "term": 3,
+            "held": true,
+            "serving": true
+          }
+        }
+      },
+      "save": {"leg1_uuid": "legs[1].uuid"}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "product_name": "dnv_mirror",
+            "block_size": 4096,
+            "num_blocks": 4096,
+            "uuid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427"
+          }
+        ]
+      }
+    },
+    {
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg2"],
+        "region_size": 1048576,
+        "term": 3,
+        "lease_group": "dnv-0000000000000001-0000000000000005"
+      },
+      "expect": {"error": {"errno": "EEXIST"}}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": [{"state": "running", "term": 3}]}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000009"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "method": "dnv_mirror_read_superblock",
+      "params": {"bdev": "leg0"},
+      "expect": {
+        "result": {
+          "bdev": "leg0",
+          "slots": {
+            "$has": {
+              "valid": true,
+              "array_uuid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427",
+              "term": 3,
+              "own_slot": 0,
+              "own_state": "healthy",
+              "orderly_stop": false,
+              "forced": false,
+              "block_size": 4096,
+              "members": {
+                "$includes": [
+                  {"slot": 0, "state": "healthy"},
+                  {"slot": 1, "state": "healthy"},
+                  {"slot": 2, "uuid": null, "state": "empty"}
+                ]
+              },
+              "forced_start": {"term": 0, "generation": 0, "left_out_mask": 0}
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "dnv_mirror_set_options",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "rate_mib_s": 100,
+        "deadline_ms": 2000
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "token 0: the data bitmap that narrows a resync",
+      "method": "dnv_mirror_set_data_regions",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "token": 0,
+        "region_count": 16,
+        "bitmap": "//8="
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_scrub",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "action": "start"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": [{"scrub": {"active": false, "mismatches": 0}}]},
+      "wait_ms": 20000
+    },
+    {
+      "method": "dnv_mirror_fail_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "leg": "leg1"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {
+        "result": [{"legs": {"$includes": [{"slot": 0, "state": "healthy"}, {"slot": 1, "state": "out"}]}}]
+      },
+      "wait_ms": 10000
+    },
+    {
+      "note": "the last healthy leg is never removed: EBUSY",
+      "method": "dnv_mirror_remove_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "leg": "leg0"
+      },
+      "expect": {"error": {"errno": "EBUSY", "contains": "last healthy"}}
+    },
+    {
+      "note": "a bdev that never was a leg: no usable superblock",
+      "method": "dnv_mirror_readd_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "bdev": "leg2"
+      },
+      "expect": {"error": {"errno": "EINVAL", "contains": "no usable superblock"}}
+    },
+    {
+      "method": "dnv_mirror_readd_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "bdev": "leg1"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "legs": {
+              "$includes": [
+                {"slot": 0, "state": "healthy"},
+                {"slot": 1, "state": "healthy", "uuid": "${leg1_uuid}"}
+              ]
+            }
+          }
+        ]
+      },
+      "wait_ms": 30000
+    },
+    {
+      "note": "a healthy leg again: EALREADY",
+      "method": "dnv_mirror_readd_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "bdev": "leg1"
+      },
+      "expect": {"error": {"errno": "EALREADY"}}
+    },
+    {
+      "method": "dnv_mirror_remove_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "leg": "leg1"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": [{"legs": {"$none": {"bdev": "leg1"}}}]},
+      "wait_ms": 30000
+    },
+    {
+      "note": "gone already: ENOENT, which counts as done",
+      "method": "dnv_mirror_remove_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "leg": "leg1"
+      },
+      "expect": {"error": {"errno": "ENOENT"}}
+    },
+    {
+      "method": "dnv_mirror_add_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "bdev": "leg2"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "a copy waits for the data bitmap: the mirror asks with a token",
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": [{"data_bitmap": {"wanted": true, "token": {"$gt": 0}}}]},
+      "save": {"tok_add": "[0].data_bitmap.token"},
+      "wait_ms": 20000
+    },
+    {
+      "note": "a filling leg is not removed: EBUSY without \"last healthy\", which is pending",
+      "method": "dnv_mirror_remove_leg",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001", "leg": "leg2"},
+      "expect": {"error": {"errno": "EBUSY", "contains": "is filling"}}
+    },
+    {
+      "method": "dnv_mirror_set_data_regions",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "token": "${tok_add}",
+        "region_count": 16,
+        "bitmap": "//8="
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "an answer with a token no longer asked for: ESTALE, the agent asks the store again",
+      "method": "dnv_mirror_set_data_regions",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "token": "${tok_add}",
+        "region_count": 16,
+        "bitmap": "//8="
+      },
+      "expect": {"error": {"errno": "ESTALE"}}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {
+        "result": [{"legs": {"$has": {"bdev": "leg2", "state": "healthy"}}, "data_bitmap": {"wanted": false}}]
+      },
+      "wait_ms": 30000
+    },
+    {
+      "note": "a former leg holds a superblock: refused without wipe",
+      "method": "dnv_mirror_add_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "bdev": "leg1"
+      },
+      "expect": {"error": {"errno": "EEXIST"}}
+    },
+    {
+      "method": "dnv_mirror_add_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "bdev": "leg1",
+        "wipe": true
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "a copy waits for the data bitmap: the mirror asks with a token",
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": [{"data_bitmap": {"wanted": true, "token": {"$gt": 0}}}]},
+      "save": {"tok_wipe": "[0].data_bitmap.token"},
+      "wait_ms": 20000
+    },
+    {
+      "method": "dnv_mirror_set_data_regions",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "token": "${tok_wipe}",
+        "region_count": 16,
+        "bitmap": "//8="
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "legs": {
+              "$includes": [
+                {"bdev": "leg0", "state": "healthy"},
+                {"bdev": "leg1", "state": "healthy"},
+                {"bdev": "leg2", "state": "healthy"}
+              ]
+            }
+          }
+        ]
+      },
+      "wait_ms": 30000
+    },
+    {
+      "note": "three legs: no room for a fourth",
+      "method": "dnv_mirror_add_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "bdev": "leg3",
+        "wipe": true
+      },
+      "expect": {"error": {"errno": "ENOSPC"}}
+    },
+    {
+      "note": "deadline_s 0: no deadline, as the CN agent's replace",
+      "method": "dnv_mirror_replace_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "old": "leg1",
+        "new": "leg3",
+        "deadline_s": 0,
+        "wipe": true
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "a copy waits for the data bitmap: the mirror asks with a token",
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": [{"data_bitmap": {"wanted": true, "token": {"$gt": 0}}}]},
+      "save": {"tok_replace": "[0].data_bitmap.token"},
+      "wait_ms": 20000
+    },
+    {
+      "method": "dnv_mirror_set_data_regions",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "token": "${tok_replace}",
+        "region_count": 16,
+        "bitmap": "//8="
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "legs": {
+              "$includes": [
+                {"bdev": "leg0", "state": "healthy"},
+                {"bdev": "leg2", "state": "healthy"},
+                {"bdev": "leg3", "state": "healthy"}
+              ],
+              "$none": {"bdev": "leg1"}
+            }
+          }
+        ]
+      },
+      "wait_ms": 60000
+    },
+    {
+      "note": "a leg the replace just removed holds the mirror's newest superblock: ESTALE",
+      "method": "dnv_mirror_readd_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "bdev": "leg1"
+      },
+      "expect": {"error": {"errno": "ESTALE", "contains": "not older"}}
+    },
+    {
+      "note": "another array's mirror on leg4, stopped in order",
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000006-0000000000000001",
+        "legs": ["leg4"],
+        "region_size": 1048576,
+        "term": 1,
+        "lease_group": "dnv-0000000000000001-0000000000000006",
+        "size": 16777216
+      },
+      "expect": {"result": {"state": "running", "legs": {"$has": {"bdev": "leg4", "state": "healthy"}}}}
+    },
+    {
+      "method": "dnv_mirror_stop",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000006-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "a leg of another array: EINVAL, which the agent reads with dnv_mirror_read_superblock before a wipe",
+      "method": "dnv_mirror_readd_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "bdev": "leg4"
+      },
+      "expect": {"error": {"errno": "EINVAL", "contains": "another array"}}
+    },
+    {
+      "method": "dnv_mirror_read_superblock",
+      "params": {"bdev": "leg4"},
+      "expect": {
+        "result": {
+          "slots": {
+            "$has": {
+              "valid": true,
+              "term": 1,
+              "orderly_stop": true,
+              "own_slot": 0,
+              "own_state": "healthy",
+              "array_uuid": {"$type": "uuid"}
+            }
+          }
+        }
+      }
+    },
+    {
+      "note": "orderly stop: the mirror goes, its legs say so",
+      "method": "dnv_mirror_stop",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "method": "dnv_mirror_read_superblock",
+      "params": {"bdev": "leg2"},
+      "expect": {"result": {"slots": {"$has": {"valid": true, "term": 3, "orderly_stop": true}}}}
+    },
+    {
+      "note": "a start without one healthy leg is pending: the message names the missing leg UUIDs",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2"],
+        "term": 4,
+        "lease_group": "dnv-0000000000000001-0000000000000005",
+        "lease_ms": 4000,
+        "deadline_ms": 2000
+      },
+      "expect": {"error": {"errno": "EAGAIN", "contains": "healthy legs missing:"}}
+    },
+    {
+      "note": "a leg removed from the array: ENOENT naming it, the agent retries without it",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2", "leg3", "leg1"],
+        "term": 4,
+        "lease_group": "dnv-0000000000000001-0000000000000005"
+      },
+      "expect": {"error": {"errno": "ENOENT", "contains": "leg leg1"}}
+    },
+    {
+      "note": "an unreadable leg (no superblock): EIO naming it",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2", "leg3", "leg5"],
+        "term": 4,
+        "lease_group": "dnv-0000000000000001-0000000000000005"
+      },
+      "expect": {"error": {"errno": "EIO", "contains": "leg leg5"}}
+    },
+    {
+      "note": "a leg of another array: EINVAL naming it",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2", "leg3", "leg4"],
+        "term": 4,
+        "lease_group": "dnv-0000000000000001-0000000000000005"
+      },
+      "expect": {"error": {"errno": "EINVAL", "contains": "leg leg4"}}
+    },
+    {
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2", "leg3"],
+        "term": 4,
+        "lease_group": "dnv-0000000000000001-0000000000000005",
+        "lease_ms": 4000,
+        "deadline_ms": 2000
+      },
+      "expect": {
+        "result": {
+          "state": "running",
+          "term": 4,
+          "forced": false,
+          "clean_start": true,
+          "legs": {
+            "$includes": [
+              {"bdev": "leg0", "state": "healthy"},
+              {"bdev": "leg2", "state": "healthy"},
+              {"bdev": "leg3", "state": "healthy"}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "note": "the removed leg once newer superblocks exist: its own superblock says removed, EPERM",
+      "method": "dnv_mirror_readd_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "bdev": "leg1"
+      },
+      "expect": {"error": {"errno": "EPERM", "contains": "removed"}}
+    },
+    {
+      "method": "dnv_mirror_set_data_regions",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "token": 0,
+        "region_count": 16,
+        "bitmap": "AQA="
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_freeze",
+      "params": {"lease_group": "dnv-0000000000000001-0000000000000005", "term": 4},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": [{"state": "frozen", "lease": {"held": false}}]}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "note": "the freeze lost the group's lease at term 4 for ever: a start under that term is refused with EPERM naming the lease, which the agent reads as its term deposed",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2", "leg3"],
+        "term": 4,
+        "lease_group": "dnv-0000000000000001-0000000000000005",
+        "lease_ms": 4000,
+        "deadline_ms": 2000
+      },
+      "expect": {"error": {"errno": "EPERM", "contains": "the lease of group dnv-0000000000000001-0000000000000005 term 4 is lost"}}
+    },
+    {
+      "note": "a create under the lost term: the same refusal, before any leg is opened",
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2", "leg3"],
+        "region_size": 1048576,
+        "term": 4,
+        "lease_group": "dnv-0000000000000001-0000000000000005",
+        "lease_ms": 4000,
+        "deadline_ms": 2000
+      },
+      "expect": {"error": {"errno": "EPERM", "contains": "the lease of group dnv-0000000000000001-0000000000000005 term 4 is lost"}}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg0"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg1"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg2"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg3"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg4"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg5"}, "expect": {"result": true}}
+  ],
+  "cleanup": [
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg0"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg1"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg2"}},
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000006-0000000000000001"}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg3"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg4"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg5"}}
+  ]
+}
