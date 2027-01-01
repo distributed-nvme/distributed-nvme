@@ -323,6 +323,7 @@ var renderCases = []renderCase{
 		want: `{"migr":{"dst_side_id":"8","migr_id":"4","new_leg":null,` +
 			`"src_side_id":"6","state":"MIGR_STATE_COPYING",` +
 			`"try_to_abort":false},"mirror":{"clean_start":false,` +
+			`"fill_stop":null,` +
 			`"forced":false,"generation":"0","lease":null,"resync":null,` +
 			`"scrub":null,"slot_list":[{"failure":null,` +
 			`"fill":{"done":"3","mode":"FILL_MODE_COPY","total":"8"},` +
@@ -362,13 +363,14 @@ var renderCases = []renderCase{
 			`{"created":false,"data_size":"0","ext_cnt":"0",` +
 			`"forced_start":{"extra_leg_id_list":["6"],"leg_id":"5",` +
 			`"override_list":["FORCED_START_OVERRIDE_OLDER_LEG"],` +
-			`"revision":"12"},` +
+			`"revision":"12"},"forced_term":"0",` +
 			`"grow_epoch":"0","grp_id":"2","leg_list":[],` +
 			`"lineage_ok_list":[],"operator_in_charge":true,` +
 			`"rep_name":"","scrub":null}],"max_growable_size":"0",` +
 			`"meta_grp_list":[` +
 			`{"created":false,"data_size":"0","ext_cnt":"0",` +
-			`"forced_start":null,"grow_epoch":"0","grp_id":"1",` +
+			`"forced_start":null,"forced_term":"0","grow_epoch":"0",` +
+			`"grp_id":"1",` +
 			`"leg_list":[],"lineage_ok_list":[],` +
 			`"operator_in_charge":false,"rep_name":"","scrub":null}],` +
 			`"slice_idx":0,"store_created":false}],"sp_conf":null,` +
@@ -384,7 +386,7 @@ var renderCases = []renderCase{
 		reply: &pb.ForceStartGroupReply{
 			GrpId: 2, Revision: 12,
 		},
-		want: `{"grp_id":"2","revision":"12"}` + "\n",
+		want: `{"carried_grp_id_list":[],"grp_id":"2","revision":"12"}` + "\n",
 	},
 	{
 		// The take-over's reply: the group alone, a uint64 string, with no

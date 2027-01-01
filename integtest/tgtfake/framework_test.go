@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -324,6 +325,65 @@ func TestDnvTgtGetInfoTakesNoParams(t *testing.T) {
 	if e := asTgtError(t, err); e.Code != codeInvalidParams ||
 		e.Message != "dnv_tgt_get_info method requires no parameters" {
 		t.Fatalf("%v", err)
+	}
+}
+
+// dnv_tgt_get_info answers the build the fake plays: each named build's,
+// the build of the binary's own tag when none is named, no member under
+// OmitInfoBuild, and InfoBuild's text where it is given; a fake of
+// BuildTest that answers another build still serves the test build's
+// methods.
+func TestDnvTgtGetInfoAnswersTheBuild(t *testing.T) {
+	own := tgt.BuildProduct
+	if defaultBuild == BuildTest {
+		own = tgt.BuildTest
+	}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name      string
+		opts      Options
+		want      string
+		testCalls bool
+	}{
+		{"test", Options{Build: BuildTest}, tgt.BuildTest, true},
+		{"product", Options{Build: BuildProduct}, tgt.BuildProduct, false},
+		{"the binary's own", Options{}, own, defaultBuild == BuildTest},
+		{"none answered", Options{Build: BuildTest, OmitInfoBuild: true}, "",
+			true},
+		{"another answered", Options{Build: BuildTest,
+			InfoBuild: tgt.BuildProduct}, tgt.BuildProduct, true},
+	} {
+		// New itself, not startFake, which names the test build for a
+		// test that names none.
+		f := New(tc.opts)
+		if err := f.Start(shortDir(t)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		c := tgt.New(f.Socket(), tgt.Options{})
+		t.Cleanup(func() { c.Close() })
+		var raw map[string]json.RawMessage
+		if err := c.Call(ctx, tgt.MethodDnvTgtGetInfo, nil, &raw); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		b, has := raw["build"]
+		if tc.want == "" && has || tc.want != "" &&
+			string(b) != `"`+tc.want+`"` {
+			t.Errorf("%s: build %s (present %v), want %q", tc.name, b, has,
+				tc.want)
+		}
+		info, err := c.DnvTgtGetInfo(ctx)
+		if err != nil || info.Build != tc.want || info.Instance != f.Instance() {
+			t.Errorf("%s: info %+v, %v", tc.name, info, err)
+		}
+		methods, err := c.RpcGetMethods(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if has := slices.Contains(methods, tgt.MethodBdevPassthruCreate); has != tc.testCalls {
+			t.Errorf("%s: serves %s: %v, want %v", tc.name,
+				tgt.MethodBdevPassthruCreate, has, tc.testCalls)
+		}
 	}
 }
 

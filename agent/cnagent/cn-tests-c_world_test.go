@@ -75,13 +75,15 @@ func (o *cwOc) RunCommand(ctx context.Context, name string, args []string,
 }
 
 // cwNode is one CN of the world: its dnv_tgt, its listener, its agent's
-// local store, and the agent's running process (h, nil before the
-// first start).
+// local store, the dialer that answers its agent's DialTcp calls, kept
+// across the agent's restarts, and the agent's running process (h, nil
+// before the first start).
 type cwNode struct {
 	w    *cwWorld
 	fake *tgtfake.Fake
 	tr   *pb.NvmeTrConf
 	dir  string
+	dial *common.FakeDialer
 	h    *harness
 	oc   *cwOc
 }
@@ -139,7 +141,8 @@ func (w *cwWorld) addNode(name string, tr *pb.NvmeTrConf) *cwNode {
 		w.t.Fatal(err)
 	}
 	w.t.Cleanup(func() { f.Close() })
-	return &cwNode{w: w, fake: f, tr: tr, dir: w.t.TempDir()}
+	return &cwNode{w: w, fake: f, tr: tr, dir: w.t.TempDir(),
+		dial: common.NewFakeDialer()}
 }
 
 // addOther adds the pool's other CN, its agent started.
@@ -151,15 +154,19 @@ func (w *cwWorld) addOther() *cwNode {
 }
 
 // start starts a new process of the node's agent over its dnv_tgt and its
-// local store, and runs its start: a client and an OsClient of its own, the
-// fence watch left to the test, and waits of less than a minute that wake
-// every few milliseconds, so that a test that moves the clock sees a wait
-// end at once.
+// local store, and runs its start: a client of its own as the process
+// builds it (TgtConns connections, the converges' share half of them), an
+// OsClient of its own, whose dials the node's dialer answers, the fence
+// watch left to the test, and waits of less than a minute that wake every
+// few milliseconds, so that a test that moves the clock sees a wait end at
+// once.
 func (c *cwNode) start() {
 	t := c.w.t
 	t.Helper()
-	c.oc = &cwOc{OsClient: common.NewLimitedOsClient(0)}
-	client := tgt.New(c.fake.Socket(), tgt.Options{Timeout: 5 * time.Second})
+	c.oc = &cwOc{OsClient: dialOs{OsClient: common.NewLimitedOsClient(0),
+		dial: c.dial}}
+	client := tgt.New(c.fake.Socket(), tgt.Options{Conns: TgtConns,
+		Timeout: 5 * time.Second})
 	ctx, cancel := context.WithCancel(
 		common.WithTraceId(context.Background(), common.NewTraceId()))
 	s := NewCnAgentServer(Options{
@@ -180,7 +187,7 @@ func (c *cwNode) start() {
 		return agent.SleepCtx(ctx, d)
 	}
 	c.h = &harness{t: t, ctx: ctx, cancel: cancel, dir: c.dir, fake: c.fake,
-		client: client, s: s, clock: c.w.clock}
+		client: client, s: s, clock: c.w.clock, dial: c.dial}
 	t.Cleanup(c.h.stop)
 	c.h.start()
 }

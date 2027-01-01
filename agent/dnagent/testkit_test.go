@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,8 +170,10 @@ func sameObs(a, b stamped) bool {
 }
 
 // faultOc is the process's real OsClient with faults a test sets: a path
-// that failWrite or failRead names (by its base name's prefix) fails, and
-// hostName, when set, answers the host name file.
+// that failWrite or failRead names (by its base name's prefix) fails,
+// hostName, when set, answers the host name file, and devNos and sysfs,
+// when set, make a path a block device of that number with those sysfs
+// files (blockDev).
 type faultOc struct {
 	common.OsClient
 	mu        sync.Mutex
@@ -178,6 +181,34 @@ type faultOc struct {
 	failRead  map[string]int
 	readErr   error
 	hostName  func() (string, error)
+	devNos    map[string]string
+	sysfs     map[string]string
+}
+
+// blockDev makes path a whole disk of number devNo to the agent, of the
+// harness's disk size in 4096-byte blocks, whose queue/write_cache reads
+// wc; wc "-" makes that read fail.
+func (o *faultOc) blockDev(path, devNo, wc string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.devNos == nil {
+		o.devNos, o.sysfs = map[string]string{}, map[string]string{}
+	}
+	dir := "/sys/dev/block/" + devNo
+	o.devNos[path] = devNo
+	o.sysfs[dir+"/size"] = fmt.Sprint(uint64(testDiskMiB) << 20 / 512)
+	o.sysfs[dir+"/queue/logical_block_size"] = fmt.Sprint(common.BlockSize)
+	o.sysfs[dir+"/queue/write_cache"] = wc
+}
+
+func (o *faultOc) ReadDevNo(ctx context.Context, path string) (string, error) {
+	o.mu.Lock()
+	devNo, ok := o.devNos[path]
+	o.mu.Unlock()
+	if ok {
+		return devNo, nil
+	}
+	return o.OsClient.ReadDevNo(ctx, path)
 }
 
 // withFaultOc gives the harness a faultOc; a start after it uses it.
@@ -236,9 +267,18 @@ func (o *faultOc) ReadProto(ctx context.Context, path string, msg proto.Message)
 func (o *faultOc) ReadFile(ctx context.Context, path string) (string, error) {
 	o.mu.Lock()
 	fn := o.hostName
+	text, sys := o.sysfs[path]
 	o.mu.Unlock()
 	if fn != nil && path == agent.HostNamePath {
 		return fn()
+	}
+	switch {
+	case sys && text == "-":
+		return "", fmt.Errorf("read %s: %w", path, syscall.EIO)
+	case sys:
+		return text + "\n", nil
+	case strings.HasPrefix(path, "/sys/dev/block/") && o.devNos != nil:
+		return "", &fs.PathError{Op: "open", Path: path, Err: syscall.ENOENT}
 	}
 	return o.OsClient.ReadFile(ctx, path)
 }

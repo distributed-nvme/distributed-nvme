@@ -8,10 +8,13 @@
  * (mirror/design/model/sbmodel.py: exclusions, partial superblock writes,
  * takeovers, the no-anchor and start-retry traces, replace and remove)
  * into rows, plus the refusals of DESIGN 7.2 step 2 and DESIGN_ISSUES 2, 3.
- * F1, F3, F6 name failure cases of mirror/design/REQUIREMENTS.md. The last
- * tests cover the answer of dnv_mirror_read_superblock
- * (module/dnv_mirror_sbjson.c, DESIGN 13): each slot's reason and the
- * whole JSON object, written and parsed with SPDK's JSON library.
+ * F1, F3, F6 name failure cases of mirror/design/REQUIREMENTS.md; tests of
+ * their own cover the expected array UUID, a slot that was not read, the
+ * term floor and the layout checks of an accepted start. The last tests
+ * cover the answer of dnv_mirror_read_superblock
+ * (module/dnv_mirror_sbjson.c, DESIGN 13): each slot's reason, a slot whose
+ * read failed, and the whole JSON object, written and parsed with SPDK's
+ * JSON library.
  */
 
 #include "spdk/stdinc.h"
@@ -505,6 +508,63 @@ test_sb_pick(void)
 	CU_ASSERT(dnv_sb_pick(buf, &out) == -EEXIST);
 }
 
+/*
+ * dnv_sb_pick_slots (DESIGN_ISSUES.md 25): a slot whose read failed counts
+ * as a slot with no valid superblock; both failed is -EIO.
+ */
+static void
+test_sb_pick_slots(void)
+{
+	uint8_t buf[8192], img[8192];
+	struct dnv_sb a, b, out;
+	int rc_ok[2] = { 0, 0 }, rc_a[2] = { -EIO, 0 }, rc_b[2] = { 0, -EIO };
+	int rc_both[2] = { -EIO, -EIO };
+
+	/* Slot A generation 4, slot B generation 5, both valid. */
+	mk_sb(&a, 3, 4, 1, "HH..", 0);
+	mk_sb(&b, 3, 5, 1, "HO..", 0);
+	memset(img, 0, sizeof(img));
+	put_slot(img, &a);
+	put_slot(img, &b);
+
+	memcpy(buf, img, sizeof(buf));
+	CU_ASSERT(dnv_sb_pick_slots(buf, rc_ok, &out) == 0);
+	CU_ASSERT(out.generation == 5);
+
+	/* Slot B unread: A decides; B's bytes are zeros now. */
+	memcpy(buf, img, sizeof(buf));
+	CU_ASSERT(dnv_sb_pick_slots(buf, rc_b, &out) == 0);
+	CU_ASSERT(out.generation == 4);
+	CU_ASSERT(all_zero(buf + 4096, 4096));
+	CU_ASSERT(memcmp(buf, img, 4096) == 0);
+
+	/* Slot A unread: B decides. */
+	memcpy(buf, img, sizeof(buf));
+	CU_ASSERT(dnv_sb_pick_slots(buf, rc_a, &out) == 0);
+	CU_ASSERT(out.generation == 5);
+	CU_ASSERT(all_zero(buf, 4096));
+
+	/* Both unread. */
+	memcpy(buf, img, sizeof(buf));
+	CU_ASSERT(dnv_sb_pick_slots(buf, rc_both, &out) == -EIO);
+
+	/* One unread, the other zero: no superblock. */
+	memset(buf, 0, sizeof(buf));
+	put_slot(buf, &a);
+	CU_ASSERT(dnv_sb_pick_slots(buf, rc_a, &out) == -ENOENT);
+
+	/* One unread, the other of a larger major version. */
+	memcpy(buf, img, sizeof(buf));
+	b.major = 2;
+	put_slot(buf, &b);
+	CU_ASSERT(dnv_sb_pick_slots(buf, rc_a, &out) == -ENOTSUP);
+	/* The unread slot is the one of the larger major: A decides. */
+	memcpy(buf, img, sizeof(buf));
+	put_slot(buf, &b);
+	CU_ASSERT(dnv_sb_pick_slots(buf, rc_b, &out) == 0);
+	CU_ASSERT(out.generation == 4);
+}
+
 static void
 test_sb_key_order(void)
 {
@@ -797,6 +857,20 @@ test_layout_edges(void)
 				     &l) == -EINVAL);
 }
 
+/* DESIGN 7.1 step 3: a create zeroes 1 MiB at the start of the data area,
+ * or the whole data area when it is smaller. */
+static void
+test_create_zero_blocks(void)
+{
+	CU_ASSERT(DNV_MIRROR_CREATE_ZERO_BYTES == 1 * MIB);
+	CU_ASSERT(dnv_create_zero_blocks(1) == 1);
+	CU_ASSERT(dnv_create_zero_blocks(255) == 255);
+	CU_ASSERT(dnv_create_zero_blocks(256) == 256);
+	CU_ASSERT(dnv_create_zero_blocks(257) == 256);
+	CU_ASSERT(dnv_create_zero_blocks(1u << 20) == 256);
+	CU_ASSERT(dnv_create_zero_blocks(UINT64_MAX) == 256);
+}
+
 /* ------------------------------------------------------------------ */
 /* The start rule, as a table                                          */
 /* ------------------------------------------------------------------ */
@@ -812,7 +886,7 @@ struct t_sb {
 /* Leg modifiers. */
 #define M_FOREIGN	0x01	/* its superblock names another array */
 #define M_OWN_REMOVED	0x02	/* its own copy marks its own slot removed */
-#define M_READ_ERR	0x04	/* the 8 KiB read failed */
+#define M_READ_ERR	0x04	/* the leg could not be read (read_rc) */
 #define M_NO_SB		0x08	/* blank: no valid slot */
 #define M_MAJOR2	0x10	/* its newest slot has major version 2 */
 #define M_GEOM		0x20	/* its superblock has another region size */
@@ -1435,6 +1509,10 @@ verdict_errno(enum dnv_start_verdict v)
 		return -EAGAIN;
 	case DNV_START_REFUSE_NO_HEALTHY:
 		return -ENODEV;
+	case DNV_START_REFUSE_SLOT_UNREAD:
+		return -EIO;
+	case DNV_START_REFUSE_FLOOR:
+		return -ERANGE;
 	}
 	return 1;
 }
@@ -1774,7 +1852,7 @@ test_verdict_str(void)
 {
 	int v, w;
 
-	for (v = DNV_START_OK; v <= DNV_START_REFUSE_GEOMETRY; v++) {
+	for (v = DNV_START_OK; v <= DNV_START_REFUSE_FLOOR; v++) {
 		const char *s = dnv_start_verdict_str((enum dnv_start_verdict)v);
 
 		CU_ASSERT(s != NULL && s[0] != '\0');
@@ -1784,8 +1862,277 @@ test_verdict_str(void)
 		}
 	}
 	CU_ASSERT(strcmp(dnv_start_verdict_str(DNV_START_OK), "ok") == 0);
+	/* The texts the agent reads (it leaves a leg out by them). */
+	CU_ASSERT(strcmp(dnv_start_verdict_str(DNV_START_REFUSE_REMOVED),
+			 "leg was removed from the array") == 0);
+	CU_ASSERT(strcmp(dnv_start_verdict_str(DNV_START_REFUSE_FOREIGN),
+			 "leg belongs to another array") == 0);
+	CU_ASSERT(strcmp(dnv_start_verdict_str(DNV_START_REFUSE_SLOT_UNREAD),
+			 "leg has a superblock slot that could not be read; only a forced start "
+			 "from this leg alone may use it") == 0);
+	CU_ASSERT(strcmp(dnv_start_verdict_str(DNV_START_REFUSE_FLOOR),
+			 "the newest superblock among the given legs is older than the group's "
+			 "last forced start") == 0);
 	CU_ASSERT(strcmp(dnv_start_verdict_str((enum dnv_start_verdict)99),
 			 "unknown verdict") == 0);
+}
+
+/* Legs for the tests below: leg i has leg UUID ('L', i) and the default
+ * array ('A', 0) unless the test changes it. */
+static void
+mk_leg(struct dnv_start_leg *leg, int i, const struct dnv_sb *sb)
+{
+	memset(leg, 0, sizeof(*leg));
+	leg->bdev_name = g_leg_names[i];
+	leg->sb = *sb;
+	mk_uuid(&leg->sb.leg_uuid, 'L', (uint8_t)i);
+}
+
+static void
+mk_input(struct dnv_start_input *in, const struct dnv_start_leg *legs, int nlegs, uint64_t term,
+	 bool force)
+{
+	memset(in, 0, sizeof(*in));
+	in->legs = legs;
+	in->nlegs = nlegs;
+	in->term = term;
+	in->force = force;
+	mk_uuid(&in->new_instance, 'I', 77);
+}
+
+/* DESIGN 7.2 step 2: with uuid, the array the start expects; the first leg
+ * of another array is named whatever the other legs carry. */
+static void
+test_start_expected_uuid(void)
+{
+	struct dnv_start_leg legs[3];
+	struct dnv_start_input in;
+	struct dnv_start_result res;
+	struct dnv_sb S;
+	struct spdk_uuid x, y;
+	int i;
+
+	mk_sb(&S, 2, 5, 1, "HHH.", 0);
+	mk_uuid(&x, 'A', 0);
+	mk_uuid(&y, 'A', 1);
+	for (i = 0; i < 3; i++) {
+		mk_leg(&legs[i], i, &S);
+	}
+
+	/* Two legs of X, one of Y, uuid X: Y's leg is named. */
+	legs[1].sb.array_uuid = y;
+	mk_input(&in, legs, 3, 3, false);
+	in.has_uuid = true;
+	in.uuid = x;
+	CU_ASSERT(dnv_start_decide(&in, &res) == -EINVAL);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_FOREIGN && res.bad_leg == 1);
+
+	/* One leg of X, two of Y, uuid X: the first Y leg is named. */
+	legs[2].sb.array_uuid = y;
+	CU_ASSERT(dnv_start_decide(&in, &res) == -EINVAL);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_FOREIGN && res.bad_leg == 1);
+	/* Without uuid the majority decides: the X leg is named. */
+	in.has_uuid = false;
+	CU_ASSERT(dnv_start_decide(&in, &res) == -EINVAL);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_FOREIGN && res.bad_leg == 0);
+
+	/* Every leg of Y, uuid X: leg 0 is named. */
+	legs[0].sb.array_uuid = y;
+	in.has_uuid = true;
+	CU_ASSERT(dnv_start_decide(&in, &res) == -EINVAL);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_FOREIGN && res.bad_leg == 0);
+	/* ... and the same legs start without uuid. */
+	in.has_uuid = false;
+	CU_ASSERT(dnv_start_decide(&in, &res) == 0);
+
+	/* uuid X, every leg X: the start passes. */
+	for (i = 0; i < 3; i++) {
+		legs[i].sb.array_uuid = x;
+	}
+	in.has_uuid = true;
+	CU_ASSERT(dnv_start_decide(&in, &res) == 0);
+	CU_ASSERT(res.verdict == DNV_START_OK && res.healthy_mask == 0x7);
+	CU_ASSERT(uuid_eq(&res.start_sb.array_uuid, &x));
+}
+
+/*
+ * DESIGN 7.2 step 2, 7.4, DESIGN_ISSUES.md 25: a leg with a slot that was
+ * not read is kept healthy only by a forced start that keeps it alone.
+ */
+static void
+test_start_slot_unread(void)
+{
+	struct dnv_start_leg legs[2];
+	struct dnv_start_input in;
+	struct dnv_start_result res;
+	struct dnv_sb S, older;
+
+	/* Two legs healthy in S, leg 1 with an unread slot: refused, naming
+	 * it, with and without force. */
+	mk_sb(&S, 4, 9, 1, "HH..", 0);
+	mk_leg(&legs[0], 0, &S);
+	mk_leg(&legs[1], 1, &S);
+	legs[1].slot_unread = true;
+	mk_input(&in, legs, 2, 4, false);
+	CU_ASSERT(dnv_start_decide(&in, &res) == -EIO);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_SLOT_UNREAD && res.bad_leg == 1);
+	mk_input(&in, legs, 2, 5, true);
+	CU_ASSERT(dnv_start_decide(&in, &res) == -EIO);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_SLOT_UNREAD && res.bad_leg == 1);
+
+	/* The one healthy leg of S with an unread slot, no force: refused. */
+	mk_sb(&S, 4, 9, 1, "HO..", 0);
+	mk_leg(&legs[0], 0, &S);
+	mk_leg(&legs[1], 1, &S);
+	legs[0].slot_unread = true;
+	mk_input(&in, legs, 2, 4, false);
+	CU_ASSERT(dnv_start_decide(&in, &res) == -EIO);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_SLOT_UNREAD && res.bad_leg == 0);
+	mk_input(&in, legs, 1, 4, false);
+	CU_ASSERT(dnv_start_decide(&in, &res) == -EIO);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_SLOT_UNREAD && res.bad_leg == 0);
+
+	/* A forced start given only that leg while S calls two legs healthy:
+	 * it starts from that leg alone; the other is left out. */
+	mk_sb(&S, 4, 9, 1, "HH..", 0);
+	mk_leg(&legs[0], 0, &S);
+	legs[0].slot_unread = true;
+	mk_input(&in, legs, 1, 5, true);
+	CU_ASSERT(dnv_start_decide(&in, &res) == 0);
+	CU_ASSERT(res.verdict == DNV_START_OK && res.healthy_mask == 0x1);
+	CU_ASSERT(res.missing_mask == 0x2 && res.start_sb.forced.left_out_mask == 0x2);
+	CU_ASSERT(res.start_sb.members[1].state == DNV_SB_MEMBER_OUT);
+
+	/* S with A healthy and B out, B with an unread slot, no force: B is
+	 * marked out and A alone decides, clean as S says. */
+	mk_sb(&S, 4, 9, 1, "HO..", ORD);
+	mk_sb(&older, 4, 6, 1, "HH..", 0);
+	mk_leg(&legs[0], 0, &S);
+	mk_leg(&legs[1], 1, &older);
+	legs[1].slot_unread = true;
+	mk_input(&in, legs, 2, 4, false);
+	CU_ASSERT(dnv_start_decide(&in, &res) == 0);
+	CU_ASSERT(res.verdict == DNV_START_OK && res.healthy_mask == 0x1);
+	CU_ASSERT(res.given_out_mask == 0x2);
+	CU_ASSERT(res.clean);
+	/* The same with A unread too: A is healthy, refused. */
+	legs[0].slot_unread = true;
+	CU_ASSERT(dnv_start_decide(&in, &res) == -EIO);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_SLOT_UNREAD && res.bad_leg == 0);
+}
+
+/* The layout checks of an accepted start (dnv_start_layout_check), shared by
+ * the start and its dry run. */
+static void
+test_start_layout_check(void)
+{
+	struct dnv_start_leg legs[2];
+	struct dnv_start_input in;
+	struct dnv_start_result res;
+	struct dnv_sb S;
+	uint64_t blocks[2];
+	char msg[256];
+	int bad;
+
+	mk_sb(&S, 1, 3, 1, "HH..", 0);
+	mk_leg(&legs[0], 0, &S);
+	mk_leg(&legs[1], 1, &S);
+	mk_input(&in, legs, 2, 2, false);
+	CU_ASSERT_FATAL(dnv_start_decide(&in, &res) == 0);
+
+	/* A good layout: data offset 256 blocks, 262144 blocks of data. */
+	blocks[0] = blocks[1] = 256 + 262144;
+	CU_ASSERT(dnv_start_layout_check(&res, blocks, g_leg_names, 2, &bad, msg,
+					 sizeof(msg)) == 0);
+	CU_ASSERT(bad == -1 && msg[0] == '\0');
+
+	/* A leg smaller than the layout is named. */
+	blocks[1] = 256 + 262144 - 1;
+	CU_ASSERT(dnv_start_layout_check(&res, blocks, g_leg_names, 2, &bad, msg,
+					 sizeof(msg)) == -EINVAL);
+	CU_ASSERT(bad == 1);
+	CU_ASSERT(strcmp(msg, "start refused: leg leg1 is smaller than the mirror's layout") == 0);
+	blocks[1] = blocks[0];
+
+	/* A leg with no slot. */
+	res.leg_slot[0] = -1;
+	CU_ASSERT(dnv_start_layout_check(&res, blocks, g_leg_names, 2, &bad, msg,
+					 sizeof(msg)) == -EINVAL);
+	CU_ASSERT(bad == 0 && strcmp(msg, "start refused: leg leg0 has no slot") == 0);
+	res.leg_slot[0] = 0;
+
+	/* A data offset that leaves no room for the saved-map area: 1024
+	 * regions need one block per map, so the positions block is block 7. */
+	res.S.data_offset_blocks = 7;
+	CU_ASSERT(dnv_start_layout_check(&res, blocks, g_leg_names, 2, &bad, msg,
+					 sizeof(msg)) == -EINVAL);
+	CU_ASSERT(bad == -1);
+	CU_ASSERT(strcmp(msg, "start refused: the data offset leaves no room for the saved-map "
+			 "area") == 0);
+	res.S.data_offset_blocks = 8;
+	CU_ASSERT(dnv_start_layout_check(&res, blocks, g_leg_names, 2, &bad, msg,
+					 sizeof(msg)) == 0);
+
+	/* A geometry the mirror cannot take. */
+	res.S.data_offset_blocks = 256;
+	res.S.region_blocks = 0;
+	CU_ASSERT(dnv_start_layout_check(&res, blocks, g_leg_names, 2, &bad, msg,
+					 sizeof(msg)) == -EINVAL);
+	CU_ASSERT(strcmp(msg, "start refused: the superblock's geometry is invalid") == 0);
+	res.S.region_blocks = 256;
+	res.S.block_size = 512;
+	CU_ASSERT(dnv_start_layout_check(&res, blocks, g_leg_names, 2, &bad, msg,
+					 sizeof(msg)) == -EINVAL);
+}
+
+/* DESIGN 7.2 step 3a: the floor of the group's last forced start. */
+static void
+test_start_min_term(void)
+{
+	struct dnv_start_leg legs[3];
+	struct dnv_start_input in;
+	struct dnv_start_result res;
+	struct dnv_sb S;
+
+	/* Two legs whose newest superblock is of term 7. */
+	mk_sb(&S, 7, 12, 1, "HH..", 0);
+	mk_leg(&legs[0], 0, &S);
+	mk_leg(&legs[1], 1, &S);
+	mk_input(&in, legs, 2, 10, false);
+	in.min_term = 9;
+	CU_ASSERT(dnv_start_decide(&in, &res) == -ERANGE);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_FLOOR && res.bad_leg == -1);
+	CU_ASSERT(res.s_leg == 0 && res.S.term == 7);
+
+	in.min_term = 7;
+	CU_ASSERT(dnv_start_decide(&in, &res) == 0);
+	in.min_term = 0;
+	CU_ASSERT(dnv_start_decide(&in, &res) == 0);
+
+	/* A forced start ignores the floor. */
+	mk_input(&in, legs, 2, 10, true);
+	in.min_term = 9;
+	CU_ASSERT(dnv_start_decide(&in, &res) == 0);
+	CU_ASSERT(res.verdict == DNV_START_OK);
+
+	/* A leg the array removed is named first. */
+	mk_sb(&S, 7, 12, 1, "HHR.", 0);
+	mk_leg(&legs[0], 0, &S);
+	mk_leg(&legs[1], 1, &S);
+	mk_leg(&legs[2], 2, &S);
+	mk_input(&in, legs, 3, 10, false);
+	in.min_term = 9;
+	CU_ASSERT(dnv_start_decide(&in, &res) == -ENOENT);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_REMOVED && res.bad_leg == 2);
+
+	/* The floor comes before "healthy legs missing". */
+	mk_input(&in, legs, 1, 10, false);
+	in.min_term = 9;
+	CU_ASSERT(dnv_start_decide(&in, &res) == -ERANGE);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_FLOOR);
+	in.min_term = 0;
+	CU_ASSERT(dnv_start_decide(&in, &res) == -EAGAIN);
+	CU_ASSERT(res.verdict == DNV_START_REFUSE_MISSING);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2213,15 +2560,22 @@ ut_answer_write(void *cb_ctx, const void *data, size_t size)
 }
 
 static void
-ut_answer_of(struct ut_answer *a, const char *bdev, const uint8_t *buf8k)
+ut_answer_of_mask(struct ut_answer *a, const char *bdev, const uint8_t *buf8k,
+		  uint8_t unread_mask)
 {
 	struct spdk_json_write_ctx *w;
 
 	memset(a, 0, sizeof(*a));
 	w = spdk_json_write_begin(ut_answer_write, a, 0);
 	CU_ASSERT_FATAL(w != NULL);
-	dnv_sb_write_answer(w, bdev, buf8k);
+	dnv_sb_write_answer(w, bdev, buf8k, unread_mask);
 	CU_ASSERT(spdk_json_write_end(w) == 0);
+}
+
+static void
+ut_answer_of(struct ut_answer *a, const char *bdev, const uint8_t *buf8k)
+{
+	ut_answer_of_mask(a, bdev, buf8k, 0);
 }
 
 /* The text is one JSON value and nothing else. */
@@ -2287,8 +2641,10 @@ test_sb_answer_valid(void)
 		 "{\"slot\":2,\"uuid\":\"%s\",\"state\":\"removed\"},"
 		 "{\"slot\":3,\"uuid\":null,\"state\":\"empty\"}],"
 		 "\"forced_start\":{\"term\":6,\"generation\":3,\"left_out_mask\":4},"
-		 "\"saved\":{\"term\":7,\"instance\":\"%s\",\"generation\":2,\"maps_present\":3}},"
-		 "{\"slot\":1,\"valid\":false,\"reason\":\"no magic\",\"unsupported\":false}]}",
+		 "\"saved\":{\"term\":7,\"instance\":\"%s\",\"generation\":2,\"maps_present\":3},"
+		 "\"unread\":false},"
+		 "{\"slot\":1,\"valid\":false,\"reason\":\"no magic\",\"unsupported\":false,"
+		 "\"unread\":false}]}",
 		 ut_uuid_str(&sb.array_uuid, au), ut_uuid_str(&sb.leg_uuid, lu),
 		 ut_uuid_str(&sb.instance, iu), ut_uuid_str(&sb.members[0].uuid, m0),
 		 ut_uuid_str(&sb.members[1].uuid, m1), ut_uuid_str(&sb.members[2].uuid, m2),
@@ -2305,7 +2661,7 @@ test_sb_answer_valid(void)
 	ut_answer_of(&a, "leg0", buf);
 	CU_ASSERT(ut_answer_parses(&a));
 	CU_ASSERT(strstr(a.text, "{\"bdev\":\"leg0\",\"slots\":[{\"slot\":0,\"valid\":false,"
-			 "\"reason\":\"no magic\",\"unsupported\":false},"
+			 "\"reason\":\"no magic\",\"unsupported\":false,\"unread\":false},"
 			 "{\"slot\":1,\"valid\":true,") == a.text);
 	CU_ASSERT(strstr(a.text, "\"generation\":3,") != NULL);
 
@@ -2328,7 +2684,7 @@ test_sb_answer_valid(void)
 	CU_ASSERT(strstr(a.text, "\"forced_start\":{\"term\":0,\"generation\":0,"
 			 "\"left_out_mask\":0}") != NULL);
 	CU_ASSERT(strstr(a.text, "{\"slot\":0,\"valid\":false,\"reason\":\"no magic\","
-			 "\"unsupported\":false}") != NULL);
+			 "\"unsupported\":false,\"unread\":false}") != NULL);
 }
 
 /* Slots that do not decode: each with its reason; both always answered. */
@@ -2353,9 +2709,10 @@ test_sb_answer_invalid(void)
 	snprintf(want, sizeof(want),
 		 "{\"bdev\":\"EE_M1\",\"slots\":["
 		 "{\"slot\":0,\"valid\":false,"
-		 "\"reason\":\"bad CRC (stored 0x%08x, computed 0x%08x)\",\"unsupported\":false},"
+		 "\"reason\":\"bad CRC (stored 0x%08x, computed 0x%08x)\",\"unsupported\":false,"
+		 "\"unread\":false},"
 		 "{\"slot\":1,\"valid\":false,\"reason\":\"major version 2 > 1\","
-		 "\"unsupported\":true}]}",
+		 "\"unsupported\":true,\"unread\":false}]}",
 		 (uint32_t)rd_le(buf + 12, 4), ref_crc(buf, 12));
 	CU_ASSERT(strcmp(a.text, want) == 0);
 	if (strcmp(a.text, want) != 0) {
@@ -2375,15 +2732,65 @@ test_sb_answer_invalid(void)
 	CU_ASSERT(ut_answer_parses(&a));
 	CU_ASSERT(strcmp(a.text, "{\"bdev\":\"EE_M1\",\"slots\":["
 			 "{\"slot\":0,\"valid\":false,\"reason\":\"bad magic\","
-			 "\"unsupported\":false},"
+			 "\"unsupported\":false,\"unread\":false},"
 			 "{\"slot\":1,\"valid\":false,\"reason\":\"major version 0\","
-			 "\"unsupported\":false}]}") == 0);
+			 "\"unsupported\":false,\"unread\":false}]}") == 0);
 
 	/* A bdev name is written as a JSON string, escaped. */
 	memset(buf, 0, sizeof(buf));
 	ut_answer_of(&a, "a\"b", buf);
 	CU_ASSERT(ut_answer_parses(&a));
 	CU_ASSERT(strstr(a.text, "{\"bdev\":\"a\\\"b\",") == a.text);
+}
+
+/* DESIGN 13: a slot whose read failed is answered as unread; every other
+ * slot says "unread": false. */
+static void
+test_sb_answer_unread(void)
+{
+	static struct ut_answer a;
+	uint8_t buf[8192];
+	struct dnv_sb sb;
+	const char *unread0 = "{\"slot\":0,\"valid\":false,\"reason\":\"read error\","
+			      "\"unsupported\":false,\"unread\":true}";
+	const char *unread1 = "{\"slot\":1,\"valid\":false,\"reason\":\"read error\","
+			      "\"unsupported\":false,\"unread\":true}";
+
+	/* Valid superblocks in both slots. */
+	mk_sb(&sb, 3, 4, 1, "HH..", 0);
+	memset(buf, 0, sizeof(buf));
+	put_slot(buf, &sb);
+	sb.generation = 5;
+	put_slot(buf, &sb);
+
+	/* Slot A unread: its bytes are not decoded; slot B is. */
+	ut_answer_of_mask(&a, "leg0", buf, 0x1);
+	CU_ASSERT(ut_answer_parses(&a));
+	CU_ASSERT(strstr(a.text, unread0) != NULL);
+	CU_ASSERT(strstr(a.text, "{\"slot\":1,\"valid\":true,") != NULL);
+	CU_ASSERT(strstr(a.text, "\"generation\":5,") != NULL);
+	CU_ASSERT(strstr(a.text, "\"generation\":4,") == NULL);
+	CU_ASSERT(strstr(a.text, "\"unread\":false}]}") != NULL);
+
+	/* Slot B unread. */
+	ut_answer_of_mask(&a, "leg0", buf, 0x2);
+	CU_ASSERT(ut_answer_parses(&a));
+	CU_ASSERT(strstr(a.text, "{\"bdev\":\"leg0\",\"slots\":[{\"slot\":0,\"valid\":true,") ==
+		  a.text);
+	CU_ASSERT(strstr(a.text, "\"unread\":false},") != NULL);
+	CU_ASSERT(strstr(a.text, unread1) != NULL);
+
+	/* Both unread (the call itself answers -EIO then; the writer still
+	 * writes both). */
+	ut_answer_of_mask(&a, "leg0", buf, 0x3);
+	CU_ASSERT(ut_answer_parses(&a));
+	CU_ASSERT(strstr(a.text, unread0) != NULL && strstr(a.text, unread1) != NULL);
+
+	/* None unread: both valid, each with "unread": false. */
+	ut_answer_of_mask(&a, "leg0", buf, 0);
+	CU_ASSERT(strstr(a.text, "\"unread\":true") == NULL);
+	CU_ASSERT(strstr(a.text, "\"unread\":false},{\"slot\":1,") != NULL);
+	CU_ASSERT(strstr(a.text, "\"unread\":false}]}") != NULL);
 }
 
 int
@@ -2407,16 +2814,22 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_sb_magic_and_versions);
 	CU_ADD_TEST(suite, test_sb_slot_of_gen);
 	CU_ADD_TEST(suite, test_sb_pick);
+	CU_ADD_TEST(suite, test_sb_pick_slots);
 	CU_ADD_TEST(suite, test_sb_key_order);
 	CU_ADD_TEST(suite, test_sb_masks_and_slots);
 	CU_ADD_TEST(suite, test_sb_same);
 	CU_ADD_TEST(suite, test_map_area_blocks);
 	CU_ADD_TEST(suite, test_layout_design_examples);
 	CU_ADD_TEST(suite, test_layout_edges);
+	CU_ADD_TEST(suite, test_create_zero_blocks);
 	CU_ADD_TEST(suite, test_start_table);
 	CU_ADD_TEST(suite, test_start_sb_fields);
 	CU_ADD_TEST(suite, test_forced_fresh_term_outranks);
 	CU_ADD_TEST(suite, test_verdict_str);
+	CU_ADD_TEST(suite, test_start_expected_uuid);
+	CU_ADD_TEST(suite, test_start_slot_unread);
+	CU_ADD_TEST(suite, test_start_layout_check);
+	CU_ADD_TEST(suite, test_start_min_term);
 	CU_ADD_TEST(suite, test_map_block_roundtrip);
 	CU_ADD_TEST(suite, test_map_block_rejects);
 	CU_ADD_TEST(suite, test_map_positions);
@@ -2425,6 +2838,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_sb_check_reasons);
 	CU_ADD_TEST(suite, test_sb_answer_valid);
 	CU_ADD_TEST(suite, test_sb_answer_invalid);
+	CU_ADD_TEST(suite, test_sb_answer_unread);
 
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();

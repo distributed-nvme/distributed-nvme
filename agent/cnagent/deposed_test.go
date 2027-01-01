@@ -428,7 +428,7 @@ func TestLifecycleFenceWatch(t *testing.T) {
 				}
 			}
 			h.fake.ResetCalls()
-			h.s.fenceRound(h.ctx)
+			h.runFenceRound()
 			left := lcLeft(h, st)
 			gone := !slices.Contains(left, "mirror") && !slices.Contains(left, "store") &&
 				!slices.Contains(left, "ctrlr") && !slices.Contains(left, "base")
@@ -453,12 +453,12 @@ func TestLifecycleFenceWatchSkipsABusyCntlr(t *testing.T) {
 	}
 	lock := h.s.locks.Obj(testKey)
 	lock.Lock()
-	h.s.fenceRound(h.ctx)
+	h.runFenceRound()
 	lock.Unlock()
 	if left := lcLeft(h, st); !slices.Contains(left, "mirror") {
 		t.Errorf("a busy cntlr was torn down: %v", left)
 	}
-	h.s.fenceRound(h.ctx)
+	h.runFenceRound()
 	if left := lcLeft(h, st); slices.Contains(left, "mirror") {
 		t.Errorf("the next round left the stack: %v", left)
 	}
@@ -495,7 +495,7 @@ func TestLifecycleFenceWatchReportsTheDeposition(t *testing.T) {
 	if err := h.fake.LoseLease(st.mirrors[1]); err != nil {
 		t.Fatal(err)
 	}
-	h.s.fenceRound(h.ctx)
+	h.runFenceRound()
 	h.s.mu.Lock()
 	obs := held.obs.LatestLocked()
 	h.s.mu.Unlock()
@@ -547,7 +547,7 @@ func TestLifecycleFenceWatchLeavesALowerTerm(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.fake.ResetCalls()
-	h.s.fenceRound(h.ctx)
+	h.runFenceRound()
 	if muts := lcMutations(h); len(muts) != 0 {
 		t.Errorf("the watch acted on a lower term: %v", muts)
 	}
@@ -568,7 +568,9 @@ func TestLifecycleFenceWatchJudgesUnderTheLock(t *testing.T) {
 	lock := h.s.locks.Obj(testKey)
 	h.s.locks.Node().RLock()
 	lock.Lock()
-	h.s.fenceCntlr(h.ctx, testKey, held)
+	if f := h.s.fenceCntlr(h.ctx, testKey, held); f != nil {
+		t.Errorf("the watch stopped a healthy stack (lost %v)", f.bad)
+	}
 	lock.Unlock()
 	h.s.locks.Node().RUnlock()
 	if muts := lcMutations(h); len(muts) != 0 {
@@ -619,7 +621,7 @@ func lcDeposeAndRestart(w *tbWorld, req *pb.SyncupCntlrRequest,
 	if err := w.fake.LoseLease(w.names().mirrors[1]); err != nil {
 		w.t.Fatal(err)
 	}
-	w.s.fenceRound(w.ctx)
+	w.runFenceRound()
 	if w.held().deposed != 5 {
 		w.t.Fatalf("the watch did not depose term 5: %d", w.held().deposed)
 	}

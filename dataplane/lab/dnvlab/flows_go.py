@@ -2,9 +2,10 @@
 # Copyright (c) 2026 dnv authors
 """The cases of the Go agents' own rules on the data plane, and of the faults the agents meet
 there: each a case of the lane suite "lab" (lab/tests/run_lab.py registers them through
-register(); lab.<case> runs flows_go.<case>), all recorded at one slice. The first five are the
-agents' core rules (GO_CORE): an agent's restart and its dnv_tgt's, the reply codes, the planned
-handover's hold and flip, the creation that never builds over what may exist.
+register(); lab.<case> runs flows_go.<case>), all recorded at one slice, and shared_volume at four
+slices too. The first five are the agents' core rules (GO_CORE): an agent's restart and its
+dnv_tgt's, the reply codes, the planned handover's hold and flip, the creation that never builds
+over what may exist.
 
   agent_restart         every agent killed (kill -9) and started again over its local store while
                         its dnv_tgt serves on, under the host process's journaled load, a snapshot
@@ -89,16 +90,55 @@ handover's hold and flip, the creation that never builds over what may exist.
   release_unserved      (open_questions.md A1) a HOLD sent to a primary whose term is not served:
                         its mirrors deleted, none stopped in order; the next primary's start is
                         unclean and waits a lease
-  forced_start_once     a forced start whose call fails is tried once per group and term (the made
+  forced_start_once     a forced start refused before any write (the leg it names cannot be read)
+                        is tried again at every converge of its term, its row says so; one whose
+                        call fails after its write is tried once per group and term (the made
                         file), across syncups and an agent restart; the next term's confirmation
                         tries it again
   clone_agent_restart   the destination primary's agent killed in mid-hydration with dnv_tgt alive:
                         the host's load goes on without failure, the new agent's hydrator goes on
                         from the lvols' map (nothing hydrated twice) and the clone detaches with the
-                        source's data
+                        source's data; the new agent sends every slice's detach, each answered,
+                        before it reports the clone detached
   dn_partition          a probe DN agent over a partition of a loop device (aio, 4096-byte sectors):
                         its size, its store made and loaded again; a partition of 512-byte sectors
                         refused without blk4k
+  crafted_store_image   a new slice over extents a deleted pool's data side had, which hold a
+                        crafted store super block (bsinspect.py craft: cluster_size 0, a valid
+                        signature and CRC), written by the kernel host at every 4 KiB of a volume
+                        over the whole store, the pool deleted with that volume in it (its store
+                        abandoned, so no unmap reaches the sides): a spacer lvol on each DN puts
+                        the new metadata sides there (checked before they are provisioned); the
+                        new metadata mirror's create zeroes the start of its data area, so the
+                        primary's first load answers "no valid store" (-84) without parsing the
+                        block (its dnv_tgt logs no "Super block layout:" line) and the store is
+                        created; no controller node's dnv_tgt restarts, and the new pool serves
+                        the kernel host
+  gate_hold_resumed     one leg per group, a gate hold of 3 s, an error bdev under the data side,
+                        the scripted worker idle: (a) one write the error bdev fails holds the
+                        primary's gate, and the primary's own gate watch resumes it within 5 s with
+                        one dnv_gate_resume (event gate_watch_resumed, why error), the write ends
+                        without error well within the hold, no syncup, the pool's revision kept;
+                        (b) two failures: the watch resumes the first, the replayed write fails
+                        again and holds again, which the watch leaves alone; at the hold's deadline
+                        the gate fails every IO, and the watch sets pass again once (why
+                        hold_deadline); the journaled load goes on and verifies. Slice 0's concat
+                        counts each failure on the data group's mirror (1, then 3), the one
+                        problem the pool's soundness names at the end; a planned handover to the
+                        standby, whose own concat counts none, and the load goes on there
+  shared_volume         pool p1, volume v1 exported twice, by a namespace in each of two
+                        subsystems: on the primary both gates active on the volume's one bdev
+                        (the lvol at one slice, the stripe over several), claimed
+                        read_many_write_shared; each host sees two devices; a pattern written
+                        through either namespace reads through the other at both hosts;
+                        journaled loads on disjoint ranges of the two (the host process on the
+                        first, the kernel host on the second); a snapshot of v1 under both: its
+                        barrier's snapshot_suspended names both gates, each gate suspended once,
+                        no IO fails, the snapshot reads each range as its journal had it at the
+                        barrier, each journal reads clean through the other namespace too; the
+                        first namespace parked: its drain reported, its gate fail_all, the second
+                        gate untouched and its load going on; unparked; the first namespace
+                        deleted: its gate goes, the second serves on the still claimed bdev
 
 Every case ends as the lab's cases do (flows.finish: every pool sound, the hosts off, everything
 deleted, nothing left on any node), measures its pauses (logged as "pause_s=<s>", saved under
@@ -114,11 +154,14 @@ import time
 from . import PYTHON_DIR  # noqa: F401  (sets sys.path)
 from . import faults, faults_m6, flows, flows_m7, flows_m10, flows_m11, goagents, legflows
 from . import loads, model, names, pbconv, world
+from . import host as lhost
+from . import inspect as linspect
 from . import failover as fo
 from . import rpc as lrpc
 from . import sizes as sz
 from . import status as lstatus
-import common  # noqa: E402  (mirror/test/harness)
+import checker  # noqa: E402  (mirror/test/harness)
+import common  # noqa: E402
 from common import TestFail, check, log  # noqa: E402
 
 MiB = sz.MiB
@@ -145,7 +188,8 @@ PROBE_CN_PORT = 4440            # a probe CN agent's listener port (it makes no 
 PROBE_DISK_BYTES = 512 * MiB    # a probe DN agent's image (reply_codes)
 PROBE_WAIT_S = 60.0
 TMPFS_KIB = 1024                # store_full, reply_codes: the full local store's tmpfs
-STALE_SB_OFFSET = 4096 + 64     # non_destructive_create (e): a byte inside superblock slot B
+STALE_SB_OFFSET = 64            # non_destructive_create (e): the byte corrupted in each read
+STALE_SB_READS = 2              # (e): the reads corrupted: the superblock read's slot A, slot B
 SB_SIGNATURE = b'SPDKBLOB'      # the blobstore super block's first bytes
 DN_SIGNATURE_BYTES = 8
 HANDOVER_LONG_LEASE_MS = 12000  # handover_waits_served (b): a lease longer than the A1 bound
@@ -165,6 +209,9 @@ WHY_REMADE = 'never completed'                  # the create's why of a create m
 STORE_REFUSED = 'finds no valid store, and the node reported its store before'
 STATE_RUNNING = 'MIRROR_STATE_RUNNING'
 STATE_FROZEN = 'MIRROR_STATE_FROZEN'
+# the start of every refusal of dnv_mirror_start before its first superblock write
+# (tgt.MirrorNothingWritten)
+MIRROR_NOTHING_WRITTEN = 'nothing written: '
 
 
 # -- pure parts (lab/tests/unit/test_flows_go.py) -------------------------------------------------
@@ -188,16 +235,27 @@ def mirror_calls(recs, mirrors):
 
 
 def forced_starts(recs, mirror):
-    """[(term, failed)] of the forced starts (dnv_mirror_start with force true) of mirror among
-    an agent's "tgt rpc" records, in their order: the term each named and whether it failed."""
+    """[(term, outcome)] of the forced starts (dnv_mirror_start with force true) of mirror among
+    an agent's "tgt rpc" records, in their order, a forced start's dry run (dry_run true: the
+    InspectGrp of a confirmation) left out: the term each named and how it ended: 'ok' (a
+    status), 'unwritten' (an answered refusal whose message begins with MIRROR_NOTHING_WRITTEN:
+    the mirror refused it before any superblock write) or 'failed' (any other error, a call
+    that did not answer among them)."""
     out = []
     for rec in recs:
         if rec.get('method') != 'dnv_mirror_start':
             continue
         prm = flows.rpc_params(rec)
-        if prm.get('name') != mirror or not prm.get('force'):
+        if prm.get('name') != mirror or not prm.get('force') or prm.get('dry_run'):
             continue
-        out.append((int(prm.get('term') or 0), bool(rec.get('error'))))
+        err = rec.get('error')
+        how = 'ok'
+        if err:
+            msg = str(err.get('message') or '') if isinstance(err, dict) else str(err)
+            answered = isinstance(err, dict) and err.get('code') is not None
+            how = 'unwritten' if answered and msg.startswith(
+                'dnv_mirror_start: ' + MIRROR_NOTHING_WRITTEN) else 'failed'
+        out.append((int(prm.get('term') or 0), how))
     return out
 
 
@@ -339,9 +397,10 @@ def pause_entry(stats):
 
 
 def probe_command(binary, role, sock, gaddr, addr, port, store, log_level, disk=None,
-                  disk_kind='aio', blk4k=False, hold_dir=None):
+                  disk_kind='aio', blk4k=False, hold_dir=None, leg_src_addr=None):
     """A probe agent's command line (an agent no record names, beside a node's dnv_tgt), as
-    world.World.agent_command makes a node's."""
+    world.World.agent_command makes a node's: a CN probe given leg_src_addr starts with
+    --leg-src-addr that address."""
     cmd = [binary, role]
     if role == 'dn':
         cmd += ['--disk', disk, '--disk-kind', disk_kind]
@@ -350,6 +409,8 @@ def probe_command(binary, role, sock, gaddr, addr, port, store, log_level, disk=
     cmd += ['--tgt-socket', sock, '--grpc-network', 'tcp', '--grpc-address', gaddr,
             '--tr-type', 'tcp', '--adr-fam', 'ipv4', '--tr-addr', addr, '--tr-svc-id', str(port),
             '--local-store', store, '--log-level', log_level]
+    if role == 'cn' and leg_src_addr:
+        cmd += ['--leg-src-addr', leg_src_addr]
     if role == 'cn' and hold_dir:
         cmd += ['--test-hold-dir', hold_dir]
     return cmd
@@ -409,15 +470,15 @@ class Case:
 
 
 def setup(w, name, size_mib=VOL_MIB, export=True, kernel=False, prefill=None, cns=None,
-          legs=None, dns=None):
+          legs=None, dns=None, hold_ms=None):
     """The failover cases' start (the timer rule, the CNs' restrict_per_listener, the machines),
     pool p1 (prefill: create_pool's hook before its sides are provisioned; legs on the first
-    legs DNs of dns), the host process, and with export volume v1 served to it (and to the
-    kernel host with kernel). A Case."""
+    legs DNs of dns; hold_ms its gate hold, default --hold-ms), the host process, and with
+    export volume v1 served to it (and to the kernel host with kernel). A Case."""
     kh = flows.kernel_host(w) if kernel else None
     t = fo.start_world(w, kh)
     c = Case(w, name, kh, t)
-    flows.create_pool(w, POOL, prefill=prefill, cns=cns, legs=legs, dns=dns)
+    flows.create_pool(w, POOL, prefill=prefill, cns=cns, legs=legs, dns=dns, hold_ms=hold_ms)
     c.p = w.record.pool(POOL)
     c.sh = flows.spdk_host(w)
     if export:
@@ -645,7 +706,9 @@ def unfill(folder):
 class Probe:
     """An agent no record names (a probe), beside node's dnv_tgt (or a socket given): its own
     gRPC port (PROBE_GRPC_OFFSET + k above the node's), local store and log under
-    <case>/agents/probe-<label>. start() starts it; client is its goagents.Client; stop()."""
+    <case>/agents/probe-<label>; a CN probe of a World with an address per node
+    (World.per_node_addrs) takes the node's address as its --leg-src-addr, as the node's own
+    agent does. start() starts it; client is its goagents.Client; stop()."""
 
     def __init__(self, w, label, role, node, k=0, sock=None, disk=None, disk_kind='aio',
                  blk4k=False, port=None, store=None):
@@ -661,9 +724,11 @@ class Probe:
         hold = os.path.join(self.folder, 'hold') if role == 'cn' else None
         if hold:
             os.makedirs(hold, exist_ok=True)
+        src = addr if role == 'cn' and w.per_node_addrs() else None
         self.cmd = probe_command(world.AGENT_BIN, role, sock or w.sock(node), self.gaddr, addr,
                                  port or nport, self.store, w.args.agent_log_level, disk=disk,
-                                 disk_kind=disk_kind, blk4k=blk4k, hold_dir=hold)
+                                 disk_kind=disk_kind, blk4k=blk4k, hold_dir=hold,
+                                 leg_src_addr=src)
         self.log_path = os.path.join(self.folder, 'agent.log')
         self.proc = world.AgentProc('agent-probe-%s' % label, self.cmd, w.agent_env(node),
                                     self.log_path)
@@ -1444,14 +1509,15 @@ def _ndc_takeover_checks(c, new, mk, v2, v3):
 
 
 def _ndc_remade(c, p2, md_leg, new):
-    """(e): p2 promoted on CN new with one metadata leg reading no superblock (a byte of its
-    slot B corrupted on its first read): the metadata group made again (a create that never
-    completed), the data group started."""
+    """(e): p2 promoted on CN new with one metadata leg reading no superblock (byte
+    STALE_SB_OFFSET of its next two reads corrupted: the superblock read reads slot A, then slot
+    B, one 4 KiB read each, so neither slot holds a valid superblock): the metadata group made
+    again (a create that never completed), the data group started."""
     w, r = c.w, c.r
     ct = r.cntlr(p2, new)
     mk = w.agent_mark(new)
-    faults_m6.inject(w, p2, md_leg, 'read', 'corrupt_data', 1, corrupt_offset=STALE_SB_OFFSET,
-                     corrupt_value=0xff)
+    faults_m6.inject(w, p2, md_leg, 'read', 'corrupt_data', STALE_SB_READS,
+                     corrupt_offset=STALE_SB_OFFSET, corrupt_value=0xff)
     t = r.promote(p2, ct)
     faults.event(w, 'promote', term=t, node=new, pool=p2.name)
     fr = goagents.fence_round(w, p2)
@@ -2398,6 +2464,10 @@ release_unserved.world_needs = {'lease_ms': HANDOVER_LONG_LEASE_MS}
 # -- forced_start_once -----------------------------------------------------------------------------
 
 OVERRIDES = ['older_leg']       # forced_start_once: the person accepts a leg left out
+UNREAD_IOS = 1000               # forced_start_once: the reads that fail until the error is cleared
+# the end of the CN agent's row of a forced start refused before its write (mirrors.go
+# forcedStart)
+AGAIN_TEXT = 'tried again at the next converge'
 
 
 def force_groups(w, pool, legs_by_group):
@@ -2466,30 +2536,52 @@ def forced_start_once(w):
     running = [m for m in mirrors.values() if flows.clients(w)(new).get_mirror(m)]
     check(not running, 'set-up: %s started %s with the legs of %s lost' % (new, running, dn_a))
     out['refused'] = flows.rows_text(flows.problem_rows(rows))[:400]
-    # the first forced start fails (a write error under the metadata leg it names)
+    # the first forced start is refused before any write: the metadata leg it names cannot be
+    # read (a read error armed under it once the dry run passed). Nothing written: the attempt
+    # is not kept, and every converge of the term tries again
     mk = w.agent_mark(new)
-    faults_m6.inject(w, p, on(md, dn_b), 'write', 'failure', 1)
     t1 = force_groups(w, p, [(md, [on(md, dn_b)]), (d0, [on(d0, dn_b)])])
+    faults_m6.inject(w, p, on(md, dn_b), 'read', 'failure', UNREAD_IOS)
     fr = goagents.fence_round(w, p)
     check(not fr.unconfirmed, 'the fence round of term %d: %s' % (t1, fr.unconfirmed))
+    rows = []
     for _ in range(3):
-        goagents.sync_cn(w, new)
+        rows = goagents.sync_cn(w, new)
         time.sleep(1.0)
 
     def attempts():
         recs = rpcs(w, new, mk)
         return {g: forced_starts(recs, m) for g, m in mirrors.items()}
     got = attempts()
-    check(got[md.id] == [(t1, True)] and got[d0.id] == [], 'one failed forced start of the '
-          'metadata group at term %d, none of the data group, want: %s' % (t1, got))
+    check(len(got[md.id]) >= 2 and set(got[md.id]) == {(t1, 'unwritten')} and
+          got[d0.id] == [], 'every converge of term %d tries the forced start of the metadata '
+          'group again, each refused before its write, none of the data group, want: %s'
+          % (t1, got))
+    again = [x for x in rows if x['status'] == 'error' and AGAIN_TEXT in (x.get('text') or '')]
+    check(again, 'no row says the refused forced start is tried again: %s'
+          % (flows.rows_text(flows.problem_rows(rows))[:600] or 'every row ok'))
+    n_unwritten = len(got[md.id])
+    out['term_unwritten'] = {'term': t1, 'attempts': n_unwritten,
+                             'row': again[0]['text'][:400]}
+    # the read error gone and a write error armed under the leg: the next converge's forced
+    # start fails on its write, and is the term's last (the made file keeps the attempt)
+    faults_m6.clear(w, p, on(md, dn_b))
+    faults_m6.inject(w, p, on(md, dn_b), 'write', 'failure', 1)
+    for _ in range(3):
+        goagents.sync_cn(w, new)
+        time.sleep(1.0)
+    got = attempts()
+    check(got[md.id][n_unwritten:] == [(t1, 'failed')] and got[d0.id] == [], 'one forced '
+          'start of the metadata group at term %d failed after its write, none of the data '
+          'group, want: %s' % (t1, got))
     # an agent restart: the made file remembers the attempt
     w.restart_agent(new, kill=True)
     for _ in range(3):
         goagents.sync_cn(w, new)
         time.sleep(1.0)
     got = attempts()
-    check(got[md.id] == [(t1, True)] and got[d0.id] == [], 'after %s\'s restart the forced '
-          'starts of term %d are %s: a second attempt' % (new, t1, got))
+    check(got[md.id][n_unwritten:] == [(t1, 'failed')] and got[d0.id] == [], 'after %s\'s '
+          'restart the forced starts of term %d are %s: a second attempt' % (new, t1, got))
     out['term_failed'] = {'term': t1, 'attempts': {names.hex16(k): v for k, v in got.items()}}
     # the next term's confirmation tries again, once per group
     faults_m6.clear(w, p, on(md, dn_b))
@@ -2504,7 +2596,8 @@ def forced_start_once(w):
     wait_term(w, p, new_ct, t2, '%s serves term %d' % (new, t2))
     served_s = round(time.monotonic() - t_conf, 3)
     got = attempts()
-    check(got[md.id] == [(t1, True), (t2, False)] and got[d0.id] == [(t2, False)],
+    check(got[md.id][n_unwritten:] == [(t1, 'failed'), (t2, 'ok')] and
+          got[d0.id] == [(t2, 'ok')],
           'the forced starts after the confirmation of term %d: %s' % (t2, got))
     out['term_ok'] = {'term': t2, 'attempts': {names.hex16(k): v for k, v in got.items()},
                       'served_s': served_s}
@@ -2581,6 +2674,12 @@ def clone_agent_restart(w):
     w.start_agent(dst)
     out['restart_s'] = round(time.monotonic() - t0, 3)
     out['detach_s'] = m.wait_detached(w, m.DST, v.id)
+    # the agent holds a clone detached only once a detach call of every slice's lvol answered
+    # in its own process: the restarted agent's log holds each before its clone_detached event,
+    # whose report the record read
+    probs = m.detach_problems(w, m.DST, v.id, dst, mk, forced=False)
+    check(not probs, 'the restarted agent reported the clone detached before every slice\'s '
+          'detach answered: %s' % '; '.join(probs))
     targets = m.hydrate_targets(w, m.DST, v.id, dst, mk)
     again = sorted(targets & a_kill)
     check(not again, 'the restarted agent hydrated clusters %s again (mapped at its kill)'
@@ -2710,6 +2809,608 @@ def dn_partition(w):
     return out
 
 
+# -- crafted_store_image ---------------------------------------------------------------------------
+
+CRAFT_CHUNK = 4 * MiB           # crafted_store_image: one kernel-host write of the crafted block
+SPACER = 'lab-spacer'           # crafted_store_image: an lvol over a deleted md side's extents
+LOAD_NO_STORE = -errno.EILSEQ   # bdev_lvol_load_lvstore's answer for a base with no valid store
+LAYOUT_NOTICE = 'Super block layout:'   # the fork's log line for a parsed super block it refuses
+
+
+def _write_everywhere(dev, size, block, chunk=CRAFT_CHUNK):
+    """block written at every BLOCK of the first size bytes of dev by O_DIRECT writes of chunk
+    bytes (the last one shorter), through one descriptor; the writes made."""
+    data = block * (chunk // BLOCK)
+    fd = lhost.open_dev(dev, write=True, direct=True)
+    n = 0
+    try:
+        for off in range(0, size, chunk):
+            res = lhost.write_probe(dev, off, data[:min(chunk, size - off)], fd=fd)
+            check(res['ok'], 'the crafted block at byte %d of %s: %s' % (off, dev, res))
+            n += 1
+    finally:
+        os.close(fd)
+    return n
+
+
+def _delete_with_volumes(w, pool):
+    """crafted_store_image's step 3: pool deleted with its volumes still in it (their
+    namespaces and subsystems removed first, as flows.delete_pool does): the CNs tear it down
+    at once and abandon its store, so no lvol is deleted and no unmap reaches the sides, which
+    is what a volume deleted while its CN was down leaves; the DNs then delete the sides, which
+    zeroes nothing. A volume deleted on its own would unmap its clusters down to the DN's image
+    file (the lvol's default clear method), and the crafted bytes would be gone."""
+    r = w.record
+    p = r.pool(pool)
+    name = p.name
+    nss = [n for _, n in r.namespaces(p)]
+    if nss:
+        for n in nss:
+            r.remove_namespace(p, n.id)
+        flows.sync_cns(w, what='CN converge (namespaces of %s deleted)' % name)
+    if p.subsystems:
+        for sub in list(p.subsystems):
+            r.remove_subsystem(p, sub.id)
+        flows.sync_cns(w, what='CN converge (subsystems of %s deleted)' % name)
+    dns_ = [d.name for d in r.dns_of(p)]
+    r.delete_pool(p)
+    flows.sync_cns(w, what='CN converge (pool %s deleted with its volumes)' % name)
+    flows.sync_dns(w, dns_, what='DN converge (pool %s deleted)' % name)
+
+
+def _md_heads(w, pool, block):
+    """crafted_store_image's set-up check, before the pool's sides are provisioned: every
+    metadata side holds block at its mirror's data offset (flows.read_side). TestFail (a set-up
+    error) otherwise. {side alias: DN name}."""
+    r = w.record
+    p = r.pool(pool)
+    out = {}
+    for s in p.slices:
+        g = s.md_group
+        lba = sz.mirror_data_offset(sz.mirror_region_count(g.data_size, p.region_size)) // BLOCK
+        for lg in g.legs:
+            dname, alias = flows.side_of(w, p, lg)
+            cl = flows.clients(w)(dname)
+            got = flows.read_side(cl, alias, lba, 1)
+            flows.close_bdev(cl, alias)
+            if got != block:
+                raise TestFail('set-up: %s side %s does not hold the crafted super block at its '
+                               'mirror data offset (side block %d): it begins %r; the new side '
+                               'did not land on the extents the deleted data side had'
+                               % (dname, alias, lba, got[:16]))
+            out[alias] = dname
+    log('set-up: %d metadata sides hold the crafted super block at their data offset', len(out))
+    return out
+
+
+def crafted_store_image(w):
+    """A new slice over a crafted store super block on reused extents (module docstring)."""
+    flows.start_world(w)
+    r = w.record
+    out = flows.Result()
+    kh = flows.kernel_host(w)
+    check(kh is not None, 'crafted_store_image writes through the kernel host: not with '
+          '--no-kernel-host')
+    try:
+        block = linspect.crafted_super(0)
+    except RuntimeError as e:
+        raise TestFail('set-up: the crafted super block: %s' % e)
+    cns = w.cn_names()
+    inst0 = {n: (w.tgt_info.get(w.tgt_of(n)) or {}).get('instance') for n in cns}
+
+    # 1. pool 1, a volume over the store's whole free space, the crafted block at every 4 KiB
+    flows.create_pool(w, POOL)
+    p1 = r.pool(POOL)
+    free = flows.store_state(w, p1)['free']
+    exp1 = flows.export_volume(w, p1, 'v1', free * p1.cluster_size // MiB)
+    dev = flows.connect_kernel(w, kh, exp1)
+    out['writes'] = _write_everywhere(dev, exp1.size, block)
+    faults.event(w, 'crafted', pool=p1.name, bytes=exp1.size)
+
+    # 2. the block on every data side of data group 0, at its mirror's data offset
+    dg = p1.slices[0].data_groups[0]
+    doff = sz.mirror_data_offset(sz.mirror_region_count(dg.data_size, p1.region_size))
+    for lg in dg.legs:
+        dname, path, off = side_image_offset(w, p1, lg)
+        got = read_image(path, off + doff, BLOCK)
+        check(got == block, 'set-up: leg %s on %s does not hold the crafted block at its data '
+              'offset: %r' % (names.hex16(lg.id), dname, got[:16]))
+    spacers = {}
+    for lg in p1.slices[0].md_group.legs:
+        d = r.dn(lg.side.dn)
+        spacers[d.name] = (names.dn_store(r.cluster, d.id), lg.side.size)
+
+    # 3. pool 1 deleted with its volume in it; a thick spacer on each DN over its metadata
+    # side's extents
+    kh.disconnect(exp1.nqn, check=True)
+    _delete_with_volumes(w, p1)
+    for dname, (lvs, size) in sorted(spacers.items()):
+        cl = flows.clients(w)(dname)
+        st = cl.get_lvstore(lvs) or {}
+        cs = int(st.get('cluster_size') or 0)
+        check(cs > 0, '%s: its store %s lists no cluster size' % (dname, lvs))
+        mib = sz.ceil_div(size, cs) * cs // MiB
+        cl.bdev_lvol_create(SPACER, mib, lvs_name=lvs, thin_provision=False,
+                            clear_method='none')
+        out.setdefault('spacers', {})[dname] = mib
+
+    # 4. pool 2, its metadata sides over the crafted block (checked before they are provisioned)
+    marks_ = {n: w.agent_mark(n) for n in cns}
+    logs_ = {n: linspect.log_size(w, n) for n in cns}
+    res = flows.create_pool(w, POOL2, prefill=lambda w_, p_: _md_heads(w_, p_, block))
+    out['md_sides'] = res.seeds
+    p2 = r.pool(POOL2)
+
+    # 5. no dnv_tgt restarted; the primary's first load said "no valid store", then the create
+    for n in cns:
+        try:
+            info = flows.clients(w)(n).call('dnv_tgt_get_info')
+        except (lrpc.RpcError, OSError) as e:
+            raise TestFail('%s: dnv_tgt does not answer after pool %s: %s' % (n, POOL2, e))
+        check(info.get('instance') == inst0[n], '%s: dnv_tgt instance %s, at the start %s: it '
+              'restarted' % (n, info.get('instance'), inst0[n]))
+    pc = flows.prim_name(w, p2)
+    recs = rpcs(w, pc, marks_[pc])
+    concat = flows.concat_name(w, p2, pc)
+    tried = calls_naming(recs, 'bdev_lvol_load_lvstore', concat)
+    made = calls_naming(recs, 'bdev_lvol_create_lvstore', concat)
+    check(tried and (tried[0].get('error') or {}).get('code') == LOAD_NO_STORE,
+          'the first load of %s on %s: %s, want code %d' % (concat, pc, tried[:1], LOAD_NO_STORE))
+    check(made and recs.index(made[0]) > recs.index(tried[0]),
+          '%s: no store create on %s after its load: %s' % (pc, concat,
+                                                            [x.get('method') for x in recs]))
+    out['load'] = tried[0].get('error')
+    # the load read zeros, not the crafted block: the fork logs the layout it refuses
+    refused = linspect.count_lines(linspect.log_since(w, pc, logs_[pc]), LAYOUT_NOTICE)
+    check(refused == 0, '%s: %d "%s" lines in its dnv_tgt log since pool %s began: the load '
+          'parsed the crafted super block, so the metadata mirror\'s create did not zero the '
+          'start of its data area' % (pc, refused, LAYOUT_NOTICE, POOL2))
+
+    # 6. pool 2 serves
+    exp2 = flows.export_volume(w, p2, 'v1', SMALL_MIB)
+    flows.connect_kernel(w, kh, exp2)
+    io = flows.HostIo(exp2, kh=kh)
+    wr = io.write(0, 64)
+    check(wr['ok'], 'a write into %s: %s' % (POOL2, wr))
+    vals = flows.read_back(io, 0, 64)
+    check(all(v == wr['seed'] for v in vals), 'read back from %s: %s, want seed %d'
+          % (POOL2, sorted(set(vals)), wr['seed']))
+
+    # 7. the spacers deleted, the end
+    for dname, (lvs, _size) in sorted(spacers.items()):
+        flows.clients(w)(dname).bdev_lvol_delete('%s/%s' % (lvs, SPACER))
+    w.save_flow(crafted_store_image=out)
+    flows.finish(w, kh)
+    return out
+
+
+# -- gate_hold_resumed -----------------------------------------------------------------------------
+
+GHR_HOLD_MS = 3000              # gate_hold_resumed: the pool's gate hold
+GHR_WATCH_S = 5.0               # (a): the gate watch ends a hold within a round and a pass
+GHR_QUIET_S = 2.0               # (b): no second resume of the hold the watch's replay began
+GHR_MEMO_S = 1.5                # (b): the gate read healthy this long past the gate hold first
+GHR_DEADLINE_S = 2.0            # (b): the watch ends the deadline's fail_all within this
+GHR_LBA = 2048                  # the block of the fault writes (allocated by the first fill)
+GHR_SEED = 0x47                 # the first fill's pattern
+GHR_IO_MS = 60000               # one fault write's own bound (dnvtest_io)
+GHR_FAILS_A = 1                 # (a): the injected write failures
+GHR_FAILS_B = 2                 # (b): the write's, then its replay's
+WATCH_EVENT = 'gate_watch_resumed'      # the CN agent's timeline event of its gate watch
+CONVERGE_EVENT = 'gates_attached'       # a converge's gate step attached a gate (gates.go)
+
+
+def _ghr_leg(p):
+    """The one leg of p1's data group of slice 0."""
+    return p.slices[0].data_groups[0].legs[0]
+
+
+def _ghr_gate(c):
+    g = fo.gate_get(c.w, c.A, c.exp.gates[c.A])
+    check(g is not None, 'the primary %s lists no gate %s' % (c.A, c.exp.gates[c.A]))
+    return g
+
+
+def _ghr_count(c, name):
+    return int((_ghr_gate(c).get('counters') or {}).get(name, 0))
+
+
+def _ghr_calls(c, since, method):
+    gname = c.exp.gates[c.A]
+    return [x for x in rpcs(c.w, c.A, since, [method])
+            if (x.get('params') or {}).get('name') == gname]
+
+
+def _ghr_events(c, since, event, why=None):
+    return [e for e in faults.agent_events(c.w, c.A, since, c.p.id)
+            if e.get('event') == event and (why is None or e.get('why') == why)]
+
+
+def _ghr_healthy(g):
+    mode = g.get('mode') or {}
+    return (g.get('state') == 'active' and g.get('hold') is None and
+            mode.get('mode') == 'pass' and mode.get('by') == 'rpc')
+
+
+def _ghr_quiet(c, since, rev, what):
+    """No converge ran since the agent's log mark since (no gates_attached event: the scripted
+    worker sent nothing) and the pool's revision is rev."""
+    conv = _ghr_events(c, since, CONVERGE_EVENT)
+    check(not conv, '%s: a converge ran (%s)' % (what, conv))
+    now = c.r.pool(POOL).revision
+    check(now == rev, '%s: the pool\'s revision is %d, was %d' % (what, now, rev))
+
+
+def _ghr_member_errors(c, cn_name):
+    """{member: errors} of slice 0's concat on CN cn_name (dnv_concat_get)."""
+    w, p = c.w, c.r.pool(POOL)
+    cname = flows.concat_name(w, p, cn_name)
+    st = flows.clients(w)(cn_name).get_concat(cname)
+    check(st is not None, '%s lists no concat %s' % (cn_name, cname))
+    return {m.get('bdev'): int(m.get('errors') or 0) for m in st.get('members') or ()}
+
+
+def _ghr_data_errors(c, errs0, n, what):
+    """Slice 0's concat on the primary counts n member errors more than errs0 on the data
+    group's mirror (each injected write failure went up through it: the one-leg mirror passes a
+    write that fails on its last healthy leg up) and none more on any other member."""
+    p = c.r.pool(POOL)
+    dm = flows.mirror_name(c.w, p, p.slices[0].data_groups[0], c.A)
+    errs = _ghr_member_errors(c, c.A)
+    want = dict(errs0)
+    want[dm] = errs0.get(dm, 0) + n
+    check(errs == want, '%s: slice 0\'s concat on %s counts member errors %s, want %s (the %d '
+          'injected write failures on the data group\'s mirror %s)' % (what, c.A, errs, want, n,
+                                                                       dm))
+    return errs
+
+
+def gate_hold_resumed(w):
+    """The primary's own gate watch resumes a gate held on an error of its base, and ends the
+    fail_all its hold's deadline set, once each, with no syncup (module docstring)."""
+    c = setup(w, 'gate_hold_resumed', kernel=True, legs=1, hold_ms=GHR_HOLD_MS,
+              prefill=lambda w_, p_: faults_m6.wrap_sides(w_, p_, [_ghr_leg(p_)], 'error'))
+    r, out = c.r, c.out
+    p = r.pool(POOL)
+    leg = _ghr_leg(p)
+    hc = w.client('host', actor=lrpc.TEST)
+    w.on_close(hc.close, 'gate_hold_resumed: the host client')
+    check(p.hold_ms == GHR_HOLD_MS, 'set-up: the pool\'s gate hold %d ms, want %d'
+          % (p.hold_ms, GHR_HOLD_MS))
+    g = _ghr_gate(c)
+    check(_ghr_healthy(g) and int(g.get('queue_limit', 0)) > 0 and
+          int((g.get('hold_on_error') or {}).get('deadline_ms', 0)) == GHR_HOLD_MS,
+          'set-up: the primary\'s gate %r' % g)
+    # the range written once: no later write allocates (one write, one leg IO)
+    checker.write_blocks(hc, c.exp.spdk_bdev, 0, c.exp.blocks, GHR_SEED)
+    ld = start_load(c, 'before')
+    end_load(c, ld, 'before the faults')
+    rev = r.pool(POOL).revision
+    errs0 = _ghr_member_errors(c, c.A)
+    check(errs0 and not any(errs0.values()), 'set-up: slice 0\'s concat on %s counts member '
+          'errors %s, want none' % (c.A, errs0))
+
+    # (a) one failed write: the watch resumes the hold, the write ends without error
+    mk = w.agent_mark(c.A)
+    holds = _ghr_count(c, 'holds')
+    faults_m6.inject(w, p, leg, 'write', 'failure', num=GHR_FAILS_A)
+    t0 = time.monotonic()
+    io_a = checker.io_async(hc, c.exp.spdk_bdev, 'write', GHR_LBA, 1, GHR_SEED + 1,
+                            timeout_ms=GHR_IO_MS)
+    common.wait_until(lambda: _ghr_count(c, 'holds') > holds, 10.0, 0.05,
+                      'set-up (a): the injected write failure to hold the primary\'s gate '
+                      '(counters.holds one higher): the one-leg mirror passes a write that '
+                      'fails on its last healthy leg up')
+    res = common.wait_until(lambda: checker.io_poll(hc, io_a), GHR_WATCH_S, 0.05,
+                            '(a) the held write to end once the gate watch resumed it')
+    el = round(time.monotonic() - t0, 3)
+    check(checker.status_ok(res), '(a) the held write: %s, want success'
+          % checker.describe_io(res))
+    check(el < GHR_HOLD_MS / 1000.0, '(a) the held write ended %.2f s after it began, not '
+          'within the gate hold' % el)
+    common.wait_until(lambda: _ghr_healthy(_ghr_gate(c)), GHR_WATCH_S, 0.1,
+                      '(a) the gate active in pass with no hold')
+    check(_ghr_count(c, 'holds') == holds + 1, '(a) holds %d, want %d'
+          % (_ghr_count(c, 'holds'), holds + 1))
+    resumes = _ghr_calls(c, mk, 'dnv_gate_resume')
+    evs = _ghr_events(c, mk, WATCH_EVENT)
+    check(len(resumes) == 1, '(a) %d dnv_gate_resume of the gate, want 1' % len(resumes))
+    check(len(evs) == 1 and evs[0].get('why') == 'error', '(a) the watch\'s events %s, want '
+          'one with why error' % evs)
+    _ghr_quiet(c, mk, rev, '(a)')
+    _ghr_data_errors(c, errs0, GHR_FAILS_A, '(a)')
+    out['resumed'] = {'write_s': el, 'event': evs[0]}
+    ld = start_load(c, 'after_a')
+    end_load(c, ld, 'after the watch\'s resume')
+
+    # (b) the replayed write fails again: held again, left alone; the deadline's fail_all is
+    # ended by the watch once. Begun once the gate read healthy for the gate hold and a round
+    # and a half more, so that the watch's memo of (a) is gone.
+    t_ok = time.monotonic()
+    while time.monotonic() - t_ok < GHR_HOLD_MS / 1000.0 + GHR_MEMO_S:
+        g = _ghr_gate(c)
+        check(_ghr_healthy(g), '(b) set-up: the gate before the faults %r' % g)
+        time.sleep(0.25)
+    mk = w.agent_mark(c.A)
+    holds, failed = _ghr_count(c, 'holds'), _ghr_count(c, 'failed_deadline')
+    faults_m6.inject(w, p, leg, 'write', 'failure', num=GHR_FAILS_B)
+    t0 = time.monotonic()
+    io_b = checker.io_async(hc, c.exp.spdk_bdev, 'write', GHR_LBA, 1, GHR_SEED + 2,
+                            timeout_ms=GHR_IO_MS)
+    common.wait_until(lambda: _ghr_count(c, 'holds') >= holds + GHR_FAILS_B, 10.0, 0.05,
+                      '(b) the replayed write to fail again and hold the gate again')
+    common.wait_until(lambda: _ghr_calls(c, mk, 'dnv_gate_resume'), 5.0, 0.05,
+                      '(b) the watch\'s resume to be logged')
+    time.sleep(GHR_QUIET_S)
+    resumes = _ghr_calls(c, mk, 'dnv_gate_resume')
+    check(len(resumes) == 1, '(b) %d dnv_gate_resume within %.0f s of the second hold, want 1 '
+          '(the watch leaves the hold its replay began)' % (len(resumes), GHR_QUIET_S))
+    common.wait_until(lambda: _ghr_count(c, 'failed_deadline') > failed,
+                      GHR_HOLD_MS / 1000.0 + 3.0, 0.05,
+                      '(b) the hold\'s deadline to fail the held write')
+    t_dl = time.monotonic()
+    common.wait_until(lambda: _ghr_events(c, mk, WATCH_EVENT, 'hold_deadline'),
+                      GHR_DEADLINE_S, 0.05, '(b) the watch to end the deadline\'s fail_all')
+    dl_s = round(time.monotonic() - t_dl, 3)
+    common.wait_until(lambda: _ghr_healthy(_ghr_gate(c)), 5.0, 0.1,
+                      '(b) the gate active in pass by rpc')
+    modes = _ghr_calls(c, mk, 'dnv_gate_set_mode')
+    check(len(modes) == 1 and (modes[0].get('params') or {}).get('mode') == 'pass',
+          '(b) the watch\'s dnv_gate_set_mode calls %s, want one to pass' % modes)
+    check(len(_ghr_calls(c, mk, 'dnv_gate_resume')) == 1, '(b) a second dnv_gate_resume')
+    res = common.wait_until(lambda: checker.io_poll(hc, io_b), 30.0, 0.1,
+                            '(b) the write held across the deadline to end')
+    got = (res.get('nvme_sct'), res.get('nvme_sc'))
+    check(checker.status_ok(res) or got == (3, 0x02), '(b) the held write: %s, want the path '
+          'status 3/0x02 or, sent again by the host process, success' % checker.describe_io(res))
+    checker.write_blocks(hc, c.exp.spdk_bdev, GHR_LBA, 1, GHR_SEED + 3)
+    _ghr_quiet(c, mk, rev, '(b)')
+    errs = _ghr_data_errors(c, errs0, GHR_FAILS_A + GHR_FAILS_B, '(b)')
+    out['deadline'] = {'write': checker.describe_io(res), 'write_s':
+                       round(time.monotonic() - t0, 3), 'ended_after_s': dl_s,
+                       'events': _ghr_events(c, mk, WATCH_EVENT)}
+    ld = start_load(c, 'after_b')
+    end_load(c, ld, 'after the deadline\'s fail_all ended')
+
+    # the end: the concat that passed the failures up keeps counting them, and the shared end's
+    # soundness names exactly that; the data mirror, whose writes failed on its one leg, carries
+    # no_orderly (mirror DESIGN 5.2 step 8), so its HOLD writes no orderly-stop flag and the new
+    # primary waits one lease; a planned handover to the standby, whose own stack counts none,
+    # and the load, started again, goes on there
+    old = c.A
+    probs = lstatus.pool_sound(w, p)
+    check(len(probs) == 1 and flows.named(probs, old, 'concat of slice 0', 'errors %d'
+                                          % (GHR_FAILS_A + GHR_FAILS_B)),
+          'the end: the pool\'s problems %s, want the member errors of slice 0\'s concat on %s '
+          'alone' % (probs, old))
+    dm = flows.mirror_name(w, p, p.slices[0].data_groups[0], old)
+    dst = flows.clients(w)(old).get_mirror(dm) or {}
+    check(dst.get('no_orderly') is True, 'the end: data mirror %s on %s: no_orderly %r, want '
+          'true after writes failed on its one leg' % (dm, old, dst.get('no_orderly')))
+    ho = fo.handover(w, p, to_cn=c.B, what='the end: a planned handover', expect='wait')
+    new_errs = _ghr_member_errors(c, ho.new)
+    check(ho.new != old and new_errs and not any(new_errs.values()),
+          'the end: slice 0\'s concat on the new primary %s counts member errors %s, want none'
+          % (ho.new, new_errs))
+    c.pause('the end: a planned handover', ho.total_s)
+    ld = start_load(c, 'after_handover')
+    end_load(c, ld, 'the end: after the handover')
+    out['end'] = {'old': old, 'concat_errors': errs, 'new': ho.new, 'term': ho.term}
+    c.save()
+    flows.finish(w, c.kh, c.sh)
+    return out
+
+
+# -- shared_volume ---------------------------------------------------------------------------------
+
+SV_PAT_BLOCKS = 8               # shared_volume: one pattern write's blocks (at the volume's end)
+SV_LOAD_S = 3.0                 # the loads' run before the snapshot
+SV_DRAIN_S = 60.0               # the park's drain reported within this
+SHARED_CLAIM = 'read_many_write_shared'     # the gates' claim on their base (gate DESIGN 6)
+SV_GATE_STEPS = ('dnv_gate_attach', 'dnv_gate_suspend', 'dnv_gate_resume', 'dnv_gate_set_mode',
+                 'dnv_gate_delete')    # the calls that would stop or move a gate's IO
+
+
+def _sv_on_base(c, exps, what):
+    """Each namespace of exps has its gate on the primary active, read-write, on the volume's
+    bdev (its lvol at one slice, its stripe over several), which the gates' shared claim holds;
+    that bdev's listing."""
+    w, A = c.w, c.A
+    vb = flows.volume_bdev(w, c.p, exps[0].td)
+    cl = flows.clients(w)(A)
+    info = cl.get_bdev(vb)
+    check(info is not None, '%s: %s lists no bdev %s' % (what, A, vb))
+    for e in exps:
+        g = fo.gate_get(w, A, e.gates[A]) or {}
+        base = g.get('base') or {}
+        check(g.get('state') == 'active' and base.get('uuid') == info.get('uuid')
+              and base.get('read_only') is False,
+              '%s: the gate %s of namespace %d on %s: %r, want it active on %s (uuid %s)'
+              % (what, e.gates[A], e.nsid, A, g, vb, info.get('uuid')))
+    check(info.get('claimed') is True and info.get('claim_type') == SHARED_CLAIM,
+          '%s: %s on %s: claimed %r, claim_type %r, want %s'
+          % (what, vb, A, info.get('claimed'), info.get('claim_type'), SHARED_CLAIM))
+    return info
+
+
+def _sv_suspends(c, exps):
+    return {e.gates[c.A]: int(((fo.gate_get(c.w, c.A, e.gates[c.A]) or {}).get('counters') or {})
+                              .get('suspends', -1)) for e in exps}
+
+
+def _sv_cross(write_io, read_ios, lba, what):
+    """A pattern written through write_io reads back, block for block, through each of read_ios
+    (the other namespace of the same blocks). The write's seed."""
+    wr = write_io.write(lba, SV_PAT_BLOCKS)
+    check(wr['ok'], '%s: the write through %r: %s' % (what, write_io, wr))
+    for rio in read_ios:
+        got = flows.read_back(rio, lba, SV_PAT_BLOCKS)
+        check(got == [wr['seed']] * SV_PAT_BLOCKS, '%s: written through %r (seed %d), read '
+              'through %r: %s' % (what, write_io, wr['seed'], rio, got))
+    return wr['seed']
+
+
+def _sv_verify_through(w, bdev, offset, num, journal, what):
+    """A load's journal replayed and checked through another bdev of the same blocks (the host
+    process's bdev of the other namespace)."""
+    vc = w.client(world.HOST, actor=lrpc.TEST, timeout=loads.SPDK_VERIFY_TIMEOUT)
+    try:
+        res = loads.verify_spdk(vc, bdev, offset, num, journal, record=False)
+    finally:
+        vc.close()
+    try:
+        checker.assert_verify_clean(res)
+    except TestFail as e:
+        raise TestFail('%s: %s' % (what, e)) from None
+    return {k: res.get(k) for k in ('checked', 'lost', 'back_in_time', 'garbage')}
+
+
+def shared_volume(w):
+    """Two namespaces of one volume, each in a subsystem of its own, served from one base by two
+    gates under the shared claim (module docstring)."""
+    c = setup(w, 'shared_volume', export=False, kernel=True)
+    flows_m7.tune(w)
+    r, out, kh, p = c.r, c.out, c.kh, c.p
+    ss1 = flows.create_subsystem(w, p)
+    ss2 = flows.create_subsystem(w, p)
+    v1 = flows.create_volume(w, p, 'v1', VOL_MIB)
+    exp1 = flows.exp_of(w, p, flows.create_namespace(w, p, ss1, v1))
+    exp2 = flows.exp_of(w, p, flows.create_namespace(w, p, ss2, v1))
+    exps = (exp1, exp2)
+    for e in exps:
+        flows.attach_spdk(w, c.sh, e)
+        if kh is not None:
+            flows.connect_kernel(w, kh, e)
+    A = c.A
+    g1, g2 = exp1.gates[A], exp2.gates[A]
+    # the premise: two namespaces of one volume, two devices at each host, two gates on the
+    # volume's one bdev under the shared claim
+    check(exp1.td == exp2.td and exp1.nqn != exp2.nqn and exp1.uuid != exp2.uuid and g1 != g2,
+          'set-up: two namespaces of v1 in two subsystems: %r, %r' % (exp1, exp2))
+    if kh is not None:
+        d1, d2 = kh.device(exp1.nqn, exp1.nsid), kh.device(exp2.nqn, exp2.nsid)
+        check(d1 and d2 and d1 != d2, 'set-up: the kernel host\'s devices %s and %s' % (d1, d2))
+    sb = [c.sh.wait_bdev(e.sp, e.ss, e.nsid, flows.HOST_WAIT_S, num_blocks=e.blocks)
+          for e in exps]
+    check(sb[0].get('name') != sb[1].get('name'), 'set-up: the host process\'s bdevs %r'
+          % ([b.get('name') for b in sb],))
+    base = _sv_on_base(c, exps, 'set-up')
+    out['base'] = {'name': base.get('name'), 'claim_type': base.get('claim_type'),
+                   'gates': [g1, g2]}
+
+    # a pattern through one namespace reads through the other, at both hosts
+    n = exp1.blocks
+    lba_a, lba_b = n - 2 * SV_PAT_BLOCKS, n - SV_PAT_BLOCKS
+    s1, s2 = flows.HostIo(exp1, sh=c.sh), flows.HostIo(exp2, sh=c.sh)
+    k1 = flows.HostIo(exp1, kh=kh) if kh is not None else None
+    k2 = flows.HostIo(exp2, kh=kh) if kh is not None else None
+    _sv_cross(s1, [x for x in (s2, k2) if x is not None], lba_a, 'namespace 1 to 2')
+    _sv_cross(k2 or s2, [x for x in (s1, k1) if x is not None], lba_b, 'namespace 2 to 1')
+
+    # journaled loads on disjoint ranges: the host process on namespace 1, the kernel host (or
+    # the host process) on namespace 2
+    half, end = n // 2, lba_a
+    sload = loads.SpdkLoad.for_world(w, exp1.sp, exp1.ss, exp1.nsid, name='sv-ns1', offset=0,
+                                     num=half, assume_zero=True)
+    if kh is not None:
+        kload = loads.KernelLoad.for_world(w, kh, exp2.nqn, exp2.nsid, name='sv-ns2',
+                                           offset=half, num=end - half, assume_zero=True)
+    else:
+        kload = loads.SpdkLoad.for_world(w, exp2.sp, exp2.ss, exp2.nsid, name='sv-ns2',
+                                         offset=half, num=end - half, assume_zero=True)
+    sload.start()
+    kload.start()
+    loads.wait_progress(sload, LOAD_IOS)
+    loads.wait_progress(kload, LOAD_IOS)
+    time.sleep(SV_LOAD_S)
+
+    # a snapshot of v1 under both loads: one barrier over both gates
+    sus0 = _sv_suspends(c, exps)
+    bar = flows_m7.Barrier(w, A, {'ns1': sload.journal, 'ns2': kload.journal})
+    try:
+        snap = flows_m7.create_snapshot(w, p, v1, 's1')
+    finally:
+        bar.close()
+    check(bar.t2 is not None, 'snapshot s1: no barrier (no snapshot_suspended event)')
+    got = list((bar.event or {}).get('gates') or ())
+    check(sorted(got) == sorted([g1, g2]), 'snapshot s1: the barrier was on %s, want both gates '
+          '%s' % (got, [g1, g2]))
+    sus1 = _sv_suspends(c, exps)
+    check(all(sus1[g] == sus0[g] + 1 for g in sus0), 'snapshot s1: the gates\' suspends %s -> %s, '
+          'want one more each' % (sus0, sus1))
+    _sv_on_base(c, exps, 'after the snapshot')
+    loads.wait_progress(sload, LOAD_IOS)
+    loads.wait_progress(kload, LOAD_IOS)
+    sst = sload.stop()
+    sload.assert_clean()
+    flows_m7.check_pause(sst, flows_m7.deadline_ms(w), 'namespace 1\'s load, the deadline')
+    out['ns1'] = {'load': {k: sst.get(k) for k in ('ios', 'writes', 'reads', 'max_pause_ms')},
+                  'verify': {k: v for k, v in sload.verify(record=True).items()
+                             if k in ('checked', 'lost', 'back_in_time', 'garbage')},
+                  'verify_through_ns2': _sv_verify_through(
+                      w, exp2.spdk_bdev, 0, half, sload.journal,
+                      'namespace 1\'s journal read through namespace 2')}
+
+    # namespace 1 parked: its drain reported, namespace 2's load goes on
+    mk = w.agent_mark(A)
+    fo.park(w, p, exp1.ns, True)
+    try:
+        goagents.wait_cntlr(w, p, r.primary(p), lambda info: (
+            exp1.ns in info.ns_id_to_gate_info and
+            info.ns_id_to_gate_info[exp1.ns].parked_drained), SV_DRAIN_S,
+            what='namespace %d parked and drained' % exp1.nsid)
+    except TimeoutError as e:
+        raise TestFail(str(e)) from None
+    gp = fo.gate_get(w, A, g1) or {}
+    check((gp.get('mode') or {}).get('mode') == 'fail_all', 'the parked namespace\'s gate %s: %r'
+          % (g1, gp))
+    loads.wait_progress(kload, LOAD_IOS)
+    touched = [x.get('method') for x in rpcs(w, A, mk, SV_GATE_STEPS)
+               if (x.get('params') or {}).get('name') == g2]
+    check(not touched, 'the park of namespace 1 called %s on namespace 2\'s gate %s'
+          % (touched, g2))
+    g2s = fo.gate_get(w, A, g2) or {}
+    check(g2s.get('state') == 'active' and (g2s.get('mode') or {}).get('mode') == 'pass',
+          'namespace 2\'s gate with namespace 1 parked: %r' % g2s)
+    fo.park(w, p, exp1.ns, False)
+    loads.wait_progress(kload, LOAD_IOS)
+    _sv_on_base(c, exps, 'unparked')
+    out['unparked'] = _sv_cross(s1, [s2], lba_a, 'namespace 1 to 2, unparked')
+    kst = kload.stop()
+    kload.assert_clean()
+    flows_m7.check_pause(kst, flows_m7.deadline_ms(w), 'namespace 2\'s load, the deadline')
+    kv = kload.verify(record=True)
+    out['ns2'] = {'load': {k: kst.get(k) for k in ('ios', 'writes', 'reads', 'max_pause_ms')},
+                  'verify': {k: kv.get(k) for k in ('checked', 'lost', 'back_in_time',
+                                                    'garbage')},
+                  'verify_through_ns1': _sv_verify_through(
+                      w, exp1.spdk_bdev, half, end - half, kload.journal,
+                      'namespace 2\'s journal read through namespace 1')}
+
+    # the snapshot reads each range as its journal had it at the barrier
+    sv = flows.volume_bdev(w, p, snap)
+    cuts = {}
+    for label, (lo, cnt) in (('ns1', (0, half)), ('ns2', (half, end - half))):
+        cut = bar.cut(label, os.path.join(w.dir, 'sv-s1-%s.cut' % label))
+        cuts[label] = flows_m7.verify_on_cn(w, flows.prim_name(w, p), sv, lo, cnt, cut,
+                                            record=True)
+    out['snapshot'] = {'t1': bar.t1, 't2': bar.t2, 'gates': got, 'cuts': cuts}
+
+    # namespace 1 deleted (the hosts off its subsystem first): namespace 2 serves on the base,
+    # which stays claimed
+    c.sh.detach(exp1.sp, exp1.ss)
+    if kh is not None:
+        kh.disconnect(exp1.nqn, check=True)
+    flows.delete_namespace(w, p, exp1.ns)
+    check(fo.gate_get(w, A, g1) is None, 'namespace 1\'s gate %s is still on %s' % (g1, A))
+    _sv_on_base(c, [exp2], 'namespace 1 deleted')
+    out['after_delete'] = _sv_cross(k2 or s2, [s2], lba_a, 'namespace 2, namespace 1 deleted')
+    lstatus.assert_pool_sound(w, p)
+    c.save()
+    flows.finish(w, kh, c.sh)
+    return out
+
+
 # -- the suite's cases -----------------------------------------------------------------------------
 
 # the core cases, then the others, in the suite's order
@@ -2718,9 +3419,11 @@ GO_CORE = ('agent_restart', 'data_plane_restart', 'reply_codes', 'hold_flip_hand
 GO_FLOWS = GO_CORE + ('shared_dn_process', 'store_full', 'dn_disk_error', 'dn_side_held',
                       'attach_silent_dn', 'group_cut_long', 'metadata_damage', 'volume_lost',
                       'handover_waits_served', 'release_unserved', 'forced_start_once',
-                      'clone_agent_restart', 'dn_partition')
-# every one recorded at one slice (they are about the agents, not the slices)
-GO_ONE_SLICE = GO_FLOWS
+                      'clone_agent_restart', 'dn_partition', 'crafted_store_image',
+                      'gate_hold_resumed', 'shared_volume')
+# recorded at one slice (they are about the agents, not the slices), but shared_volume, whose
+# base is the lvol at one slice and the stripe over several
+GO_ONE_SLICE = tuple(n for n in GO_FLOWS if n != 'shared_volume')
 LAB_FLOWS = flows_m11.LAB_FLOWS + GO_FLOWS
 ONE_SLICE_FLOWS = flows_m11.ONE_SLICE_FLOWS + GO_ONE_SLICE
 

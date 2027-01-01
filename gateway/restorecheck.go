@@ -223,11 +223,22 @@ type restoredNs struct {
 }
 
 // nsParked is the effective-suspend rule of architecture.md, Namespace
-// suspend semantics, on the records of a pool, the rule the cn agent parks a
-// namespace by: suspended iff its
-// flag says so or an auto_suspend transfer names it, unless an auto_resume
-// clone fills its volume. clones are those the worker sends a cntlr, the
-// ones not latched (dnv-worker.md CLD5).
+// suspend semantics, on the records of a pool, the rule of the parked list
+// the cn agent's GetCnStore answers (agent/cnagent nsParked): suspended iff
+// its flag says so or an auto_suspend transfer names it, unless an
+// auto_resume clone fills its volume. clones are the ones not latched: the
+// worker sends a cntlr a latched clone too, flagged (dnv-worker.md CLD5), but
+// a deleting clone unparks nothing, the latch having cleared its
+// destination's suspended flags already. The rule takes every auto_resume
+// clone of clones as filling its volume and does not read parented. A
+// primary parks more (cnagent.md CN41): an auto_resume clone whose copy has
+// not started (no parented in its record, and not every slice's lvol on the
+// node an esnap clone of its source), or that it refuses from its own
+// listings (its volume holds data, its source's size differs), unparks
+// nothing. A start on the node that is not recorded yet, and a refusal, are
+// the destination's listings, which no record carries; so a primary's park
+// only ever parks more than this rule, and the check compares the held list
+// and the restored state by this same rule.
 func nsParked(
 	nqn string,
 	ns *pb.Namespace,
@@ -306,7 +317,7 @@ func (s *Server) readRestoredPool(
 			}
 			grps = append(grps, allGroups(slice)...)
 		}
-		var sentClones []*pb.Clone
+		var liveClones []*pb.Clone
 		for _, cloneName := range conf.GetCloneNameList() {
 			clone := &pb.Clone{}
 			if !stm.Get(model.CloneKey(cid, spId, cloneName), clone) {
@@ -314,7 +325,7 @@ func (s *Server) readRestoredPool(
 				return nil
 			}
 			if !clone.GetDeleting() {
-				sentClones = append(sentClones, clone)
+				liveClones = append(liveClones, clone)
 			}
 		}
 		if slices.Contains(conf.GetCntlrIdList(), cntlrId) {
@@ -363,7 +374,7 @@ func (s *Server) readRestoredPool(
 				pool.namespaces[ns.GetNsId()] = restoredNs{
 					nqn:    nqn,
 					nsIdx:  ns.GetNsIdx(),
-					parked: nsParked(nqn, ns, xfers, sentClones),
+					parked: nsParked(nqn, ns, xfers, liveClones),
 				}
 			}
 		}

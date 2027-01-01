@@ -100,12 +100,14 @@ func SetCntlr(
 }
 
 // promote writes a cntlr promoted at revision, as model.Failover writes the
-// new primary.
+// new primary, but with no primary_epoch: a planted primary has no bound of
+// a term not served (dnv-worker.md HL10).
 func promote(cntlr *pb.Cntlr, revision uint64) {
 	cntlr.Primary = true
 	cntlr.Settling = true
 	cntlr.DemotedRevision = 0
 	cntlr.PrimaryRevision = revision
+	cntlr.PrimaryEpoch = 0
 	cntlr.ReleasePhase = pb.ReleasePhase_RELEASE_PHASE_NONE
 	cntlr.ReplacedRevision = 0
 	cntlr.ReplacedCntlrId = 0
@@ -118,6 +120,7 @@ func demote(cntlr *pb.Cntlr, revision uint64) {
 	cntlr.Settling = false
 	cntlr.DemotedRevision = revision
 	cntlr.PrimaryRevision = 0
+	cntlr.PrimaryEpoch = 0
 	cntlr.ReleasePhase = pb.ReleasePhase_RELEASE_PHASE_NONE
 	cntlr.ReplacedRevision = 0
 	cntlr.ReplacedCntlrId = 0
@@ -780,8 +783,8 @@ func SetDnFormatted(
 }
 
 // ---------------------------------------------------------------------------
-// Latches and drains (dnv-worker.md, Package `model`; SPD3 to SPD13, CLD1 to
-// CLD12)
+// Latches and drains (dnv-worker.md, Package `model`; SPD3 to SPD13, SPD15,
+// SPD16, CLD1 to CLD12)
 // ---------------------------------------------------------------------------
 
 // Latch is what a deleting latch did: the latched object's id, whether this
@@ -801,15 +804,14 @@ type Latch struct {
 //
 // The worker suite runs no gateway, so this is how a case puts an SP into the
 // state the sp coordinator's drain reacts to. It deliberately does NOT apply
-// the five-empty-lists precondition: that gate is the gateway's, the library
+// the four-empty-lists precondition: that gate is the gateway's, the library
 // plants whatever shape a case needs, and re-implementing a public
 // precondition in a test library is how the two drift apart.
 //
-// That precondition is also what lets the sp drain leave the migrations
-// alone (architecture.md, Storage pools): a pool that still has a clone or a
-// migration cannot be deleted. A pool latched here while it still holds a
-// planted migration therefore leaves its new leg's side charged on its
-// destination DN once it has drained, its pointer with it.
+// A pool latched here while it still holds a planted migration is drained
+// as DeleteStoragePool's latch of one is (architecture.md, Storage pools):
+// the drain deletes the migration and gives its new leg's side back to its
+// destination DN.
 func SetDeleting(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -840,21 +842,24 @@ func SetDeleting(
 	return out, nil
 }
 
-// SpDrain is what DrainSp ran: its steps, the cntlrs, repairs and groups the
-// steps removed, the slices they finished, and whether the pool is gone.
+// SpDrain is what DrainSp ran: its steps, the cntlrs, repairs, migrations
+// and groups the steps removed, the slices they finished, and whether the
+// pool is gone.
 type SpDrain struct {
 	Steps     int
 	CntlrCnt  int
 	RepairCnt int
+	MigrCnt   int
 	GrpCnt    int
 	SliceCnt  int
 	Deleted   bool
 }
 
 // DrainSp runs a latched SP's drain to completion, or for maxSteps steps:
-// SPD8's derivation in a loop over the four model ops of the sp drain, with
-// no pass and no wake-up. A batch of repairs is derived from a load of the
-// pool (model.SpDrainRepairBatch).
+// SPD8's derivation in a loop over the model ops of the sp drain, with no
+// pass and no wake-up. A batch of repairs is derived from a load of the
+// pool (model.SpDrainRepairBatch); the migration batch takes every listed
+// migration.
 //
 // It is the gateway suite's stand-in for the sp coordinator, which that suite
 // does not run — the same kind of worker-role write as SetProvisioned and
@@ -920,6 +925,13 @@ func DrainSp(
 				return out, fmt.Errorf("repairs: %w", err)
 			}
 			out.RepairCnt += removed
+		case len(conf.GetMigrNameList()) > 0:
+			removed, err := model.DrainSpMigrations(
+				ctx, cli, cid, target.Shard, target.Id, target.Name, cl.Conf)
+			if err != nil {
+				return out, fmt.Errorf("migrations: %w", err)
+			}
+			out.MigrCnt += removed
 		case len(conf.GetSliceIdList()) > 0:
 			removed, sliceDone, err := model.DrainSpSlice(
 				ctx, cli, cid, target.Shard, target.Id, target.Name,

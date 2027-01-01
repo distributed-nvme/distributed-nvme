@@ -7,7 +7,9 @@
 # suite, its constants and its state are in that driver's header, which also
 # lists the parts and what each holds. It uses the lane forms react.sh
 # defines (the rc_ functions: roles, the agents' RPC logs, the typed volume
-# rows, the DN fence and the mirrors' lease read from each dnv_tgt).
+# rows, the DN fence and the mirrors' lease read from each dnv_tgt), and
+# react's writer to new clusters with an fsync for each write (the
+# react_fsync_ functions), which stage 11 runs at a rate of its own.
 
 # ---------------------------------------------------------------------------
 # The agents (e2e_integtest.md, Topology and parameters)
@@ -110,6 +112,35 @@ worker_last_failover() {
 #    nor fails while the old primary is deposed, and completes, with its data,
 #    once host1 has a path to the new primary (a host with a single path to a
 #    deposed primary waits until it has a path to the new primary).
+#  * The cut from the disk nodes (stage 11, on a pool of at most
+#    REACT_SLICE_CAP slices; a wider run logs that it leaves the stage out):
+#    the primary's controller node is cut from the NVMe/TCP listener of every
+#    disk node, both ways, at one instant, while the worker reaches every
+#    agent, the hosts reach both controller nodes and the standby reaches the
+#    disk nodes. Its leg controllers carry its own address as their source,
+#    which is what the rules match, and the rules count what they drop. The
+#    worker applies one failover, to the standby: every leg subsystem admits
+#    the new primary's host NQN of the new term alone, the old primary's
+#    mirrors stop serving, and the new primary builds its stack and serves
+#    the term, its legs attached from its own address with the pool's leg
+#    deadline as their Connect bound, all while the cut stands. host0's
+#    writer to new clusters, each write followed by an fsync, fails no write:
+#    every write whose fsync completed and every write in flight at the cut
+#    reads back, writes begun after the cut complete, and the kernel log
+#    holds no failed IO. With the cut off, the old primary has torn down as a
+#    deposed primary (no orderly stop of a mirror, every unload abandoning,
+#    no listener set optimized), holds the standby shape and its err_epoch
+#    clears. The pauses are logged, never judged.
+#  * The election by reach (stage 12, on a pool of at most REACT_SLICE_CAP
+#    slices): a third cntlr, T, joins on the idle controller node; the
+#    standby with the smaller id, S, is cut from one disk node machine. S's
+#    check reads list that machine's legs unreached while its err_epoch stays
+#    zero, the status read lists S with a row of kind STATUS_KIND_STANDBY,
+#    and the worker logs that it passes S over. The primary's node is killed:
+#    the worker applies one failover, to T, which builds its stack and serves
+#    its term. With the cut off S's list empties and its row goes; the old
+#    primary's node returns as a standby; T hands its role over and is
+#    deleted, so the pool ends on its two cntlrs.
 #
 # THE HOST-SIDE EXCEPTIONS. host0 runs nvme-stas, inside this case alone,
 # where E2E10 wants it not running or starting: stafd and stacd as processes
@@ -126,7 +157,10 @@ worker_last_failover() {
 #
 # FROM THE STOP TO THE RESUME the driver issues no host0 device IO, not even a
 # cache drop, whose `sync` would wait on the stalled head (rule 5); everything
-# it reads there is sysfs, the loop's files and the kernel log.
+# it reads there is sysfs, the loop's files and the kernel log. Stage 11 keeps
+# the same rule from its cut to the new primary's namespaces turning
+# optimized on host0: its writer runs detached, and its read-back and the
+# digest read come after.
 
 # --- the objects this case creates ------------------------------------------
 #
@@ -134,6 +168,8 @@ worker_last_failover() {
 # identifier like every td name here (t0/s0/t1/c0/a0 are the other cases').
 # Its namespace is ns idx 2 of $SS0, with $UUID2, as copy's and react's are;
 # its id gets its own global for the reason REACT_NS2_ID's comment gives.
+# Stage 11 makes react's fsync writer's volume, TD_FSYNC under ns idx
+# FSYNC_IDX of $SS0 with $UUID_FSYNC (react_fsync_volume), and deletes both.
 TD_CUT=w0
 CUT_TD_ID=""
 CUT_TD_SIZE=""
@@ -266,6 +302,28 @@ FENCE_OLD_TRSVCID=""
 FENCE_NEW_ID=""
 FENCE_NEW_TRADDR=""
 FENCE_NEW_TRSVCID=""
+
+# --- the cut from the disk nodes (stage 11) ---------------------------------
+#
+# The primary the stage cuts from the disk nodes and the standby that must
+# take the role, each with its --cn guest and its host-facing address, and
+# the new term; read once at the stage's start, as stage 00's are.
+DNCUT_OLD_ID=""
+DNCUT_OLD_CN=-1
+DNCUT_OLD_TRADDR=""
+DNCUT_NEW_ID=""
+DNCUT_NEW_CN=-1
+DNCUT_NEW_TRADDR=""
+DNCUT_TERM=""
+# The stage's rate of react's fsync writer, a job's writes a second (react's
+# FSYNC_IOPS while the stage runs): a job then lasts as many seconds as it
+# has writes when nothing stalls it, so every job still writes when the cut
+# lands. The writer's volume and t0 stay within what one data group of each
+# slice holds, so the pool's auto-grow does not run during the cut.
+DNCUT_IOPS=1
+# The last reading of the stage's two rules (dncut_hits): the packets each
+# dropped, "<from the old primary's address> <to it>".
+DNCUT_HITS=""
 
 # The cluster's cntlr_interval, read at stage 00.
 CUT_CI=0
@@ -468,26 +526,29 @@ cut_kmsg_clean() { # <when>
 	host_kmsg_clean 0 "$CUT_KMSG_TAG" "$1"
 }
 
-# cut_new_primary_ready is stage 05's rebuild wait: primary_stack_ready, which
-# follows the role, stopped the moment the role leaves the cntlr AR5 elected,
-# and then the worker's own word that it settled — the settling read
-# react_new_primary_ready makes, for that function's reasons.
+# cut_new_primary_ready is the rebuild wait of stages 05, 10 and 11:
+# primary_stack_ready, which follows the role, stopped the moment the role
+# leaves the cntlr AR5 elected, and then the worker's own word that it
+# settled — the settling read react_new_primary_ready makes, for that
+# function's reasons.
 cut_new_primary_ready() { # <the cntlr AR5 elected>
 	local rc=0
 	primary_stack_ready || rc=1
 	if [ -n "$PRIMARY_WAIT_ID" ] && [ "$PRIMARY_WAIT_ID" != "$1" ]; then
 		die "the primary role left cntlr $1 while it built the stack, for" \
-			"cntlr $PRIMARY_WAIT_ID. With the old primary's agent stopped no" \
-			"other cntlr has the zero err_epoch failoverEligible" \
-			"(worker/reaction.go) asks of a candidate, so this second" \
-			"failover is one this case cannot explain"
+			"cntlr $PRIMARY_WAIT_ID. With the old primary deposed (its agent" \
+			"stopped, or its node cut from the disk nodes) no other cntlr has" \
+			"the zero err_epoch failoverEligible (worker/reaction.go) asks of" \
+			"a candidate, so this second failover is one this case cannot" \
+			"explain"
 	fi
 	[ "$rc" = 0 ] || return 1
 	cntlr_field_is "$1" settling false
 }
 
 # cut_term_of prints the primary_revision of cntlr <id> in the `sp get` reply
-# <json>: the pool's term while that cntlr is the primary (plan 3.4, step 1).
+# <json>: the pool's term while that cntlr is the primary (architecture.md,
+# Failover, new_primary step 1).
 cut_term_of() { # <json> <cntlr id>
 	cntlr_field_of "$1" "$2" primary_revision
 }
@@ -1695,6 +1756,652 @@ cut_h1_verify() { # <n>
 		"them, and zeros after them"
 }
 
+# --- step 11: the primary cut from the disk nodes alone ---------------------
+#
+# A primary that loses its disk nodes while the standby still reaches them
+# (architecture.md, Failover). The primary's controller node is cut from the
+# NVMe/TCP listener of every disk node, both ways, by two rules of the
+# suite's table that go in at one instant (ls_nft_cut_from) and match the
+# node's address, which its leg controllers carry as their source
+# (ls_cn_agent_start); the rules drop packets, so the cut node sees silence
+# and no refusal. Nothing else is cut: the worker reaches every agent, the
+# old primary's among them, the hosts reach both controller nodes, and the
+# standby reaches the disk nodes. The worker must fail the pool over to the
+# standby while the cut stands, the disk nodes must admit the new term's
+# host alone, and the new primary must build its stack and serve its term
+# through them; host0's writer to new clusters, each write followed by an
+# fsync, runs across the cut and loses nothing. The old primary's agent stays
+# reachable, so the worker's demotion hold may end by its report or by its
+# timer, which the stage does not judge; its teardown runs during the cut,
+# against leg peers that do not answer, and may end only once the cut is
+# off, so the stage waits for its standby shape after that, with the
+# stack's wait. A failed stage leaves its rules to the suite's table, which
+# the exit path deletes. Each write of the writer must map a new cluster,
+# which a pool's stripe unit allows only at its store cluster, as at most
+# REACT_SLICE_CAP slices: a wider run leaves the stage out.
+
+# dncut_hits reads into DNCUT_HITS the packets each of the stage's two rules
+# dropped, "<from the old primary's address> <to it>" (ls_nft_hits, in the
+# rules' order); false when the listing did not answer or does not show both
+# rules.
+dncut_hits() {
+	local out a b
+	out=$(ls_nft_hits dncut 2>/dev/null) || return 1
+	a=$(printf '%s\n' "$out" | sed -n 1p)
+	b=$(printf '%s\n' "$out" | sed -n 2p)
+	case "$a" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	case "$b" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	DNCUT_HITS="$a $b"
+}
+
+# dncut_rules_hit is true once the rule that drops the old primary's packets
+# to the disk nodes' listeners has dropped one: the cut meets traffic.
+dncut_rules_hit() {
+	dncut_hits || return 1
+	[ "${DNCUT_HITS%% *}" -gt 0 ]
+}
+
+# dncut_both_hit is true once both rules have dropped a packet: the old
+# primary's to the listeners, and the disk nodes' back to it.
+dncut_both_hit() {
+	dncut_hits || return 1
+	[ "${DNCUT_HITS%% *}" -gt 0 ] && [ "${DNCUT_HITS##* }" -gt 0 ]
+}
+
+# dncut_legs_of prints "<n> <m> <sources>" of controller node <v>'s dnv_tgt
+# (bdev_nvme_get_controllers): its leg controllers of the pool, the names
+# that hold -c9-<the pool's id>- (cn_leg_name); how many of them carry the
+# node's address, CN_IP, as the source of every path (host.addr); and the
+# source addresses its paths carry ("none" for a path that names none). It
+# fails when the listing does not answer, so that no count rests on a read
+# that failed.
+dncut_legs_of() { # <v>
+	local out
+	out=$(cn_leg_ctrls "$1" 2>/dev/null) || return 1
+	printf '%s' "$out" | "$JQ" -r --arg c "-c9-$(rc_sp_hex)-" --arg a "${CN_IP[$1]}" '
+		[.[]? | select(.name | contains($c))] as $l
+		| ([$l[] | .ctrlrs[]? | (.host.addr // "") | if . == "" then "none" else . end]
+		   | unique | join(",")) as $seen
+		| [$l[] | select(((.ctrlrs // []) | length) > 0
+		                 and all(.ctrlrs[]; .host.addr == $a))] as $from
+		| "\($l | length) \($from | length) \(if $seen == "" then "none" else $seen end)"'
+}
+
+cut_from_dns() {
+	stage 11 "the primary cut from the disk nodes alone, the standby not: a takeover during the cut, no write lost, the old primary deposed"
+	local settled old_role new_role old_ip new_ip listeners v k unit store_cl
+	local deadline got n m seen iops mark_old mark_new tag ids recs bad
+	local rc after max_ms l_fo l_served
+
+	if [ "$SLICE_CNT" -gt "$REACT_SLICE_CAP" ]; then
+		log "  the cut from the disk nodes is left out at $SLICE_CNT slices:" \
+			"it runs on a pool of at most REACT_SLICE_CAP ($REACT_SLICE_CAP)" \
+			"slices, whose stripe unit is its store cluster, so that each" \
+			"write of its writer maps a new cluster"
+		return 0
+	fi
+
+	# The pool the cut is about, as stage 10 reads it: a settled primary and
+	# both cntlrs listed, the standby a failover candidate.
+	sp_refresh
+	sp_read_roles
+	settled=$PRIMARY_CNTLR_ID
+	CNTLR_FIELD_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"the primary cntlr $settled to be settled before the cut from the disk nodes" \
+		cntlr_field_is "$settled" settling false
+	wait_all_listed "$WAIT_PROVISION" \
+		"both cntlrs of $SP to be in its discovery records before the cut from the disk nodes"
+	assert_eq "$PRIMARY_CNTLR_ID" "$settled" \
+		"the primary is still the cntlr that settled"
+	sp_totals
+	DNCUT_OLD_ID=$PRIMARY_CNTLR_ID
+	DNCUT_OLD_CN=$PRIMARY_CN
+	DNCUT_OLD_TRADDR=$PRIMARY_TRADDR
+	DNCUT_NEW_ID=$STANDBY_CNTLR_ID
+	DNCUT_NEW_CN=$STANDBY_CN
+	DNCUT_NEW_TRADDR=$STANDBY_TRADDR
+	old_role=$(rc_cn_role "$DNCUT_OLD_CN")
+	new_role=$(rc_cn_role "$DNCUT_NEW_CN")
+	old_ip=${CN_IP[$DNCUT_OLD_CN]}
+	new_ip=${CN_IP[$DNCUT_NEW_CN]}
+	# Each write of the writer lands a store cluster after the one before,
+	# a new cluster only while the stripe unit is the store's cluster (react
+	# step 1's reason).
+	unit=$(sp_field '.sp_conf.bdev_conf.stripe_conf.unit')
+	store_cl=$(sp_field '.sp_conf.bdev_conf.store_conf.cluster_size')
+	assert_eq "$unit" "$store_cl" \
+		"the pool's stripe unit against its store cluster (each write of the stage's writer must map a new cluster)"
+	deadline=$(sp_field '.sp_conf.bdev_conf.lease_conf.deadline_ms')
+	assert_eq "$deadline" "$DEFAULT_DEADLINE_MS" \
+		"the pool's leg deadline, common.DefaultDeadlineMs (the Connect bound of its leg attaches)"
+	log "  the cut is about primary cntlr $DNCUT_OLD_ID on cn$DNCUT_OLD_CN" \
+		"($old_ip); the standby cntlr $DNCUT_NEW_ID on cn$DNCUT_NEW_CN" \
+		"($new_ip) still reaches the disk nodes and must take the role"
+
+	# Every leg controller of the pool on the primary's dnv_tgt leaves from
+	# the node's address, which is what the rules match.
+	got=$(dncut_legs_of "$DNCUT_OLD_CN") ||
+		die "cn$DNCUT_OLD_CN: bdev_nvme_get_controllers did not answer before the cut"
+	read -r n m seen <<<"$got"
+	if [ "$n" != "$SP_LEG_TOTAL" ] || [ "$m" != "$n" ]; then
+		die "cn$DNCUT_OLD_CN's dnv_tgt lists $n leg controller(s) of $SP, $m" \
+			"of them from $old_ip on every path (the sources its paths carry:" \
+			"$seen); want $SP_LEG_TOTAL, every one from $old_ip: a cut of" \
+			"$old_ip from the disk nodes would match nothing of those legs"
+	fi
+	log "  cn$DNCUT_OLD_CN's $n leg controller(s) of $SP leave from $old_ip"
+
+	# The writer, at the stage's own rate, and the marks.
+	iops=$FSYNC_IOPS
+	FSYNC_IOPS=$DNCUT_IOPS
+	react_fsync_volume
+	CUT_FO_BEFORE=$(worker_failover_cnt)
+	mark_old=$(rc_log_mark "$old_role" agent)
+	mark_new=$(rc_log_mark "$new_role" agent)
+	tag="dnv-e2e-cutoff-dncut-mark-$(hex16 "$CLUSTER_ID")"
+	host_kmsg_mark 0 "$tag"
+	react_fsync_start
+	FSYNC_SPAN_LO=$(ls_now) || die "the lane's clock could not be read"
+
+	# The cut: the old primary's address from every disk node's listener, in
+	# one transaction.
+	listeners=()
+	for v in "${!DN[@]}"; do
+		for ((k = 0; k < DNS_PER_VM; k++)); do
+			listeners+=("${DN_IP[$v]}:$(dn_trsvcid "$k")")
+		done
+	done
+	ls_nft_cut_from dncut "$old_ip" "${listeners[@]}" >/dev/null ||
+		die "cutting $old_ip from the disk nodes' listeners failed: ${listeners[*]}"
+	FSYNC_SPAN_HI=$(ls_now) || die "the lane's clock could not be read"
+	log "  cn$DNCUT_OLD_CN ($old_ip) cut from ${#listeners[@]} disk node" \
+		"listener(s) at $FSYNC_SPAN_HI (lane clock)"
+	DNCUT_HITS=""
+	wait_until "$WAIT_SHORT" \
+		"the rule that drops cn$DNCUT_OLD_CN's packets to the disk nodes' listeners to drop one (a cut that matches nothing proves nothing)" \
+		dncut_rules_hit
+
+	# One failover, to the standby.
+	REACT_ROLE_LAST=""
+	wait_until "$WAIT_REACT" \
+		"AR5 to move the primary role off cntlr $DNCUT_OLD_ID, cut from its disk nodes (primary_unhealthy ${THR_PRIMARY}s after its err_epoch, then the next pass)" \
+		react_primary_moved "$DNCUT_OLD_ID"
+	l_fo=$(ls_now) || die "the lane's clock could not be read"
+	SP_JSON=$CTL_OUT
+	sp_read_roles
+	assert_eq "$PRIMARY_CNTLR_ID" "$DNCUT_NEW_ID" \
+		"AR5 elected the standby, the only candidate, which reaches the disk nodes"
+	DNCUT_TERM=$(cut_term_of "$SP_JSON" "$DNCUT_NEW_ID")
+	case "$DNCUT_TERM" in
+	'' | *[!0-9]* | 0) die "the new primary's primary_revision reads '$DNCUT_TERM'" ;;
+	esac
+	wait_until "$WAIT_SHORT" "the worker to log the failover it applied" \
+		cut_failover_logged
+	assert_eq "$(worker_failover_cnt)" "$((CUT_FO_BEFORE + 1))" \
+		"the worker applied exactly one failover for the cut from the disk nodes"
+	ids=$(worker_last_failover)
+	assert_eq "$ids" "$DNCUT_OLD_ID $DNCUT_NEW_ID" \
+		"the worker's last failover record's old_cntlr_id and new_cntlr_id"
+	log "  the failover was seen; the new term is $DNCUT_TERM"
+
+	# While the cut stands: the fence of the new term on every leg, the old
+	# primary's mirrors serving no more, both rules met, and the new primary's
+	# stack built and serving through the disk nodes it reaches.
+	RC_FENCE_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"every leg subsystem of $SP on the disk nodes to admit cntlr $DNCUT_NEW_ID's host of term $DNCUT_TERM alone" \
+		rc_fence_admits "$DNCUT_TERM" "$DNCUT_NEW_ID"
+	wait_until "$WAIT_SHORT" \
+		"every mirror of $SP on cn$DNCUT_OLD_CN's dnv_tgt to stop serving (frozen, or its lease lost)" \
+		rc_not_serving "$old_role"
+	wait_until "$WAIT_SHORT" \
+		"both rules of the cut to drop a packet: cn$DNCUT_OLD_CN's to the disk nodes' listeners, and theirs back to it" \
+		dncut_both_hit
+	log "  the cut dropped ${DNCUT_HITS%% *} packet(s) from $old_ip to the" \
+		"listeners and ${DNCUT_HITS##* } back to it"
+	sp_refresh
+	sp_read_roles
+	sp_totals
+	stack_wait_reset
+	# WAIT_BUILD: a whole stack from nothing, on a node that held no leg.
+	wait_until "$WAIT_BUILD" \
+		"the new primary cntlr $DNCUT_NEW_ID on cn$DNCUT_NEW_CN to build $SLICE_CNT slices, $SP_GRP_TOTAL groups and $((SP_LEG_TOTAL + SP_REPAIR_TOTAL)) legs and settle, the cut standing" \
+		cut_new_primary_ready "$DNCUT_NEW_ID"
+	wait_until "$WAIT_PROVISION" \
+		"the new primary to build the volumes of $TD0 and $TD_FSYNC" \
+		rc_volumes_ready "$DNCUT_NEW_ID" 2
+	ops_level_want READWRITE
+	LEVEL_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"the new primary to report the cn role's READWRITE shape, subsystem and namespace rows included" \
+		cntlr_level_ready "$DNCUT_NEW_ID"
+	CNTLR_FIELD_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"the new primary to serve term $DNCUT_TERM (its term_served), the cut standing" \
+		rc_term_served "$DNCUT_NEW_ID" "$DNCUT_TERM"
+	l_served=$(ls_now) || die "the lane's clock could not be read"
+	got=$(dncut_legs_of "$DNCUT_NEW_CN") ||
+		die "cn$DNCUT_NEW_CN: bdev_nvme_get_controllers did not answer"
+	read -r n m seen <<<"$got"
+	if [ "$n" != "$SP_LEG_TOTAL" ] || [ "$m" != "$n" ]; then
+		die "the new primary's dnv_tgt on cn$DNCUT_NEW_CN lists $n leg" \
+			"controller(s) of $SP, $m of them from $new_ip on every path (the" \
+			"sources its paths carry: $seen); want $SP_LEG_TOTAL, every one" \
+			"from its own address $new_ip"
+	fi
+	recs=$(rc_tgt_rpcs "$new_role" agent "$mark_new" bdev_nvme_attach_controller)
+	n=$(printf '%s\n' "$recs" | "$JQ" -s -r 'length')
+	assert_ge "$n" "$SP_LEG_TOTAL" \
+		"the new primary's bdev_nvme_attach_controller calls since the stage's mark (one for each leg at least)"
+	bad=$(printf '%s\n' "$recs" | "$JQ" -s -r --arg a "$new_ip" \
+		--argjson t "$((DEFAULT_DEADLINE_MS * 1000))" \
+		'[.[] | select(.params.hostaddr != $a or .params.fabrics_connect_timeout_us != $t)
+		  | "\(.params.name): hostaddr \(.params.hostaddr // "none"), fabrics_connect_timeout_us \(.params.fabrics_connect_timeout_us // "none")"]
+		 | .[:4] | join("; ")')
+	[ -z "$bad" ] ||
+		die "attaches of the new primary that carry no source address $new_ip" \
+			"or no Connect bound of the pool's leg deadline" \
+			"($((DEFAULT_DEADLINE_MS * 1000)) us): $bad"
+	log "  the new primary's $SP_LEG_TOTAL leg controller(s) leave from" \
+		"$new_ip; its $n attach(es) carry hostaddr $new_ip and" \
+		"fabrics_connect_timeout_us $((DEFAULT_DEADLINE_MS * 1000))"
+	host_wait_ana 0 "$SS0" "$DNCUT_NEW_TRADDR" "$UUID1" optimized
+	host_wait_ana 0 "$SS0" "$DNCUT_NEW_TRADDR" "$UUID_FSYNC" optimized
+	log "  $(ls_pause "cutoff: the cut from the disk nodes to the failover seen" \
+		"$FSYNC_SPAN_HI" "$l_fo")"
+	log "  $(ls_pause "cutoff: the cut from the disk nodes to the new primary serving its term" \
+		"$FSYNC_SPAN_HI" "$l_served")"
+
+	# host0's writer: no failed write, every acknowledged write and every
+	# write in flight at the cut read back, writes after the cut completed.
+	react_fsync_judge
+	rc=$(swrite_stat_field "$FSYNC_OUT" rc)
+	assert_eq "$rc" 0 \
+		"host0's fsync writer's exit status across the cut (a failed write or fsync stops its job with 1)"
+	after=$(swrite_stat_field "$FSYNC_JUDGE" after)
+	after=${after%/*}
+	case "$after" in
+	'' | *[!0-9]*) die "the fsync writer's judge reads after='$after': $FSYNC_JUDGE" ;;
+	esac
+	assert_ge "$after" 1 \
+		"writes of host0's fsync writer begun after the cut, each completed (and read back)"
+	max_ms=$(swrite_stat_field "$FSYNC_JUDGE" max_ms)
+	case "$max_ms" in
+	'' | *[!0-9]*) die "the fsync writer's judge reads max_ms='$max_ms': $FSYNC_JUDGE" ;;
+	esac
+	assert_ge "$max_ms" "$DEFAULT_LEASE_MS" \
+		"host0's longest write or fsync across the cut, in ms (a job that met the cut waits out the failover, at least a lease; a write that missed it waits none)"
+	log "  $(ls_pause "cutoff: host0's longest write or fsync across the cut from the disk nodes" \
+		0 "$(awk -v m="$max_ms" 'BEGIN { printf "%.3f", m / 1000 }')")"
+	host_kmsg_clean 0 "$tag" "across the cut from the disk nodes"
+	check_sha0 "after the takeover from the primary cut from its disk nodes"
+
+	# The cut off, then the old primary as a deposed primary.
+	dncut_hits || DNCUT_HITS="unread unread"
+	log "  the cut dropped ${DNCUT_HITS%% *} packet(s) from $old_ip and" \
+		"${DNCUT_HITS##* } to it in all"
+	ls_nft_undo dncut >/dev/null || die "taking the cut from the disk nodes off failed"
+	sp_refresh
+	sp_read_roles
+	sp_totals
+	stack_wait_reset
+	# WAIT_BUILD: its teardown ran against leg peers that did not answer.
+	wait_until "$WAIT_BUILD" \
+		"the old primary cntlr $DNCUT_OLD_ID to tear its stack down and hold the standby shape" \
+		standby_shape_ready
+	assert_eq "$STANDBY_WAIT_ID" "$DNCUT_OLD_ID" \
+		"the standby that shape belongs to is the old primary"
+	setup_assert_standby "$CTL_OUT"
+	wait_until "$WAIT_PROVISION" \
+		"cn$DNCUT_OLD_CN's dnv_tgt to hold no mirror, concat or store of $SP" \
+		rc_cn_pool_stack_gone "$old_role"
+	# The deposed teardown wrote nothing to a leg and served nothing, in the
+	# calls the agent logged since the stage's mark: no orderly stop of a
+	# mirror, every store unloaded with abandon and at least one so (the
+	# teardown is in the records read), no listener set optimized.
+	recs=$(rc_tgt_rpcs "$old_role" agent "$mark_old" dnv_mirror_stop \
+		bdev_lvol_unload_lvstore nvmf_subsystem_listener_set_ana_state)
+	n=$(printf '%s\n' "$recs" | "$JQ" -s -r \
+		'[.[] | select(.method == "dnv_mirror_stop")] | length')
+	assert_eq "$n" 0 \
+		"orderly stops of a mirror (dnv_mirror_stop) in the old primary's teardown (a deposed primary writes no leg)"
+	n=$(printf '%s\n' "$recs" | "$JQ" -s -r \
+		'[.[] | select(.method == "bdev_lvol_unload_lvstore"
+		              and (.params.abandon != true))] | length')
+	assert_eq "$n" 0 \
+		"store unloads without abandon in the old primary's teardown"
+	n=$(printf '%s\n' "$recs" | "$JQ" -s -r \
+		'[.[] | select(.method == "bdev_lvol_unload_lvstore"
+		              and .params.abandon == true)] | length')
+	assert_ge "$n" 1 \
+		"store unloads with abandon in the old primary's teardown (the teardown is in the records read)"
+	n=$(printf '%s\n' "$recs" | "$JQ" -s -r \
+		'[.[] | select(.method == "nvmf_subsystem_listener_set_ana_state"
+		              and .params.ana_state == "optimized")] | length')
+	assert_eq "$n" 0 \
+		"listeners the deposed primary set optimized"
+	CNTLR_FIELD_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"the old primary's err_epoch to clear (a clean reply at the revision the worker drives, dnv-worker.md HL2)" \
+		cntlr_field_is "$DNCUT_OLD_ID" err_epoch 0
+	SP_JSON=$CTL_OUT
+	sp_read_roles
+	assert_eq "$PRIMARY_CNTLR_ID" "$DNCUT_NEW_ID" \
+		"the new primary keeps the role while the old one returns"
+	host_wait_ana 0 "$SS0" "$DNCUT_OLD_TRADDR" "$UUID1" inaccessible
+	host_wait_ana 0 "$SS0" "$DNCUT_OLD_TRADDR" "$UUID_FSYNC" inaccessible
+
+	react_fsync_remove
+	FSYNC_IOPS=$iops
+	ctl_ok td list
+	assert_field "$CTL_OUT" '.name_to_td | length' 1 \
+		"only $TD0 is left for the teardown"
+	assert_jq "$CTL_OUT" ".name_to_td | has(\"$TD0\")" "and it is $TD0"
+	assert_eq "$(worker_failover_cnt)" "$((CUT_FO_BEFORE + 1))" \
+		"one failover for the cut from the disk nodes, and no other"
+}
+
+# --- the election by reach --------------------------------------------------
+#
+# A standby's check read dials the NVMe/TCP listener of every leg of its
+# request (cnagent.md CN60) and lists the legs it does not reach; the worker
+# passes over a standby that reaches no leg of a group, or fewer legs than
+# another candidate, while another stands (dnv-worker.md AR5). The stage cuts
+# the standby with the smallest id, S, from one disk node machine, kills the
+# primary's node, and the election takes the third cntlr, T.
+
+# REACH_STATUS_LAST is the last standby-row reading reach_status_names
+# logged.
+REACH_STATUS_LAST=""
+
+# reach_unreached prints cntlr <id>'s unreached_leg_id_list, ascending, one
+# id a word, from its `cntlr inspect` reply; 1 when the read failed.
+reach_unreached() { # <cntlr id>
+	ca_inspect "$1" || return 1
+	jq_of "$CTL_OUT" \
+		'[(.cntlr_info.unreached_leg_id_list // [])[] | tonumber] | sort | map(tostring) | join(" ")'
+}
+
+# reach_lists is true once cntlr <id>'s unreached legs read <want> (ids
+# ascending, one a word; "" for none).
+reach_lists() { # <cntlr id> <want>
+	local got
+	got=$(reach_unreached "$1") || return 1
+	if [ "cntlr $1 unreached [$got]" != "$CNTLR_FIELD_LAST" ]; then
+		CNTLR_FIELD_LAST="cntlr $1 unreached [$got]"
+		log "  $CNTLR_FIELD_LAST (want [$2])"
+	fi
+	[ "$got" = "$2" ]
+}
+
+# reach_status_rows prints the cntlr ids of the status read's rows of kind
+# STATUS_KIND_STANDBY of $SP, ascending, one a word; 1 when the read failed.
+reach_status_rows() {
+	ctl_try cluster get-status --json || return 1
+	# shellcheck disable=SC2016 # jq's own variable
+	printf '%s' "$CTL_OUT" | "$JQ" -r --arg sp "$SP" \
+		'[(.row_list // [])[] | select(.sp_name == $sp and .kind == "STATUS_KIND_STANDBY") | .cntlr_id | tonumber] | unique | map(tostring) | join(" ")'
+}
+
+# reach_status_names is true once the status read's standby rows of $SP name
+# exactly <want> ("" for none).
+reach_status_names() { # <want>
+	local got
+	got=$(reach_status_rows) || return 1
+	if [ "[$got]" != "$REACH_STATUS_LAST" ]; then
+		REACH_STATUS_LAST="[$got]"
+		log "  $SP's standby rows of the status read name cntlr(s) [$got] (want [$1])"
+	fi
+	[ "$got" = "$1" ]
+}
+
+# reach_logged is true once the worker's log, after line <mark>, holds a
+# record <msg> that names cntlr <id>, by its cntlr_id or among its
+# cntlr_ids.
+reach_logged() { # <mark> <msg> <cntlr id>
+	local lines
+	lines=$(ssh_cp "tail -n +$(($1 + 1)) $(worker_log) |
+		grep -F '\"msg\":\"$2\"' || [ \$? -eq 1 ]") || return 1
+	[ -n "$lines" ] || return 1
+	[ "$(printf '%s\n' "$lines" | "$JQ" -R -r --argjson id "$3" \
+		'fromjson? // empty | select(.cntlr_id == $id or ([.cntlr_ids[]?] | index($id) != null)) | 1' |
+		grep -c . || true)" -ge 1 ]
+}
+
+cut_standby_reach() {
+	stage 12 "the standby with the smallest id is cut from a disk node; the primary dies; the election passes it over and the pool serves from the other standby"
+	local idle idleaddr p s t s_cn p_cn p_role v k listeners legs_v wmark
+	local legs_per_grp tag pos traddr_t ctrl_t term_t fo_before ids hits
+
+	if [ "$SLICE_CNT" -gt "$REACT_SLICE_CAP" ]; then
+		log "  the election by reach is left out at $SLICE_CNT slices: it" \
+			"runs on a pool of at most REACT_SLICE_CAP ($REACT_SLICE_CAP)" \
+			"slices"
+		return 0
+	fi
+
+	# 1. A third cntlr on the idle controller node, as the ops case adds one.
+	sp_refresh
+	sp_read_roles
+	CNTLR_FIELD_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"the primary cntlr $PRIMARY_CNTLR_ID to be settled before the election by reach" \
+		cntlr_field_is "$PRIMARY_CNTLR_ID" settling false
+	wait_all_listed "$WAIT_PROVISION" \
+		"both cntlrs of $SP to be in its discovery records before the third"
+	[ "$IDLE_CN" -ge 0 ] ||
+		die "the third cntlr needs a controller node with no cntlr of $SP: the lane runs three"
+	idle=$IDLE_CN
+	idleaddr=$(cn_addr "$idle")
+	ctl_ok sp set-cntlid-slots --slots 0,1,2
+	ctl_ok cntlr create --slot 2 --cn-white "$idleaddr"
+	t=$(jq_of "$CTL_OUT" '.cntlr_id')
+	case "$t" in
+	'' | *[!0-9]* | 0) die "cntlr create returned cntlr_id '$t'" ;;
+	esac
+	sp_refresh
+	sp_read_roles
+	assert_field "$SP_JSON" '.cntlr_list | length' "$((CNTLR_CNT + 1))" \
+		"the pool has a third cntlr"
+	p=$PRIMARY_CNTLR_ID
+	s=""
+	for k in "${!CNTLR_IDS[@]}"; do
+		[ "${CNTLR_IDS[$k]}" != "$p" ] && [ "${CNTLR_IDS[$k]}" != "$t" ] &&
+			s=${CNTLR_IDS[$k]}
+	done
+	[ -n "$s" ] || die "no original standby of $SP beside the primary $p and the new cntlr $t"
+	[ "$s" -lt "$t" ] || die "the original standby $s has no smaller id than the new cntlr $t"
+	pos=-1
+	for k in "${!CNTLR_IDS[@]}"; do
+		[ "${CNTLR_IDS[$k]}" = "$t" ] && pos=$k
+	done
+	traddr_t=${CNTLR_TRADDRS[$pos]}
+	s_cn=""
+	for k in "${!CNTLR_IDS[@]}"; do
+		[ "${CNTLR_IDS[$k]}" = "$s" ] && s_cn=$(cn_vm_of_addr "${CNTLR_ADDRS[$k]}")
+	done
+	p_cn=$PRIMARY_CN
+	p_role=$(rc_cn_role "$p_cn")
+	wait_until "$WAIT_BUILD" \
+		"the third cntlr $t on cn$idle to report the standby's shape" \
+		ops_standby_ready "$t" "$NS1_ID"
+	wait_all_listed "$WAIT_PROVISION" \
+		"all $((CNTLR_CNT + 1)) cntlrs of $SP to be in its discovery records"
+	disc_want_of_sp "$SS0"
+	DISC_LAST=""
+	wait_until "$WAIT_HOST" \
+		"the cdc to advertise all $((CNTLR_CNT + 1)) cntlr transports of $SS0 to host0" \
+		host_disc_is 0
+	wait_ns_exported_all "$SS0" "$SS0_ID" "$NS1_ID"
+	host_connect_all 0 "$SS0"
+	connect_added_ctrl 0 "$SS0" "$traddr_t"
+	wait_until "$WAIT_HOST" "host0's path to the third cntlr ($traddr_t) to go live" \
+		host_path_live 0 "$SS0" "$traddr_t"
+	ctrl_t=$(host_ctrl 0 "$SS0" "$traddr_t")
+	log "  P is the primary cntlr $p on cn$p_cn, S the standby $s on cn$s_cn," \
+		"T the new cntlr $t on cn$idle"
+
+	# 2. The marks.
+	fo_before=$(worker_failover_cnt)
+	CUT_FO_BEFORE=$fo_before
+	wmark=$(worker_log_mark)
+	tag="dnv-e2e-cutoff-reach-mark-$(hex16 "$CLUSTER_ID")"
+	host_kmsg_mark 0 "$tag"
+
+	# 3. The cut: S's address from every listener of one disk node machine
+	# that holds a leg of the pool.
+	v=""
+	for k in "${!DN[@]}"; do
+		legs_v=$(sp_field "[$SP_LEG_PATH | select(.side_list[0].nvme_tr_conf.tr_addr == \"${DN_IP[$k]}\") | .leg_id | tonumber] | sort | map(tostring) | join(\" \")")
+		if [ -n "$legs_v" ]; then
+			v=$k
+			break
+		fi
+	done
+	[ -n "$v" ] || die "no disk node machine holds a leg of $SP"
+	legs_per_grp=$(sp_field "[$SP_GRP_PATH | .leg_list | length] | max")
+	listeners=()
+	for ((k = 0; k < DNS_PER_VM; k++)); do
+		listeners+=("${DN_IP[$v]}:$(dn_trsvcid "$k")")
+	done
+	ls_nft_cut_from "reach-dn$v" "${CN_IP[$s_cn]}" "${listeners[@]}" >/dev/null ||
+		die "cutting cn$s_cn from dn machine $v's listeners failed: ${listeners[*]}"
+	log "  cn$s_cn (${CN_IP[$s_cn]}) cut from ${#listeners[@]} listener(s) of" \
+		"dn machine $v, which holds leg(s) $legs_v of $SP"
+	wait_until "$WAIT_SHORT" \
+		"the rule that drops cn$s_cn's packets to dn machine $v to drop one (S's dials meet it)" \
+		reach_rule_hit "reach-dn$v"
+
+	# 4. S read as reaching too little, by the status read and the worker.
+	CNTLR_FIELD_LAST=""
+	wait_until "$WAIT_REACT" \
+		"cntlr $s to list the legs of dn machine $v unreached" \
+		reach_lists "$s" "$legs_v"
+	REACH_STATUS_LAST=""
+	wait_until "$WAIT_REACT" \
+		"a status row of kind STATUS_KIND_STANDBY to name cntlr $s" \
+		reach_status_names "$s"
+	if [ "$legs_per_grp" -le 1 ]; then
+		wait_until "$WAIT_REACT" \
+			"the worker's 'standby reaches no leg' record to name cntlr $s" \
+			reach_logged "$wmark" "standby reaches no leg" "$s"
+	else
+		wait_until "$WAIT_REACT" \
+			"the worker's 'standby passed over for unreached legs' record to name cntlr $s" \
+			reach_logged "$wmark" "standby passed over for unreached legs" "$s"
+	fi
+	sp_refresh
+	assert_eq "$(cntlr_field_of "$SP_JSON" "$s" err_epoch)" 0 \
+		"S's err_epoch: no health rule reads what it reaches"
+
+	# 5. The primary's node dies.
+	ls_node_kill "$p_role" >/dev/null ||
+		die "cn$p_cn: the kill of every process of its node failed"
+	log "  every process of cn$p_cn, P's node, killed"
+
+	# 6. The role moves to T, not S.
+	REACT_ROLE_LAST=""
+	wait_until "$WAIT_REACT" \
+		"AR5 to move the primary role off cntlr $p, whose node is dead" \
+		react_primary_moved "$p"
+	SP_JSON=$CTL_OUT
+	sp_read_roles
+	assert_eq "$PRIMARY_CNTLR_ID" "$t" \
+		"AR5 elected T, the standby that reaches every leg, and passed S over"
+	wait_until "$WAIT_SHORT" "the worker to log the failover it applied" \
+		cut_failover_logged
+	assert_eq "$(worker_failover_cnt)" "$((fo_before + 1))" \
+		"the worker applied exactly one failover for the dead primary"
+	ids=$(worker_last_failover)
+	assert_eq "$ids" "$p $t" \
+		"the worker's last failover record's old_cntlr_id and new_cntlr_id"
+	term_t=$(cut_term_of "$SP_JSON" "$t")
+	sp_totals
+	stack_wait_reset
+	wait_until "$WAIT_BUILD" \
+		"the new primary cntlr $t to build its stack and settle, S still cut" \
+		cut_new_primary_ready "$t"
+	CNTLR_FIELD_LAST=""
+	wait_until "$WAIT_PROVISION" "the new primary to serve term $term_t" \
+		rc_term_served "$t" "$term_t"
+	host_wait_ana 0 "$SS0" "$traddr_t" "$UUID1" optimized
+	check_sha0 "after the election passed the cut standby over"
+	host_kmsg_clean 0 "$tag" "across the election by reach"
+
+	# 7. The cut off: S reaches its legs again.
+	hits=$(ls_nft_hits "reach-dn$v" | tr '\n' ' ')
+	log "  the cut of cn$s_cn dropped ${hits:-no} packet(s) (from it, to it)"
+	ls_nft_undo "reach-dn$v" >/dev/null || die "taking the cut of cn$s_cn off failed"
+	CNTLR_FIELD_LAST=""
+	wait_until "$WAIT_REACT" "cntlr $s to list no unreached leg" \
+		reach_lists "$s" ""
+	REACH_STATUS_LAST=""
+	wait_until "$WAIT_REACT" "the status read to hold no STATUS_KIND_STANDBY row" \
+		reach_status_names ""
+	if [ "$legs_per_grp" -le 1 ]; then
+		wait_until "$WAIT_REACT" \
+			"the worker's 'standby reaches its legs again' record to name cntlr $s" \
+			reach_logged "$wmark" "standby reaches its legs again" "$s"
+	fi
+
+	# 8. P's node back: a standby with no health epoch.
+	ls_node_restart "$p_role" >/dev/null ||
+		die "cn$p_cn: starting its node's processes again failed"
+	if ! ls_alive "$p_role" agent 2>/dev/null; then
+		ls_restart "$p_role" agent >/dev/null ||
+			die "cn$p_cn: starting its agent again failed"
+	fi
+	wait_until "$WAIT_BUILD" "cntlr $p to hold the standby shape" \
+		ops_standby_ready "$p" "$NS1_ID"
+	CNTLR_FIELD_LAST=""
+	wait_until "$WAIT_PROVISION" "cntlr $p's err_epoch to clear" \
+		cntlr_field_is "$p" err_epoch 0
+
+	# 9. Back to two cntlrs: T's planned handover to the smallest healthy
+	# standby, then T deleted and host0's path to it cleaned up.
+	ctl_ok cntlr set-enabled --id "$t" --enabled=false
+	wait_until "$WAIT_PROVISION" "another cntlr of $SP to be its primary and serve its term" \
+		copy_new_primary "$t"
+	sp_refresh
+	sp_read_roles
+	log "  the handover gave the role to cntlr $PRIMARY_CNTLR_ID"
+	# The gateway deletes no cntlr whose handover has not ended: its phase
+	# moves on once the worker reads the new primary's term served and the
+	# FLIP's report of T (dnv-worker.md RW22).
+	CNTLR_FIELD_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"cntlr $t's handover to end (release_phase RELEASE_PHASE_NONE)" \
+		cntlr_field_is "$t" release_phase RELEASE_PHASE_NONE
+	ctl_ok cntlr delete --id "$t"
+	sp_refresh
+	sp_read_roles
+	assert_field "$SP_JSON" '.cntlr_list | length' "$CNTLR_CNT" \
+		"the pool is back to its $CNTLR_CNT cntlrs"
+	host_wait_path_not_live 0 "$SS0" "$traddr_t" "$ctrl_t" \
+		"cntlr $t is gone and cn$idle's agent removes the subsystem that carried this path" \
+		"$WAIT_PROVISION"
+	ssh_host_ok 0 "timeout 30 nvme disconnect -d $ctrl_t >/dev/null 2>&1 || true"
+	wait_until "$WAIT_HOST" "host0 to stop holding a path for the deleted cntlr $t" \
+		host_path_is_none 0 "$SS0" "$traddr_t"
+	check_sha0 "after the third cntlr handed its role over and was deleted"
+}
+
+# reach_rule_hit is true once the first counting rule of <tag> (packets from
+# the cut address to the listeners) dropped one.
+reach_rule_hit() { # <tag>
+	local n
+	n=$(ls_nft_hits "$1" | head -n 1)
+	case "$n" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	[ "$n" -gt 0 ]
+}
+
 case_cutoff() {
 	CASE=cutoff
 	cut_snapshot
@@ -1708,25 +2415,30 @@ case_cutoff() {
 	cut_stas_down
 	cut_drop_target
 	cut_fence_writer
+	cut_from_dns
+	cut_standby_reach
 	cut_fence_rounds
 	case_finish
 }
 
 # --- the fence rounds of the case's failovers -------------------------------
 #
-# Each failover of the case's pool runs the worker's fence round over every
-# side of the pool at once (dnv-worker.md RW24): it ends once every side the
-# round waits for has shown its fence confirmed at the round's term and host,
-# or by its bound of FENCE_ROUND_INTERVALS cntlr_intervals. The worker's `sp
-# fence round ended` records of the pool since stage 00 must name one term
-# per failover the worker applied since then, a term of its own each (a term
-# may have one more round: the coordinator's own first fan-out runs one,
-# RW24, as after the worker's rejoin of stage 07), and each must name no side
-# not confirmed (side_cnt 0) and no side the round did not wait for as its
+# Each failover of the case's pool, and each planned handover, runs the
+# worker's fence round over every side of the pool at once (dnv-worker.md
+# RW24): it ends once every side the round waits for has shown its fence
+# confirmed at the round's term and host, or by its bound of
+# FENCE_ROUND_INTERVALS cntlr_intervals. The worker's `sp fence round ended`
+# records of the pool since stage 00 must name one term per failover or
+# handover the worker applied since then, a term of its own each (a term may
+# have one more round: the coordinator's own first fan-out runs one, RW24, as
+# after the worker's rejoin of stage 07), and each must name no side not
+# confirmed (side_cnt 0) and no side the round did not wait for as its
 # latest check round got no answer (unanswered_cnt 0): every disk node of
-# this case answers.
+# this case answers. Stage 11's round, when the stage runs, removes a host
+# whose connections the cut silenced, and is held to the same, as are stage
+# 12's failover and handover.
 cut_fence_rounds() {
-	stage 11 "the fence rounds of the case's failovers ended by the disk nodes' confirmations"
+	stage 13 "the fence rounds of the case's failovers and handovers ended by the disk nodes' confirmations"
 	local lines n=0 side unans wait term terms="" max=0 fos
 
 	lines=$(ssh_cp "tail -n +$((CUT_LOG_MARK + 1)) $(worker_log) |
@@ -1763,17 +2475,17 @@ cut_fence_rounds() {
 		log "  a fence round at term $term ended after ${wait} ms"
 	done <<<"$lines"
 	fos=$(ssh_cp "tail -n +$((CUT_LOG_MARK + 1)) $(worker_log) |
-		grep -c '\"msg\":\"reaction applied\".*\"kind\":\"failover\"' ||
+		grep -cE '\"msg\":\"reaction applied\".*\"kind\":\"(failover|handover)\"' ||
 		[ \$? -eq 1 ]") ||
-		die "cannot count the failovers in $(worker_log) on $CP_IP"
+		die "cannot count the failovers and handovers in $(worker_log) on $CP_IP"
 	case "$fos" in
-	'' | *[!0-9]*) die "the worker log's failover count since stage 00 read '$fos'" ;;
+	'' | *[!0-9]*) die "the worker log's failover and handover count since stage 00 read '$fos'" ;;
 	esac
 	[ "$fos" -ge 1 ] || die "no failover of the worker since stage 00"
 	# shellcheck disable=SC2086 # the terms, one word each
 	set -- $terms
 	assert_eq "$#" "$fos" \
-		"the terms of 'sp fence round ended' records of $SP since stage 00, one per failover"
+		"the terms of 'sp fence round ended' records of $SP since stage 00, one per failover or handover"
 	log "  $n fence round(s) of $SP over $# term(s), the longest ${max} ms, every" \
 		"one by the disk nodes' confirmations"
 }

@@ -164,7 +164,7 @@ func TestTbStandbyHoldsTheHostSideAlone(t *testing.T) {
 // row on the mirror naming the leg, no deposition, no freeze; once the
 // claim goes, the next converge starts the mirror at the same term.
 func TestTbClaimedLegIsNotALostLease(t *testing.T) {
-	w := newTbWorld(t, []uint64{5})
+	w := newTbWorldOpts(t, tbOpts{terms: []uint64{5}, testMethods: true})
 	w.bringUp(2, 5)
 	req := tbPrimary(3, 5)
 	req.SpLevel = pb.SpLevel_SP_LEVEL_NO_MIRROR

@@ -1140,6 +1140,19 @@ func TestBdevConfCrossRules(t *testing.T) {
 			1000, 10000), codes.InvalidArgument, "breaks the timer rule"},
 		{"a lease and hold past a host's IO timeout", lease(16000, 2000,
 			3000, 19000), codes.InvalidArgument, "breaks the timer rule"},
+		// The ends of each timer (common.TimerProblems): a lease below
+		// MinLeaseMs and a margin above MaxMarginMs, each with every
+		// relation kept.
+		{"a lease at its floor", lease(common.MinLeaseMs,
+			common.MinDeadlineMs, 1000, 10000), codes.OK, ""},
+		{"a lease below its floor", lease(common.MinLeaseMs-1,
+			common.MinDeadlineMs, 1000, 10000), codes.InvalidArgument,
+			"breaks the timer rule: the lease 999 ms is outside"},
+		{"a margin at its ceiling", lease(4000, 2000, common.MaxMarginMs,
+			10000), codes.OK, ""},
+		{"a margin above its ceiling", lease(4000, 2000,
+			common.MaxMarginMs+1, 10000), codes.InvalidArgument,
+			"breaks the timer rule: the margin 60001 ms is above"},
 		{"timers stated in part are not judged", lease(4000, 3000, 0, 0),
 			codes.OK, ""},
 	}

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 dnv authors
 """JSON-RPC client for SPDK applications, the dnv_mirror, dnv_concat,
-dnv_gate, dnv_stripe and dnv_blk4k modules, and dnv_tgt's dnv_tgt_get_info.
+dnv_gate, dnv_stripe and dnv_blk4k modules, and dnv_tgt's own RPCs
+(dnv_tgt_get_info, dnv_tgt_probe_bdev).
 
 Standard library only. As a module::
 
@@ -237,14 +238,26 @@ class Client:
             deadline_ms=deadline_ms, rate_mib_s=rate_mib_s))
 
     def dnv_mirror_start(self, name, legs, term, lease_group, force=None, lease_ms=None,
-                         deadline_ms=None, rate_mib_s=None):
+                         deadline_ms=None, rate_mib_s=None, uuid=None, min_term=None,
+                         dry_run=None):
         """Start a mirror from its fenced legs (1 to 4); returns its status
         object. A refused start raises RpcError naming the missing legs; a
         forced start's status carries a "warning". A forced start needs a
-        fresh term, larger than every term on its legs (else -ESTALE)."""
+        fresh term, larger than every term on its legs (else -ESTALE). uuid
+        is the array the start expects (a leg of another array is refused,
+        -EINVAL); min_term the floor of an ordinary start (a newest superblock
+        of an older term is refused, -ERANGE). Every refusal after the
+        parameters were accepted (the start rule, a leg that cannot be opened,
+        the layout, a lost lease or a freeze before the first write) begins
+        with "nothing written: "; the RPC's own refusals of its parameters
+        (-32602) do not. With dry_run=True nothing is opened for write: the
+        result is what the same call would decide, {"dry_run", "name",
+        "force", "term", "would_start", "refusal", "array_uuid", "newest",
+        "clean", "legs", "left_out"}."""
         return self.call('dnv_mirror_start', _params(
             name=name, legs=list(legs), term=term, lease_group=lease_group, force=force,
-            lease_ms=lease_ms, deadline_ms=deadline_ms, rate_mib_s=rate_mib_s))
+            lease_ms=lease_ms, deadline_ms=deadline_ms, rate_mib_s=rate_mib_s, uuid=uuid,
+            min_term=min_term, dry_run=dry_run))
 
     def dnv_mirror_stop(self, name):
         """Orderly stop (saves the maps); returns True."""
@@ -329,10 +342,12 @@ class Client:
                                                            deadline_ms=deadline_ms))
 
     def dnv_mirror_read_superblock(self, bdev):
-        """Both superblock slots of any bdev (a mirror's leg or not), read without a claim:
-        {"bdev": bdev, "slots": [slot A, slot B]}, each slot {"slot", "valid": true, the
-        decoded fields} or {"slot", "valid": false, "reason", "unsupported"}. An unknown bdev
-        raises RpcError -ENODEV."""
+        """Both superblock slots of any bdev (a mirror's leg or not), read without a claim,
+        a read per slot: {"bdev": bdev, "slots": [slot A, slot B]}, each slot {"slot",
+        "valid": true, the decoded fields, "unread": false} or {"slot", "valid": false,
+        "reason", "unsupported", "unread"}; "unread" is true (reason "read error") for a
+        slot whose read failed. An unknown bdev raises RpcError -ENODEV, a bdev whose two
+        reads both fail -EIO."""
         return self.call('dnv_mirror_read_superblock', _params(bdev=bdev))
 
     # -- dnv_concat RPCs (concat/design/DESIGN.md 9); sizes in bytes ----
@@ -364,13 +379,15 @@ class Client:
 
     def dnv_gate_create(self, name, num_blocks, block_size=None, uuid=None, base=None,
                         hold_on_error=None, hold_deadline_ms=None, hold_sc=None,
-                        queue_limit=None, lease_group=None, lease_term=None):
+                        queue_limit=None, lease_group=None, lease_term=None,
+                        hold_on_no_space=None):
         """Create a gate (registered at once, with or without a base); returns
         its name. lease_group and lease_term go together (or neither)."""
         return self.call('dnv_gate_create', _params(
             name=name, num_blocks=num_blocks, block_size=block_size, uuid=uuid, base=base,
             hold_on_error=hold_on_error, hold_deadline_ms=hold_deadline_ms, hold_sc=hold_sc,
-            queue_limit=queue_limit, lease_group=lease_group, lease_term=lease_term))
+            queue_limit=queue_limit, lease_group=lease_group, lease_term=lease_term,
+            hold_on_no_space=hold_on_no_space))
 
     def dnv_gate_delete(self, name):
         """Delete the gate (its held IO fail with 3/0x02 first); returns True
@@ -410,11 +427,11 @@ class Client:
                                                        lease_term=lease_term, clear=clear))
 
     def dnv_gate_set_options(self, name, hold_on_error=None, hold_deadline_ms=None,
-                             hold_sc=None, queue_limit=None):
+                             hold_sc=None, queue_limit=None, hold_on_no_space=None):
         """Options for later holds; returns True."""
         return self.call('dnv_gate_set_options', _params(
             name=name, hold_on_error=hold_on_error, hold_deadline_ms=hold_deadline_ms,
-            hold_sc=hold_sc, queue_limit=queue_limit))
+            hold_sc=hold_sc, queue_limit=queue_limit, hold_on_no_space=hold_on_no_space))
 
     def dnv_gate_get(self, name=None):
         """A list of status objects: every gate, or just the named one."""
@@ -474,15 +491,29 @@ class Client:
         """A list of status objects: every adapter, or just the named one."""
         return self.call('dnv_blk4k_get', _params(name=name) or None)
 
-    # -- dnv_tgt's own RPC (app/dnv_tgt/dnv_tgt_info.c) ------------------
+    # -- dnv_tgt's own RPCs (app/dnv_tgt/dnv_tgt_info.c, dnv_tgt_probe.c) --
 
     def dnv_tgt_get_info(self):
         """The process's identity: {version, api_version, spdk_version, instance, pid,
-        start_time}. api_version is the version of dnv_tgt's RPCs an agent checks (1);
+        start_time, build}. api_version is the version of dnv_tgt's RPCs an agent checks (2);
         instance is a random UUID made once when the process starts, so another instance
-        means another process; start_time is in seconds since the Unix epoch. Sends no
-        params (the RPC refuses any with -32602)."""
+        means another process; start_time is in seconds since the Unix epoch; build is
+        "product" or "test". Sends no params (the RPC refuses any with -32602)."""
         return self.call('dnv_tgt_get_info')
+
+    def dnv_tgt_probe_bdev(self, name, offset_blocks=None, timeout_ms=None):
+        """Read one block of a bdev (by name or alias), opened read-only without a claim:
+        {"ok": True, "write_cache": the bdev's volatile write cache}. offset_blocks is the
+        block (0 when None); timeout_ms bounds the read (1 to 60000; 2000 when None). Errors
+        are negative errnos: -19 no such bdev, -22 a timeout outside its range or a block
+        beyond the end, -5 the read failed, -110 the read did not end within timeout_ms (or
+        an earlier probe read of the bdev, at least that old, has not ended), -16 an
+        earlier probe read of the bdev is in flight, -108 the application is shutting down,
+        -12 no memory for the read, and any other negative errno that the open of the bdev or
+        the submit of the read answered ("cannot open NAME: ..." or "cannot read NAME: ...");
+        -32602 for params that do not decode."""
+        return self.call('dnv_tgt_probe_bdev', _params(name=name, offset_blocks=offset_blocks,
+                                                      timeout_ms=timeout_ms))
 
 
 # -- data bitmap helpers --------------------------------------------------

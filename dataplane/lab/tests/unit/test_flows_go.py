@@ -12,6 +12,7 @@ No socket, no SPDK, no device."""
 import errno
 import os
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -49,12 +50,20 @@ class Calls(unittest.TestCase):
         self.assertEqual(fg.mirror_calls([], ['x']), {'x': []})
 
     def test_forced_starts(self):
+        unread = ('dnv_mirror_start: nothing written: start refused: leg unreadable (read error, '
+                  'no valid superblock, or newer major version): leg x (code -5)')
         recs = [rec('dnv_mirror_start', name='m', term=3),                 # not forced
+                rec('dnv_mirror_start', unread, name='m', term=3, force=True),
                 rec('dnv_mirror_start', 'write failed', name='m', term=3, force=True),
                 rec('dnv_mirror_start', name='n', term=3, force=True),
-                rec('dnv_mirror_start', name='m', term=4, force=True)]
-        self.assertEqual(fg.forced_starts(recs, 'm'), [(3, True), (4, False)])
+                rec('dnv_mirror_start', name='m', term=4, force=True),
+                rec('dnv_mirror_start', name='m', term=5, force=True, dry_run=True),
+                {'method': 'dnv_mirror_start', 'params': {'name': 'm', 'term': 5, 'force': True},
+                 'error': {'message': 'dnv_mirror_start: timed out', 'code': None}}]
+        self.assertEqual(fg.forced_starts(recs, 'm'), [(3, 'unwritten'), (3, 'failed'),
+                                                       (4, 'ok'), (5, 'failed')])
         self.assertEqual(fg.forced_starts(recs, 'z'), [])
+        self.assertEqual(fg.MIRROR_NOTHING_WRITTEN, 'nothing written: ')
 
     def test_calls_naming(self):
         recs = [rec('bdev_lvol_create', lvol_name='c3-01', lvs_name='s'),
@@ -204,6 +213,40 @@ class Disk(unittest.TestCase):
             fg.unfill('/nonexistent/store')
         ul.assert_called_once_with(os.path.join('/nonexistent/store', fg.BALLAST))
 
+    def test_write_everywhere(self):
+        """crafted_store_image's writes: the block at every BLOCK of the range, in chunks
+        through one descriptor (the last chunk shorter), closed at the end; a failed write
+        fails the case and still closes it. The load's answer and the log line the case reads
+        are the fork's (blobstore/spdk/lib/blob/blobstore.c)."""
+        block = bytes(range(256)) * (fg.BLOCK // 256)
+        writes = []
+
+        def probe(dev, off, data, fd=None):
+            writes.append((dev, off, len(data), fd))
+            self.assertEqual(data, block * (len(data) // fg.BLOCK))
+            return {'ok': True}
+        size = 2 * fg.CRAFT_CHUNK + 3 * fg.BLOCK
+        with mock.patch.object(fg.lhost, 'open_dev', return_value=9) as op, \
+                mock.patch.object(fg.lhost, 'write_probe', side_effect=probe), \
+                mock.patch.object(fg.os, 'close') as cl:
+            self.assertEqual(fg._write_everywhere('/dev/x', size, block), 3)
+        op.assert_called_once_with('/dev/x', write=True, direct=True)
+        cl.assert_called_once_with(9)
+        self.assertEqual(writes, [('/dev/x', 0, fg.CRAFT_CHUNK, 9),
+                                  ('/dev/x', fg.CRAFT_CHUNK, fg.CRAFT_CHUNK, 9),
+                                  ('/dev/x', 2 * fg.CRAFT_CHUNK, 3 * fg.BLOCK, 9)])
+        with mock.patch.object(fg.lhost, 'open_dev', return_value=9), \
+                mock.patch.object(fg.lhost, 'write_probe', return_value={'ok': False}), \
+                mock.patch.object(fg.os, 'close') as cl:
+            with self.assertRaises(common.TestFail):
+                fg._write_everywhere('/dev/x', size, block)
+        cl.assert_called_once_with(9)
+        self.assertEqual(fg.LOAD_NO_STORE, -84)
+        src = os.path.join(HERE, '..', '..', '..', 'blobstore', 'spdk', 'lib', 'blob',
+                           'blobstore.c')
+        with open(src) as f:
+            self.assertIn('SPDK_NOTICELOG("%s ' % fg.LAYOUT_NOTICE, f.read())
+
 
 class Commands(unittest.TestCase):
 
@@ -221,12 +264,36 @@ class Commands(unittest.TestCase):
         self.assertNotIn('--disk', cn)
         self.assertEqual(cn[cn.index('--test-hold-dir') + 1], '/h')
         self.assertEqual(cn[cn.index('--log-level') + 1], 'debug')
+        self.assertNotIn('--leg-src-addr', cn)
+        # a CN probe given a leg source address takes it where the World puts a node's
+        src = fg.probe_command('/bin/agent', 'cn', '/sock', 'a:1', '127.0.0.11', 4440, '/s',
+                               'debug', hold_dir='/h', leg_src_addr='127.0.0.11')
+        self.assertEqual(src[src.index('--log-level') + 2:],
+                         ['--leg-src-addr', '127.0.0.11', '--test-hold-dir', '/h'])
+        self.assertNotIn('--leg-src-addr', fg.probe_command(
+            '/bin/agent', 'dn', '/s', 'a:1', '127.0.0.21', 4421, '/s', 'info', disk='/img',
+            leg_src_addr='127.0.0.21'))
         # every flag of a probe is one the World gives a node's agent
-        flags = {x for x in cmd + cn if x.startswith('--')}
+        flags = {x for x in cmd + src if x.startswith('--')}
         self.assertLessEqual(flags - {'--blk4k'}, {
             '--disk', '--disk-kind', '--tgt-socket', '--grpc-network', '--grpc-address',
             '--tr-type', '--adr-fam', '--tr-addr', '--tr-svc-id', '--local-store', '--log-level',
-            '--test-hold-dir'})
+            '--leg-src-addr', '--test-hold-dir'})
+        # a Probe passes its node's address exactly when the World has an address per node
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(fg.world, 'AgentProc'):
+            for per_node in (True, False):
+                w = mock.Mock(dir=d, args=types.SimpleNamespace(agent_log_level='info'))
+                w.agent_addr.return_value = '127.0.0.11:24440'
+                w.grpc_port.return_value = 24440
+                w.listen.return_value = ('127.0.0.11', 4440)
+                w.sock.return_value = '/sock'
+                w.per_node_addrs.return_value = per_node
+                pc = fg.Probe(w, 'cn-on-dn', 'cn', 'cn_a', k=5, sock='/dn.sock').cmd
+                self.assertEqual('--leg-src-addr' in pc, per_node, per_node)
+                if per_node:
+                    self.assertEqual(pc[pc.index('--leg-src-addr') + 1], '127.0.0.11')
+                pd = fg.Probe(w, 'dn-on-cn', 'dn', 'cn_a', k=6, disk='/img').cmd
+                self.assertNotIn('--leg-src-addr', pd)
 
     def test_machine_commands(self):
         self.assertEqual(fg.tmpfs_mount_cmd('/a', 512),
@@ -325,7 +392,9 @@ class Registration(unittest.TestCase):
         self.assertEqual(len(set(fg.GO_FLOWS)), len(fg.GO_FLOWS))
         self.assertFalse(set(fg.GO_FLOWS) & set(flows_m11.LAB_FLOWS))
         self.assertEqual(fg.LAB_FLOWS, flows_m11.LAB_FLOWS + fg.GO_FLOWS)
-        self.assertEqual(fg.sliced_flows(), flows_m11.sliced_flows())
+        # every case recorded at one slice but shared_volume, which runs at several too
+        self.assertEqual(fg.GO_ONE_SLICE, tuple(n for n in fg.GO_FLOWS if n != 'shared_volume'))
+        self.assertEqual(fg.sliced_flows(), flows_m11.sliced_flows() + ('shared_volume',))
         for n in fg.GO_FLOWS:
             self.assertTrue(callable(getattr(fg, n)), n)
             self.assertIn(n, fg.__doc__)
@@ -357,6 +426,10 @@ class Registration(unittest.TestCase):
                 cases[n](ctx4)
             self.assertIn('one slice only', str(e.exception))
         self.assertEqual(len(ran), 1)
+        # shared_volume runs at several slices
+        with mock.patch.object(fg, 'shared_volume', stand_in):
+            self.assertEqual(cases['shared_volume'](ctx4), 'ran')
+        self.assertEqual(len(ran), 2)
 
 
 class MethodCalls(unittest.TestCase):
@@ -392,6 +465,36 @@ class MethodCalls(unittest.TestCase):
     def test_module_calls_bind(self):
         with open(os.path.join(HERE, '..', '..', 'dnvlab', 'flows_go.py')) as f:
             self.assertEqual(test_calls.call_problems(f.read(), 'flows_go.py'), [])
+
+
+class GateHoldResumedEnd(unittest.TestCase):
+    """gate_hold_resumed's injected failures go up through slice 0's concat on the primary:
+    it counts exactly them on the data group's mirror, nothing on another member; the case
+    ends with a planned handover to the standby before the shared end."""
+
+    def errors(self, errs0, errs, n):
+        p = types.SimpleNamespace(slices=[types.SimpleNamespace(data_groups=['d0'])])
+        c = types.SimpleNamespace(w=None, A='cn_a', r=types.SimpleNamespace(pool=lambda _n: p))
+        with mock.patch.object(fg.flows, 'mirror_name', return_value='dm'), \
+                mock.patch.object(fg, '_ghr_member_errors', return_value=dict(errs)):
+            return fg._ghr_data_errors(c, errs0, n, 'x')
+
+    def test_the_data_mirror_counts_each_failure(self):
+        base = {'md': 0, 'dm': 0}
+        self.assertEqual(self.errors(base, {'md': 0, 'dm': 1}, fg.GHR_FAILS_A),
+                         {'md': 0, 'dm': 1})
+        n = fg.GHR_FAILS_A + fg.GHR_FAILS_B
+        self.assertEqual(self.errors(base, {'md': 0, 'dm': 3}, n), {'md': 0, 'dm': 3})
+        for bad in ({'md': 0, 'dm': 2}, {'md': 0, 'dm': 4}, {'md': 1, 'dm': 3}, {'dm': 3}):
+            with self.assertRaises(common.TestFail):
+                self.errors(base, bad, n)
+
+    def test_a_handover_before_the_end(self):
+        import inspect
+        src = inspect.getsource(fg.gate_hold_resumed)
+        self.assertLess(src.index('_ghr_data_errors(c, errs0, GHR_FAILS_A + GHR_FAILS_B'),
+                        src.index('fo.handover('))
+        self.assertLess(src.index('fo.handover('), src.index('flows.finish('))
 
 
 class Imports(unittest.TestCase):

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -289,9 +290,10 @@ func TestHealthSideTable(t *testing.T) {
 
 // TestHealthLegTable checks HL2's leg row: the primary's controller row of
 // the leg and its slot in the group's running mirror. An ERROR row, a slot
-// OUT, FAILING or REMOVED, and a member the running mirror holds in no slot
-// set; a HEALTHY slot clears; a slot that fills, a mirror that does not run,
-// and a new leg in no slot yet neither set nor clear.
+// OUT, FAILING or REMOVED, a member the running mirror holds in no slot, and
+// a STARTED repair's new leg the running mirror holds in no slot set; a
+// HEALTHY slot clears; a slot that fills, a mirror that does not run, and
+// any other new leg in no slot yet neither set nor clear.
 func TestHealthLegTable(t *testing.T) {
 	const grp = uint64(7)
 	slots := []*pb.MirrorInfo_Slot{
@@ -311,23 +313,28 @@ func TestHealthLegTable(t *testing.T) {
 		}},
 	}
 	cases := []struct {
-		name   string
-		legId  uint64
-		member bool
-		want   healthObs
+		name    string
+		legId   uint64
+		member  bool
+		started bool
+		want    healthObs
 	}{
-		{"an ERROR row", 1, true, healthErrorRow},
-		{"a HEALTHY slot", 2, true, healthClean},
-		{"an OUT slot", 3, true, healthErrorRow},
-		{"a FAILING slot", 4, true, healthErrorRow},
-		{"a REMOVED slot", 5, true, healthErrorRow},
-		{"a FILLING slot", 6, false, healthNone},
-		{"a member in no slot", 8, true, healthErrorRow},
-		{"a new leg in no slot", 9, false, healthNone},
+		{"an ERROR row", 1, true, false, healthErrorRow},
+		{"a HEALTHY slot", 2, true, false, healthClean},
+		{"an OUT slot", 3, true, false, healthErrorRow},
+		{"a FAILING slot", 4, true, false, healthErrorRow},
+		{"a REMOVED slot", 5, true, false, healthErrorRow},
+		{"a FILLING slot", 6, false, false, healthNone},
+		{"a STARTED repair's new leg FILLING", 6, false, true, healthNone},
+		{"a member in no slot", 8, true, false, healthErrorRow},
+		{"a new leg in no slot", 9, false, false, healthNone},
+		{"a STARTED repair's new leg in no slot", 9, false, true,
+			healthErrorRow},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			obs, _ := legObservation(0, info, tc.legId, grp, tc.member)
+			obs, _ := legObservation(0, info, tc.legId, grp, tc.member,
+				tc.started)
 			if obs != tc.want {
 				t.Fatalf("obs = %v, want %v", obs, tc.want)
 			}
@@ -337,13 +344,26 @@ func TestHealthLegTable(t *testing.T) {
 	stopped := proto.Clone(info).(*pb.CntlrInfo)
 	stopped.GrpIdToMirrorInfo[grp].State =
 		pb.MirrorState_MIRROR_STATE_STARTING
-	if obs, _ := legObservation(0, stopped, 3, grp, true); obs != healthNone {
+	if obs, _ := legObservation(0, stopped, 3, grp, true,
+		false); obs != healthNone {
 		t.Fatalf("a slot of a mirror not running: obs = %v", obs)
 	}
-	if obs, _ := legObservation(0, stopped, 8, grp, true); obs != healthNone {
+	if obs, _ := legObservation(0, stopped, 8, grp, true,
+		false); obs != healthNone {
 		t.Fatalf("a member of a mirror not running: obs = %v", obs)
 	}
-	if obs, _ := legObservation(1, info, 1, grp, true); obs != healthNone {
+	if obs, _ := legObservation(0, stopped, 9, grp, false,
+		true); obs != healthNone {
+		t.Fatalf("a STARTED repair's new leg of a mirror not running: "+
+			"obs = %v", obs)
+	}
+	delete(stopped.GrpIdToMirrorInfo, grp)
+	if obs, _ := legObservation(0, stopped, 9, grp, false,
+		true); obs != healthNone {
+		t.Fatalf("a STARTED repair's new leg with no reading: obs = %v", obs)
+	}
+	if obs, _ := legObservation(1, info, 1, grp, true,
+		false); obs != healthNone {
 		t.Fatalf("code != 0 obs = %v, want none", obs)
 	}
 }
@@ -1559,9 +1579,9 @@ type cntlrRowField struct {
 }
 
 // cntlrNotRows are CntlrInfo's fields that are not rows: the primary's
-// verdicts on the repairs, the typed readings beside the rows, and the
-// handover's terms, which the worker reads as fields and no health rule
-// judges.
+// verdicts on the repairs, the typed readings beside the rows, the
+// handover's terms, a standby's unreached legs, and the groups' forced-start
+// terms, which the worker reads as fields and no health rule judges.
 var cntlrNotRows = map[protoreflect.Name]bool{
 	"rep_id_to_repair_info":  true,
 	"grp_id_to_mirror_info":  true,
@@ -1573,6 +1593,8 @@ var cntlrNotRows = map[protoreflect.Name]bool{
 	"term_served":            true,
 	"released":               true,
 	"held_leg_list":          true,
+	"unreached_leg_id_list":  true,
+	"grp_id_to_forced_term":  true,
 }
 
 // cntlrRowFields walks CntlrInfo's descriptor rather than a hand-kept list,
@@ -1737,6 +1759,109 @@ func TestHealthCntlrFirstErrorOrder(t *testing.T) {
 	}
 }
 
+// TestSharedStateOfAStoreRowWithNoReason pins HL2's shared-state class to a
+// store that is not valid: a primary's report whose store row reads ERROR
+// with RES_REASON_STORE_LOAD_FAILED, beside an lvol row of that slice that
+// is not OK, is of the class; the same report with the store row ERROR and
+// no reason (a load refused for another cause, or one that did not answer)
+// is the cntlr's own error, held as no shared state.
+func TestSharedStateOfAStoreRowWithNoReason(t *testing.T) {
+	state := sharedStateFixture(t)
+	for _, tc := range []struct {
+		label  string
+		reason pb.ResReason
+		shared bool
+	}{
+		{"no valid store", pb.ResReason_RES_REASON_STORE_LOAD_FAILED, true},
+		{"a load refused for another cause", pb.ResReason_RES_REASON_NONE,
+			false},
+	} {
+		info := okStackInfo()
+		store := resErr("store", "bdev_lvol_load_lvstore: Device or "+
+			"resource busy")
+		store.Reason = tc.reason
+		info.SliceIdToStore[reactSliceId] = store
+		info.TdIdToVolume[reactOtherTd].SliceIdToLvol[reactSliceId] =
+			resErr("lvol2", "the store of slice 0 is not up")
+		got := sharedStateOf(info, state)
+		if shared := len(got.sliceIds) > 0; shared != tc.shared {
+			t.Errorf("%s: shared state %+v, want shared %t", tc.label, got,
+				tc.shared)
+		}
+	}
+}
+
+// TestSharedStateOfAVolumeOrACloneEveryPrimaryReadsAlike pins HL2's
+// shared-state class to the two rows every primary reads alike from the
+// pool's stores and the clone's source: an lvol row that reads ERROR with
+// RES_REASON_VOLUME_DEGRADED (an esnap clone lvol opened without its source
+// that no clone of the request names), with the stack of its td, and a
+// clone's source row that reads ERROR with RES_REASON_CLONE_REFUSED. Each
+// alone makes the report shared state; beside a plain ERROR row of another
+// object neither does; and the clone source row with no reason is the
+// cntlr's own.
+func TestSharedStateOfAVolumeOrACloneEveryPrimaryReadsAlike(t *testing.T) {
+	state := sharedStateFixture(t)
+	degraded := func(info *pb.CntlrInfo) {
+		row := resErr("lvol", "degraded: an esnap clone whose source no "+
+			"clone of the request names")
+		row.Reason = pb.ResReason_RES_REASON_VOLUME_DEGRADED
+		info.TdIdToVolume[reactLostTd].SliceIdToLvol[reactSliceId] = row
+		info.TdIdToVolume[reactLostTd].StripeInfo = resErr("stripe", "x")
+		info.NsIdToGate[reactLostNs] = resErr("gate", "no base")
+	}
+	refused := func(info *pb.CntlrInfo) {
+		row := resErr("clone-src", "destination holds data: slice 0")
+		row.Reason = pb.ResReason_RES_REASON_CLONE_REFUSED
+		info.CloneIdToSource[reactOtherClone] = row
+	}
+	plain := func(info *pb.CntlrInfo) {
+		info.NsIdToNamespace[reactOtherNs] = resErr("ns2", "not enabled")
+	}
+	for _, tc := range []struct {
+		label    string
+		mutate   []func(info *pb.CntlrInfo)
+		shared   bool
+		tdIds    []uint64
+		cloneIds []uint64
+	}{
+		{"a degraded volume", []func(*pb.CntlrInfo){degraded}, true,
+			[]uint64{reactLostTd}, nil},
+		{"a refused clone", []func(*pb.CntlrInfo){refused}, true,
+			nil, []uint64{reactOtherClone}},
+		{"both", []func(*pb.CntlrInfo){degraded, refused}, true,
+			[]uint64{reactLostTd}, []uint64{reactOtherClone}},
+		{"a degraded volume beside a row of the cntlr's own",
+			[]func(*pb.CntlrInfo){degraded, plain}, false, nil, nil},
+		{"a refused clone beside a row of the cntlr's own",
+			[]func(*pb.CntlrInfo){refused, plain}, false, nil, nil},
+		{"a clone source row with no reason", []func(*pb.CntlrInfo){
+			func(info *pb.CntlrInfo) {
+				info.CloneIdToSource[reactOtherClone] = resErr(
+					"clone-src", "destination holds data: slice 0")
+			}}, false, nil, nil},
+	} {
+		info := okStackInfo()
+		for _, mutate := range tc.mutate {
+			mutate(info)
+		}
+		got := sharedStateOf(info, state)
+		if got.holds() != tc.shared ||
+			!slices.Equal(got.tdIds, tc.tdIds) ||
+			!slices.Equal(got.cloneIds, tc.cloneIds) {
+			t.Errorf("%s: shared state %+v, want holds %t, tds %v, clones %v",
+				tc.label, got, tc.shared, tc.tdIds, tc.cloneIds)
+		}
+		if got.holds() && len(tc.tdIds) == 0 {
+			if attr := got.attr(); attr.Key != "clone_id" ||
+				attr.Value.Uint64() != reactOtherClone {
+				t.Errorf("%s: attr %v, want clone_id %d", tc.label, attr,
+					reactOtherClone)
+			}
+		}
+	}
+}
+
 // TestHealthCntlrRepairFieldsAreNoRows pins that the fields of cntlrNotRows
 // carry no row HL2 judges: a report with nothing else reads clean and shows
 // a primary's stack built.
@@ -1791,16 +1916,20 @@ func TestHealthMarkCntlrUnknownCoversEveryMap(t *testing.T) {
 		}
 	}
 	info := &pb.CntlrInfo{
-		GrpIdToMirrorInfo: map[uint64]*pb.MirrorInfo{1: {}},
-		RepIdToRepairInfo: map[uint64]*pb.CntlrInfo_RepairInfo{2: {}},
-		TermServed:        5,
-		Released:          5,
-		HeldLegList:       []*pb.CntlrInfo_HeldLeg{{LegId: 3}},
+		GrpIdToMirrorInfo:  map[uint64]*pb.MirrorInfo{1: {}},
+		RepIdToRepairInfo:  map[uint64]*pb.CntlrInfo_RepairInfo{2: {}},
+		TermServed:         5,
+		Released:           5,
+		HeldLegList:        []*pb.CntlrInfo_HeldLeg{{LegId: 3}},
+		UnreachedLegIdList: []uint64{4},
+		GrpIdToForcedTerm:  map[uint64]uint64{1: 9},
 	}
 	markCntlrUnknown(info)
 	if info.GetGrpIdToMirrorInfo() != nil ||
 		info.GetRepIdToRepairInfo() != nil || info.GetTermServed() != 0 ||
-		info.GetReleased() != 0 || info.GetHeldLegList() != nil {
+		info.GetReleased() != 0 || info.GetHeldLegList() != nil ||
+		info.GetUnreachedLegIdList() != nil ||
+		info.GetGrpIdToForcedTerm() != nil {
 		t.Fatalf("typed fields kept after markCntlrUnknown: %v", info)
 	}
 }
@@ -1990,6 +2119,53 @@ func TestPrimaryShapeBuilt(t *testing.T) {
 		if got := primaryShapeBuilt(tc.info, 0); got != tc.built {
 			t.Errorf("%s: primaryShapeBuilt = %v, want %v", tc.label, got,
 				tc.built)
+		}
+	}
+}
+
+// TestPrimaryShapeBuiltOverSourceFaultRows pins HL2's settle over the rows
+// a cn agent writes while a clone's source is not ready: a PENDING,
+// PROVISIONING or MISSING row with RES_REASON_SOURCE_FAULT, in any map HL2
+// judges a cntlr by (the clone's lvol rows, its volume's stripe, the gates
+// of the namespaces and transfers over it, the source row), reads built
+// beside OK rows; the same status with no reason, or with a reason of
+// another rule, holds the settle.
+func TestPrimaryShapeBuiltOverSourceFaultRows(t *testing.T) {
+	notJudged := map[string]bool{
+		"leg_id_to_leg":    true,
+		"grp_id_to_mirror": true,
+	}
+	const source = pb.ResReason_RES_REASON_SOURCE_FAULT
+	for _, st := range []pb.ResStatus{
+		pb.ResStatus_RES_STATUS_PENDING,
+		pb.ResStatus_RES_STATUS_PROVISIONING,
+		pb.ResStatus_RES_STATUS_MISSING,
+	} {
+		for _, tc := range []struct {
+			label  string
+			reason pb.ResReason
+			built  bool
+		}{
+			{"the source's reason", source, true},
+			{"no reason", pb.ResReason_RES_REASON_NONE, false},
+			{"a reason of another rule", pb.ResReason_RES_REASON_PARKED, false},
+		} {
+			for _, f := range cntlrRowFields(t) {
+				if notJudged[f.name] {
+					continue
+				}
+				info := &pb.CntlrInfo{}
+				for _, other := range cntlrRowFields(t) {
+					other.put(info, 3, 1, &pb.ResInfo{
+						Status: pb.ResStatus_RES_STATUS_OK})
+				}
+				f.put(info, 5, 2, &pb.ResInfo{Status: st,
+					Details: "waits for the clone's source", Reason: tc.reason})
+				if got := primaryShapeBuilt(info, 0); got != tc.built {
+					t.Errorf("%s %v with %s: primaryShapeBuilt = %v, want %v",
+						f.name, st, tc.label, got, tc.built)
+				}
+			}
 		}
 	}
 }

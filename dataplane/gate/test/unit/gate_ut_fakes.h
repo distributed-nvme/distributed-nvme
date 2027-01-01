@@ -16,6 +16,10 @@
  *    on its own call stack; wait_fire runs the oldest entry otherwise.
  *  - Descriptors record the thread of each open, claim and close; REMOVE is
  *    sent by message to the opening thread (fb_remove), as SPDK does.
+ *  - A base takes the gates' READ_MANY_WRITE_SHARED claim as SPDK does: a
+ *    claim promotes its read-only descriptor to writing; refused while an
+ *    unclaimed base has a writer open, or with another key; a claimed base
+ *    refuses a write open; a close releases that descriptor's claim alone.
  *  - The gates the module registers are "other bdevs" (obdev): a write open
  *    of a claimed one fails with -EPERM; unregister only records the call.
  *  - Host IO: spdk_bdev_io objects with the gate's driver context and a
@@ -105,7 +109,11 @@ struct fake_base {
 	bool			removing;	/* REMOVE sent: no new open */
 	int			opens;
 	int			writers;
+	/* The shared claim: one descriptor that holds it (NULL when none
+	 * does), how many hold it, and its key. */
 	struct fake_desc	*claim;
+	int			claims;
+	uint64_t		claim_key;
 	int			nch;		/* channels alive */
 	int			enomem;		/* refuse the next submits with -ENOMEM */
 	int			submit_rc;	/* refuse every submit with this */
@@ -122,6 +130,7 @@ struct fake_desc {
 	spdk_bdev_event_cb_t	cb;
 	void			*ctx;
 	bool			write;
+	bool			claimed;	/* holds the base's shared claim */
 	int			thread;
 	bool			closed;
 	struct fake_desc	*next_all;
@@ -334,6 +343,7 @@ spdk_bdev_close(struct spdk_bdev_desc *desc)
 {
 	struct fake_desc *d = (struct fake_desc *)desc;
 	struct fake_base *fb = d->fb;
+	struct fake_desc *o2;
 	struct obdev *o;
 
 	CU_ASSERT(!d->closed);
@@ -348,8 +358,23 @@ spdk_bdev_close(struct spdk_bdev_desc *desc)
 	}
 	fb->opens--;
 	fb->writers -= d->write ? 1 : 0;
-	if (fb->claim == d) {
-		fb->claim = NULL;
+	if (d->claimed) {
+		/* The descriptor's claim goes with it; the bdev stays claimed
+		 * while another descriptor holds the claim. */
+		d->claimed = false;
+		fb->claims--;
+		if (fb->claim == d) {
+			fb->claim = NULL;
+			for (o2 = g_all_descs; o2 != NULL; o2 = o2->next_all) {
+				if (o2->fb == fb && !o2->closed && o2->claimed) {
+					fb->claim = o2;
+					break;
+				}
+			}
+		}
+		if (fb->claims == 0) {
+			fb->claim_key = 0;
+		}
 	}
 	fb->closes++;
 	fb->close_thread = ut_thread();
@@ -380,15 +405,27 @@ spdk_bdev_module_claim_bdev_desc(struct spdk_bdev_desc *desc, enum spdk_bdev_cla
 	struct fake_base *fb = d->fb;
 
 	SPDK_CU_ASSERT_FATAL(fb != NULL);
-	CU_ASSERT(type == SPDK_BDEV_CLAIM_READ_MANY_WRITE_ONE);
+	CU_ASSERT(type == SPDK_BDEV_CLAIM_READ_MANY_WRITE_SHARED);
 	CU_ASSERT(module != NULL && strcmp(module->name, "dnv_gate") == 0);
-	CU_ASSERT(opts != NULL && strcmp(opts->name, "dnv_gate") == 0);
-	CU_ASSERT(d->write);
-	/* READ_MANY_WRITE_ONE: no other claim, no other writer. */
-	if (fb->claim != NULL || fb->writers > 1) {
+	SPDK_CU_ASSERT_FATAL(opts != NULL);
+	CU_ASSERT(strcmp(opts->name, "dnv_gate") == 0);
+	CU_ASSERT(opts->shared_claim_key != 0);
+	/* Opened read-only; the claim promotes it (once). */
+	CU_ASSERT(!d->write);
+	CU_ASSERT(!d->claimed);
+	/* READ_MANY_WRITE_SHARED: unclaimed, no writer may be open; claimed,
+	 * the key must be the claim's. */
+	if (fb->claims == 0 ? fb->writers > 0 : opts->shared_claim_key != fb->claim_key) {
 		return -EPERM;
 	}
-	fb->claim = d;
+	d->claimed = true;
+	d->write = true;
+	fb->writers++;
+	fb->claims++;
+	fb->claim_key = opts->shared_claim_key;
+	if (fb->claim == NULL) {
+		fb->claim = d;
+	}
 	return 0;
 }
 
@@ -1340,7 +1377,7 @@ ut_teardown(void)
 	for (i = 0; i < g_nfb; i++) {
 		CU_ASSERT(g_fb[i].nch == 0);
 		CU_ASSERT(g_fb[i].opens == 0);
-		CU_ASSERT(g_fb[i].claim == NULL);
+		CU_ASSERT(g_fb[i].claim == NULL && g_fb[i].claims == 0);
 		spdk_io_device_unregister(&g_fb[i].devtag, NULL);
 	}
 	poll_threads();

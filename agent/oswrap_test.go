@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/distributed-nvme/distributed-nvme/common"
+	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
 // ---------------------------------------------------------------------------
@@ -219,5 +220,23 @@ func TestIoStatErrorKeepsTheEnd(t *testing.T) {
 	if got := CutIoStatError(wide); !utf8.ValidString(got) ||
 		len(got) > common.IoStatErrorMax {
 		t.Fatalf("a cut through two-byte runes gave %q", got)
+	}
+}
+
+// TestDialAddress pins the one spelling of a transport's address that a dial
+// takes and a per-address memo keys by: host and port joined, an IPv6 host
+// in brackets.
+func TestDialAddress(t *testing.T) {
+	for _, tc := range []struct {
+		addr, svcId, want string
+	}{
+		{"127.0.0.21", "4421", "127.0.0.21:4421"},
+		{"fd00::21", "4421", "[fd00::21]:4421"},
+	} {
+		tr := &pb.NvmeTrConf{TrType: "tcp", TrAddr: tc.addr, TrSvcId: tc.svcId}
+		if got := DialAddress(tr); got != tc.want {
+			t.Errorf("DialAddress(%s, %s) = %q, want %q", tc.addr, tc.svcId,
+				got, tc.want)
+		}
 	}
 }

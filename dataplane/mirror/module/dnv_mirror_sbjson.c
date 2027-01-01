@@ -50,15 +50,25 @@ dnv_sbjson_members(struct spdk_json_write_ctx *w, const struct dnv_sb *sb)
 
 /* One slot: index, validity, and the decoded fields or the reason. */
 static void
-dnv_sbjson_slot(struct spdk_json_write_ctx *w, int index, const void *buf)
+dnv_sbjson_slot(struct spdk_json_write_ctx *w, int index, const void *buf, bool unread)
 {
 	char why[DNV_SB_WHY_LEN];
 	struct dnv_sb sb;
 	int rc, own;
 
-	rc = dnv_sb_check(buf, &sb, why, sizeof(why));
 	spdk_json_write_object_begin(w);
 	spdk_json_write_named_int32(w, "slot", index);
+	if (unread) {
+		/* DESIGN 13, DESIGN_ISSUES.md 25: the read of this slot failed; it
+		 * may hold the leg's newest superblock. */
+		spdk_json_write_named_bool(w, "valid", false);
+		spdk_json_write_named_string(w, "reason", "read error");
+		spdk_json_write_named_bool(w, "unsupported", false);
+		spdk_json_write_named_bool(w, "unread", true);
+		spdk_json_write_object_end(w);
+		return;
+	}
+	rc = dnv_sb_check(buf, &sb, why, sizeof(why));
 	spdk_json_write_named_bool(w, "valid", rc == 0);
 	if (rc != 0) {
 		spdk_json_write_named_string(w, "reason", why);
@@ -66,6 +76,7 @@ dnv_sbjson_slot(struct spdk_json_write_ctx *w, int index, const void *buf)
 		 * larger: the slot may hold the leg's newest superblock, which
 		 * this version cannot read (dnv_sb_pick refuses the leg). */
 		spdk_json_write_named_bool(w, "unsupported", rc == -ENOTSUP);
+		spdk_json_write_named_bool(w, "unread", false);
 		spdk_json_write_object_end(w);
 		return;
 	}
@@ -118,11 +129,13 @@ dnv_sbjson_slot(struct spdk_json_write_ctx *w, int index, const void *buf)
 	spdk_json_write_named_uint32(w, "maps_present", sb.saved.maps_present);
 	spdk_json_write_object_end(w);
 
+	spdk_json_write_named_bool(w, "unread", false);
 	spdk_json_write_object_end(w);
 }
 
 void
-dnv_sb_write_answer(struct spdk_json_write_ctx *w, const char *bdev, const void *buf8k)
+dnv_sb_write_answer(struct spdk_json_write_ctx *w, const char *bdev, const void *buf8k,
+		    uint8_t unread_mask)
 {
 	const uint8_t *p = buf8k;
 	int i;
@@ -132,7 +145,8 @@ dnv_sb_write_answer(struct spdk_json_write_ctx *w, const char *bdev, const void 
 	/* Always both slots, A then B (DESIGN 3.1). */
 	spdk_json_write_named_array_begin(w, "slots");
 	for (i = 0; i < 2; i++) {
-		dnv_sbjson_slot(w, i, p + (size_t)i * DNV_MIRROR_SB_SIZE);
+		dnv_sbjson_slot(w, i, p + (size_t)i * DNV_MIRROR_SB_SIZE,
+				(unread_mask & (1u << i)) != 0);
 	}
 	spdk_json_write_array_end(w);
 	spdk_json_write_object_end(w);

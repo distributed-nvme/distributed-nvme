@@ -45,6 +45,9 @@ type harness struct {
 	dnReq *pb.SyncupDnRequest
 	// dn is the disk node's id.
 	dn uint64
+	// flipped are the sides whose flip to provisioned the worker's record
+	// holds, which provision sets once a reply said ready.
+	flipped map[int]bool
 }
 
 // harnessOpts shape a harness.
@@ -70,6 +73,8 @@ type harnessOpts struct {
 	noStart bool
 	// dn is the disk node's id; testDn by default.
 	dn uint64
+	// diskMiB is the disk's size in MiB; testDiskMiB by default.
+	diskMiB uint64
 }
 
 func shortDir(t *testing.T) string {
@@ -102,6 +107,9 @@ func newHarness(t *testing.T, ho harnessOpts) *harness {
 	if ho.dn == 0 {
 		ho.dn = testDn
 	}
+	if ho.diskMiB == 0 {
+		ho.diskMiB = testDiskMiB
+	}
 	h := &harness{t: t, dir: ho.dir, dn: ho.dn}
 	if h.dir == "" {
 		h.dir = shortDir(t)
@@ -117,7 +125,7 @@ func newHarness(t *testing.T, ho harnessOpts) *harness {
 		t.Cleanup(func() { h.fake.Close() })
 	}
 	disk := filepath.Join(h.dir, ho.disk)
-	size := uint64(testDiskMiB) << 20
+	size := ho.diskMiB << 20
 	if ho.kind == DiskKindPcie {
 		disk = "0000:5e:00." + ho.disk[len(ho.disk)-1:]
 		if ho.disk == "disk" {
@@ -185,7 +193,9 @@ func (h *harness) shutdown() {
 	h.stop = nil
 }
 
-// shorten gives a server the timers of a unit test.
+// shorten gives a server the timers of a unit test, and no disk probe, so
+// that a test's lists of calls hold its passes' own calls; a test of the
+// probe sets probes again.
 func shorten(s *DnAgentServer) {
 	s.pollInterval = 5 * time.Millisecond
 	s.inCallBound = 300 * time.Millisecond
@@ -194,6 +204,7 @@ func shorten(s *DnAgentServer) {
 	s.tgtRetry = 10 * time.Millisecond
 	s.storeTestInterval = time.Hour
 	s.roundReads = false
+	s.probes = false
 }
 
 // leg and side ids of the test pool: leg n's side is 0x100 + n.

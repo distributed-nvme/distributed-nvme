@@ -12,7 +12,7 @@ func Ptr[T any](v T) *T { return &v }
 // APIVersion is the dnv_tgt_get_info api_version this client is built for.
 // An agent accepts a dnv_tgt whose api_version APIVersionSupported accepts
 // and refuses any other.
-const APIVersion = 1
+const APIVersion = 2
 
 // APIVersionSupported says whether this client works with a dnv_tgt that
 // reports api_version v: exactly APIVersion.
@@ -20,8 +20,9 @@ func APIVersionSupported(v int) bool { return v == APIVersion }
 
 // TgtInfo is dnv_tgt_get_info's answer: the build's version, the API version
 // of its RPCs, the SPDK it links, the instance (a UUID made at each start of
-// the process, so a new instance means the data plane restarted), the pid
-// and the start time in seconds since the epoch.
+// the process, so a new instance means the data plane restarted), the pid,
+// the start time in seconds since the epoch, and the build, BuildProduct or
+// BuildTest ("" from a dnv_tgt that does not say).
 type TgtInfo struct {
 	Version     string `json:"version"`
 	APIVersion  int    `json:"api_version"`
@@ -29,12 +30,50 @@ type TgtInfo struct {
 	Instance    string `json:"instance"`
 	Pid         int    `json:"pid"`
 	StartTime   int64  `json:"start_time"`
+	Build       string `json:"build"`
 }
+
+// The builds dnv_tgt_get_info answers: the product build, which a node runs
+// and a release ships, and the test build, which adds the fault-injection
+// RPCs and SPDK's other bdev modules.
+const (
+	BuildProduct = "product"
+	BuildTest    = "test"
+)
 
 // DnvTgtGetInfo reads what dnv_tgt says of itself.
 func (c *Client) DnvTgtGetInfo(ctx context.Context) (*TgtInfo, error) {
 	var out TgtInfo
 	if err := c.Call(ctx, MethodDnvTgtGetInfo, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DnvTgtProbeBdevParams names the bdev dnv_tgt_probe_bdev reads one block of
+// (by name or alias), the block (0 is the first) and the time dnv_tgt gives
+// the read (0: DefaultProbeMs).
+type DnvTgtProbeBdevParams struct {
+	Name         string `json:"name"`
+	OffsetBlocks uint64 `json:"offset_blocks"`
+	TimeoutMs    uint32 `json:"timeout_ms,omitempty"`
+}
+
+// BdevProbe is dnv_tgt_probe_bdev's answer: the read of the block ended in
+// success, and whether the bdev reports a volatile write cache (an aio bdev
+// always does; an NVMe namespace bdev says what its controller's VWC bit
+// says).
+type BdevProbe struct {
+	Ok         bool `json:"ok"`
+	WriteCache bool `json:"write_cache"`
+}
+
+// DnvTgtProbeBdev reads one block of a bdev in dnv_tgt: an answer says that
+// the bdev answers a read, an error that its read failed or did not end
+// within the timeout (dataplane.md DP13 for the call's own timeout).
+func (c *Client) DnvTgtProbeBdev(ctx context.Context, p DnvTgtProbeBdevParams) (*BdevProbe, error) {
+	var out BdevProbe
+	if err := c.CallTimeout(ctx, MethodDnvTgtProbeBdev, p, &out, ProbeTimeout(p.TimeoutMs)); err != nil {
 		return nil, err
 	}
 	return &out, nil

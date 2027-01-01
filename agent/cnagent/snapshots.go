@@ -190,6 +190,82 @@ func (p *pass) snapRetryIn(tdId uint64) time.Duration {
 	return 0
 }
 
+// snapRetryDue reports whether a volume whose take failed may be tried
+// again: its retry time has passed and no store of the pass's pool is
+// suspect, since only a load ends that mark and a converge could do nothing
+// about it. It reads the times and the marks and deletes nothing
+// (snapRetryIn and storeSuspect delete, in a converge): a read's test of a
+// take's wait (cnagent.md CN63).
+func (p *pass) snapRetryDue(tdId uint64) bool {
+	st := p.s.snaps()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if until, ok := st.retryAt[p.snapRetryKey(tdId)]; ok &&
+		until.After(p.s.now()) {
+		return false
+	}
+	for _, id := range sliceIds(p.req) {
+		lvs := p.nf.SliceStoreName(p.ids.c, p.ids.sp, id)
+		if m, ok := st.suspect[lvs]; ok && st.loads[lvs] <= m.loads {
+			return false
+		}
+	}
+	return true
+}
+
+// waitSnapRetry records the wait of a snapshot volume's take for its next
+// try (snapRetryDue).
+func (p *pass) waitSnapRetry(tdId uint64) {
+	p.waitSnap(tdId, "its next try is due", func(rp *pass) bool {
+		return rp.snapRetryDue(tdId)
+	})
+}
+
+// waitSnap records the wait of a snapshot volume's take (cnagent.md CN63):
+// why says what clears it, cleared tests it in a later read.
+func (p *pass) waitSnap(tdId uint64, why string, cleared func(rp *pass) bool) {
+	p.wait("snap/"+idKey(tdId), "snapshot volume "+idKey(tdId), why, cleared)
+}
+
+// waitSnapSource records the wait of the rows of a snapshot volume's take
+// that waits for the detach of clone cloneId while the pass reads the
+// clone's source as ready, so that its rows carry no source reason
+// (cnagent.md CN18, CN63): a later read finds it cleared once the clone's
+// hydrator backs off, and the converge it brings writes the take's rows
+// with RES_REASON_SOURCE_FAULT.
+func (p *pass) waitSnapSource(tdId, cloneId uint64) {
+	p.wait("snapsrc/"+idKey(tdId), "snapshot volume "+idKey(tdId),
+		"the source of the clone its take waits on is not ready",
+		func(rp *pass) bool { return rp.cloneHydrateBacksOff(cloneId) })
+}
+
+// waitSnapSourceBack records the wait of the rows of a snapshot volume's take
+// that waits for the detach of clone c, written with RES_REASON_SOURCE_FAULT
+// while the base of the clone's volume does not wait on its source: the
+// clone's hydrator backs off, or step 6b found no source bdev (cnagent.md
+// CN18, CN63). A later read finds it cleared once the hydrator does not back
+// off and the node lists the source's controller and bdev, and the converge
+// it brings writes the take's rows with no reason. A listing that did not
+// answer clears nothing.
+func (p *pass) waitSnapSourceBack(tdId uint64, c *pb.Clone) {
+	cloneId, dst := c.GetCloneId(), c.GetDstTdId()
+	cname := p.nf.CloneSrcCtrlrName(p.ids.c, p.ids.cn, p.ids.sp, dst)
+	bname := p.nf.CloneSrcBdevName(p.ids.c, p.ids.cn, p.ids.sp, dst,
+		c.GetSrcNsIdx())
+	p.wait("snapsrc/"+idKey(tdId), "snapshot volume "+idKey(tdId),
+		"the source of the clone its take waits on is ready",
+		func(rp *pass) bool {
+			if rp.cloneHydrateBacksOff(cloneId) {
+				return false
+			}
+			if ctrl, known := rp.probe.Ctrlr(cname); !known || ctrl == nil {
+				return false
+			}
+			b, known := rp.probe.Bdev(bname)
+			return known && b != nil
+		})
+}
+
 // snapFailedTry holds off a volume's next take for snapRetry; ok clears
 // the hold after a take that succeeded.
 func (p *pass) snapFailedTry(tdId uint64, ok bool) {
@@ -403,7 +479,9 @@ func (p *pass) snapClonesOf(alias string) (int, bool) {
 // the origin's gates (10 s), recorded in the made file, torn deletes and
 // retakes, the hidden snapshots' collection; a created snapshot volume's
 // base is added to pass.bases, and only once the record says it is
-// created.
+// created. A take that waits for the detach of a clone whose source the pass
+// reads as not ready (cloneSourceUnready) writes its rows with
+// RES_REASON_SOURCE_FAULT and notes the snapshot volume in pass.srcWait.
 func (p *pass) snapshots() {
 	ids := volSlicesByIdx(p.req)
 	var snaps []*pb.ThinDevice
@@ -467,6 +545,11 @@ func (p *pass) snapshots() {
 		case snapBlocked:
 			blocked[pl.td.GetTdId()] = true
 			blocked[pl.td.GetOriginTdId()] = true
+		case snapPending:
+			// A delete to try again: the take holds off as after a failed
+			// try, and its wait clears when the next try is due.
+			p.snapFailedTry(pl.td.GetTdId(), false)
+			p.waitSnapRetry(pl.td.GetTdId())
 		}
 	}
 
@@ -519,9 +602,11 @@ func (p *pass) snapshots() {
 				}
 			}
 			if len(ids) > 1 {
-				p.rows.Stripe(tdId).Pending(p.nf.StripeName(p.ids.c,
+				// A take that waits on a clone's source (snapTake) says so
+				// on the stripe too.
+				p.rows.Stripe(tdId).PendingReason(p.nf.StripeName(p.ids.c,
 					p.ids.cn, p.ids.sp, tdId), "made once the request says "+
-					"the snapshot volume is created")
+					"the snapshot volume is created", p.srcWaitReason(tdId))
 			}
 		}
 	}
@@ -581,90 +666,127 @@ func (p *pass) snapshotReadsOk(td *pb.ThinDevice) bool {
 	return ok && term == p.req.GetTerm()
 }
 
-// snapTakeBlockers says why a take of snapshot volume td cannot start now,
-// "" when it can, with the gates of its barrier: the gates of the origin
-// that are active. Each precondition that fails is a pending row and no
-// call: the origin in the request and created, c3-{o} in every slice, no
-// esnap clone (a clone still hydrating: the take waits for its detach) and
-// no chain ending in an external snapshot, enough free metadata pages in
-// every store, no suspect store, no failed try within snapRetry, and every
-// gate of the origin on this node active, with no base (a takeover's
-// take, before step 12 attaches the gates), or suspended with nothing that
-// resumes it but this agent (gateMayResume): any other state waits, since
-// a suspended gate's own deadline could resume it inside the window.
+// snapBlock is why a take of a snapshot volume cannot start now
+// (snapTakeBlockers): why, "" when the take can run; failed, a call to
+// dnv_tgt failed or did not answer (the rows are a failed step's, which the
+// verdict names); cleared, the test a later read makes of what blocks it
+// (cnagent.md CN63), nil when nothing on the node clears it (a new request
+// brings its own converge, or only a converge's own call can tell); onClone,
+// the take waits for the detach of its origin's clone cloneId, which waits on
+// the clone's source while the pass reads that source as not ready
+// (cloneSourceUnready).
+type snapBlock struct {
+	why     string
+	failed  bool
+	cleared func(rp *pass) bool
+	onClone bool
+	cloneId uint64
+}
+
+// snapTakeBlockers says why a take of snapshot volume td cannot start now
+// (snapBlock), with the gates of its barrier: the gates of the origin that
+// are active. Each precondition that fails is a pending row and no call: the
+// origin in the request and created, c3-{o} in every slice, no esnap clone
+// (a clone still hydrating: the take waits for its detach) and no chain
+// ending in an external snapshot, enough free metadata pages in every store,
+// no suspect store, no failed try within snapRetry, and every gate of the
+// origin on this node active, with no base (a takeover's take, before step
+// 12 attaches the gates), or suspended with nothing that resumes it but this
+// agent (gateMayResume): any other state waits, since a suspended gate's own
+// deadline could resume it inside the window.
 func (p *pass) snapTakeBlockers(td *pb.ThinDevice, ids []uint64,
-	stores map[uint64]string) (string, []string) {
+	stores map[uint64]string) (snapBlock, []string) {
 	o := td.GetOriginTdId()
 	ov := tdOf(p.req, o)
+	tdId := td.GetTdId()
 	switch {
 	case ov == nil:
-		return fmt.Sprintf("its origin %s is not in the request", idKey(o)), nil
+		return snapBlock{why: fmt.Sprintf("its origin %s is not in the "+
+			"request", idKey(o))}, nil
 	case !ov.GetCreated():
-		return fmt.Sprintf("its origin %s is not created", idKey(o)), nil
+		return snapBlock{why: fmt.Sprintf("its origin %s is not created",
+			idKey(o))}, nil
 	}
-	if left := p.snapRetryIn(td.GetTdId()); left > 0 {
-		return fmt.Sprintf("a try failed: the next in %s",
-			left.Round(time.Second)), nil
+	if left := p.snapRetryIn(tdId); left > 0 {
+		return snapBlock{why: fmt.Sprintf("a try failed: the next in %s",
+				left.Round(time.Second)),
+				cleared: func(rp *pass) bool { return rp.snapRetryDue(tdId) }},
+			nil
 	}
 	clone := cloneOfTd(p.req, o)
 	for _, id := range ids {
 		lvs := stores[id]
 		idx := sliceOf(p.req, id).GetSliceIdx()
 		if why := p.storeSuspect(lvs); why != "" {
-			return why, nil
+			return snapBlock{why: why}, nil
 		}
 		lvols, err := p.probe.Lvols(lvs)
 		if err != nil {
-			return fmt.Sprintf("the lvols of store %s: %v", lvs, err), nil
+			return snapBlock{why: fmt.Sprintf("the lvols of store %s: %v", lvs,
+				err), failed: true}, nil
 		}
 		alias := p.volAlias(id, o)
 		lv := lvols[alias]
 		switch {
 		case lv == nil:
-			return fmt.Sprintf("its origin's lvol is not in the store of "+
-				"slice %d", idx), nil
+			return snapBlock{why: fmt.Sprintf("its origin's lvol is not in "+
+				"the store of slice %d", idx)}, nil
 		case lv.IsEsnapClone && clone != nil:
-			return "its origin is a clone that hydrates still: the take " +
-				"waits for its detach", nil
+			cloneId := clone.GetCloneId()
+			why := "its origin is a clone that hydrates still: the take " +
+				"waits for its detach"
+			if clone.GetDeleting() {
+				why = "its origin is a clone being deleted: the take waits " +
+					"for its detach"
+			}
+			return snapBlock{why: why,
+					cleared: func(rp *pass) bool {
+						return cloneDetached(rp.st, cloneId)
+					}, onClone: true, cloneId: cloneId},
+				nil
 		case lv.IsEsnapClone:
-			return fmt.Sprintf("its origin is an esnap clone in slice %d",
-				idx), nil
+			return snapBlock{why: fmt.Sprintf("its origin is an esnap clone "+
+				"in slice %d", idx)}, nil
 		}
 		ac, err := p.tgt.BdevLvolGetAllocatedClusters(p.ctx,
 			tgt.BdevLvolGetAllocatedClustersParams{Name: alias, MaxRanges: 1})
 		if err != nil {
-			return fmt.Sprintf("allocated clusters of %s: %v", alias, err), nil
+			return snapBlock{why: fmt.Sprintf("allocated clusters of %s: %v",
+				alias, err), failed: true}, nil
 		}
 		if ac.ExternalSnapshot != nil {
-			return fmt.Sprintf("its origin's chain ends in the external "+
-				"snapshot %s in slice %d", *ac.ExternalSnapshot, idx), nil
+			return snapBlock{why: fmt.Sprintf("its origin's chain ends in the "+
+				"external snapshot %s in slice %d", *ac.ExternalSnapshot,
+				idx)}, nil
 		}
 		ls, err := p.tgt.GetLvstore(p.ctx, lvs)
 		if err != nil || ls == nil {
-			return fmt.Sprintf("store %s did not answer: %v", lvs, err), nil
+			return snapBlock{why: fmt.Sprintf("store %s did not answer: %v",
+				lvs, err), failed: true}, nil
 		}
-		cs := ls.ClusterSize
-		if cs == 0 {
-			cs = p.req.GetBdevConf().GetStoreConf().GetClusterSize()
-		}
-		clusters := uint64(0)
-		if cs > 0 {
-			clusters = td.GetSize() / uint64(len(ids)) / cs
-		}
-		if why := snapMdRoomProblem(ls, clusters); why != "" {
-			return fmt.Sprintf("store of slice %d: %s", idx, why), nil
+		if why := snapMdRoomProblem(ls, p.snapClustersOf(td, ids, ls)); why != "" {
+			return snapBlock{why: fmt.Sprintf("store of slice %d: %s", idx,
+					why),
+					cleared: func(rp *pass) bool {
+						ls, known := rp.probe.Store(lvs)
+						return known && ls != nil && snapMdRoomProblem(ls,
+							rp.snapClustersOf(td, ids, ls)) == ""
+					}},
+				nil
 		}
 	}
 	gates, err := p.snapOriginGates(o, ids, stores)
 	if err != nil {
-		return fmt.Sprintf("the gates of its origin: %v", err), nil
+		return snapBlock{why: fmt.Sprintf("the gates of its origin: %v", err),
+			failed: true}, nil
 	}
 	var active []string
 	for _, g := range gates {
 		gs, err := p.probe.RefreshGate(g)
 		switch {
 		case err != nil:
-			return fmt.Sprintf("gate %s of the origin: %v", g, err), nil
+			return snapBlock{why: fmt.Sprintf("gate %s of the origin: %v", g,
+				err), failed: true}, nil
 		case gs == nil || gs.State == tgt.GateNoBase:
 		case gs.State == tgt.GateActive:
 			active = append(active, g)
@@ -672,11 +794,53 @@ func (p *pass) snapTakeBlockers(td *pb.ThinDevice, ids []uint64,
 			// A release's suspend (a deposed teardown's, before step 12
 			// resumes it): no write passes it inside the window.
 		default:
-			return fmt.Sprintf("gate %s of the origin is %s (a take waits "+
-				"for active or no_base)", g, gs.State), nil
+			return snapBlock{why: fmt.Sprintf("gate %s of the origin is %s "+
+					"(a take waits for active or no_base)", g, gs.State),
+					cleared: func(rp *pass) bool {
+						return snapGatesLetTake(rp, gates)
+					}},
+				nil
 		}
 	}
-	return "", active
+	return snapBlock{}, active
+}
+
+// snapClustersOf is the clusters per slice of snapshot volume td in a store
+// listed as ls: its cluster size, or the request's when the store gives
+// none.
+func (p *pass) snapClustersOf(td *pb.ThinDevice, ids []uint64,
+	ls *tgt.Lvstore) uint64 {
+	cs := ls.ClusterSize
+	if cs == 0 {
+		cs = p.req.GetBdevConf().GetStoreConf().GetClusterSize()
+	}
+	if cs == 0 || len(ids) == 0 {
+		return 0
+	}
+	return td.GetSize() / uint64(len(ids)) / cs
+}
+
+// snapGatesLetTake is a read's test (cnagent.md CN63) of a take that waits
+// for the states of its origin's gates: every one of gates is, in the read's
+// listing, absent, with no base, active, or suspended with no hold whose
+// action resumes it. It reads the listing alone (gateMayResume would refresh
+// a bdev): a suspended gate whose hold resumes leaves that state at its
+// deadline.
+func snapGatesLetTake(rp *pass, gates []string) bool {
+	for _, g := range gates {
+		gs, known := rp.probe.Gate(g)
+		switch {
+		case !known:
+			return false
+		case gs == nil || gs.State == tgt.GateNoBase ||
+			gs.State == tgt.GateActive:
+		case gs.State == tgt.GateSuspended && (gs.Hold == nil ||
+			gs.Hold.Action != tgt.GateActionResume):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // gateMayResume reports whether a suspended gate may pass IO again with no
@@ -747,9 +911,34 @@ func (p *pass) snapOriginGates(o uint64, ids []uint64,
 func (p *pass) snapTake(td *pb.ThinDevice, ids []uint64,
 	stores map[uint64]string) bool {
 	tdId, o := td.GetTdId(), td.GetOriginTdId()
-	why, gates := p.snapTakeBlockers(td, ids, stores)
-	if why != "" {
-		p.snapRows(tdId, ids, "no take: "+why)
+	block, gates := p.snapTakeBlockers(td, ids, stores)
+	if block.why != "" {
+		switch {
+		case block.failed:
+			p.snapFailedRows(tdId, ids, "no take: "+block.why)
+		case block.onClone && p.cloneSourceUnready(o, block.cloneId):
+			// The clone's detach waits on its source not ready: so does the
+			// take, and every row built over the snapshot volume's base.
+			p.srcWait[tdId] = true
+			for _, id := range ids {
+				p.rows.Lvol(tdId, id).PendingReason(p.volAlias(id, tdId),
+					"no take: "+block.why, pb.ResReason_RES_REASON_SOURCE_FAULT)
+			}
+			if c := cloneOfTd(p.req, o); !p.srcWait[o] && c != nil {
+				// Nothing re-drives the origin once its source answers
+				// again: the take's own wait does.
+				p.waitSnapSourceBack(tdId, c)
+			}
+		default:
+			p.snapRows(tdId, ids, "no take: "+block.why)
+			if block.onClone {
+				p.waitSnapSource(tdId, block.cloneId)
+			}
+		}
+		if block.cleared != nil {
+			p.waitSnap(tdId, "what held its take back has cleared ("+
+				block.why+")", block.cleared)
+		}
 		return false
 	}
 	var suspended []string
@@ -874,6 +1063,7 @@ func (p *pass) snapTake(td *pb.ThinDevice, ids []uint64,
 			p.snapRows(tdId, ids, fmt.Sprintf("bdev_lvol_clone in slice %d: "+
 				"%v; what was made is %s, the next try in %s", idx, err, left,
 				snapRetry))
+			p.waitSnapRetry(tdId)
 			return false
 		}
 		p.event("snapshot_clone", slog.String("td_id", idKey(tdId)),
@@ -884,8 +1074,8 @@ func (p *pass) snapTake(td *pb.ThinDevice, ids []uint64,
 
 	// Noted, then reported.
 	if err := p.made.AddSnapshot(p.ctx, tdId, p.req.GetTerm()); err != nil {
-		p.snapRows(tdId, ids, fmt.Sprintf("taken, but not noted: %v; the "+
-			"torn rule takes it again", err))
+		p.snapFailedRows(tdId, ids, fmt.Sprintf("taken, but not noted: %v; "+
+			"the torn rule takes it again", err))
 		return false
 	}
 	p.snapFailedTry(tdId, true)
@@ -913,6 +1103,14 @@ const msgSnapResumeFailed = "cn snapshot barrier gate not resumed: its " +
 func (p *pass) snapRows(tdId uint64, ids []uint64, details string) {
 	for _, id := range ids {
 		p.rows.Lvol(tdId, id).Pending(p.volAlias(id, tdId), details)
+	}
+}
+
+// snapFailedRows is snapRows for a call to dnv_tgt that failed or did not
+// answer (rowRef.FailedPending): the verdict names the rows.
+func (p *pass) snapFailedRows(tdId uint64, ids []uint64, details string) {
+	for _, id := range ids {
+		p.rows.Lvol(tdId, id).FailedPending(p.volAlias(id, tdId), details)
 	}
 }
 
@@ -966,6 +1164,7 @@ func (p *pass) snapAbort(td *pb.ThinDevice, ids []uint64,
 	}
 	p.snapRows(tdId, ids, fmt.Sprintf("take called off: %s; %s; the next "+
 		"try in %s", reason, left, snapRetry))
+	p.waitSnapRetry(tdId)
 	return false
 }
 

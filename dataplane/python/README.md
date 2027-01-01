@@ -6,7 +6,8 @@ module ([`concat/design/DESIGN.md`](../concat/design/DESIGN.md) section 9), of t
 module ([`gate/design/DESIGN.md`](../gate/design/DESIGN.md) section 8), of the `dnv_stripe`
 module ([`stripe/design/DESIGN.md`](../stripe/design/DESIGN.md) section 10), of the
 `dnv_blk4k` module ([`blk4k/design/DESIGN.md`](../blk4k/design/DESIGN.md) section 8), and
-`dnv_tgt`'s own `dnv_tgt_get_info` ([`app/dnv_tgt/dnv_tgt_info.c`](../app/dnv_tgt/dnv_tgt_info.c)).
+`dnv_tgt`'s own `dnv_tgt_get_info` ([`app/dnv_tgt/dnv_tgt_info.c`](../app/dnv_tgt/dnv_tgt_info.c))
+and `dnv_tgt_probe_bdev` ([`app/dnv_tgt/dnv_tgt_probe.c`](../app/dnv_tgt/dnv_tgt_probe.c)).
 Python 3, standard library only.
 
 Where it is: `python/dnv_rpc.py` in this repository; in a dnv test stage it
@@ -80,8 +81,23 @@ if st['data_bitmap']['wanted']:
   given). `dnv_mirror_create` and `dnv_mirror_start` return the mirror's
   status object. A forced start's status also has a `warning` member.
   `dnv_mirror_read_superblock(bdev)` returns `{"bdev", "slots"}` with both
-  superblock slots of any bdev, decoded or with the reason they do not decode
-  (DESIGN 13). The other calls return `True`.
+  superblock slots of any bdev, decoded or with the reason they do not decode,
+  each read on its own: a slot whose read failed has `"unread": true` (every
+  other `"unread": false`), and the call fails with -5 only when both reads
+  fail (DESIGN 13). The other calls return `True`.
+- `dnv_mirror_start` takes three more optional arguments (DESIGN 7.2, 13):
+  `uuid`, the array the start expects (the first given leg of another array
+  is refused with -22, whatever the other legs carry); `min_term`, the floor
+  of an ordinary start (refused with -34 when the newest superblock among
+  the legs is of an older term; a forced start ignores it); and `dry_run`,
+  which opens nothing for write, writes nothing and returns what the same
+  call would decide: `{"dry_run", "name", "force", "term", "would_start",
+  "refusal", "array_uuid", "newest", "clean", "legs", "left_out"}`, its
+  `refusal` `null` or `{"errno", "verdict", "bdev", "message"}`. Every
+  refusal of a start after its parameters were accepted (the start rule, a
+  leg that cannot be opened, the layout, a lost lease or a freeze before the
+  first write) begins with `nothing written: `; the RPC's own refusals of
+  its parameters (-32602) do not.
 - A forced start (`force=True`) needs a fresh term from etcd, larger than
   every term on the legs it is given; an equal term is refused with -116
   (`-ESTALE`). The same code refuses a re-add whose leg holds a superblock
@@ -93,7 +109,9 @@ if st['data_bitmap']['wanted']:
   has made no progress for longer than the deadline (a write still in
   flight, or writes held for a generation that is not durable). The lease is
   lost once that lasts a whole lease, and `sb_stuck` stays true after the
-  freeze.
+  freeze. `fill_stop` is `null`, or the last fill of the instance that stopped
+  because no healthy leg could be read in a region: `{"target", "source_slot",
+  "region", "time", "count"}`.
 - `dnv_concat_get()` returns a list of status objects (one when `name` is
   given); `dnv_concat_create` and `dnv_concat_append` return the concat's
   status object, `dnv_concat_delete` returns `True` once the concat is gone.
@@ -128,9 +146,19 @@ if st['data_bitmap']['wanted']:
   not 512 bytes, with metadata, too small, or with limits that cannot be divided by 8, -95 a base
   without native read or write, -17 a name in use).
 - `dnv_tgt_get_info()` returns the process's identity, `{version, api_version, spdk_version,
-  instance, pid, start_time}`: `api_version` is the version of `dnv_tgt`'s RPCs an agent checks,
-  `instance` a random UUID made once when the process starts (another instance is another
-  process), `start_time` in seconds since the Unix epoch.
+  instance, pid, start_time, build}`: `api_version` is the version of `dnv_tgt`'s RPCs an agent
+  checks, `instance` a random UUID made once when the process starts (another instance is another
+  process), `start_time` in seconds since the Unix epoch, `build` `"product"` or `"test"`.
+- `dnv_tgt_probe_bdev(name, offset_blocks=None, timeout_ms=None)` reads one block of a bdev,
+  opened read-only without a claim, and returns `{"ok": true, "write_cache": <bool>}`, the bdev's
+  volatile write cache as SPDK reports it. `offset_blocks` defaults to 0, `timeout_ms` to 2000
+  (1 to 60000). Its errors are negative errnos (-19 no such bdev, -22 a timeout outside its range
+  or a block beyond the end, -5 a failed read, -110 a read that did not end within `timeout_ms`,
+  or an earlier probe read of the bdev at least that old that has not ended, -16 an earlier probe
+  read of the bdev in flight, -108 the application is shutting down, -12 no memory for the read,
+  and any other negative errno that the open of the bdev or the submit of the read answered, its
+  message "cannot open NAME: ..." or "cannot read NAME: ..."), and -32602 for params that do not
+  decode. A timeout never aborts the read: one bdev has at most one probe read in flight.
 - `bitmap_from_regions(region_count, regions)` and
   `regions_from_bitmap(bitmap, region_count)` convert between region lists
   and the bitmap format: bit i is byte i//8, bit i%8, LSB first,

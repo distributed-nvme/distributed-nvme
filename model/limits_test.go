@@ -158,6 +158,7 @@ func widestCounts() map[protoreflect.FullName]int {
 		"CntlrInfo.leg_id_to_leg":               legsPerSp,
 		"CntlrInfo.grp_id_to_mirror":            widestGroups,
 		"CntlrInfo.grp_id_to_mirror_info":       widestGroups,
+		"CntlrInfo.grp_id_to_forced_term":       widestGroups,
 		"MirrorInfo.slot_list":                  common.MaxLegCntPerGrp,
 		"MirrorInfo.Scrub.mismatch_region_list": mismatchRegionsShown,
 		"CntlrInfo.slice_id_to_concat":          common.MaxSliceCntPerSp,
@@ -171,10 +172,13 @@ func widestCounts() map[protoreflect.FullName]int {
 		"CntlrInfo.xfer_id_to_gate_info":        common.MaxXferCntPerSp,
 		"CntlrInfo.clone_id_to_source":          common.MaxCloneCntPerSp,
 		"CntlrInfo.clone_id_to_clone_info":      common.MaxCloneCntPerSp,
-		// A verdict per repair, and a held leg per leg of the pool.
+		// A verdict per repair, a held leg per leg of the pool, and an
+		// unreached leg per member leg of its groups.
 		"CntlrInfo.rep_id_to_repair_info": repsPerSp,
 		"CntlrInfo.held_leg_list":         legsPerSp,
-		"SyncupCntlrReply.bm_info_list":   common.MaxCloneCntPerSp,
+		"CntlrInfo.unreached_leg_id_list": widestGroups *
+			common.MaxLegCntPerGrp,
+		"SyncupCntlrReply.bm_info_list": common.MaxCloneCntPerSp,
 		"BitmapInfo.chunk_id_list": common.MaxSliceCntPerSp *
 			common.MaxCloneBmCnt,
 		// The counters an inspect call reads: an entry per leg row and per

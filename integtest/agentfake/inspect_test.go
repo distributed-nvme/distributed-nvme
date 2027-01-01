@@ -289,11 +289,13 @@ func TestInspectGrpRefusals(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestThinDeviceBmRead pins the bitmap read: refused while a namespace of
-// the volume is not parked and drained, or the cntlr is no primary; the
-// window's bits set for the clusters that hold no data and clear for those
-// that hold some, LSB first, a zero count reading to the end of the
-// slice's part; the thin_bms lever's clusters with data and its refusal;
-// an unknown volume NOT_FOUND and a window past the part INVALID_ARGUMENT.
+// the volume is not parked and drained, while a clone of the request copies
+// into the volume (its clones lever not detached), or while the cntlr is no
+// primary; the window's bits set for the clusters that hold no data and
+// clear for those that hold some, LSB first, a zero count reading to the
+// end of the slice's part; the thin_bms lever's clusters with data and its
+// refusal; an unknown volume NOT_FOUND and a window past the part
+// INVALID_ARGUMENT.
 func TestThinDeviceBmRead(t *testing.T) {
 	agent := newTestAgent(t)
 	_, cnClient := startAgent(t, agent)
@@ -314,7 +316,21 @@ func TestThinDeviceBmRead(t *testing.T) {
 	req.Revision = 6
 	req.GetNqnToSubsystem()["nqn.2024-01.io.dnv-it:ss0"].GetNsList()[0].
 		Suspended = true
-	syncupCntlrRequest(t, cnClient, req)
+	// Volume 7 is clone 41's destination: parked and drained, it is still
+	// refused while the clone copies into it.
+	if gate := syncupCntlrRequest(t, cnClient, req).GetCntlrInfo().
+		GetNsIdToGateInfo()[31]; !gate.GetParkedDrained() {
+		t.Fatalf("gate 31 = %v, want parked and drained", gate)
+	}
+	_, err := read(7, 0, 0)
+	if status.Code(err) != codes.FailedPrecondition ||
+		!strings.Contains(status.Convert(err).Message(),
+			"clone 41 still copies into the volume") {
+		t.Errorf("a copying clone's destination's read: %v, want "+
+			"FailedPrecondition naming clone 41", err)
+	}
+	const detached = `"clones": {"41": {"detached": true}}`
+	setBehavior(t, agent, `{"objects": {"cntlr 1:1": {`+detached+`}}}`)
 
 	// 1 GiB over 2 slices of 1 MiB clusters: 512 clusters, 64 bytes, every
 	// bit set while no cluster holds data.
@@ -324,8 +340,8 @@ func TestThinDeviceBmRead(t *testing.T) {
 		t.Fatalf("whole read = %d bytes %x, %v; want 64 bytes of ff",
 			len(bitmap), bitmap, err)
 	}
-	setBehavior(t, agent, `{"objects": {"cntlr 1:1": {"thin_bms":
-	  {"7": {"allocated": [0, 9, 13]}}}}}`)
+	setBehavior(t, agent, `{"objects": {"cntlr 1:1": {`+detached+`,
+	  "thin_bms": {"7": {"allocated": [0, 9, 13]}}}}}`)
 	if bitmap, err = read(7, 8, 8); err != nil ||
 		!slices.Equal(bitmap, []byte{0xdd}) {
 		t.Errorf("window 8+8 = %x, %v; want dd", bitmap, err)
@@ -345,8 +361,8 @@ func TestThinDeviceBmRead(t *testing.T) {
 	if _, err = read(99, 0, 0); status.Code(err) != codes.NotFound {
 		t.Errorf("unknown volume: %v, want NotFound", err)
 	}
-	setBehavior(t, agent, `{"objects": {"cntlr 1:1": {"thin_bms":
-	  {"7": {"refusal": "by hand"}}}}}`)
+	setBehavior(t, agent, `{"objects": {"cntlr 1:1": {`+detached+`,
+	  "thin_bms": {"7": {"refusal": "by hand"}}}}}`)
 	if _, err = read(7, 0, 0); status.Code(err) != codes.FailedPrecondition ||
 		status.Convert(err).Message() != "by hand" {
 		t.Errorf("lever's refusal: %v", err)
@@ -652,6 +668,47 @@ func TestStackLeftAndScrubRegionLevers(t *testing.T) {
 	if info = syncupCntlrRequest(t, cnClient, req).GetCntlrInfo(); !info.
 		GetStackLeft() {
 		t.Errorf("a standby under the lever: stack_left unset")
+	}
+}
+
+// TestUnreachedLegsLever pins the unreached_legs lever: a cntlr whose
+// request does not make it the primary lists the legs, ascending and each
+// once, at a level that keeps a primary's legs and at no other; a primary
+// lists none; the lever is refused on an object that is no cntlr.
+func TestUnreachedLegsLever(t *testing.T) {
+	agent := newTestAgent(t)
+	_, cnClient := startAgent(t, agent)
+	setBehavior(t, agent, `{"objects": {"cntlr 1:1":
+	  {"unreached_legs": [104, 103, 104]}}}`)
+	info := syncupCntlrFixture(t, cnClient, true).GetCntlrInfo()
+	if got := info.GetUnreachedLegIdList(); len(got) != 0 {
+		t.Errorf("a primary lists unreached legs %v", got)
+	}
+	req := cntlrFixture(false)
+	req.Revision = 6
+	info = syncupCntlrRequest(t, cnClient, req).GetCntlrInfo()
+	if got := info.GetUnreachedLegIdList(); !slices.Equal(got,
+		[]uint64{103, 104}) {
+		t.Errorf("a standby under the lever lists %v, want [103 104]", got)
+	}
+	for k, level := range []pb.SpLevel{pb.SpLevel_SP_LEVEL_NO_MIGRATION,
+		pb.SpLevel_SP_LEVEL_NO_SIDE, pb.SpLevel_SP_LEVEL_DISABLE} {
+		req = cntlrFixture(false)
+		req.Revision = uint64(7 + k)
+		req.SpLevel = level
+		info = syncupCntlrRequest(t, cnClient, req).GetCntlrInfo()
+		want := []uint64(nil)
+		if level < pb.SpLevel_SP_LEVEL_NO_SIDE {
+			want = []uint64{103, 104}
+		}
+		if got := info.GetUnreachedLegIdList(); !slices.Equal(got, want) {
+			t.Errorf("a standby under the lever at %v lists %v, want %v",
+				level, got, want)
+		}
+	}
+	if _, err := ParseBehavior([]byte(
+		`{"objects": {"cn": {"unreached_legs": [1]}}}`)); err == nil {
+		t.Error("unreached_legs on the cn is accepted")
 	}
 }
 

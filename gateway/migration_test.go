@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/distributed-nvme/distributed-nvme/common"
@@ -280,12 +281,20 @@ func TestCreateMigrationRefusals(t *testing.T) {
 // TestFinishMigrationNeedsAWholeCopy pins FinishMigration of architecture.md,
 // Migrations: a COPYING migration and an ABORTED one are refused, each
 // FAILED_PRECONDITION with nothing written, and there is no forced finish; a
-// WHOLE one puts the new leg in the old leg's place in the group, its leg_idx
-// included, gives the old side back to its DN (extents, pointer, capacity
-// key, DnRev), deletes the record and its name, and bumps SpRev once.
+// WHOLE one whose primary's report shows the group's mirror running with the
+// new leg HEALTHY and the old leg in no slot puts the new leg in the old
+// leg's place in the group, its leg_idx included, gives the old side back to
+// its DN (extents, pointer, capacity key, DnRev), deletes the record and its
+// name, and bumps SpRev once.
 func TestFinishMigrationNeedsAWholeCopy(t *testing.T) {
 	env := newVolEnv(t)
+	primary := fsPrimary(env)
 	reply := volCreateMigration(env, "migr-a")
+	primary.setInfo(nil, nil, nil, &pb.CntlrInfo{
+		GrpIdToMirrorInfo: map[uint64]*pb.MirrorInfo{
+			volDataGrpId: migrMirror(volDataLegB, reply.GetNewLegId()),
+		},
+	})
 	finish := func() error {
 		_, err := env.srv.FinishMigration(env.ctx,
 			&pb.FinishMigrationRequest{
@@ -341,6 +350,188 @@ func TestFinishMigrationNeedsAWholeCopy(t *testing.T) {
 		t.Errorf("sp_rev: got %d, want %d", got, revBefore+1)
 	}
 }
+
+// migrMirror is a running mirror of the data group whose slots hold legs
+// HEALTHY, in order.
+func migrMirror(legs ...uint64) *pb.MirrorInfo {
+	mirror := &pb.MirrorInfo{State: pb.MirrorState_MIRROR_STATE_RUNNING}
+	for idx, legId := range legs {
+		mirror.SlotList = append(mirror.SlotList, &pb.MirrorInfo_Slot{
+			Slot: uint32(idx), LegId: legId,
+			State: pb.MirrorSlotState_MIRROR_SLOT_STATE_HEALTHY,
+		})
+	}
+	return mirror
+}
+
+// TestFinishMigrationReadsTheRunningMirror pins the proof FinishMigration
+// reads of a WHOLE migration from the primary's latest report
+// (migrFinishProof): with the group's mirror running, the finish runs only
+// when a report at or past the pool's revision shows the new leg HEALTHY
+// and the old leg in no slot. Refused, FAILED_PRECONDITION with nothing
+// written: the old leg HEALTHY and the new leg in no slot, the state after a
+// forced start from the old leg; a running mirror in a report behind the
+// pool's revision; a mirror that is listed and not running; an agent that
+// does not answer, or answers a code, or holds no observation. With a report
+// holding no mirror of the group, a stopped one, or no primary, the stored
+// state decides and the finish runs. A pool whose revision moves between the
+// read and the write is ABORTED, with no token in the gateway's words.
+func TestFinishMigrationReadsTheRunningMirror(t *testing.T) {
+	type fixture struct {
+		env     *volEnv
+		primary *fakeAgent
+		newLeg  uint64
+	}
+	setup := func(t *testing.T) fixture {
+		env := newVolEnv(t)
+		primary := fsPrimary(env)
+		reply := volCreateMigration(env, "migr-a")
+		migrSetState(env, "migr-a", pb.MigrState_MIGR_STATE_WHOLE)
+		return fixture{env: env, primary: primary, newLeg: reply.GetNewLegId()}
+	}
+	finish := func(f fixture) error {
+		_, err := f.env.srv.FinishMigration(f.env.ctx,
+			&pb.FinishMigrationRequest{
+				ClusterName: f.env.cluster, SpName: volSpName,
+				SpRev: f.env.token(), MigrName: "migr-a",
+			})
+		return err
+	}
+	report := func(f fixture, mirror *pb.MirrorInfo) {
+		info := &pb.CntlrInfo{}
+		if mirror != nil {
+			info.GrpIdToMirrorInfo = map[uint64]*pb.MirrorInfo{
+				volDataGrpId: mirror}
+		}
+		f.primary.setInfo(nil, nil, nil, info)
+	}
+	for _, tc := range []struct {
+		name string
+		arm  func(f fixture)
+		want string
+	}{
+		{"the old leg healthy, the new leg in no slot", func(f fixture) {
+			report(f, migrMirror(volDataLegA, volDataLegB))
+		}, fmt.Sprintf("migration %q is recorded whole, but the primary's "+
+			"mirror holds the new leg %d in no slot and the old leg %d "+
+			"MIRROR_SLOT_STATE_HEALTHY: the finish would free a leg the "+
+			"mirror uses", "migr-a", volNextId+1, volDataLegA)},
+		{"a report behind the pool", func(f fixture) {
+			report(f, migrMirror(volDataLegB, f.newLeg))
+			f.primary.setCntlrRevision(1)
+		}, fmt.Sprintf("migration %q: the primary's report answers "+
+			"revision 1, behind the pool's", "migr-a")},
+		{"a mirror starting", func(f fixture) {
+			mirror := migrMirror(volDataLegB, f.newLeg)
+			mirror.State = pb.MirrorState_MIRROR_STATE_STARTING
+			report(f, mirror)
+		}, fmt.Sprintf("migration %q: the primary's mirror of group %d is "+
+			"MIRROR_STATE_STARTING: ask again", "migr-a", volDataGrpId)},
+		{"a silent agent", func(f fixture) {
+			f.primary.setFail(status.Error(codes.Unavailable, "down"))
+		}, fmt.Sprintf("migration %q: the finish is not proven safe, "+
+			"controller node %q did not answer", "migr-a",
+			f0Addr)},
+		{"an agent that answers a code", func(f fixture) {
+			report(f, nil)
+			f.primary.setCntlrReply(&pb.AgentReply{
+				Code: common.ReplyCodeStarting, Details: "starting"})
+		}, fmt.Sprintf("answers code %d: starting",
+			common.ReplyCodeStarting)},
+		{"no observation", func(f fixture) {
+			report(f, nil)
+			f.primary.setStamp(&pb.ObsStamp{})
+		}, "holds no observation of the cntlr yet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			tc.arm(f)
+			want := strings.ReplaceAll(tc.want, f0Addr, f.primary.AddrPort)
+			before := f.env.dump()
+			msg := volWantCode(t, finish(f), codes.FailedPrecondition)
+			if !strings.Contains(msg, want) {
+				t.Errorf("message:\n got %q\nwant it to hold %q", msg, want)
+			}
+			if !strings.HasSuffix(msg, "ask again") &&
+				strings.Contains(want, "behind the pool's") {
+				t.Errorf("message %q does not ask again", msg)
+			}
+			f.env.wantNoWrite("the refused FinishMigration", before)
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		arm  func(f fixture)
+	}{
+		{"a report with no mirror of the group", func(f fixture) {
+			report(f, nil)
+		}},
+		{"a stopped mirror", func(f fixture) {
+			mirror := migrMirror(volDataLegA, volDataLegB)
+			mirror.State = pb.MirrorState_MIRROR_STATE_STOPPED
+			report(f, mirror)
+		}},
+		{"no primary", func(f fixture) {
+			f.env.patchCntlr(volCntlrA, func(cntlr *pb.Cntlr) {
+				cntlr.Primary = false
+			})
+			f.primary.setFail(status.Error(codes.Unavailable, "down"))
+		}},
+		{"the running mirror whole", func(f fixture) {
+			report(f, migrMirror(volDataLegB, f.newLeg))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			tc.arm(f)
+			if err := finish(f); err != nil {
+				t.Fatalf("FinishMigration: %v", err)
+			}
+			if f.env.exists(model.MigrationKey(f.env.cid, volSpId, "migr-a"),
+				&pb.Migration{}) {
+				t.Errorf("the migration survived its finish")
+			}
+		})
+	}
+	t.Run("the pool moves after the read", func(t *testing.T) {
+		for _, token := range []bool{false, true} {
+			f := setup(t)
+			report(f, migrMirror(volDataLegB, f.newLeg))
+			req := &pb.FinishMigrationRequest{
+				ClusterName: f.env.cluster, SpName: volSpName,
+				MigrName: "migr-a",
+			}
+			if token {
+				req.SpRev = f.env.token()
+			}
+			var before map[string][]byte
+			err := repRaceAtSpRev(t, f.env, func() error {
+				mustPut(t, f.env.cli,
+					model.SpRevKey(volShard, f.env.cid, volSpId), &pb.SpRev{
+						SpName: volSpName, Revision: f.env.spRev() + 1})
+				before = f.env.dump()
+				return nil
+			}, func(ctx context.Context) error {
+				_, err := f.env.srv.FinishMigration(ctx, req)
+				return err
+			})
+			want := fmt.Sprintf("storage pool %q changed after the finish "+
+				"read the primary's report: ask again", volSpName)
+			if token {
+				want = msgStaleRevision
+			}
+			if msg := volWantCode(t, err, codes.Aborted); msg != want {
+				t.Errorf("token %v: message:\n got %q\nwant %q", token, msg,
+					want)
+			}
+			f.env.wantNoWrite("the moved FinishMigration", before)
+		}
+	})
+}
+
+// f0Addr stands, in a want of TestFinishMigrationReadsTheRunningMirror,
+// for the address of the fixture's primary agent, which each case gets anew.
+const f0Addr = "<primary>"
 
 // TestFinishMigrationRefusesAnAbortedOne: an ABORTED migration's new leg left
 // the mirror, so its finish is FAILED_PRECONDITION and names the cancel.
@@ -618,6 +809,8 @@ func TestCreateMigrationRefusesADnTheGroupAlreadyUses(t *testing.T) {
 	}
 	t.Run("a DN the group gained since the plan", func(t *testing.T) {
 		env := newVolEnv(t)
+		// The interleaved migration's finish reads the primary's report.
+		fsPrimary(env)
 		env.relocateDn(volDnD, volDnC)
 		env.setDnFree(volDnC, volDnCFree)
 		var actorErr error
@@ -672,9 +865,12 @@ func TestCreateMigrationRefusesADnTheGroupAlreadyUses(t *testing.T) {
 // (model.ReasonMigrationGone): a token-less FinishMigration whose migration
 // is finished and made again under the same name after its planning read,
 // WHOLE too, is ABORTED in the gateway's words, and the new migration is
-// not ended on the old one's proof.
+// not ended on the old one's proof. The pool has no primary, so the finish
+// reads no report and is held to no revision: the op's own check is the one
+// that answers.
 func TestFinishMigrationRefusesAnotherMigrationUnderItsName(t *testing.T) {
 	env := newVolEnv(t)
+	env.patchCntlr(volCntlrA, func(cntlr *pb.Cntlr) { cntlr.Primary = false })
 	volCreateMigration(env, "migr-a")
 	migrSetState(env, "migr-a", pb.MigrState_MIGR_STATE_WHOLE)
 	var before map[string][]byte
@@ -713,4 +909,387 @@ func TestFinishMigrationRefusesAnotherMigrationUnderItsName(t *testing.T) {
 		got.GetState() != pb.MigrState_MIGR_STATE_WHOLE {
 		t.Errorf("the new migration %v, want it standing WHOLE", got)
 	}
+}
+
+// migrForce sends the forced cancel of the fixture's migration, with a
+// token when token is set.
+func migrForce(
+	ctx context.Context,
+	env *volEnv,
+	token bool,
+) (*pb.CancelMigrationReply, error) {
+	req := &pb.CancelMigrationRequest{
+		ClusterName: env.cluster, SpName: volSpName, MigrName: "migr-a",
+		Force: true,
+	}
+	if token {
+		req.SpRev = env.token()
+	}
+	return env.srv.CancelMigration(ctx, req)
+}
+
+// migrWantForcedEnd asserts the exact write set of a forced cancel that
+// ended the fixture's migration, against before, the dump taken just ahead
+// of the call: the record deleted, the pool's SpConf and SpRev written,
+// dn-c's record and revision written and its capacity key moved back to its
+// free count, and no other key of the cluster touched; dn-c holds no
+// pointer, every extent back, and the pool lists no migration.
+func migrWantForcedEnd(env *volEnv, before map[string][]byte) {
+	env.t.Helper()
+	dn := env.dn(volDnC)
+	gone := map[string]bool{
+		model.MigrationKey(env.cid, volSpId, "migr-a"): true,
+		env.dnCapKey(volDnC, volDnFree-volDataExtCnt):  true,
+	}
+	added := env.dnCapKey(volDnC, volDnFree)
+	written := map[string]bool{
+		model.SpConfKey(env.cid, volSpName):                          true,
+		model.SpRevKey(volShard, env.cid, volSpId):                   true,
+		model.DnConfKey(env.cid, volDnC):                             true,
+		model.DnRevKey(dn.GetShardCode(), env.cid, volDnIds[volDnC]): true,
+	}
+	after := env.dump()
+	for key, value := range before {
+		now, ok := after[key]
+		switch {
+		case gone[key]:
+			if ok {
+				env.t.Errorf("the forced cancel left %s", key)
+			}
+		case !ok:
+			env.t.Errorf("the forced cancel deleted %s", key)
+		case written[key]:
+			if string(now) == string(value) {
+				env.t.Errorf("the forced cancel did not write %s", key)
+			}
+		case string(now) != string(value):
+			env.t.Errorf("the forced cancel wrote %s", key)
+		}
+	}
+	for key := range after {
+		if _, ok := before[key]; !ok && key != added {
+			env.t.Errorf("the forced cancel added %s", key)
+		}
+	}
+	if _, ok := after[added]; !ok {
+		env.t.Errorf("dn-c has no capacity key at its free count")
+	}
+	if dn.GetFreeExtCnt() != volDnFree || len(dn.GetSidePtrList()) != 0 {
+		env.t.Errorf("dn-c: free %d, pointers %v, want %d and none",
+			dn.GetFreeExtCnt(), dn.GetSidePtrList(), volDnFree)
+	}
+	if got := env.spConf().GetMigrNameList(); len(got) != 0 {
+		env.t.Errorf("migr_name_list: got %v, want empty", got)
+	}
+}
+
+// TestCancelMigrationForce pins the forced cancel of architecture.md,
+// Migrations, CancelMigration, on the fake primary: a COPYING migration
+// ends, its new side given back in one write, when the pool has no primary,
+// when the primary gives no reading (its agent not listening, hung past
+// StatusAgentTimeout, answering a code, holding no observation), or when a
+// report at the pool's revision shows the group's mirror not running (no
+// entry, stopped, frozen), the loss naming the condition. It is refused,
+// FAILED_PRECONDITION with nothing written, while the report shows the
+// mirror running, starting or stopping (at any revision), while it shows it
+// not running one revision behind the pool, and while the group's mark
+// names the new leg. A WHOLE migration is refused and an ABORTED one ended,
+// each with no agent call; a pool that moves between the read and the write
+// is ABORTED.
+func TestCancelMigrationForce(t *testing.T) {
+	type fixture struct {
+		env     *volEnv
+		primary *fakeAgent
+		newLeg  uint64
+	}
+	setup := func(t *testing.T) fixture {
+		env := newVolEnv(t)
+		primary := fsPrimary(env)
+		reply := volCreateMigration(env, "migr-a")
+		return fixture{env: env, primary: primary, newLeg: reply.GetNewLegId()}
+	}
+	mirror := func(f fixture, state pb.MirrorState) {
+		m := migrMirror(volDataLegA, volDataLegB)
+		m.State = state
+		f.primary.setInfo(nil, nil, nil, &pb.CntlrInfo{
+			GrpIdToMirrorInfo: map[uint64]*pb.MirrorInfo{volDataGrpId: m},
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		arm  func(f fixture)
+		// loss is what the reply's loss holds past its fixed lead;
+		// <primary> stands for the primary's address.
+		loss string
+		// read is whether the call reads the primary's report.
+		read bool
+	}{
+		{"no primary in the pool", func(f fixture) {
+			f.env.patchCntlr(volCntlrA, func(cntlr *pb.Cntlr) {
+				cntlr.Primary = false
+			})
+		}, "the pool has no primary", false},
+		{"the primary's agent not listening", func(f fixture) {
+			addr := fakeAddrPort(f.env.t, "cn")
+			f.env.putCn(addr, fsCnId+1, 3)
+			f.env.patchCntlr(volCntlrA, func(cntlr *pb.Cntlr) {
+				cntlr.AddrPort = addr
+				cntlr.NvmeTrConf = volTrConf(addr)
+			})
+		}, "the primary's, gave no reading", false},
+		{"a reply with a rejection code", func(f fixture) {
+			f.primary.setCntlrReply(&pb.AgentReply{
+				Code: common.ReplyCodeStarting, Details: "starting"})
+		}, fmt.Sprintf("controller node %q, the primary's, gave no "+
+			"reading (it answers code %d: starting)", f0Addr,
+			common.ReplyCodeStarting), true},
+		{"no observation", func(f fixture) {
+			f.primary.setStamp(&pb.ObsStamp{})
+		}, "it holds no observation of the cntlr yet", true},
+		{"a report with no mirror of the group", func(f fixture) {
+			f.primary.setInfo(nil, nil, nil, &pb.CntlrInfo{})
+			f.primary.setCntlrRevision(f.env.spRev())
+		}, fmt.Sprintf("the primary reports the mirror of group %d not "+
+			"running (MIRROR_STATE_NONE)", volDataGrpId), true},
+		{"a stopped mirror", func(f fixture) {
+			mirror(f, pb.MirrorState_MIRROR_STATE_STOPPED)
+		}, fmt.Sprintf("the primary reports the mirror of group %d not "+
+			"running (MIRROR_STATE_STOPPED)", volDataGrpId), true},
+		{"a frozen mirror", func(f fixture) {
+			mirror(f, pb.MirrorState_MIRROR_STATE_FROZEN)
+		}, "not running (MIRROR_STATE_FROZEN)", true},
+		{"the flag set before", func(f fixture) {
+			migrAbort0(f.env)
+		}, "not running (MIRROR_STATE_NONE)", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			tc.arm(f)
+			calls := len(f.primary.callList())
+			before := f.env.dump()
+			spRev := f.env.spRev()
+			reply, err := migrForce(f.env.ctx, f.env, false)
+			if err != nil {
+				t.Fatalf("the forced cancel: %v", err)
+			}
+			if reply.GetMigrId() != volNextId {
+				t.Errorf("migr_id: got %d, want %d", reply.GetMigrId(),
+					volNextId)
+			}
+			want := strings.ReplaceAll(tc.loss, f0Addr, f.primary.AddrPort)
+			if !strings.HasPrefix(reply.GetLoss(), lossForcedCancel+": ") ||
+				!strings.Contains(reply.GetLoss(), want) {
+				t.Errorf("loss:\n got %q\nwant %q, then one that holds %q",
+					reply.GetLoss(), lossForcedCancel, want)
+			}
+			wantCalls := "[]"
+			if tc.read {
+				wantCalls = "[GetCntlrInfo]"
+			}
+			got := fmt.Sprint(f.primary.callList()[calls:])
+			if got != wantCalls {
+				t.Errorf("calls to the fixture's agent: got %s, want %s",
+					got, wantCalls)
+			}
+			if got := f.env.spRev(); got != spRev+1 {
+				t.Errorf("sp_rev: got %d, want %d", got, spRev+1)
+			}
+			migrWantForcedEnd(f.env, before)
+		})
+	}
+	t.Run("a hung agent is given StatusAgentTimeout", func(t *testing.T) {
+		f := setup(t)
+		unblock := f.primary.setBlock()
+		defer unblock()
+		before := f.env.dump()
+		start := time.Now()
+		reply, err := migrForce(f.env.ctx, f.env, false)
+		took := time.Since(start)
+		if err != nil {
+			t.Fatalf("the forced cancel past a hung primary: %v", err)
+		}
+		if took < common.StatusAgentTimeout*time.Second ||
+			took >= common.DefaultGatewayAgentTimeout*time.Second {
+			t.Errorf("the read took %v, want StatusAgentTimeout (%ds) and "+
+				"less than DefaultGatewayAgentTimeout", took,
+				common.StatusAgentTimeout)
+		}
+		if !strings.Contains(reply.GetLoss(), fmt.Sprintf(
+			"controller node %q, the primary's, gave no reading",
+			f.primary.AddrPort)) {
+			t.Errorf("loss %q does not name the primary", reply.GetLoss())
+		}
+		migrWantForcedEnd(f.env, before)
+	})
+	for _, tc := range []struct {
+		name string
+		arm  func(f fixture)
+		want string
+	}{
+		{"a running mirror", func(f fixture) {
+			mirror(f, pb.MirrorState_MIRROR_STATE_RUNNING)
+		}, "MIRROR_STATE_RUNNING, so the forced cancel is refused: cancel " +
+			"without force"},
+		{"a starting mirror", func(f fixture) {
+			mirror(f, pb.MirrorState_MIRROR_STATE_STARTING)
+		}, "MIRROR_STATE_STARTING, so the forced cancel is refused: cancel " +
+			"without force"},
+		{"a stopping mirror", func(f fixture) {
+			mirror(f, pb.MirrorState_MIRROR_STATE_STOPPING)
+		}, "MIRROR_STATE_STOPPING, so the forced cancel is refused: cancel " +
+			"without force"},
+		{"a running mirror in a report behind the pool", func(f fixture) {
+			mirror(f, pb.MirrorState_MIRROR_STATE_RUNNING)
+			f.primary.setCntlrRevision(f.env.spRev() - 1)
+		}, "cancel without force"},
+		{"no mirror in a report one revision behind", func(f fixture) {
+			f.primary.setInfo(nil, nil, nil, &pb.CntlrInfo{})
+			f.primary.setCntlrRevision(f.env.spRev() - 1)
+		}, fmt.Sprintf("so its report does not show the mirror of group "+
+			"%d as it stands: ask again", volDataGrpId)},
+		{"a mark that names the new leg", func(f fixture) {
+			slice := f.env.slice()
+			volGrpOf(f.env.t, slice, volDataGrpId).ForcedStart =
+				&pb.ForcedStart{LegId: f.newLeg, Revision: 1}
+			f.env.putSlice(slice)
+		}, "the group's forced-start mark names the new leg"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			tc.arm(f)
+			before := f.env.dump()
+			_, err := migrForce(f.env.ctx, f.env, true)
+			msg := volWantCode(t, err, codes.FailedPrecondition)
+			if !strings.Contains(msg, tc.want) {
+				t.Errorf("message:\n got %q\nwant it to hold %q", msg,
+					tc.want)
+			}
+			f.env.wantNoWrite("the refused forced cancel", before)
+		})
+	}
+	t.Run("a WHOLE migration", func(t *testing.T) {
+		f := setup(t)
+		migrSetState(f.env, "migr-a", pb.MigrState_MIGR_STATE_WHOLE)
+		before := f.env.dump()
+		calls := len(f.primary.callList())
+		_, err := migrForce(f.env.ctx, f.env, true)
+		msg := volWantCode(t, err, codes.FailedPrecondition)
+		if !strings.Contains(msg, "is whole") {
+			t.Errorf("message %q does not say the migration is whole", msg)
+		}
+		if got := f.primary.callList()[calls:]; len(got) != 0 {
+			t.Errorf("the refusal called the primary's agent: %v", got)
+		}
+		f.env.wantNoWrite("the forced cancel of a WHOLE migration", before)
+	})
+	t.Run("an ABORTED migration", func(t *testing.T) {
+		f := setup(t)
+		migrAbort(f.env, "migr-a")
+		before := f.env.dump()
+		calls := len(f.primary.callList())
+		reply, err := migrForce(f.env.ctx, f.env, true)
+		if err != nil {
+			t.Fatalf("the forced cancel of an ABORTED migration: %v", err)
+		}
+		if reply.GetLoss() != "" {
+			t.Errorf("loss: got %q, want none", reply.GetLoss())
+		}
+		if got := f.primary.callList()[calls:]; len(got) != 0 {
+			t.Errorf("the end called the primary's agent: %v", got)
+		}
+		migrWantForcedEnd(f.env, before)
+	})
+	// The pool moves between the planning read and the write: a COPYING
+	// migration whose primary's report was read, one in a pool with no
+	// primary and an ABORTED one, neither of which reads a report, are each
+	// ABORTED in words that name no read they did not make.
+	for _, tc := range []struct {
+		name string
+		arm  func(f fixture)
+	}{
+		{"the pool moves after the read", func(fixture) {}},
+		{"the pool with no primary moves after the read", func(f fixture) {
+			f.env.patchCntlr(volCntlrA, func(cntlr *pb.Cntlr) {
+				cntlr.Primary = false
+			})
+		}},
+		{"the pool of an ABORTED migration moves after the read",
+			func(f fixture) { migrAbort(f.env, "migr-a") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, token := range []bool{false, true} {
+				f := setup(t)
+				tc.arm(f)
+				var before map[string][]byte
+				err := repRaceAtSpRev(t, f.env, func() error {
+					mustPut(t, f.env.cli,
+						model.SpRevKey(volShard, f.env.cid, volSpId),
+						&pb.SpRev{SpName: volSpName,
+							Revision: f.env.spRev() + 1})
+					before = f.env.dump()
+					return nil
+				}, func(ctx context.Context) error {
+					_, err := migrForce(ctx, f.env, token)
+					return err
+				})
+				want := fmt.Sprintf("storage pool %q changed after the "+
+					"forced cancel of migration %q read it: ask again",
+					volSpName, "migr-a")
+				if token {
+					want = msgStaleRevision
+				}
+				if msg := volWantCode(t, err, codes.Aborted); msg != want {
+					t.Errorf("token %v: message:\n got %q\nwant %q", token,
+						msg, want)
+				}
+				f.env.wantNoWrite("the moved forced cancel", before)
+			}
+		})
+	}
+}
+
+// migrAbort0 sets the abort flag of the fixture's COPYING migration, the
+// first step of the unforced cancel.
+func migrAbort0(env *volEnv) {
+	env.t.Helper()
+	if _, err := env.srv.CancelMigration(env.ctx,
+		&pb.CancelMigrationRequest{
+			ClusterName: env.cluster, SpName: volSpName, MigrName: "migr-a",
+		}); err != nil {
+		env.t.Fatalf("CancelMigration: %v", err)
+	}
+}
+
+// TestCancelMigrationWithoutForceMakesNoAgentCall pins the unforced cancel's
+// shape: neither its flag step, nor its repeat, nor its end of an ABORTED
+// migration, nor its refusal of a WHOLE one calls an agent, by any method.
+func TestCancelMigrationWithoutForceMakesNoAgentCall(t *testing.T) {
+	env := newVolEnv(t)
+	primary := fsPrimary(env)
+	volCreateMigration(env, "migr-a")
+	cancel := func(step string) error {
+		calls := len(primary.callList())
+		_, err := env.srv.CancelMigration(env.ctx, &pb.CancelMigrationRequest{
+			ClusterName: env.cluster, SpName: volSpName, SpRev: env.token(),
+			MigrName: "migr-a",
+		})
+		if got := primary.callList()[calls:]; len(got) != 0 {
+			t.Errorf("the unforced cancel's %s called the primary's agent: %v",
+				step, got)
+		}
+		return err
+	}
+	if err := cancel("flag"); err != nil {
+		t.Fatalf("the flag: %v", err)
+	}
+	if err := cancel("repeat"); err != nil {
+		t.Fatalf("the repeat: %v", err)
+	}
+	migrSetState(env, "migr-a", pb.MigrState_MIGR_STATE_ABORTED)
+	if err := cancel("end"); err != nil {
+		t.Fatalf("the end: %v", err)
+	}
+	volCreateMigration(env, "migr-a")
+	migrSetState(env, "migr-a", pb.MigrState_MIGR_STATE_WHOLE)
+	volWantCode(t, cancel("refusal"), codes.FailedPrecondition)
 }

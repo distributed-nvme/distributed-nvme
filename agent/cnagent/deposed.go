@@ -205,7 +205,9 @@ func (p *pass) raiseTerm(tf *pb.StackTerm) bool {
 // has no term file, or its stack was built under a lower term, or a mirror runs
 // at another term, is frozen, or does not hold its lease. A stripe a gate kept
 // at a deposed teardown counts: the bring-up never adopts it, so it keeps the
-// stack old until a teardown releases its gate and deletes it.
+// stack old until a teardown releases its gate and deletes it. A clone
+// source's controller a teardown keeps for another pool's reader does not
+// (stackToEnd): the sweep detaches it once nothing reads it.
 //
 // A primary's gate that follows the lease of a lower term and is not
 // released (a planned handover's HOLD left it suspended with the host's
@@ -214,7 +216,7 @@ func (p *pass) raiseTerm(tf *pb.StackTerm) bool {
 // listener inaccessible before the new term attaches anything, so that no
 // host IO passes before the term is served.
 func (p *pass) oldStack(o poolObjects, tf *pb.StackTerm) []string {
-	stack := o.stack()
+	stack := p.stackToEnd(o)
 	var gates []string
 	if p.primary {
 		gates = p.gatesOfLowerTerm(o)
@@ -292,13 +294,35 @@ func (p *pass) mirrorsNotAt(o poolObjects, t uint64) []string {
 // holds stays and the teardown is not done; the abandoned unloads go on, since
 // the stripe lets its members go writing nothing. The term file then says the
 // term not served (unserve). It reports whether nothing of the stack is left.
+// It runs its two parts, deposedStop up to the gates released and deposedEnd
+// for the rest, one after the other; the fence watch runs the first for
+// every primary its round deposes before the second for any (fenceRound).
 func (p *pass) deposedTeardown(o poolObjects) bool {
+	p.deposedStop(o)
+	return p.deposedEnd(o)
+}
+
+// deposedStop is the first part of the deposed teardown, which stops the
+// pool's service on the node: the hydrators stopped, every (lease group,
+// term) of the pool's mirrors frozen (freeze, its event frozen), the
+// listener inaccessible for every namespace of the request, every gate
+// released. None of it detaches a leg.
+func (p *pass) deposedStop(o poolObjects) {
 	p.stopClones()
 	p.freeze(o)
 	p.setAna(nsRefs(p.req), anaInaccessible)
 	for _, g := range o.gates {
 		p.releaseGate(g, 0)
 	}
+}
+
+// deposedEnd is the second part of the deposed teardown, after deposedStop
+// over the same objects: the stack below the gates (teardownStack) with the
+// stores abandoned and the mirrors deleted, the legs detached (a detach
+// whose disk node does not answer lasts seconds), then the term file says
+// the term not served (unserve). It reports whether nothing of the stack is
+// left.
+func (p *pass) deposedEnd(o poolObjects) bool {
 	ok := p.teardownStack(o, stackEnd{abandon: true})
 	p.unserve()
 	return ok
@@ -338,9 +362,11 @@ type stackEnd struct {
 // teardownStack ends the pool's stack below its gates, top down: stripes
 // deleted, stores unloaded, the clones' views and source controllers torn down,
 // concats deleted, mirrors ended, leg controllers detached, the data-bitmap
-// responders stopped. A layer stays while one above it could not go. Its events
-// are stripes_deleted, unloaded, mirrors_stopped or mirrors_deleted, detaching
-// and detached. It reports whether nothing of the stack is left.
+// responders stopped. A layer stays while one above it could not go. A clone
+// source's controller that another pool's lvol or view reads stays, counted as
+// ended (endCtrlr). Its events are stripes_deleted, unloaded, mirrors_stopped
+// or mirrors_deleted, detaching and detached. It reports whether nothing of
+// the stack is left but such controllers.
 func (p *pass) teardownStack(o poolObjects, how stackEnd) bool {
 	sok := true
 	for _, name := range o.stripes {
@@ -390,7 +416,7 @@ func (p *pass) teardownStack(o poolObjects, how stackEnd) bool {
 	if len(o.ctrlrs) > 0 {
 		p.event("detaching", slog.String("ctrlrs", strings.Join(o.ctrlrs, " ")))
 		for _, name := range o.ctrlrs {
-			ok = p.detachCtrlr(name) && ok
+			ok = p.endCtrlr(name) && ok
 		}
 		p.event("detached", slog.Bool("ok", ok))
 	}
@@ -456,29 +482,40 @@ func (p *pass) freeze(o poolObjects) {
 	p.event("frozen", slog.String("pairs", strings.Join(done, ", ")))
 }
 
-// fenceWatch (cnagent.md CN34) is one round of the fence watch for a primary,
-// on a probe read under its locks: a mirror of the pool at the request's term
-// frozen or with its lease not held (leaseLostAt) starts the deposed teardown,
-// whatever the worker says, of the objects that probe lists; the term is then
-// deposed on this node (markDeposed). A mirror of another term is the
-// converge's (the term step's old stack). It reports whether it acted.
-func (p *pass) fenceWatch() bool {
+// fenceStop (cnagent.md CN34) is the first phase of the fence watch for a
+// primary, on a probe read under its locks: a mirror of the pool at the
+// request's term frozen or with its lease not held (leaseLostAt) deposes the
+// term on this node (markDeposed), whatever the worker says, and stops the
+// pool's service by the first part of the deposed teardown (deposedStop) of
+// the objects that probe lists. A mirror of another term is the converge's
+// (the term step's old stack). It returns those objects and the mirrors it
+// found lost, for the second phase (fenceEnd); no mirror when it did not act.
+func (p *pass) fenceStop() (poolObjects, []string) {
 	if !p.primary {
-		return false
+		return poolObjects{}, nil
 	}
 	o := p.poolObjectsOf()
 	if o.err != nil {
-		return false
+		return poolObjects{}, nil
 	}
 	bad := leaseLostAt(p.probe, o.mirrors, p.req.GetTerm())
 	if len(bad) == 0 {
-		return false
+		return poolObjects{}, nil
 	}
 	slog.WarnContext(p.ctx, msgDeposed, slog.String("cntlr", p.key),
 		slog.Uint64("term", p.req.GetTerm()),
 		slog.String("mirrors", strings.Join(bad, "; ")))
 	p.markDeposed()
-	ok := p.deposedTeardown(o)
+	p.deposedStop(o)
+	return o, bad
+}
+
+// fenceEnd is the second phase of the fence watch for a primary fenceStop
+// stopped, over the objects and the lost mirrors it returned: the rest of
+// the deposed teardown (deposedEnd), the probe read again, the cntlr's
+// condition with RES_REASON_LEASE_LOST, and the event deposed.
+func (p *pass) fenceEnd(o poolObjects, bad []string) {
+	ok := p.deposedEnd(o)
 	p.probe.Refresh()
 	details := "the fence watch found the lease lost (" +
 		strings.Join(bad, "; ") + ")"
@@ -488,7 +525,6 @@ func (p *pass) fenceWatch() bool {
 	p.rows.Pool(pb.ResStatus_RES_STATUS_ERROR, details,
 		pb.ResReason_RES_REASON_LEASE_LOST)
 	p.event("deposed", slog.Bool("ok", ok))
-	return true
 }
 
 // leaseLostAt are those of the named mirrors, as the probe lists them,
@@ -536,7 +572,9 @@ func poolMirrorNames(pr *Probe, req *pb.SyncupCntlrRequest) ([]string, error) {
 // deposed on this node (pass.deposed): each group's mirror an error with
 // RES_REASON_LEASE_LOST, which the worker counts against the primary, and the
 // pool's condition. A stack still on the node fails the verdict, so that the
-// worker sends the request again and its converge tears it down.
+// worker sends the request again and its converge tears it down; a clone
+// source's controller the teardown keeps for another pool's reader is no part
+// of it (stackToEnd), since no converge ends it.
 func (r *reading) deposedRows() {
 	p := r.p
 	t := p.req.GetTerm()
@@ -553,7 +591,7 @@ func (r *reading) deposedRows() {
 	if o.err != nil {
 		return
 	}
-	left := o.stack()
+	left := p.stackToEnd(o)
 	for _, name := range o.gates {
 		if g, _ := p.probe.Gate(name); g != nil && g.Base != nil {
 			left = append(left, name)

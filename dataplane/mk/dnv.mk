@@ -85,7 +85,7 @@ endif
 
 # Goals that need no SPDK tree; with only these on the command line the tree
 # is not checked (so that "make clean" works without one).
-DNV_NO_SPDK_GOALS := clean distclean clean-mutants help check-portable
+DNV_NO_SPDK_GOALS := clean distclean clean-mutants help check-portable check-model
 ifneq ($(MAKECMDGOALS),)
 ifeq ($(filter-out $(DNV_NO_SPDK_GOALS),$(MAKECMDGOALS)),)
 DNV_SKIP_SPDK_CHECK := 1

@@ -279,6 +279,17 @@ func TestStoredClusterConfZeroIsRefusedByEveryReader(t *testing.T) {
 		migr.TryToAbort = state == pb.MigrState_MIGR_STATE_ABORTED
 		mustPut(t, env.cli, key, migr)
 	}
+	// The pool's primary steps down: FinishMigration's proof then reads no
+	// report and the stored WHOLE state decides (architecture.md,
+	// Migrations), so the finish's replay needs no agent of the primary; the
+	// conf's gate comes before that proof.
+	for _, cntlrId := range conf.GetCntlrIdList() {
+		key := model.CntlrKey(env.cid, spId, cntlrId)
+		cntlr := &pb.Cntlr{}
+		env.get(key, cntlr)
+		cntlr.Primary = false
+		mustPut(t, env.cli, key, cntlr)
+	}
 	finMigrName := "sc-fin-migr"
 	scMigrate(finMigrName,
 		dataGrp.GetLegList()[1].GetSideList()[0].GetSideId(),

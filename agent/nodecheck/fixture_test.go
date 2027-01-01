@@ -56,6 +56,9 @@ type node struct {
 	pcie  bool
 	media *tgtfake.Media
 	fakes map[string]*tgtfake.Fake
+	// legSrc is the controller node agent's --leg-src-addr the check is
+	// given, "" for none.
+	legSrc string
 }
 
 // newNode prepares a machine of roles, its disk node's disk a pcie drive
@@ -123,13 +126,15 @@ func newNode(t *testing.T, pcie bool, roles ...string) *node {
 			DefaultTgtBinary+"\n", "", 0)
 	}
 	tr.files[hugepagesDir+"/free_hugepages"] = fmt.Sprintf("%d\n", free)
-	// The disk: an aio block device of 4096-byte blocks, or a pcie drive
-	// bound to vfio-pci in an IOMMU group of its own, which the disk node's
-	// dnv_tgt drives.
+	// The disk: an aio block device of 4096-byte blocks with no volatile
+	// write cache, or a pcie drive with none, bound to vfio-pci in an IOMMU
+	// group of its own, which the disk node's dnv_tgt drives.
 	tr.devNos[labDisk] = labDevNo
 	tr.files["/sys/dev/block/"+labDevNo+"/size"] = "2097152\n"
 	tr.files["/sys/dev/block/"+labDevNo+"/queue/logical_block_size"] =
 		"4096\n"
+	tr.files["/sys/dev/block/"+labDevNo+"/queue/write_cache"] =
+		"write through\n"
 	if pcie {
 		tr.files[iommuGroupsDir+"/0/devices/0000:00:00.0"] = ""
 		tr.files[iommuGroupsDir+"/7/devices/"+labDrive] = ""
@@ -201,6 +206,9 @@ func (n *node) opts(role string) CheckOptions {
 		if n.pcie {
 			opts.Disk, opts.DiskKind = labDrive, DiskKindPcie
 		}
+	}
+	if role == RoleCn {
+		opts.LegSrcAddr = n.legSrc
 	}
 	return opts
 }

@@ -48,12 +48,18 @@ vet:
 # fetch-etcd` leaves in integtest/bin/cache, and with neither it fails before
 # go test runs. test-race picks the etcd binary the same way.
 #
-# The packages with files of the build tag dnvtest (the test hooks of
-# dnv-agent-test, dnagent.md and cnagent.md) run their tests a second time
-# with the tag, since the plain run builds none of those files.
+# The packages with files of the build tag dnvtest (the build the fake
+# dnv_tgt plays when a test names none, and the test hooks of
+# dnv-agent-test and the builds of dnv_tgt it takes, dnagent.md and
+# cnagent.md), and the packages with a file that imports the fake
+# (integtest/tgtfake), whose tests take that build and judge it, run their
+# tests a second time with the tag, since the plain run builds none of
+# those files.
 DNVTEST_PKGS = $(sort $(dir $(shell find . -name '*.go' \
 	-not -path './dataplane/*' -not -path './integtest/bin/*' \
-	-exec grep -l '^//go:build dnvtest' {} +)))
+	-exec grep -l -e '^//go:build dnvtest' \
+		-e '"github.com/distributed-nvme/distributed-nvme/integtest/tgtfake"' \
+		{} +)))
 ETCD_PICK = bin="$$ETCD_BIN"; \
 	if [ -z "$$bin" ]; then \
 		bin=$$(command -v etcd) || \
@@ -80,13 +86,16 @@ test:
 # memory lowers them. A test that fails now and then under it has its line
 # in integtest/flakes.txt (layout.md, Directory tree). The hosted CI does not
 # run this target: its image has no C compiler, and the target's memory was
-# measured only on a laptop under a 12 GiB cap.
+# measured only on a laptop under a 12 GiB cap. The detector slows the
+# worker's package past go test's default of 10 minutes (about 12 minutes
+# alone), so each package gets RACE_TIMEOUT.
 RACE_P ?= 4
 RACE_PARALLEL ?= 2
+RACE_TIMEOUT ?= 30m
 
 test-race:
 	@$(ETCD_PICK); \
-	ETCD_BIN="$$bin" $(GO) test -race -short -p $(RACE_P) -parallel $(RACE_PARALLEL) ./...
+	ETCD_BIN="$$bin" $(GO) test -race -short -p $(RACE_P) -parallel $(RACE_PARALLEL) -timeout $(RACE_TIMEOUT) ./...
 
 # fetch-etcd fetches the etcd release the integration suites pin into
 # integtest/bin/cache, where test finds it (dnv-worker.md EU7), and checks
@@ -175,10 +184,14 @@ RELEASE_OUT ?= _out
 # before the tag, never ships under this one, and one built from a tree
 # with changes to tracked files, "-dirty", unless VERSION is given on the
 # command line. The file goes into the archive as it is linked, as the
-# program dnv_tgt with mode 0755: SPDK and DPDK linked in statically, its
-# symbols and debug information kept, and with them the paths of the SPDK
-# tree it was built against; it is no static program and takes its runtime
-# libraries from the node.
+# program dnv_tgt with mode 0755: SPDK, DPDK and ISA-L linked in statically,
+# its symbols and debug information kept, and with them the paths of the
+# SPDK tree it was built against; it is no static program and takes its
+# runtime libraries from the node. The archive carries, beside LICENSE,
+# THIRD_PARTY_NOTICES, the license notices of the code linked into dnv_tgt:
+# the tracked dataplane/THIRD_PARTY_NOTICES, copied as it is, since a release
+# build has no SPDK tree to make it from; the data plane's make check holds
+# it to the SPDK tree (dataplane.md DP9).
 DNV_TGT ?= dataplane/build-rel/product/bin/dnv_tgt
 # DNV_TGT_LIBS are the runtime libraries the release's dnv_tgt may need,
 # each by its name before ".so", and so the ones a node that runs it
@@ -218,6 +231,7 @@ release:
 	done
 	install -m 0755 '$(DNV_TGT)' $(RELEASE_OUT)/$(RELEASE_DIR)/dnv_tgt
 	cp LICENSE $(RELEASE_OUT)/$(RELEASE_DIR)/
+	cp dataplane/THIRD_PARTY_NOTICES $(RELEASE_OUT)/$(RELEASE_DIR)/
 	cp -r deploy $(RELEASE_OUT)/$(RELEASE_DIR)/
 	@printf '%s\n' '$(IMAGE_TAG)' | grep -Eqx '[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}' || { \
 		echo "make release: '$(IMAGE_TAG)', from VERSION $(VERSION), is no docker tag" >&2; exit 1; }

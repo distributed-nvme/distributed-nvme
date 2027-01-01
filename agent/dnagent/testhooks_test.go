@@ -5,12 +5,14 @@ package dnagent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/distributed-nvme/distributed-nvme/agent/tgt"
+	"github.com/distributed-nvme/distributed-nvme/common"
 	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
@@ -83,6 +85,30 @@ func TestWrapSide(t *testing.T) {
 				t.Errorf("the side's removal: %v", methods)
 			}
 		})
+	}
+}
+
+// Under the wrap file's disk entry the probe reads the disk bdev, not the
+// error bdev over it that the store sits on, so that a read error the test
+// injects there fails the store's IO and not the probe.
+func TestProbeTargetsTheDiskBdevUnderAWrap(t *testing.T) {
+	h := newHarness(t, harnessOpts{})
+	h.srv.probes = true
+	h.writeWraps(map[string]wrapSpec{wrapKeyDisk: {Kind: wrapKindError}})
+	h.syncupDn(false, 0)
+	errBdev := tgt.ErrorBdevPrefix + h.ids().diskBdev()
+	if err := h.opts.Tgt.BdevErrorInjectError(context.Background(), tgt.BdevErrorInjectErrorParams{
+		Name: errBdev, IoType: "read", ErrorType: "failure", Num: 1}); err != nil {
+		t.Fatal(err)
+	}
+	mark := h.callMark()
+	if row := h.readDn().GetDiskInfo(); row.GetStatus() != pb.ResStatus_RES_STATUS_OK {
+		t.Errorf("disk row %v", row)
+	}
+	want := fmt.Sprintf(`{"name":"%s","offset_blocks":0,"timeout_ms":%d}`, h.ids().diskBdev(),
+		common.DnDiskProbeTimeoutMs)
+	if p := h.probesSince(mark); len(p) != 1 || p[0] != want {
+		t.Errorf("probes %v, want %s", p, want)
 	}
 }
 

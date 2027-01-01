@@ -19,7 +19,7 @@ var agentMethods = []string{
 	tgt.MethodBdevLvolSetOptions, tgt.MethodSockImplSetOptions, tgt.MethodNvmfSetMaxSubsystems,
 	tgt.MethodIobufSetOptions,
 	// Probes and counters.
-	tgt.MethodBdevGetBdevs, tgt.MethodBdevGetIostat,
+	tgt.MethodBdevGetBdevs, tgt.MethodBdevGetIostat, tgt.MethodDnvTgtProbeBdev,
 	// Disks, legs, sources.
 	tgt.MethodBdevAioCreate, tgt.MethodBdevNvmeAttachController,
 	tgt.MethodBdevNvmeDetachController, tgt.MethodBdevNvmeGetControllers,
@@ -74,9 +74,14 @@ var testMethods = []string{
 // load's ENOMEM and EPERM (auto examine is off in both role configs), a
 // re-add's EBUSY, ENOTSUP and ENOENT, a remove's EALREADY (its slot is
 // already being removed) and an add's EBUSY, which need a race or a corrupt
-// superblock, and a hydrate's timeout on a silent source.
+// superblock, a hydrate's timeout on a silent source, and a probe's
+// ESHUTDOWN, which needs the process's stop.
 var agentRefusals = [][2]string{
 	{tgt.MethodBdevAioCreate, "any"},
+	{tgt.MethodDnvTgtProbeBdev, "ENODEV"},
+	{tgt.MethodDnvTgtProbeBdev, "EIO"},
+	{tgt.MethodDnvTgtProbeBdev, "ETIMEDOUT"},
+	{tgt.MethodDnvTgtProbeBdev, "EBUSY"},
 	{tgt.MethodBdevNvmeAttachController, "any"},
 	{tgt.MethodBdevNvmeDetachController, "not_found"},
 	{tgt.MethodBdevNvmeGetControllers, "not_found"},
@@ -91,6 +96,7 @@ var agentRefusals = [][2]string{
 	{tgt.MethodBdevLvolDelete, "EPERM"},
 	{tgt.MethodBdevLvolDelete, "EBUSY"},
 	{tgt.MethodBdevLvolDelete, "not_found"},
+	{tgt.MethodBdevLvolGetAllocatedClusters, "EBUSY"},
 	{tgt.MethodBdevLvolUnloadLvstore, "ENODEV"},
 	{tgt.MethodBdevLvolUnloadLvstore, "EIO"},
 	{tgt.MethodBdevLvolUnloadLvstore, "EBUSY"},
@@ -98,13 +104,19 @@ var agentRefusals = [][2]string{
 	{tgt.MethodBdevLvolLoadLvstore, "ENODEV"},
 	{tgt.MethodBdevLvolLoadLvstore, "EEXIST"},
 	{tgt.MethodBdevLvolLoadLvstore, "EBUSY"},
+	{tgt.MethodBdevLvolDetachParentBdev, "EIO"},
 	{tgt.MethodDnvMirrorStart, "EAGAIN"},
 	{tgt.MethodDnvMirrorStart, "text:healthy legs missing:"},
 	{tgt.MethodDnvMirrorStart, "EIO"},
 	{tgt.MethodDnvMirrorStart, "ENOENT"},
 	{tgt.MethodDnvMirrorStart, "EINVAL"},
 	{tgt.MethodDnvMirrorStart, "text:the lease of group"},
+	{tgt.MethodDnvMirrorStart, "text:nothing written: "},
+	{tgt.MethodDnvMirrorStart, "ERANGE"},
+	{tgt.MethodDnvMirrorStart, "text:leg was removed from the array"},
+	{tgt.MethodDnvMirrorStart, "text:leg belongs to another array"},
 	{tgt.MethodDnvMirrorCreate, "text:the lease of group"},
+	{tgt.MethodDnvMirrorCreate, "any"},
 	{tgt.MethodDnvMirrorReaddLeg, "EALREADY"},
 	{tgt.MethodDnvMirrorReaddLeg, "ESTALE"},
 	{tgt.MethodDnvMirrorReaddLeg, "EPERM"},
@@ -116,6 +128,7 @@ var agentRefusals = [][2]string{
 	{tgt.MethodDnvMirrorRemoveLeg, "text:is filling"},
 	{tgt.MethodDnvMirrorAddLeg, "ENOSPC"},
 	{tgt.MethodDnvMirrorSetDataRegions, "ESTALE"},
+	{tgt.MethodDnvGateCreate, "EEXIST"},
 	{tgt.MethodDnvGateSuspend, "ETIMEDOUT"},
 	{tgt.MethodDnvGateResume, "ENODEV"},
 	{tgt.MethodDnvConcatDelete, "not_found"},
@@ -147,13 +160,33 @@ var fakeOwes = map[string]string{
 	tgt.MethodDnvtestIoStatus: fixTimedIO,
 	tgt.MethodNvmfSubsystemRemoveHost + " remove_host_timeout": fixTimedIO,
 	tgt.MethodDnvGateSuspend + " ETIMEDOUT":                    fixTimedIO,
-	tgt.MethodBdevLvolDelete + " EBUSY":                        fixHydrate,
-	tgt.MethodBdevLvolUnloadLvstore + " EBUSY":                 fixHydrate,
 	tgt.MethodBdevLvolLoadLvstore + " EBUSY":                   fixSlowLoad,
 	tgt.MethodDnvtestLoadStart:                                 fixLoads,
 	tgt.MethodDnvtestLoadStatus:                                fixLoads,
 	tgt.MethodDnvtestLoadStop:                                  fixLoads,
 	tgt.MethodDnvtestVerify:                                    fixLoads,
+}
+
+// emergent are the behaviours of dnv_tgt that no single call shows and the
+// agents' tests rest on, each a script and a mark one of its steps must
+// carry: "restart kill" or "restart term" for a restart step of that mode,
+// and "MEMBER=VALUE" for an expected result that wants the member at that
+// value at any depth (resultMarks). They hold the fake's restart (a new
+// instance after a kill and after an orderly stop of the process; the clean
+// start that only the mirrors' own stop in order leaves, and the unclean one
+// a stop of the process under running mirrors leaves) and the mirror's own
+// state changes (a leg out by a probe and by a write error, the lease lost
+// with its last healthy leg) to a real dnv_tgt.
+var emergent = [][2]string{
+	{"dn_restart", "restart kill"},
+	{"dn_restart", "restart term"},
+	{"cn_restart", "restart kill"},
+	{"cn_restart", "restart term"},
+	{"cn_restart", "clean_start=false"},
+	{"cn_restart", "clean_start=true"},
+	{"cn_mirror_faults", "reason=probe"},
+	{"cn_mirror_faults", "reason=write_error"},
+	{"cn_mirror_faults", "state=frozen"},
 }
 
 // configSubsystems are the subsystems whose framework_get_config a script
@@ -170,16 +203,33 @@ type covered struct {
 	texts    map[string][]string
 	configs  map[[2]string]bool
 	lost     bool
+	// marks are the marks of emergent the steps carry, by script.
+	marks map[[2]string]bool
 }
 
 // coverage reads what the steps of scripts hold the target to; held, when
 // not nil, picks the steps that count, by script and index.
 func coverage(scripts []*Script, held func(s *Script, i int) bool) covered {
 	c := covered{methods: map[string]bool{}, refusals: map[[2]string]bool{},
-		texts: map[string][]string{}, configs: map[[2]string]bool{}}
+		texts: map[string][]string{}, configs: map[[2]string]bool{}, marks: map[[2]string]bool{}}
 	for _, s := range scripts {
 		background := map[string]string{}
 		for i, st := range s.Steps {
+			if held != nil && !held(s, i) {
+				continue
+			}
+			if st.Restart != "" {
+				mode := "kill"
+				if st.Clean {
+					mode = "term"
+				}
+				c.marks[[2]string{s.Name, "restart " + mode}] = true
+			}
+			if st.Expect.Result != nil {
+				if p, err := decode(st.Expect.Result); err == nil {
+					resultMarks(p, func(mark string) { c.marks[[2]string{s.Name, mark}] = true })
+				}
+			}
 			method := st.Method
 			if st.Background != "" {
 				background[st.Background] = st.Method
@@ -235,6 +285,37 @@ func coverage(scripts []*Script, held func(s *Script, i int) bool) covered {
 	return c
 }
 
+// markOperators are the operators whose operand the value must match, the
+// only ones resultMarks goes into: the operand of $ne or $none is what the
+// value must not be, and one of $in is one choice of several.
+var markOperators = map[string]bool{"$eq": true, "$has": true, "$all": true, "$includes": true}
+
+// resultMarks calls mark with "MEMBER=VALUE" for every member of pattern p,
+// at any depth and inside the operands of markOperators, whose pattern is a
+// plain string, bool or number.
+func resultMarks(p value, mark func(string)) {
+	switch x := p.(type) {
+	case map[string]any:
+		for k, e := range x {
+			if strings.HasPrefix(k, "$") && !markOperators[k] {
+				continue
+			}
+			switch v := e.(type) {
+			case string, bool, json.Number:
+				if !strings.HasPrefix(k, "$") {
+					mark(fmt.Sprintf("%s=%v", k, v))
+				}
+			default:
+				resultMarks(e, mark)
+			}
+		}
+	case []any:
+		for _, e := range x {
+			resultMarks(e, mark)
+		}
+	}
+}
+
 // holds says whether c holds the target to the refusal mark r of method m.
 func (c covered) holds(m, r string) bool {
 	if text, ok := strings.CutPrefix(r, "text:"); ok {
@@ -250,8 +331,9 @@ func (c covered) holds(m, r string) bool {
 
 // uncovered names, in order, every item of the agents' surface c misses: a
 // method by its name, a refusal as the method and its mark, a role's start-up
-// settings as "framework_get_config ROLE SUBSYSTEM", and the lease's loss as
-// "dnv_gate_set_lease lost".
+// settings as "framework_get_config ROLE SUBSYSTEM", the lease's loss as
+// "dnv_gate_set_lease lost", and a behaviour of emergent as its script and
+// its mark.
 func uncovered(c covered) []string {
 	var out []string
 	for _, m := range append(append([]string(nil), agentMethods...), testMethods...) {
@@ -274,14 +356,19 @@ func uncovered(c covered) []string {
 	if !c.lost {
 		out = append(out, tgt.MethodDnvGateSetLease+" lost")
 	}
+	for _, e := range emergent {
+		if !c.marks[e] {
+			out = append(out, e[0]+" "+e[1])
+		}
+	}
 	return out
 }
 
 // TestScriptsCoverWhatTheAgentsCall holds the scripts to the agents' surface,
 // as the lane runs them: every method of the agents and of the cases' test
 // hooks, every refusal the agents tell apart that a script can make happen,
-// both roles' start-up settings in framework_get_config, and the answer
-// "lost" of dnv_gate_set_lease.
+// both roles' start-up settings in framework_get_config, the answer "lost"
+// of dnv_gate_set_lease, and the behaviours of emergent.
 func TestScriptsCoverWhatTheAgentsCall(t *testing.T) {
 	scripts, err := LoadScripts(builtinScripts())
 	if err != nil {
@@ -377,6 +464,78 @@ func TestCoverageSeesWhatIsMissing(t *testing.T) {
 		"framework_get_config cn iobuf"} {
 		if strings.Contains("\n"+missing+"\n", "\n"+not+"\n") {
 			t.Errorf("uncovered names %q, which the script holds:\n%s", not, missing)
+		}
+	}
+
+	for _, e := range emergent {
+		if !strings.Contains("\n"+missing+"\n", "\n"+e[0]+" "+e[1]+"\n") {
+			t.Errorf("uncovered lacks %s %s, which no script holds:\n%s", e[0], e[1], missing)
+		}
+	}
+
+	// A restart script and a faults script that keep some of their marks:
+	// only the lost ones are missing, and a mark of another script counts
+	// for nothing.
+	restart, err := ParseScript([]byte(`{"name": "cn_restart", "doc": "d", "role": "cn", "setup": {}, "steps": [
+		{"restart": "cn"},
+		{"method": "dnv_mirror_start", "params": {"name": "m"},
+		 "expect": {"result": {"state": "running", "clean_start": true, "legs": {"$has": {"state": "healthy"}}}}}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	faults, err := ParseScript([]byte(`{"name": "cn_mirror_faults", "doc": "d", "role": "cn", "setup": {}, "steps": [
+		{"method": "dnv_mirror_get", "params": {"name": "m"},
+		 "expect": {"result": [{"legs": {"$includes": [{"slot": 1, "failure": {"reason": "probe"}}]}}]}},
+		{"method": "dnv_mirror_get", "params": {"name": "m"}, "expect": {"result": [{"state": {"$in": ["frozen"]}}]}},
+		{"restart": "cn", "clean": true}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing = strings.Join(uncovered(coverage([]*Script{restart, faults}, nil)), "\n")
+	for _, want := range []string{"cn_restart restart term", "cn_restart clean_start=false",
+		"cn_mirror_faults reason=write_error", "cn_mirror_faults state=frozen", "dn_restart restart kill"} {
+		if !strings.Contains("\n"+missing+"\n", "\n"+want+"\n") {
+			t.Errorf("uncovered lacks %q:\n%s", want, missing)
+		}
+	}
+	for _, not := range []string{"cn_restart restart kill", "cn_restart clean_start=true",
+		"cn_mirror_faults reason=probe"} {
+		if strings.Contains("\n"+missing+"\n", "\n"+not+"\n") {
+			t.Errorf("uncovered names %q, which the script holds:\n%s", not, missing)
+		}
+	}
+	held := coverage([]*Script{restart}, func(_ *Script, i int) bool { return i != 0 })
+	if held.marks[[2]string{"cn_restart", "restart kill"}] || !held.marks[[2]string{"cn_restart", "clean_start=true"}] {
+		t.Errorf("marks %v: a restart step held out counts, or a held step does not", held.marks)
+	}
+
+	// A value the result must not hold, or one of several it may hold, is
+	// no mark: no leg out by a probe, a failure other than a write error, a
+	// state of frozen or running, a start other than a clean one.
+	negated, err := ParseScript([]byte(`{"name": "cn_mirror_faults", "doc": "d", "role": "cn", "setup": {}, "steps": [
+		{"method": "dnv_mirror_get", "params": {"name": "m"},
+		 "expect": {"result": [{"legs": {"$none": {"failure": {"reason": "probe"}}}}]}},
+		{"method": "dnv_mirror_get", "params": {"name": "m"},
+		 "expect": {"result": [{"legs": {"$has": {"failure": {"$ne": {"reason": "write_error"}}}}}]}},
+		{"method": "dnv_mirror_get", "params": {"name": "m"},
+		 "expect": {"result": [{"$in": [{"name": "m", "state": "frozen"}, {"name": "m", "state": "running"}]}]}}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	negatedStart, err := ParseScript([]byte(`{"name": "cn_restart", "doc": "d", "role": "cn", "setup": {}, "steps": [
+		{"method": "dnv_mirror_start", "params": {"name": "m"}, "expect": {"result": {"$ne": {"clean_start": true}}}}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing = strings.Join(uncovered(coverage([]*Script{negated, negatedStart}, nil)), "\n")
+	for _, want := range []string{"cn_mirror_faults reason=probe", "cn_mirror_faults reason=write_error",
+		"cn_mirror_faults state=frozen", "cn_restart clean_start=true"} {
+		if !strings.Contains("\n"+missing+"\n", "\n"+want+"\n") {
+			t.Errorf("uncovered lacks %q, which the script only negates or offers as a choice:\n%s", want, missing)
 		}
 	}
 

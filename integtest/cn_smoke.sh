@@ -8,7 +8,14 @@
 # the lane's kernel NVMe/TCP host is the pool's host.
 # What it proves is cnagent.md's (Integration test plan).
 #
-#   integtest/cn_smoke.sh [--no-stage] <ssh destination>
+#   integtest/cn_smoke.sh [--no-stage] [--cleanup-only] <ssh destination>
+#
+# The lane's name may come before or after the flags. --cleanup-only runs
+# nothing of the smoke: it takes the lane, removes what an earlier run left
+# (its processes, by the mark below; its kernel controllers, by address and
+# port; its run folders; SPDK's files of processes gone), gives the hugepage
+# pool back and checks the residue (integtest/lanelib.sh, lane_cleanup_only),
+# and exits 0 when the lane is clean of it.
 #
 # It builds dnv-agent-test (go build -tags dnvtest) and both drivers,
 # CGO_ENABLED=0 so that they run on the lane as they are, stages both builds
@@ -78,13 +85,20 @@
 # kernel may be the build host's too, and never unloads a module) and the
 # agents are stopped, then lanelib.sh's release stops dnv_tgt, gives the
 # hugepage pool back and checks that no SPDK process and no hugepage is left.
-# The logs (the agents', each dnv_tgt's, the host's samples, the fio passes)
-# land in integtest/bin/lane/cn_smoke-<run>/, with the replies the stages
-# judged, the pool's record and the last request each cntlr was sent (rec/).
+# The deploy and the release leave the kernel's NVMe controllers alone
+# (LANE_KEEP_KERNEL_HOST=1). Every process the helper below starts on the
+# lane (the agents, the fio loop, the sampler) carries the mark
+# DNV_LANE_SUITE=cn_smoke in its environment, by which --cleanup-only and
+# integtest/runner.sh's look at the lane find it. A failed stage prints the
+# failure report the runner reads (lanelib.sh, lane_fail_report). The logs
+# (the agents', each dnv_tgt's, the host's samples, the fio passes) land in
+# integtest/bin/lane/cn_smoke-<run>/, with the replies the stages judged, the
+# pool's record and the last request each cntlr was sent (rec/).
 #
-# Needs go and jq on this machine, and nvme-cli, fio and jq on the lane
-# (which dataplane/scripts/vm/setup.sh installs), whose kernel has native
-# NVMe multipath on (nvme_core multipath=Y).
+# Needs go and jq on this machine, where the gojq drop-in of integtest/bin
+# stands in for a missing jq (built there when it is not), and nvme-cli, fio
+# and jq on the lane (which dataplane/scripts/vm/setup.sh installs), whose
+# kernel has native NVMe multipath on (nvme_core multipath=Y).
 #
 # Exit status: 0 when every stage passed; 1 when a stage failed, when a
 # dnv_tgt did not stop cleanly or reported a sanitizer finding, or when
@@ -95,6 +109,10 @@ shopt -s inherit_errexit
 
 LANE_PROG=cn_smoke.sh
 LANE_SUITE=cn_smoke
+# The deploy's clean steps and the release leave the kernel's NVMe
+# controllers alone, which the lane's kernel shares with the build host: the
+# smoke disconnects its own (smoke_cleanup).
+LANE_KEEP_KERNEL_HOST=1
 # shellcheck source=lanelib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lanelib.sh"
 
@@ -176,15 +194,18 @@ EXPORT_TIMEOUT=120
 PATHS_TIMEOUT=120
 # The jq program that keeps, of an agent's log, the method of each call to
 # dnv_tgt that is no read (agent/tgt's IsRead: a method with a "get" word, or
-# one of the two reads named otherwise). Lines that are no JSON are skipped.
+# one of the three reads named otherwise). Lines that are no JSON are skipped.
 JQ_MUTATIONS='fromjson? | select(.msg == "tgt rpc")
 	| select(((.method // "") | split("_") | index("get")) == null)
-	| select(.method != "dnv_mirror_read_superblock" and .method != "dnvtest_read_raw")
+	| select(.method != "dnv_tgt_probe_bdev" and .method != "dnv_mirror_read_superblock"
+		and .method != "dnvtest_read_raw")
 	| .method'
 
-# State.
+# State. STAGE and TRACE are the stage the run is in and its trace id, which
+# lanelib.sh's own failure reports name too (LANE_STAGE_NOW, LANE_TRACE_NOW).
 STAGE="(setup)"
 TRACE=cnsmoke-setup
+LANE_STAGE_NOW=$STAGE LANE_TRACE_NOW=$TRACE
 POOL_REV=0
 DNREV=("" 0 0 0)
 CNREV=("" 0 0)
@@ -217,18 +238,19 @@ declare -A TIMING=()
 # Logging and assertions
 # ---------------------------------------------------------------------------
 
-# stage NAME TEXT names the step for a failure and sets the trace id that
-# every driver call of the step carries, and so every record the agents log
-# for it.
+# stage NAME TEXT names the step for a failure, the smoke's own and
+# lanelib.sh's, and sets the trace id that every driver call of the step
+# carries, and so every record the agents log for it.
 stage() {
 	STAGE="$1: $2"
 	TRACE="cnsmoke-$1"
+	LANE_STAGE_NOW=$STAGE LANE_TRACE_NOW=$TRACE
 	printf '\n=== %s: %s   [trace_id %s]\n' "$1" "$2" "$TRACE"
 }
 
+# fail REASON...: the stage's failure report, as the runner reads it.
 fail() {
-	printf '\n%s: FAILED at stage %s (trace_id %s)\n  %s\n' "$LANE_PROG" \
-		"$STAGE" "$TRACE" "$*" >&2
+	lane_fail_report "$STAGE" "$TRACE" "$*"
 	exit 1
 }
 
@@ -268,6 +290,9 @@ HELPER_TEXT=$(
 #   bash cn_smoke_helper.sh <command> <arg>...
 set -u
 export PATH=$PATH:/usr/sbin:/sbin LC_ALL=C
+# The suite's mark: every process this helper starts carries it, so that a
+# cleanup-only run and the runner's look at the lane find it.
+export DNV_LANE_SUITE=cn_smoke
 [[ -e /etc/dnv-test-vm ]] || { echo "no marker /etc/dnv-test-vm: nothing done" >&2; exit 1; }
 cmd=${1:-}
 shift
@@ -979,6 +1004,10 @@ smoke_cleanup() {
 	fi
 }
 
+# smoke_on_exit: the cleanup, then lanelib.sh's exit handler, whose stage
+# line names the stage stage() last named when no report in this shell named
+# one (most failure reports come from a command substitution,
+# out=$(ctl_ok ...)).
 smoke_on_exit() {
 	local rc=$?
 	set +e
@@ -994,24 +1023,26 @@ smoke_on_exit() {
 # Main
 # ---------------------------------------------------------------------------
 
-no_stage=0
+no_stage=0 cleanup_only=0 words=()
 while (($#)); do
 	case "$1" in
 	--no-stage) no_stage=1 ;;
+	--cleanup-only) cleanup_only=1 ;;
 	-h | --help) usage ;;
 	-*) usage ;;
-	*) break ;;
+	*) words+=("$1") ;;
 	esac
 	shift
 done
-(($# == 1)) || usage
+((${#words[@]} == 1)) || usage
 ((no_stage)) && export LANE_NO_STAGE=1
-command -v jq > /dev/null || {
-	echo "$LANE_PROG: jq is needed on this machine" >&2
-	exit 2
-}
 
-lane_init "$1"
+lane_init "${words[0]}"
+if ((cleanup_only)); then
+	lane_cleanup_only "$ADDR" "${CN_TR[@]:1}"
+	exit 0
+fi
+lane_need_jq
 trap smoke_on_exit EXIT
 
 lane_role_env dn

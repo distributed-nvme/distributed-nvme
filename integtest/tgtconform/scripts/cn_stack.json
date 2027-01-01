@@ -1,6 +1,6 @@
 {
   "name": "cn_stack",
-  "doc": "A CN agent's slice stack on local legs: single-leg mirrors, the concat (the refusal of a member with a volatile write cache, an aio bdev; create, get, append for growth, delete; not found counts as gone), the slice store (a load before the create answers EILSEQ; md_size and max_growable_size; grow), a thin volume, its hidden snapshot and a clone (the snapshot refusals ENODEV, EEXIST and EINVAL; a delete of a snapshot with clones answers EPERM as -32603 text), a clone over a source bdev hydrated and detached, the used and allocated clusters, and an unload over frozen mirrors that answers EIO (unloaded, not clean).",
+  "doc": "A CN agent's slice stack on local legs: single-leg mirrors, the concat (the refusal of a member with a volatile write cache, an aio bdev; create, get, append for growth, delete; not found counts as gone), the slice store (a load before the create answers EILSEQ; md_size and max_growable_size; grow), a thin volume, its hidden snapshot and a clone (the snapshot refusals ENODEV, EEXIST and EINVAL; a delete of a snapshot with clones answers EPERM as -32603 text), a clone over a source bdev hydrated and detached, a clone hydrated in part and detached (it keeps the clusters copied, and no hydrate takes it), the used and allocated clusters, and an unload over frozen mirrors that answers EIO (unloaded, not clean).",
   "role": "cn",
   "setup": {
     "files": [
@@ -425,6 +425,57 @@
       "expect": {
         "result": {"$has": {"name": "c3-0000000000000023", "is_esnap_clone": false, "is_clone": false}}
       }
+    },
+    {
+      "note": "an esnap clone hydrated in part, then detached: it keeps what it copied",
+      "method": "bdev_lvol_clone_bdev",
+      "params": {
+        "bdev": "src",
+        "lvs_name": "dnv-0000000000000001-0000000000000008-0000000000000001",
+        "clone_name": "c3-0000000000000025"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "method": "bdev_lvol_hydrate",
+      "params": {
+        "name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000025",
+        "start_cluster": 0,
+        "num_clusters": 4
+      },
+      "expect": {
+        "result": {"cluster_size": 1048576, "start_cluster": 0, "num_clusters": 4, "unallocated_clusters": 0}
+      }
+    },
+    {
+      "method": "bdev_lvol_detach_parent_bdev",
+      "params": {
+        "name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000025",
+        "parent": "${src_uuid}"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_get_allocated_clusters",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000025"},
+      "expect": {
+        "result": {"num_clusters": 8, "allocated_clusters": 4, "ranges": [[0, 4]], "external_snapshot": null}
+      }
+    },
+    {
+      "note": "no parent left: the clusters it did not copy cannot be hydrated",
+      "method": "bdev_lvol_hydrate",
+      "params": {
+        "name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000025",
+        "start_cluster": 4,
+        "num_clusters": 4
+      },
+      "expect": {"error": {"errno": "EINVAL"}}
+    },
+    {
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-0000000000000008-0000000000000001/c3-0000000000000025"},
+      "expect": {"result": true}
     },
     {
       "note": "a clone onto a volume made before it: an empty thin lvol, then its parent set",

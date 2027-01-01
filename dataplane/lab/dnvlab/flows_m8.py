@@ -49,6 +49,7 @@ Result = flows.Result
 
 NO_SPACE_SLICES = 4         # stripe_no_space's pool, whatever --slices says
 NO_SPACE_DATA_MIB = 64      # its data groups: a small store fills fast
+NO_GROW_MARK_PCT = 101      # its growth mark: above 100, no auto-grow
 FULL_SLICE = 2              # the slice filled (member 2 of the stripe)
 CROSS_BLOCKS = 32           # the 128 KiB write across a unit end, half on each member
 
@@ -93,13 +94,16 @@ def error_problems(before, after, full=FULL_SLICE):
 
 def stripe_no_space(w, name=flows.DEFAULT_POOL, data_mib=NO_SPACE_DATA_MIB):
     """A full slice of four (stripe/design/DESIGN.md 13.4: Capacity Exceeded from one full slice
-    reaches the host): slice 2 full, the others not; a new cluster on it
+    reaches the host), in a pool whose auto-grow is off (no slice can grow, so the gate's hold on
+    no-space is off): slice 2 full, the others not; a new cluster on it
     fails with 0/0x81 at the SPDK host and ENOSPC at the kernel host at once, writes elsewhere
     and an overwrite succeed, a write across the unit end into member 3 fails with 0/0x81, the
-    gate holds nothing; after a growth of slice 2 the same writes succeed."""
+    gate holds nothing; after a growth of slice 2 (the scripted worker's) the same writes
+    succeed."""
     flows.start_world(w)
     r = w.record
-    flows.create_pool(w, name, data_mib=data_mib, slices=NO_SPACE_SLICES)
+    flows.create_pool(w, name, data_mib=data_mib, slices=NO_SPACE_SLICES,
+                      low_water_mark_pct=NO_GROW_MARK_PCT)
     p = r.pool(name)
     nsl = len(p.slices)
     check(nsl == NO_SPACE_SLICES, 'pool %s has %d slices, want %d' % (name, nsl,
@@ -133,6 +137,8 @@ def stripe_no_space(w, name=flows.DEFAULT_POOL, data_mib=NO_SPACE_DATA_MIB):
                   % (FULL_SLICE, i, st0[i].free, full[i].free, st0[i].used, full[i].used))
     gname = exp.gates[pc]
     g0 = cl.get_gate(gname)
+    check(g0.get('hold_on_no_space') is False, 'gate %s of a pool whose auto-grow is off: its '
+          'hold on no-space is on' % gname)
     e0 = member_errors(cl.get_stripe(sname))
     det = loads.NoSpaceDetector(kernel_host=kh, spdk_host=sh,
                                 journal=os.path.join(w.dir, 'nospace.journal'))

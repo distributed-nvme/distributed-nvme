@@ -125,6 +125,18 @@ const (
 	// reasonMigrationAborting is AR8's wait on a group whose migration
 	// carries its abort flag and has not left the mirror yet.
 	reasonMigrationAborting = "migration_aborting"
+	// reasonMigrationReportStale, reasonMigrationMirrorNotRunning and
+	// reasonMigrationNotWholeNow are AR8's waits on the finish of a WHOLE
+	// migration, which the primary's report proves again
+	// (migrationWholeNow): no current report of the primary (a dead
+	// stream's counts as none, and so does one whose row of the group's
+	// mirror comes with no reading and does not say no mirror is there);
+	// the group's mirror listed and not running; the running mirror does
+	// not hold the new leg HEALTHY and the old leg in no slot, as after a
+	// forced start from the old leg.
+	reasonMigrationReportStale      = "migration_report_stale"
+	reasonMigrationMirrorNotRunning = "migration_mirror_not_running"
+	reasonMigrationNotWholeNow      = "migration_not_whole_now"
 	// reasonGrpOperatorInCharge is AR8's hold on a group whose
 	// operator_in_charge flag is set (architecture.md, Repairs): an operator
 	// has taken the group's repair over from the worker, so leg repair
@@ -151,6 +163,12 @@ const (
 	// the group's mirror by the current primary's latest report, so leg
 	// repair creates no repair for the group.
 	reasonNoHealthyLeg = "no_healthy_leg"
+	// reasonLegFilling is AR8's hold on a leg whose slot of the group's
+	// running mirror fills by the current primary's latest report: the leg
+	// is coming back through the mirror's catch-up or compare, and its
+	// err_epoch stands until the fill ends (HL2), so a repair would copy the
+	// whole group onto a fresh leg for a leg that is about to be healthy.
+	reasonLegFilling = "leg_filling"
 	// The mirror_ reasons are AR8's gate on the create of a repair: the
 	// group's mirror row in the primary's latest report (grp_id_to_mirror)
 	// does not read RES_STATUS_OK with the mirror running, and the create
@@ -229,16 +247,17 @@ func skipLevel(reason string) slog.Level {
 
 // The "trigger" attribute of a try-to-abort's `reaction applied` record
 // (AR8): which of the three tests on a CREATED worker's repair asked for the
-// abort (abortTrigger).
+// abort (abortTrigger), or the one test on a STARTED one (startedAbortDue).
 const (
 	// triggerBadLegHealthy is the repair's bad leg read healthy again: its
 	// err_epoch is clear.
 	triggerBadLegHealthy = "bad_leg_healthy"
 	// triggerNewLegUnhealthy is the repair's new leg unhealthy on a repair
-	// clock (newLegDue).
+	// clock (newLegDue), and, for a STARTED repair, dropped by the mirror.
 	triggerNewLegUnhealthy = "new_leg_unhealthy"
 	// triggerOtherLegUnhealthy is another leg of the group's leg_list due
-	// for repair on AR8's own clocks (legNeedsRepair).
+	// for repair on AR8's own clocks (legNeedsRepair) while no leg outside
+	// the repair's bad legs is healthy (healthyLegBeside).
 	triggerOtherLegUnhealthy = "other_leg_unhealthy"
 )
 
@@ -293,9 +312,11 @@ const msgLegsHeld = "legs held by lineage"
 
 // The records of the forced-start clear (dnv-worker.md AR13; Log records), a
 // step of the pass beside a repair's stage move and, like it, no reaction: a
-// clear that wrote, and a clear the step finds due and does not make.
+// clear that wrote, a group's forced term the write raised, and a write the
+// step finds due and does not make.
 const (
 	msgForcedStartCleared = "forced start cleared"
+	msgForcedTermRecorded = "forced term recorded"
 	msgForcedStartKept    = "forced start kept"
 )
 
@@ -397,6 +418,7 @@ type reactionOps interface {
 		spName string,
 		oldId uint64,
 		newId uint64,
+		now uint64,
 		passed []uint64,
 	) error
 	// repromote is AR5's new term for the primary cntlrId itself (MD6's
@@ -480,7 +502,8 @@ type reactionOps interface {
 	) (uint64, uint64, error)
 	// finishRepair is the finish of a STARTED worker's repair whose replace
 	// the primary reports whole (AR8's drive step), which frees the bad
-	// leg's side; it returns the repair's rep_id.
+	// leg's side; repId is the rep_id the pass read, which the op pins. It
+	// returns the repair's rep_id.
 	finishRepair(
 		ctx context.Context,
 		cid uint64,
@@ -488,6 +511,7 @@ type reactionOps interface {
 		spId uint64,
 		spName string,
 		repName string,
+		repId uint64,
 		cc *pb.ClusterConf,
 	) (uint64, error)
 	// cancelRepair is the cancel of an ABORTED worker's repair (AR8's drive
@@ -538,8 +562,8 @@ type reactionOps interface {
 		next model.RepairCreate,
 		cc *pb.ClusterConf,
 	) (uint64, uint64, uint64, error)
-	// setRepairAbort is the try-to-abort of a CREATED worker's repair (AR8's
-	// drive step); it returns the repair's rep_id.
+	// setRepairAbort is the try-to-abort of a CREATED or STARTED worker's
+	// repair (AR8's drive step); it returns the repair's rep_id.
 	setRepairAbort(
 		ctx context.Context,
 		cid uint64,
@@ -670,6 +694,16 @@ type reactionOps interface {
 		repNames []string,
 		cc *pb.ClusterConf,
 	) (int, error)
+	// drainSpMigrations is the sp drain's migration batch (SPD16): every
+	// migration of a latched SP, in one STM. It returns how many it deleted.
+	drainSpMigrations(
+		ctx context.Context,
+		cid uint64,
+		shard uint32,
+		spId uint64,
+		spName string,
+		cc *pb.ClusterConf,
+	) (int, error)
 	// drainSpSlice is one D2 batch (SPD10, SPD11): up to MaxDelGrpPerTxn
 	// groups of ONE slice. It returns how many groups it removed and whether
 	// the slice is gone.
@@ -696,6 +730,19 @@ type reactionOps interface {
 	// whether it wrote — a clone already deleting is no write — and the
 	// SpRev revision its STM committed.
 	latchCopiedClone(
+		ctx context.Context,
+		cid uint64,
+		spId uint64,
+		spName string,
+		cloneName string,
+		cloneId uint64,
+	) (bool, uint64, error)
+	// setCloneParented is the record of a clone whose copy the primary
+	// reports started (CLD15; MD6's SetCloneParented): it sets `parented` on
+	// the clone cloneName that still carries cloneId, and reports whether it
+	// wrote — a clone already parented, or deleting, is no write — and the
+	// SpRev revision its STM committed.
+	setCloneParented(
 		ctx context.Context,
 		cid uint64,
 		spId uint64,
@@ -807,10 +854,11 @@ func (o *modelReactionOps) handOver(
 	spName string,
 	oldId uint64,
 	newId uint64,
+	now uint64,
 	passed []uint64,
 ) error {
 	return model.HandOver(
-		ctx, o.cli, cid, shard, spId, spName, oldId, newId, passed,
+		ctx, o.cli, cid, shard, spId, spName, oldId, newId, now, passed,
 	)
 }
 
@@ -915,10 +963,11 @@ func (o *modelReactionOps) finishRepair(
 	spId uint64,
 	spName string,
 	repName string,
+	repId uint64,
 	cc *pb.ClusterConf,
 ) (uint64, error) {
 	return model.FinishRepair(
-		ctx, o.cli, cid, shard, spId, spName, 0, repName, cc,
+		ctx, o.cli, cid, shard, spId, spName, 0, repName, repId, cc,
 	)
 }
 
@@ -1128,6 +1177,17 @@ func (o *modelReactionOps) drainSpRepairs(
 	)
 }
 
+func (o *modelReactionOps) drainSpMigrations(
+	ctx context.Context,
+	cid uint64,
+	shard uint32,
+	spId uint64,
+	spName string,
+	cc *pb.ClusterConf,
+) (int, error) {
+	return model.DrainSpMigrations(ctx, o.cli, cid, shard, spId, spName, cc)
+}
+
 func (o *modelReactionOps) drainSpSlice(
 	ctx context.Context,
 	cid uint64,
@@ -1159,6 +1219,19 @@ func (o *modelReactionOps) latchCopiedClone(
 	cloneId uint64,
 ) (bool, uint64, error) {
 	return model.LatchCopiedClone(
+		ctx, o.cli, cid, spId, spName, cloneName, cloneId,
+	)
+}
+
+func (o *modelReactionOps) setCloneParented(
+	ctx context.Context,
+	cid uint64,
+	spId uint64,
+	spName string,
+	cloneName string,
+	cloneId uint64,
+) (bool, uint64, error) {
+	return model.SetCloneParented(
 		ctx, o.cli, cid, spId, spName, cloneName, cloneId,
 	)
 }
@@ -1243,6 +1316,11 @@ type reactor struct {
 	// its threshold trigger reads it (uncountedFor). It lives in memory only,
 	// so a restart or a handoff starts every stretch again.
 	stretches map[uint64]uncountedStretch
+	// cloneWaits is the reason of the last `clone drain waits` record per
+	// clone id that waits (CLD14), so a deleting clone whose drain waits for
+	// the primary's detach logs once per change of its reason and not once
+	// per pass.
+	cloneWaits map[uint64]string
 }
 
 // uncountedStretch is one cntlr's stretch of unhealthy verdicts with no
@@ -1323,7 +1401,8 @@ func newReactor(ops reactionOps) *reactor {
 	return &reactor{ops: ops,
 		waits:      make(map[string]repairWait),
 		grows:      make(map[uint64]growWatch),
-		mismatches: make(map[uint64]uint64)}
+		mismatches: make(map[uint64]uint64),
+		cloneWaits: make(map[uint64]string)}
 }
 
 // reactor returns the coordinator's reaction state, building the production one
@@ -1410,6 +1489,20 @@ type verdictMemo struct {
 	// Syncup*, was "unknown object": their node does not know them, so AR5
 	// does not fail a primary over onto one (HL2).
 	unknown map[uint64]bool
+	// noLeg holds the enabled standbys two of whose reports in a row, at
+	// their plan's revision, list every leg of some group of the pool
+	// unreached (CntlrInfo.unreached_leg_id_list): AR5 passes over one
+	// while another candidate stands. It moves no health epoch.
+	noLeg map[uint64]bool
+	// unreached counts, for each enabled standby, the legs both of its last
+	// two reports at its plan's revision list unreached, by which AR5
+	// compares the candidates it leaves (fewestUnreached); a standby with
+	// none is not held.
+	unreached map[uint64]int
+	// unserved holds the primaries judged unhealthy for a term not served
+	// (HL10): such a verdict stands for AR5's run, and the same-error memo
+	// reads it as a row of its own (passErrorRows).
+	unserved map[uint64]bool
 	// unanswered holds the cntlrs whose latest round got no answer — no
 	// reply in time, a broken stream, an observation too old (HL7), an
 	// unknown object past its hold, or a starting answer past the start
@@ -1438,9 +1531,49 @@ func newVerdictMemo() *verdictMemo {
 
 		stackLeft:     make(map[uint64]bool),
 		unknown:       make(map[uint64]bool),
+		noLeg:         make(map[uint64]bool),
+		unreached:     make(map[uint64]int),
+		unserved:      make(map[uint64]bool),
 		unanswered:    make(map[uint64]bool),
 		sidesStarting: make(map[sideKey]bool),
 	}
+}
+
+// noteNoLeg records whether a standby reaches no leg of some group by two
+// of its reports in a row that both list every leg of it (AR5).
+func (m *verdictMemo) noteNoLeg(cntlrId uint64, none bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	noteVerdict(m.noLeg, cntlrId, none)
+}
+
+// noteUnreached records how many legs a standby's last two reports both
+// list unreached (AR5); zero drops the standby.
+func (m *verdictMemo) noteUnreached(cntlrId uint64, n int) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n > 0 {
+		m.unreached[cntlrId] = n
+		return
+	}
+	delete(m.unreached, cntlrId)
+}
+
+// noteUnserved records whether a primary's latest qualifying reports judge
+// it unhealthy for a term not served (HL10).
+func (m *verdictMemo) noteUnserved(cntlrId uint64, unserved bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	noteVerdict(m.unserved, cntlrId, unserved)
 }
 
 // noteAnswered records whether a cntlr's agent answered: any reply, of a
@@ -1656,6 +1789,12 @@ type judgedSet struct {
 	// unknown are the cntlrs whose latest answer was "unknown object"
 	// (verdictMemo.unknown).
 	unknown map[uint64]bool
+	// noLeg are the standbys that reach no leg of some group, unreached
+	// their counts of unreached legs, and unserved the primaries judged for
+	// a term not served (verdictMemo.noLeg, unreached, unserved).
+	noLeg     map[uint64]bool
+	unreached map[uint64]int
+	unserved  map[uint64]bool
 	// unanswered are the cntlrs whose latest round got no answer
 	// (verdictMemo.unanswered).
 	unanswered map[uint64]bool
@@ -1691,6 +1830,9 @@ func (m *verdictMemo) snapshot(state *model.SpState) judgedSet {
 
 		stackLeft:     make(map[uint64]bool),
 		unknown:       make(map[uint64]bool),
+		noLeg:         make(map[uint64]bool),
+		unreached:     make(map[uint64]int),
+		unserved:      make(map[uint64]bool),
 		unanswered:    make(map[uint64]bool),
 		sidesStarting: make(map[sideKey]bool),
 	}
@@ -1755,6 +1897,27 @@ func (m *verdictMemo) snapshot(state *model.SpState) judgedSet {
 			continue
 		}
 		out.unknown[cntlrId] = true
+	}
+	for cntlrId := range m.noLeg {
+		if _, ok := state.Cntlrs[cntlrId]; !ok {
+			delete(m.noLeg, cntlrId)
+			continue
+		}
+		out.noLeg[cntlrId] = true
+	}
+	for cntlrId, n := range m.unreached {
+		if _, ok := state.Cntlrs[cntlrId]; !ok {
+			delete(m.unreached, cntlrId)
+			continue
+		}
+		out.unreached[cntlrId] = n
+	}
+	for cntlrId := range m.unserved {
+		if _, ok := state.Cntlrs[cntlrId]; !ok {
+			delete(m.unserved, cntlrId)
+			continue
+		}
+		out.unserved[cntlrId] = true
 	}
 	for cntlrId := range m.unanswered {
 		if _, ok := state.Cntlrs[cntlrId]; !ok {
@@ -1821,17 +1984,25 @@ type spPass struct {
 	// over because its agent refuses its own SyncupCntlr (HL9), 0 = none,
 	// and passedOver every standby passed over, for such a refusal, for a
 	// latest answer of unknown object (HL2), for a report that its sweep
-	// left a stack, or for a controller node with a health epoch
-	// (electByNodes), which the ops' own checks pass over too.
-	failoverCand uint64
-	refusingCand uint64
-	passedOver   []uint64
+	// left a stack, for reaching no leg of some group while another
+	// candidate stands, for more unreached legs than the candidate's, or for
+	// a controller node with a health epoch (electByNodes), which the ops'
+	// own checks pass over too. moreUnreached are the candidates passed over
+	// for more unreached legs than the candidate's (fewestUnreached).
+	failoverCand  uint64
+	refusingCand  uint64
+	passedOver    []uint64
+	moreUnreached []uint64
 	// cands are the candidates the first tests of the election leave,
 	// ascending, and passedBase the standbys those tests pass over: what a
 	// pass about to fail over elects from again once it has read the node
 	// records (electByNodes).
 	cands      []uint64
 	passedBase []uint64
+	// nodeTested is whether the pass came to AR5's node test with more than
+	// one candidate (electByNodes), which then logs the final set of the
+	// standbys passed over for unreached legs (endReplacedUnreached).
+	nodeTested bool
 	// judged is AR10's memo as the pass began: the objects this coordinator
 	// last judged unhealthy, which alone a threshold may fire on, and each
 	// cntlr's run of unhealthy verdicts from its rounds.
@@ -1942,6 +2113,17 @@ func (w *spWorker) reactionPass(ctx context.Context) {
 		return
 	}
 	p := w.newPass(state, cc)
+	// AR5: each pass logs the standbys its election passes over for more
+	// unreached legs than the candidate's when that set changes, while the
+	// primary still serves, unless the set is the one the node test of an
+	// earlier pass replaced, which logged the final set over it. That holds
+	// only while the node test goes on replacing it: a pass that does not
+	// come to the test logs its own set as it ends (endReplacedUnreached).
+	if !w.moreUnreachedReplacing ||
+		!slices.Equal(p.moreUnreached, w.moreUnreachedReplaced) {
+		w.logMoreUnreached(ctx, p)
+	}
+	defer w.endReplacedUnreached(ctx, p)
 	// AR5: each pass, whatever it goes on to do, reads every cntlr's
 	// stretch of unhealthy verdicts with no counted round (uncountedFor).
 	w.reactor().noteStretches(p)
@@ -2008,9 +2190,11 @@ func (w *spWorker) reactionPass(ctx context.Context) {
 	// the pass's one action either.
 	w.clearForcedStarts(ctx, p)
 	w.clearLineageOks(ctx, p)
-	// dnv-worker.md CLD13: the latch of a clone the primary reports
-	// detached, a step of the pass at every sp_level too, since it only
-	// follows the primary's report; it is not the pass's one action either.
+	// dnv-worker.md CLD15 and CLD13: the record of a clone whose copy the
+	// primary reports started, and the latch of a clone the primary reports
+	// detached, steps of the pass at every sp_level too, since they only
+	// follow the primary's report; neither is the pass's one action either.
+	w.markClonesParented(ctx, p)
 	w.latchCopiedClones(ctx, p)
 	if w.reactionSuppressed(ctx, p) {
 		return
@@ -2070,9 +2254,9 @@ func (w *spWorker) loadPassState(ctx context.Context) (*model.SpState, bool) {
 //
 // The CLUSTER's stored conf is checked before the pass is built
 // (architecture.md, Common validation), so an unusable ladder produces no
-// candidate scan and no model op. The sp drain needs it too — every repair
-// and D2 batch maintains a DN capacity key, whose bin index comes from that
-// ladder — so the gate sits ahead of both of the pass's branches. A conf that does not
+// candidate scan and no model op. The sp drain needs it too — every repair,
+// migration and D2 batch maintains a DN capacity key, whose bin index comes
+// from that ladder — so the gate sits ahead of both of the pass's branches. A conf that does not
 // validate is refused through refuseReactionConf. The callers clear that
 // refusal's memo once every gate of theirs has passed, and this gate never
 // does: a usable cluster conf clearing it would wipe a live SP's memo of its
@@ -2119,7 +2303,7 @@ func (w *spWorker) newPass(state *model.SpState, cc *pb.ClusterConf) *spPass {
 		judged: w.verdicts.snapshot(state),
 		moved:  make(map[string]bool),
 	}
-	var left []uint64
+	var left, noLeg []uint64
 	for _, cntlrId := range sortedIds(state.Conf.GetCntlrIdList()) {
 		cntlr, ok := state.Cntlrs[cntlrId]
 		if !ok {
@@ -2138,6 +2322,18 @@ func (w *spWorker) newPass(state *model.SpState, cc *pb.ClusterConf) *spPass {
 			// model.ReplaceCntlr pass over it too (passedOver). It names no
 			// refusal.
 			p.passedOver = append(p.passedOver, cntlrId)
+			continue
+		}
+		if p.judged.noLeg[cntlrId] && !p.judged.refusing[cntlrId] &&
+			!p.judged.unknown[cntlrId] && !p.judged.stackLeft[cntlrId] {
+			// AR5: a standby two of whose reports in a row list every leg
+			// of some group unreached reaches nothing of that group and
+			// could start nothing of it as the primary; the election in
+			// model.Failover and the candidate test of model.ReplaceCntlr
+			// pass over it too (passedOver), while another candidate
+			// stands (below). It names no refusal.
+			p.passedOver = append(p.passedOver, cntlrId)
+			noLeg = append(noLeg, cntlrId)
 			continue
 		}
 		if p.judged.stackLeft[cntlrId] && !p.judged.refusing[cntlrId] {
@@ -2163,18 +2359,26 @@ func (w *spWorker) newPass(state *model.SpState, cc *pb.ClusterConf) *spPass {
 			continue
 		}
 		// AR5: the healthy, enabled, non-primary cntlrs whose agent does not
-		// refuse its syncups, walked ascending. A standby holds no leg, so
-		// no report of one says what it would reach as the primary.
+		// refuse its syncups, walked ascending.
 		left = append(left, cntlrId)
 	}
-	// AR5: of those, the smallest id. A pass about to fail over first
-	// passes over the standbys on a controller node with a health epoch
-	// (electByNodes).
+	if len(left) == 0 && len(noLeg) > 0 {
+		// AR5: where every candidate reaches no leg of some group, as when
+		// a disk node of a pool with one leg a group is down, the election
+		// takes one of them, and none of them is passed over for it.
+		left = noLeg
+		p.passedOver = slices.DeleteFunc(p.passedOver, func(id uint64) bool {
+			return slices.Contains(noLeg, id)
+		})
+	}
+	// AR5: of those, the one whose reports list the fewest unreached legs,
+	// the smallest id between equals; each that lists more is passed over.
+	// A pass about to fail over first passes over the standbys on a
+	// controller node with a health epoch (electByNodes).
 	p.cands = left
 	p.passedBase = slices.Clone(p.passedOver)
-	if len(left) > 0 {
-		p.failoverCand = left[0]
-	}
+	p.failoverCand, p.moreUnreached = fewestUnreached(left, p.judged.unreached)
+	p.passedOver = append(p.passedOver, p.moreUnreached...)
 	slices.Sort(p.passedOver)
 	if p.primary != nil {
 		p.info, p.infoRev = w.primaryInfo(p.primaryId)
@@ -2183,23 +2387,27 @@ func (w *spWorker) newPass(state *model.SpState, cc *pb.ClusterConf) *spPass {
 }
 
 // electByNodes is AR5's test of the candidates' controller nodes, run by a
-// pass about to fail over, after the election's other tests: a standby whose
-// controller node's record carries a health epoch, whatever row set it
-// (HL1), is passed over while a candidate on a node with no health epoch
-// stands. It reads the node records (passNodes) only once the failover's
-// thresholds and candidate tests have passed and more than one candidate
-// stands, so a pass that fails nothing over, or a failover with one
-// candidate, reads none (AR1); a pass that the same-error refusal then holds
-// reads them. A lone candidate is taken, and where every candidate is on
-// such a node the smallest id is; a cntlr whose node record is missing
-// counts as on a well node. It elects the smallest well one and puts every
-// standby it passes over into the list the failover op checks
-// (model.Failover elects again in its own transaction). False when the node
-// read failed, which passNodes recorded as the failover's failed reaction.
+// pass about to fail over, after the election's other tests and before the
+// count of unreached legs: a standby whose controller node's record carries
+// a health epoch, whatever row set it (HL1), is passed over while a
+// candidate on a node with no health epoch stands. It reads the node records
+// (passNodes) only once the failover's thresholds and candidate tests have
+// passed and more than one candidate stands, so a pass that fails nothing
+// over, or a failover with one candidate, reads none (AR1); a pass that the
+// same-error refusal then holds reads them. A lone candidate is taken, and
+// where every candidate is on such a node the count of unreached legs elects
+// among them; a cntlr whose node record is missing counts as on a well node.
+// It elects again among the well ones by the count and puts every standby it
+// passes over into the list the failover op checks (model.Failover elects
+// again in its own transaction). False when the node read failed, which
+// passNodes recorded as the failover's failed reaction.
 func (w *spWorker) electByNodes(ctx context.Context, p *spPass) bool {
 	if len(p.cands) < 2 {
 		return true
 	}
+	// A pass whose node read fails keeps the set an earlier node test logged,
+	// as its failed reaction keeps the role.
+	p.nodeTested = true
 	if !w.passNodes(ctx, p, reactionFailover,
 		slog.Uint64("old_cntlr_id", p.primaryId)) {
 		return false
@@ -2214,13 +2422,26 @@ func (w *spWorker) electByNodes(ctx context.Context, p *spPass) bool {
 		well = append(well, id)
 	}
 	if len(sick) == 0 || len(well) == 0 {
+		// The count of the pass stands: log its set, which the pass held
+		// back when an earlier node test had replaced the same set.
+		w.moreUnreachedReplaced, w.moreUnreachedReplacing = nil, false
 		w.logSickNodes(ctx, p, nil)
+		w.logMoreUnreached(ctx, p)
 		return true
 	}
-	p.failoverCand = well[0]
-	p.passedOver = append(slices.Clone(p.passedBase), sick...)
+	before := p.moreUnreached
+	p.failoverCand, p.moreUnreached = fewestUnreached(well, p.judged.unreached)
+	p.passedOver = append(append(slices.Clone(p.passedBase), sick...),
+		p.moreUnreached...)
 	slices.Sort(p.passedOver)
 	w.logSickNodes(ctx, p, sick)
+	// The pass logged the standbys passed over for unreached legs before
+	// this test; log them again as the final election has them, and
+	// remember the set this test replaced, so that a later pass whose count
+	// gives it again does not log it over the final one.
+	w.moreUnreachedReplaced = slices.Clone(before)
+	w.moreUnreachedReplacing = !slices.Equal(before, p.moreUnreached)
+	w.logMoreUnreached(ctx, p)
 	return true
 }
 
@@ -2239,6 +2460,77 @@ func (w *spWorker) logSickNodes(ctx context.Context, p *spPass, sick []uint64) {
 		slog.Uint64("sp_id", w.spId),
 		slog.Any("cntlr_ids", sick),
 		slog.Uint64("cand_cntlr_id", p.failoverCand))
+}
+
+// logMoreUnreached logs the standbys the pass passes over for more unreached
+// legs than its candidate's (msgSpStandbyFewerLegs), when that set changes,
+// and its end (msgSpStandbyLegsEven).
+func (w *spWorker) logMoreUnreached(ctx context.Context, p *spPass) {
+	if slices.Equal(p.moreUnreached, w.moreUnreachedLogged) {
+		return
+	}
+	was := w.moreUnreachedLogged
+	w.moreUnreachedLogged = slices.Clone(p.moreUnreached)
+	attrs := []any{
+		slog.Uint64("cluster_id", w.cid),
+		slog.Uint64("sp_id", w.spId),
+	}
+	if len(p.moreUnreached) == 0 {
+		slog.InfoContext(ctx, msgSpStandbyLegsEven,
+			append(attrs, slog.Any("cntlr_ids", was))...)
+		return
+	}
+	counts := make([]int, 0, len(p.moreUnreached))
+	for _, id := range p.moreUnreached {
+		counts = append(counts, p.judged.unreached[id])
+	}
+	slog.WarnContext(ctx, msgSpStandbyFewerLegs, append(attrs,
+		slog.Any("cntlr_ids", p.moreUnreached),
+		slog.Any("unreached_leg_cnts", counts),
+		slog.Uint64("new_cntlr_id", p.failoverCand),
+		slog.Int("new_unreached_leg_cnt",
+			p.judged.unreached[p.failoverCand]))...)
+}
+
+// endReplacedUnreached ends, in a pass that did not come to AR5's node test,
+// the memory of the set of standbys passed over for unreached legs that the
+// node test of an earlier pass replaced, and logs the pass's own set: the
+// pass's count is then its election, and the start of the pass held its
+// record back only for as long as the node test goes on replacing that set.
+func (w *spWorker) endReplacedUnreached(ctx context.Context, p *spPass) {
+	if p.nodeTested || !w.moreUnreachedReplacing {
+		return
+	}
+	w.moreUnreachedReplaced, w.moreUnreachedReplacing = nil, false
+	w.logMoreUnreached(ctx, p)
+}
+
+// fewestUnreached is AR5's choice among the candidates its other tests
+// leave, in ascending order: the one whose reports list the fewest
+// unreached legs (verdictMemo.unreached, model.UnreachedLegs), the smallest
+// id between equals, and the ones that list more, which the failover passes
+// over. A standby that reaches fewer legs of a group than another may be
+// refused the start of its mirror, which needs every leg the newest
+// superblock among those given calls healthy, so the pool could serve
+// nothing until the role moves again. A single candidate is taken whatever
+// it lists.
+func fewestUnreached(cands []uint64, n map[uint64]int) (uint64, []uint64) {
+	if len(cands) == 0 {
+		return 0, nil
+	}
+	best := cands[0]
+	for _, id := range cands[1:] {
+		if n[id] < n[best] {
+			best = id
+		}
+	}
+	var more []uint64
+	for _, id := range cands {
+		if n[id] > n[best] {
+			more = append(more, id)
+		}
+	}
+	return best, more
 }
 
 // failoverEligible is AR5's candidate test on one cntlr: not the primary, not
@@ -2366,22 +2658,27 @@ func (w *spWorker) tryFailover(ctx context.Context, p *spPass) bool {
 	if !p.primary.GetDisabled() {
 		w.reactor().handoverOf = 0
 		// AR10: the threshold fires only on a primary this coordinator has
-		// judged unhealthy itself, on failoverRun of its rounds in a row, or
-		// with no counted round for cntlr_unhealthy (uncountedFor); the
+		// judged unhealthy itself, on failoverRun of its rounds in a row,
+		// with no counted round for cntlr_unhealthy (uncountedFor), or on
+		// HL10's verdict of a term not served, which needs two reports past
+		// its bound and stands for the run: a primary whose attach of a leg
+		// keeps failing is sent its request every round, so no round of it
+		// counts, and the stretch would add a second cntlr_unhealthy. The
 		// disabled trigger needs no verdict.
 		if !reached(p.now, p.primary.GetErrEpoch(), threshold) ||
 			!p.judged.cntlrs[p.primaryId] ||
 			(p.judged.runs[p.primaryId] < failoverRun &&
-				!w.reactor().uncountedFor(p, p.primaryId)) ||
+				!w.reactor().uncountedFor(p, p.primaryId) &&
+				!p.judged.unserved[p.primaryId]) ||
 			p.judged.starting[p.primaryId] {
 			return false
 		}
 		// AR5's first refusal: a report whose every ERROR row is of HL2's
 		// shared-state class — the stack of a volume whose lvol a store
-		// lost, or a store that does not load, with the rows over it — is
-		// no trigger. The stores live on the legs, so the next primary
-		// reads the same rows: a failover moves the host paths and nothing
-		// else. The err_epoch stays set, and every pass says why AR5 moves
+		// lost, or a store whose base holds no valid store (or a store of
+		// another name), with the rows over it — is no trigger. The stores
+		// live on the legs, so the next primary reads the same rows: a
+		// failover moves the host paths and nothing else. The err_epoch stays set, and every pass says why AR5 moves
 		// nothing, and goes on (AR2) — to AR7, which declines to replace a
 		// primary with no candidate on the same report (replaceTarget).
 		if shared := sharedStateOf(p.info, p.state); shared.holds() {
@@ -2461,15 +2758,16 @@ func (w *spWorker) tryFailover(ctx context.Context, p *spPass) bool {
 	w.reactor().handoverOf = 0
 	w.reactor().lastFailover = &failoverMemo{
 		lost:      p.primaryId,
-		errorMemo: newErrorMemo(p.now, p.info),
+		errorMemo: newErrorMemo(p.now, passErrorRows(p)),
 		// A failover the bound released records a hold with no end, so a
 		// fault both cntlrs share moves the role back once, not every
 		// cntlr_unhealthy (errorFollowedRole).
 		unbounded: released,
 	}
 	// The next failover's election logs its own standbys passed over for
-	// their node, though the set be the same.
-	w.sickNodesLogged = nil
+	// their node or for unreached legs, though the set be the same.
+	w.sickNodesLogged, w.moreUnreachedLogged = nil, nil
+	w.moreUnreachedReplaced, w.moreUnreachedReplacing = nil, false
 	w.reactionApplied(ctx, reactionFailover, ids...)
 	return true
 }
@@ -2492,7 +2790,13 @@ func handoverFits(p *spPass) bool {
 // pass waits and logs `reaction skipped` (term_not_served), ending the pass,
 // for common.FenceRoundIntervals cntlr_intervals from the first pass that
 // waited; past that bound the caller takes the primary over (takeover
-// true). It reports whether the pass ends here.
+// true). The op checks the disable again in its transaction: a primary an
+// operator enabled again since the snapshot is refused ("old cntlr is not
+// disabled"), as is one whose record carries an err_epoch by then, and a
+// refusal is logged `reaction skipped` with the op (reactionFailed) and
+// ends the pass with no takeover; the wait is reset before the call, so a
+// refusal leaves none behind, and the next pass judges the primary afresh.
+// It reports whether the pass ends here.
 func (w *spWorker) tryHandover(
 	ctx context.Context,
 	p *spPass,
@@ -2515,12 +2819,13 @@ func (w *spWorker) tryHandover(
 	}
 	r.handoverOf = 0
 	err := r.ops.handOver(ctx, w.cid, w.shard, w.spId, w.desired.handle,
-		p.primaryId, p.failoverCand, p.passedOver)
+		p.primaryId, p.failoverCand, p.now, p.passedOver)
 	if err != nil {
 		w.reactionFailed(ctx, reactionHandover, err, ids...)
 		return true, false
 	}
-	w.sickNodesLogged = nil
+	w.sickNodesLogged, w.moreUnreachedLogged = nil, nil
+	w.moreUnreachedReplaced, w.moreUnreachedReplacing = nil, false
 	w.reactionApplied(ctx, reactionHandover,
 		withAttr(ids, slog.Uint64("old_term", term))...)
 	return true, false
@@ -2598,38 +2903,51 @@ func (w *spWorker) tryRepromote(
 
 // errorMemo is what a same_error refusal decides by (AR5's second refusal and
 // AR7's): the pass's now when the coordinator applied the reaction, and the
-// ERROR rows of the latest report of the cntlr it acted on — why it acted,
-// which no etcd record keeps.
+// ERROR rows of the latest report of the cntlr it acted on, with the row of
+// HL10's verdict (passErrorRows) — why it acted, which no etcd record keeps.
 type errorMemo struct {
 	at   uint64
 	rows map[cntlrRowId]bool
 }
 
 // newErrorMemo records a reaction applied at now on a cntlr whose latest
-// report is info.
-func newErrorMemo(now uint64, info *pb.CntlrInfo) errorMemo {
-	return errorMemo{at: now, rows: rowSet(cntlrErrorRows(info))}
+// report's rows are rows (passErrorRows).
+func newErrorMemo(now uint64, rows []cntlrRowId) errorMemo {
+	return errorMemo{at: now, rows: rowSet(rows)}
+}
+
+// passErrorRows are the rows the same-error memo reads of the pass's
+// primary, on which each of its callers acts: every ERROR row of its latest
+// report (cntlrErrorRows), and one row labelled termServedLabel while HL10
+// judges it for a term not served. Such a primary reports no ERROR row, and
+// the memo, which presumes nothing of a report with none, would let the
+// role move every cntlr_unhealthy for ever over a fault every cntlr shares.
+func passErrorRows(p *spPass) []cntlrRowId {
+	rows := cntlrErrorRows(p.info)
+	if p.judged.unserved[p.primaryId] {
+		rows = append(rows, cntlrRowId{label: termServedLabel})
+	}
+	return rows
 }
 
 // followed is the comparison both same_error refusals make: the error of a
-// cntlr whose err_epoch is errEpoch and whose latest report is info is
-// presumed to have followed the reaction the memo records — the err_epoch
-// was set less than cntlr_unhealthy after it, and every ERROR row of the
-// report is one the memo holds, the same map and key, and the same td for a
-// volume's row. Rows are compared, not causes (dnv-worker.md, Known limits). A
-// report with no ERROR row — a cntlr read unreachable has its rows UNKNOWN —
+// cntlr whose err_epoch is errEpoch and whose latest report's rows are rows
+// (passErrorRows) is presumed to have followed the reaction the memo records
+// — the err_epoch was set less than cntlr_unhealthy after it, and every row
+// is one the memo holds, the same map and key, and the same td for a
+// volume's row. Rows are compared, not causes (dnv-worker.md, Known limits).
+// A report with no such row — a cntlr read unreachable has its rows UNKNOWN —
 // is presumed nothing, and so is every report against a memo taken over such
-// a report, or over none: a reaction applied on a report with no ERROR row
+// a report, or over none: a reaction applied on a report with no such row
 // holds nothing after it.
 func (m *errorMemo) followed(
 	errEpoch uint64,
-	info *pb.CntlrInfo,
+	rows []cntlrRowId,
 	th *pb.EventThreshold,
 ) bool {
 	if errEpoch >= m.at+uint64(th.GetCntlrUnhealthy()) {
 		return false
 	}
-	rows := cntlrErrorRows(info)
 	if len(rows) == 0 {
 		return false
 	}
@@ -2683,7 +3001,7 @@ func (r *reactor) errorFollowedRole(p *spPass) (hold, bound bool) {
 	if m == nil || m.lost != p.failoverCand {
 		return false, false
 	}
-	if !m.followed(p.primary.GetErrEpoch(), p.info, p.th) {
+	if !m.followed(p.primary.GetErrEpoch(), passErrorRows(p), p.th) {
 		return false, false
 	}
 	if m.unbounded {
@@ -3175,7 +3493,7 @@ func (w *spWorker) tryReplaceCntlr(ctx context.Context, p *spPass) bool {
 		// a standby's replacement records nothing and leaves it as it is.
 		w.reactor().lastReplace = &replaceMemo{
 			fresh:     newId,
-			errorMemo: newErrorMemo(p.now, p.info),
+			errorMemo: newErrorMemo(p.now, passErrorRows(p)),
 		}
 	}
 	w.reactionApplied(ctx, reactionReplaceCntlr,
@@ -3257,7 +3575,7 @@ func (w *spWorker) replaceTarget(
 		// replacement would read the same rows from the same stores. The
 		// report carries the lost volume's reason only while it is a
 		// converge's observation (dnv-worker.md, Known limits), and a store
-		// that does not load its reason on both channels.
+		// whose base holds no valid store its reason on both channels.
 		//
 		// The second is AR5's second, for a replacement
 		// (errorFollowedReplacement): a background read's observation of the
@@ -3311,7 +3629,7 @@ func (r *reactor) errorFollowedReplacement(
 	if m == nil || m.fresh != cntlrId {
 		return false
 	}
-	return m.followed(cntlr.GetErrEpoch(), p.info, p.th)
+	return m.followed(cntlr.GetErrEpoch(), passErrorRows(p), p.th)
 }
 
 // otherCntlrAddrs are the endpoints of every cntlr of the SP except the one
@@ -3405,16 +3723,17 @@ func (t *repairTarget) ids() []slog.Attr {
 // no forced-start mark; a leg the lineage rule does not hold; a group with
 // no migration, a migration of the group being ended first in its safe
 // direction (endGrpMigration); the gate on the group's mirror (mirrorHold);
-// the healthy-leg test (otherLegHealthy); a group with no repair. A pool
-// being deleted runs its drain and no reaction (SPD6), so it needs no test
-// here. Every condition after the first is a property of ONE leg or ONE
-// group that the pass reads in its snapshot or the primary's report, so it
-// is checked before any scan and holds only that group (AR2), and each can
-// hold for a very long time: a group whose flag is set waits until the
-// operator clears it; a group with a forced-start mark waits until the mark
-// goes; a leg the lineage rule holds waits for a person's confirmation of
-// its wipe; a group whose mirror does not run waits until it does; a group
-// whose other legs are unhealthy or not healthy in the mirror stays so until
+// a leg whose slot does not fill; the healthy-leg test (otherLegHealthy); a
+// group with no repair. A pool being deleted runs its drain and no reaction
+// (SPD6), so it needs no test here. Every condition after the first is a
+// property of ONE leg or ONE group that the pass reads in its snapshot or
+// the primary's report, so it is checked before any scan and holds only that
+// group (AR2), and each can hold for a very long time: a group whose flag is
+// set waits until the operator clears it; a group with a forced-start mark
+// waits until the mark goes; a leg the lineage rule holds waits for a
+// person's confirmation of its wipe; a group whose mirror does not run waits
+// until it does; a leg that fills waits for its fill to end; a group whose
+// other legs are unhealthy or not healthy in the mirror stays so until
 // one of them comes back; and a group with a repair waits until that repair
 // is finished or cancelled. Ending the pass on any of them would leave every
 // OTHER group of the SP degraded on a single leg for exactly as long, so a
@@ -3548,14 +3867,18 @@ func grpMigration(state *model.SpState, grp *pb.Group) string {
 // in its safe direction, before leg repair repairs the leg: a migration the
 // primary's mirror made whole (WHOLE) is finished (model.FinishMigration),
 // which frees the moved leg's side, since the new leg then holds every
-// write; one that copies (COPYING) is cancelled (model.CancelMigration),
-// which sets its abort flag: the primary takes the new leg out of the mirror
-// while its copy runs, or keeps it once the replace made it healthy, which
-// ends the migration WHOLE instead; an ABORTED one is deleted by the drive
-// step (driveRepairs). It waits, logging `reaction skipped`, while the
-// migration replaces the bad leg itself (migration_moves_leg: the new leg
-// takes the bad leg's place) or its abort runs (migration_aborting). The
-// operator's holds apply to it as to a create. The end is the pass's one
+// write, once the primary's current report proves it again
+// (migrationWholeNow); one that copies (COPYING) is cancelled
+// (model.CancelMigration), which sets its abort flag: the primary takes the
+// new leg out of the mirror while its copy runs, or keeps it once the
+// replace made it healthy, which ends the migration WHOLE instead; an
+// ABORTED one is deleted by the drive step (driveRepairs). It waits,
+// logging `reaction skipped`, while the migration replaces the bad leg
+// itself (migration_moves_leg: the new leg takes the bad leg's place), while
+// its abort runs (migration_aborting), and while the report does not prove
+// a WHOLE migration's finish (migrationWholeNow's reasons, under the
+// finish's kind). The operator's holds apply to it as to a create. The end
+// is the pass's one
 // action (AR2): one that commits ends the pass, as does one that fails
 // otherwise than by a refusal, whose transaction may have committed; a
 // refusal holds this group alone. It reports whether the pass ends here.
@@ -3574,6 +3897,10 @@ func (w *spWorker) endGrpMigration(
 	var kind string
 	switch migr.GetState() {
 	case pb.MigrState_MIGR_STATE_WHOLE:
+		if reason := migrationWholeNow(p, target.grp, migr); reason != "" {
+			w.reactionSkipped(ctx, reactionMigrationFinish, reason, ids...)
+			return false
+		}
 		kind = reactionMigrationFinish
 	case pb.MigrState_MIGR_STATE_COPYING:
 		switch {
@@ -3608,12 +3935,83 @@ func (w *spWorker) endGrpMigration(
 	return true
 }
 
+// migrationWholeNow is AR8's test of a WHOLE migration's finish against the
+// current primary's latest report (p.info), the same the gateway's
+// FinishMigration makes (migrFinishProof): the stored state trails the
+// mirror, and a forced start from the old leg after the state became WHOLE
+// runs the mirror on the old leg, which the finish would free. It returns
+// "" when the finish may run, else the reason it waits: no report, one of a
+// revision below the snapshot's, one with no known row of the group's
+// mirror, which a dead stream's report is (markCntlrUnknown keeps its
+// revision and marks its rows RES_STATUS_UNKNOWN), or one whose row of the
+// group's mirror comes with no reading of it and does not say that no
+// mirror is there (mirrorAbsentRow), all migration_report_stale; the
+// group's mirror listed and not running (migration_mirror_not_running); the
+// running mirror not holding the new leg HEALTHY and the old leg in no slot
+// (migration_not_whole_now). A row that says no mirror is there, with no
+// reading, or a reading of a mirror that is stopped or being deleted, leaves
+// the stored state to decide.
+func migrationWholeNow(
+	p *spPass, grp *pb.Group, migr *pb.Migration,
+) string {
+	if p.info == nil || p.infoRev < p.state.SpRevision {
+		return reasonMigrationReportStale
+	}
+	row, ok := p.info.GetGrpIdToMirror()[grp.GetGrpId()]
+	if !ok || row.GetStatus() == pb.ResStatus_RES_STATUS_UNKNOWN {
+		return reasonMigrationReportStale
+	}
+	mirror := p.info.GetGrpIdToMirrorInfo()[grp.GetGrpId()]
+	if mirror == nil && !mirrorAbsentRow(row) {
+		return reasonMigrationReportStale
+	}
+	switch mirror.GetState() {
+	case pb.MirrorState_MIRROR_STATE_NONE,
+		pb.MirrorState_MIRROR_STATE_STOPPED,
+		pb.MirrorState_MIRROR_STATE_DELETING:
+		return ""
+	case pb.MirrorState_MIRROR_STATE_RUNNING:
+	default:
+		return reasonMigrationMirrorNotRunning
+	}
+	var oldLegId uint64
+	for _, leg := range grp.GetLegList() {
+		if sideOfLeg(leg, migr.GetSrcSideId()) != nil {
+			oldLegId = leg.GetLegId()
+		}
+	}
+	newSlot := mirrorSlotOf(mirror, migr.GetNewLeg().GetLegId())
+	if newSlot.GetState() != pb.MirrorSlotState_MIRROR_SLOT_STATE_HEALTHY ||
+		mirrorSlotOf(mirror, oldLegId) != nil {
+		return reasonMigrationNotWholeNow
+	}
+	return ""
+}
+
+// mirrorAbsentRow says a row of a group's mirror that comes with no reading
+// of the mirror says that no mirror is there: RES_STATUS_MISSING (the node
+// lists none, or the pool's level keeps none) or RES_STATUS_PENDING (a
+// start that waits). The agent writes RES_STATUS_OK only beside a listed
+// mirror, whose reading it reports, so an OK row with no reading is the
+// last row a read copies when its mirror listing did not answer, behind
+// which a mirror may run on the moved leg; an ERROR row with no reading is
+// such a listing's failure or a failed step's, either of which the agent's
+// reply code reports, and the gateway's finish refuses that code
+// (migrFinishProof). Every other row is no proof.
+func mirrorAbsentRow(row *pb.ResInfo) bool {
+	switch row.GetStatus() {
+	case pb.ResStatus_RES_STATUS_MISSING, pb.ResStatus_RES_STATUS_PENDING:
+		return true
+	}
+	return false
+}
+
 // repairHold is AR8's per-candidate conditions after the operator's holds,
 // the lineage hold and the migration, in their order: the gate on the
-// group's mirror and the healthy-leg test; it returns the reason the first
-// that holds logs, "" when none holds. tryLegRepair logs it and moves the
-// scan on; the joined cancel and create of a worker's aborted repair
-// (nextTarget) asks it too, and the group's own repair, which that
+// group's mirror, the leg's fill and the healthy-leg test; it returns the
+// reason the first that holds logs, "" when none holds. tryLegRepair logs it
+// and moves the scan on; the joined cancel and create of a worker's aborted
+// repair (nextTarget) asks it too, and the group's own repair, which that
 // transaction cancels, is no hold there.
 func repairHold(p *spPass, target *repairTarget) string {
 	if reason := mirrorHold(p, target.grp.GetGrpId()); reason != "" {
@@ -3625,6 +4023,19 @@ func repairHold(p *spPass, target *repairTarget) string {
 		// so, so the scan goes on. No STM sees a report, so the gate is the
 		// pass's alone: an operator's CreateRepair is not held by it.
 		return reason
+	}
+	if slot := mirrorSlotOf(runningMirror(p.info, target.grp.GetGrpId()),
+		target.leg.GetLegId()); slot != nil &&
+		slot.GetState() == pb.MirrorSlotState_MIRROR_SLOT_STATE_FILLING {
+		// AR8: the leg's slot fills — the mirror adds the leg back and
+		// copies what it missed — by the report the gate above found
+		// current. A filling slot neither sets nor clears the leg's
+		// err_epoch (HL2), so the leg's clock runs on through the fill; a
+		// repair now would copy the whole group onto a fresh leg for a leg
+		// about to be healthy. The hold ends with the fill: HEALTHY clears
+		// the epoch, and a fill that fails leaves the slot out, which the
+		// create meets as any other. The hold is THIS group's (AR2).
+		return reasonLegFilling
 	}
 	if !otherLegHealthy(p, target) {
 		// AR8's healthy-leg test, on every group: every other leg of the
@@ -3680,12 +4091,22 @@ func repairCandidates(p *spPass) []*repairTarget {
 // group's mirror — none at all, a standby's, or one of a mirror that does
 // not run — holds no leg healthy, so the group waits.
 func otherLegHealthy(p *spPass, target *repairTarget) bool {
-	mirror := runningMirror(p.info, target.grp.GetGrpId())
+	return healthyLegBeside(p, target.grp, []uint64{target.leg.GetLegId()})
+}
+
+// healthyLegBeside is the healthy-leg test over every leg of grp's leg_list
+// that skip does not name: one of them has no health epoch and sits HEALTHY
+// in a slot of the group's running mirror by the current primary's latest
+// report. It is false with no reading of the group's running mirror. A
+// repair's new leg is no leg of leg_list before its finish, so it is never
+// counted.
+func healthyLegBeside(p *spPass, grp *pb.Group, skip []uint64) bool {
+	mirror := runningMirror(p.info, grp.GetGrpId())
 	if mirror == nil {
 		return false
 	}
-	for _, leg := range target.grp.GetLegList() {
-		if leg.GetLegId() == target.leg.GetLegId() || leg.GetErrEpoch() != 0 {
+	for _, leg := range grp.GetLegList() {
+		if slices.Contains(skip, leg.GetLegId()) || leg.GetErrEpoch() != 0 {
 			continue
 		}
 		if slot := mirrorSlotOf(mirror, leg.GetLegId()); slot != nil &&
@@ -3734,8 +4155,9 @@ func legNeedsRepair(p *spPass, leg *pb.Leg) bool {
 	return false
 }
 
-// newLegDue is AR8's test of the new leg of a CREATED worker's repair, on
-// the clocks leg repair already uses: the leg's err_epoch is at least
+// newLegDue is AR8's test of the new leg of a CREATED or STARTED worker's
+// repair, asked by abortTrigger, startedAbortDue and nextTarget, on the
+// clocks leg repair already uses: the leg's err_epoch is at least
 // leg_unhealthy old, or the err_epoch of one of its sides is at least
 // side_unhealthy old, each with this coordinator's own unhealthy verdict on
 // that leg or that side (AR10). Unlike AR8 case 2 (legNeedsRepair), the
@@ -3940,15 +4362,23 @@ func grpAddrs(grp *pb.Group) []string {
 // common.RepNameReservedPrefix — in repair_name_list order and drives the
 // first one that has a step due, then deletes the first ABORTED migration of
 // the pool (deleteAbortedMigration). A STARTED repair whose replace the
-// primary's latest report shows whole (CntlrInfo.RepairInfo.whole) is
-// finished (finishRepair), whatever its abort flag says, which frees the bad
-// leg's side; an ABORTED one is cancelled (cancelRepair); and a CREATED one
-// whose flag is clear is tried to abort (abortRepair) when abortTrigger
-// finds a reason. A STARTED repair not shown whole waits for its copy, and a
-// CREATED repair whose flag is set waits for the primary's verdict and
-// AR11's stage move, so the walk passes them by, as it passes by one whose
-// stage this pass moved (spPass.moved), whose snapshot record holds the
-// stage it left. An operator's repair is never driven (AR9).
+// primary's latest report shows whole (CntlrInfo.RepairInfo.whole), in a
+// report at or past the snapshot's revision, is finished (finishRepair),
+// whatever its abort flag says, which frees the bad leg's side; a STARTED
+// one not shown whole whose flag is clear is tried to abort (abortRepair)
+// when startedAbortDue finds its new leg dropped by the mirror and due on a
+// repair clock; an ABORTED one is cancelled (cancelRepair); and a CREATED
+// one whose flag is clear is tried to abort when abortTrigger finds a
+// reason. Any other STARTED repair waits for its copy, or for a report of
+// the snapshot's revision, and a repair whose flag is set waits for the
+// primary's verdict and AR11's stage move, so the walk passes them by, as
+// it passes by one whose stage this pass moved (spPass.moved), whose
+// snapshot record holds the stage it left. An operator's repair is never
+// driven (AR9).
+//
+// The finish reads the report's revision as AR11's moves to ABORTED do: a
+// report of an older observation may describe the mirror from before the
+// pool's last change, and the finish frees the bad leg's side on its word.
 //
 // Each step is the pass's one action (AR2): one that commits ends the pass,
 // as does one that fails otherwise than by a refusal, since its transaction
@@ -3967,10 +4397,26 @@ func (w *spWorker) driveRepairs(ctx context.Context, p *spPass) bool {
 		ids := repairIds(repName, rep)
 		switch rep.GetRepStage() {
 		case pb.RepStage_REP_STAGE_STARTED:
-			if !p.info.GetRepIdToRepairInfo()[rep.GetRepId()].GetWhole() {
+			if p.info.GetRepIdToRepairInfo()[rep.GetRepId()].GetWhole() {
+				if p.infoRev < p.state.SpRevision {
+					continue
+				}
+				if w.finishRepair(ctx, p, repName, rep, ids) {
+					return true
+				}
 				continue
 			}
-			if w.finishRepair(ctx, p, repName, ids) {
+			if rep.GetTryToAbort() {
+				continue
+			}
+			trigger, legId := startedAbortDue(p, rep)
+			if trigger == "" {
+				continue
+			}
+			if w.abortRepair(ctx, repName, withAttr(ids,
+				slog.String("trigger", trigger),
+				slog.Uint64("leg_id", legId),
+			)) {
 				return true
 			}
 		case pb.RepStage_REP_STAGE_ABORTED:
@@ -4035,10 +4481,12 @@ func (w *spWorker) deleteAbortedMigration(
 // asks at once: the leg came back, so the group needs no repair. Its new leg
 // due on a repair clock (newLegDue) asks, since the mirror cannot copy onto
 // it. Another leg of the group's leg_list due for repair on AR8's own
-// triggers (legNeedsRepair) asks too: the copy reads the group's other legs,
-// and a second bad leg gets a repair of its own only once another leg is
-// healthy again (the healthy-leg test). A group the snapshot does not hold
-// in the slice the repair names gives no trigger.
+// triggers (legNeedsRepair) asks only while no leg of the leg_list outside
+// the repair's bad legs is healthy (healthyLegBeside): the copy reads the
+// group's other legs, so the repair is called off only when none of them is
+// left to copy from, and a second bad leg beside a healthy one waits for a
+// repair of its own, after this one. A group the snapshot does not hold in
+// the slice the repair names gives no trigger.
 func abortTrigger(p *spPass, rep *pb.Repair) (string, uint64) {
 	grp := findSliceGroup(p.state, rep.GetSliceId(), rep.GetGrpId())
 	if grp == nil {
@@ -4061,6 +4509,9 @@ func abortTrigger(p *spPass, rep *pb.Repair) (string, uint64) {
 			return triggerNewLegUnhealthy, leg.GetLegId()
 		}
 	}
+	if healthyLegBeside(p, grp, bad) {
+		return "", 0
+	}
 	for _, leg := range sortedLegs(grp.GetLegList()) {
 		if !slices.Contains(bad, leg.GetLegId()) && legNeedsRepair(p, leg) {
 			return triggerOtherLegUnhealthy, leg.GetLegId()
@@ -4069,18 +4520,54 @@ func abortTrigger(p *spPass, rep *pb.Repair) (string, uint64) {
 	return "", 0
 }
 
+// startedAbortDue is AR8's test of a STARTED worker's repair whose replace
+// is not whole: new_leg_unhealthy and the first new leg, in leg id order,
+// that the group's running mirror holds in no slot or in a slot that reads
+// OUT, FAILING or REMOVED, by a report the gate finds current (mirrorHold),
+// and that is due on a repair clock (newLegDue); "" when none is. The mirror
+// drops a new leg whose disk node dies during the copy and keeps the bad
+// leg in place, and nothing else ends the repair: its new leg cannot be
+// copied onto. A new leg that fills or is healthy is never asked about,
+// whatever its epoch, so a leg added back after a primary change and filling
+// again is left to its copy.
+func startedAbortDue(p *spPass, rep *pb.Repair) (string, uint64) {
+	if mirrorHold(p, rep.GetGrpId()) != "" {
+		return "", 0
+	}
+	mirror := runningMirror(p.info, rep.GetGrpId())
+	for _, leg := range sortedLegs(rep.GetNewLegList()) {
+		if slot := mirrorSlotOf(mirror, leg.GetLegId()); slot != nil {
+			switch slot.GetState() {
+			case pb.MirrorSlotState_MIRROR_SLOT_STATE_OUT,
+				pb.MirrorSlotState_MIRROR_SLOT_STATE_FAILING,
+				pb.MirrorSlotState_MIRROR_SLOT_STATE_REMOVED:
+			default:
+				continue
+			}
+		}
+		if newLegDue(p, leg) {
+			return triggerNewLegUnhealthy, leg.GetLegId()
+		}
+	}
+	return "", 0
+}
+
 // finishRepair runs the drive step's finish of the STARTED worker's repair
-// repName (model.FinishRepair), under the cluster's stored conf: the new leg
-// takes the bad leg's place in the group and the bad leg's side goes back
-// to its disk node. It reports whether the pass ends here.
+// repName (model.FinishRepair), under the cluster's stored conf, with the
+// rep_id of the snapshot's record rep, so that a repair cancelled and made
+// again under the name since the snapshot is refused: the new leg takes the
+// bad leg's place in the group and the bad leg's side goes back to its disk
+// node. It reports whether the pass ends here.
 func (w *spWorker) finishRepair(
 	ctx context.Context,
 	p *spPass,
 	repName string,
+	rep *pb.Repair,
 	ids []slog.Attr,
 ) bool {
 	_, err := w.reactor().ops.finishRepair(
-		ctx, w.cid, w.shard, w.spId, w.desired.handle, repName, p.cc,
+		ctx, w.cid, w.shard, w.spId, w.desired.handle, repName,
+		rep.GetRepId(), p.cc,
 	)
 	if err != nil {
 		return w.driveFailed(ctx, reactionRepairFinish, err, ids)
@@ -4187,10 +4674,12 @@ func (w *spWorker) cancelRepair(
 // a repair clock (newLegDue), the same test as the try-to-abort's
 // new_leg_unhealthy, which the next create's scan keeps the new leg off. It
 // plans nothing — the cancel then runs alone — when no new leg is due, when
-// the bad leg no longer needs a repair (it came back) or another leg of the
-// group does, or when a hold of AR8 holds; for the gate's mirror_stale alone
-// it returns that reason instead, so that the cancel waits for the
-// primary's next report rather than drop the failed disk node.
+// the bad leg no longer needs a repair (it came back), when another leg of
+// the group does while no leg beside the bad one is healthy
+// (healthyLegBeside), or when a hold of AR8 holds (repairHold's leg_filling
+// among them); for the gate's mirror_stale alone it returns that reason
+// instead, so that the cancel waits for the primary's next report rather
+// than drop the failed disk node.
 func nextTarget(p *spPass, rep *pb.Repair) (*repairTarget, []string, string) {
 	if rep == nil {
 		return nil, nil, ""
@@ -4217,9 +4706,11 @@ func nextTarget(p *spPass, rep *pb.Repair) (*repairTarget, []string, string) {
 	if badLeg == nil || !legNeedsRepair(p, badLeg) {
 		return nil, nil, ""
 	}
-	for _, leg := range grp.GetLegList() {
-		if leg.GetLegId() != badLeg.GetLegId() && legNeedsRepair(p, leg) {
-			return nil, nil, ""
+	if !healthyLegBeside(p, grp, []uint64{badLeg.GetLegId()}) {
+		for _, leg := range grp.GetLegList() {
+			if leg.GetLegId() != badLeg.GetLegId() && legNeedsRepair(p, leg) {
+				return nil, nil, ""
+			}
 		}
 	}
 	target := &repairTarget{sliceId: rep.GetSliceId(), grp: grp, leg: badLeg}
@@ -4238,8 +4729,9 @@ func nextTarget(p *spPass, rep *pb.Repair) (*repairTarget, []string, string) {
 	}
 }
 
-// abortRepair runs the drive step's try-to-abort of the CREATED worker's
-// repair repName (model.SetRepairAbort); ids name the trigger and its leg. It
+// abortRepair runs the drive step's try-to-abort of the CREATED or STARTED
+// worker's repair repName (model.SetRepairAbort); ids name the trigger and
+// its leg. It
 // reports whether the pass ends here.
 func (w *spWorker) abortRepair(
 	ctx context.Context,
@@ -4924,23 +5416,32 @@ func (w *spWorker) moveMigrationStates(ctx context.Context, p *spPass) {
 
 // clearForcedStarts is the forced-start clear (AR13), a step of the pass at
 // every sp_level: over the SP's groups, the slices' in slice_id_list order,
-// meta groups before data groups, each forced-start mark the current
-// primary's latest report shows done (forcedStartDone) is cleared through
-// model.ClearForcedStart, handed the group's slice and id and the mark as
-// the snapshot read it, its leg and its revision, which the op checks again
-// in its STM. Reason: a mark that stayed would start the group's mirror
-// with force again at its next start under that term; the clear raises
-// SpRev, so the fan-out hands every cntlr the group without its mark (RW14).
+// meta groups before data groups, it writes what the current primary's
+// latest report proves of each group's forced start, through
+// model.ClearForcedStart, handed the group's slice and id, the mark as the
+// snapshot read it, its leg and its revision (zero with no mark), which the
+// op checks again in its STM, and the term the report says the primary's
+// node force-started the group at (CntlrInfo.grp_id_to_forced_term). A mark
+// the report shows done (forcedStartDone) is cleared. A reported term above
+// the group's forced_term and not above the snapshot's revision raises it
+// (forcedTermDue), with or without a mark. Reason: a mark that stands holds
+// the group's repairs and scrubs (AR8, AR16), and the next forced start of
+// the pool would carry it to its term and start the mirror again from its
+// legs, which may be stale by then; the forced term is the floor below
+// which the primary refuses an ordinary start of the group, which keeps a
+// start from the legs the forced start left out; the write raises SpRev, so
+// the fan-out hands every cntlr the group as written (RW14).
 //
-// A mark the report does not show done logs nothing, and neither does a
-// primary that has reported none: the clear only follows a report, as a
-// stage move does (AR11). An op that refuses or fails logs `forced start
-// kept` with its reason, and the walk goes on, the next pass judging again.
-// A mark the op skips, because the store no longer holds it as the snapshot
-// did — replaced, withdrawn, or its group gone — logs nothing: the next pass
-// reads the mark as it now stands. A clear logs `forced start cleared` with
-// the revision its own STM committed. No clear is the pass's one action
-// (AR2).
+// A group the report proves nothing of logs nothing, and neither does a
+// primary that has reported none: the step only follows a report, as a stage
+// move does (AR11). An op that refuses or fails logs `forced start kept`
+// with its reason, and the walk goes on, the next pass judging again. A
+// mark the op skips, because the store no longer holds it as the snapshot
+// did — replaced, withdrawn, or its group gone — and a term the store
+// already holds log nothing: the next pass reads the group as it now stands.
+// A clear logs `forced start cleared`, and a raise `forced term recorded`,
+// with the revision the op's own STM committed. No write is the pass's one
+// action (AR2).
 func (w *spWorker) clearForcedStarts(ctx context.Context, p *spPass) {
 	if p.info == nil {
 		return
@@ -4951,27 +5452,33 @@ func (w *spWorker) clearForcedStarts(ctx context.Context, p *spPass) {
 			continue
 		}
 		for _, grp := range allGroups(slice) {
+			grpId := grp.GetGrpId()
+			acted := p.info.GetGrpIdToForcedTerm()[grpId]
 			mark := grp.GetForcedStart()
-			if mark == nil || !forcedStartDone(p, grp.GetGrpId(), mark) {
+			done := mark != nil && forcedStartDone(p, grpId, mark)
+			raise := forcedTermDue(p, grp, acted)
+			if !done && !raise {
 				continue
+			}
+			ref := model.ForcedStartRef{
+				SliceId:   sliceId,
+				GrpId:     grpId,
+				ActedTerm: acted,
+			}
+			if done {
+				ref.LegId, ref.Revision = mark.GetLegId(), mark.GetRevision()
 			}
 			ids := []slog.Attr{
 				slog.Uint64("slice_id", sliceId),
-				slog.Uint64("grp_id", grp.GetGrpId()),
-				slog.Uint64("leg_id", mark.GetLegId()),
-				slog.Uint64("mark_revision", mark.GetRevision()),
+				slog.Uint64("grp_id", grpId),
+				slog.Uint64("leg_id", ref.LegId),
+				slog.Uint64("mark_revision", ref.Revision),
+				slog.Uint64("forced_term", acted),
 				slog.Uint64("cntlr_id", p.primaryId),
 				slog.Uint64("report_revision", p.infoRev),
 			}
 			cleared, revision, err := w.reactor().ops.clearForcedStart(
-				ctx, w.cid, w.shard, w.spId, w.desired.handle,
-				model.ForcedStartRef{
-					SliceId:  sliceId,
-					GrpId:    grp.GetGrpId(),
-					LegId:    mark.GetLegId(),
-					Revision: mark.GetRevision(),
-				},
-			)
+				ctx, w.cid, w.shard, w.spId, w.desired.handle, ref)
 			if err != nil {
 				w.stepFailed(ctx, msgForcedStartKept, err, ids...)
 				continue
@@ -4979,28 +5486,41 @@ func (w *spWorker) clearForcedStarts(ctx context.Context, p *spPass) {
 			if cleared {
 				w.stepAppliedAt(ctx, msgForcedStartCleared, revision, ids...)
 			}
+			if raise && revision != 0 {
+				w.stepAppliedAt(ctx, msgForcedTermRecorded, revision, ids...)
+			}
 		}
 	}
 }
 
 // forcedStartDone is AR13's test of one mark on the group grpId against
 // p.info, the current primary's latest report (primaryInfo), of an
-// observation made at the mark's revision or later: the group's mirror runs,
-// started with force (MirrorInfo.forced), at a term at or past the mark's
-// revision, which is the term the mark was written for. The revision is the
-// mark's, not the snapshot's as AR8's gate reads it (mirrorHold): the mark
-// carries the SpRev revision its own write committed, so a report from
-// before the write never clears it, and a later bump of the pool does not
-// hold the clear back once a report from after the write shows the start.
-// A mark the primary never acted on stays until the operator withdraws it:
-// while it stands the worker creates no repair of the group (AR8).
+// observation made at the mark's revision or later: the primary reports
+// that its node force-started the group's mirror at the mark's revision
+// (CntlrInfo.grp_id_to_forced_term), the term the mark was written for or
+// carried to. The agent records that term only once the mirror answered
+// the forced start, so a mark it never acted on is never cleared, and one
+// it acted on is cleared whatever the mirror does since: a restart with no
+// force, a stop, a delete. The revision is the mark's, not the snapshot's as
+// AR8's gate reads it (mirrorHold): the mark carries the SpRev revision its
+// own write committed, so a report from before the write never clears it,
+// and a later bump of the pool does not hold the clear back once a report
+// from after the write shows the start. A mark the primary never acted on
+// stays until the operator withdraws it or the next forced start of the
+// pool carries it to its term: while it stands the worker creates no
+// repair of the group (AR8).
 func forcedStartDone(p *spPass, grpId uint64, mark *pb.ForcedStart) bool {
-	if p.infoRev < mark.GetRevision() {
-		return false
-	}
-	mirror := runningMirror(p.info, grpId)
-	return mirror != nil && mirror.GetForced() &&
-		mirror.GetTerm() >= mark.GetRevision()
+	return p.infoRev >= mark.GetRevision() &&
+		p.info.GetGrpIdToForcedTerm()[grpId] == mark.GetRevision()
+}
+
+// forcedTermDue is AR13's test of a group's forced term against acted, the
+// term at which the current primary's latest report says its node
+// force-started the group (CntlrInfo.grp_id_to_forced_term): a term above
+// the group's forced_term raises it, unless it is above the snapshot's
+// revision, which no forced start of this pool has given.
+func forcedTermDue(p *spPass, grp *pb.Group, acted uint64) bool {
+	return acted > grp.GetForcedTerm() && acted <= p.state.SpRevision
 }
 
 // clearLineageOks drops, in one write (MD6's ClearLineageOks), each lineage

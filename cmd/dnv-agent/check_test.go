@@ -3,9 +3,11 @@ package main
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"github.com/distributed-nvme/distributed-nvme/agent/cnagent"
 	"github.com/distributed-nvme/distributed-nvme/agent/dnagent"
 	"github.com/distributed-nvme/distributed-nvme/agent/nodecheck"
+	"github.com/distributed-nvme/distributed-nvme/common"
 	"github.com/distributed-nvme/distributed-nvme/integtest/tgtfake"
 )
 
@@ -85,16 +88,19 @@ func detailOf(rep nodecheck.Report, name string) string {
 }
 
 // The node check takes its role's socket, the program, the settings
-// directory, and a disk node's disk and its kind from its flags, as the
-// role's agent takes them.
+// directory, a controller node's leg source address, and a disk node's disk
+// and its kind from its flags, as the role's agent takes them, and a disk
+// node's --ignore-write-cache, which check cn does not take.
 func TestCheckTakesItsFlags(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "x.sock")
 	rep := checkJSON(t, "check", "cn", "--tgt-socket", sock,
-		"--tgt-binary", "/opt/dnv/dnv_tgt", "--etc-dir", "/srv/dnv")
+		"--tgt-binary", "/opt/dnv/dnv_tgt", "--etc-dir", "/srv/dnv",
+		"--leg-src-addr", "127.0.0.1")
 	for name, want := range map[string]string{
-		"dnv_tgt process":  "no answer on " + sock,
-		"dnv_tgt binary":   "/opt/dnv/dnv_tgt",
-		"dnv_tgt settings": "/srv/dnv/dnv-tgt-cn.env",
+		"dnv_tgt process":    "no answer on " + sock,
+		"dnv_tgt binary":     "/opt/dnv/dnv_tgt",
+		"dnv_tgt settings":   "/srv/dnv/dnv-tgt-cn.env",
+		"leg source address": "127.0.0.1: an address of this machine",
 	} {
 		if !strings.Contains(detailOf(rep, name), want) {
 			t.Errorf("%s: %q, want it to hold %q", name, detailOf(rep, name),
@@ -108,12 +114,73 @@ func TestCheckTakesItsFlags(t *testing.T) {
 		names = append(names, res.Name)
 	}
 	if !strings.Contains(strings.Join(names, "|"),
-		"IOMMU|vfio-pci binding|disk block size") {
+		"IOMMU|vfio-pci binding|disk block size|disk write cache") {
 		t.Errorf("a pcie disk's check reads %v", names)
 	}
 	if !strings.Contains(detailOf(rep, "vfio-pci binding"), "0000:01:00.0") {
 		t.Errorf("vfio-pci binding: %q", detailOf(rep, "vfio-pci binding"))
 	}
+	// --ignore-write-cache, of check dn alone, passes an aio block device
+	// whose queue/write_cache reads "write back" with a warning.
+	for _, ignore := range []bool{false, true} {
+		args := []string{"check", "dn", "--tgt-socket", sock, "--disk",
+			"/dev/sdx", "--disk-kind", "aio"}
+		want := "/dev/sdx reports a volatile write cache: dnv sends no flush"
+		if ignore {
+			args = append(args, "--ignore-write-cache")
+			want = "/dev/sdx reports a volatile write cache, passed by " +
+				"--ignore-write-cache"
+		}
+		rep = writeBackCheck(t, args...)
+		if got := detailOf(rep, "disk write cache"); !strings.Contains(got,
+			want) {
+			t.Errorf("ignore %v: disk write cache %q, want it to hold %q",
+				ignore, got, want)
+		}
+	}
+	err := executeRoot([]string{"check", "cn", "--tgt-socket", sock,
+		"--ignore-write-cache"}, &strings.Builder{})
+	var exit *nodecheck.ExitError
+	if !errors.As(err, &exit) || exit.Code != nodecheck.ExitNotRun {
+		t.Errorf("check cn --ignore-write-cache: %v", err)
+	}
+}
+
+// writeBackCheck runs a node check on the command line, on a node whose
+// every block device is 8:0, which reports a volatile write cache, and
+// reads its JSON report.
+func writeBackCheck(t *testing.T, args ...string) nodecheck.Report {
+	t.Helper()
+	oldEnv := nodeEnv
+	t.Cleanup(func() { nodeEnv = oldEnv; viper.Reset() })
+	nodeEnv = func() nodecheck.Env {
+		env := nodeTestEnv(t, map[string]string{})
+		oc := env.Oc.(*common.FakeOsClient)
+		oc.ReadDevNoFn = func(context.Context, string) (string, error) {
+			return "8:0", nil
+		}
+		oc.ReadFileFn = func(_ context.Context, path string) (string,
+			error) {
+			if path == "/sys/dev/block/8:0/queue/write_cache" {
+				return "write back\n", nil
+			}
+			return "", &fs.PathError{Op: "open", Path: path,
+				Err: fs.ErrNotExist}
+		}
+		return env
+	}
+	var out strings.Builder
+	err := executeRoot(append(args, "--output", "json"), &out)
+	var exit *nodecheck.ExitError
+	if err != nil && (!errors.As(err, &exit) ||
+		exit.Code != nodecheck.ExitFailed) {
+		t.Fatalf("%v: %v\n%s", args, err, out.String())
+	}
+	var rep nodecheck.Report
+	if err := json.Unmarshal([]byte(out.String()), &rep); err != nil {
+		t.Fatalf("%v: %v\n%s", args, err, out.String())
+	}
+	return rep
 }
 
 // The gather dumps the dnv_tgt on each --tgt-socket into its archive, and

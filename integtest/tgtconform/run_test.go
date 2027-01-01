@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -247,6 +248,31 @@ func TestRunnerWaitEnds(t *testing.T) {
 	}
 }
 
+// TestRunnerWithinBoundsAnAnswer fails a step whose call answers later than
+// its within_ms, though the answer matches, and passes one that answers in
+// time.
+func TestRunnerWithinBoundsAnAnswer(t *testing.T) {
+	target := &scripted{answer: func(method string, _ json.RawMessage, _ int) (string, error) {
+		if method == "slow_get" {
+			time.Sleep(200 * time.Millisecond)
+		}
+		return `true`, nil
+	}}
+	for _, c := range []struct {
+		within int
+		ok     bool
+	}{{50, false}, {5000, true}} {
+		s := mustParse(t, `{"name": "b", "doc": "d", "role": "cn", "setup": {}, "steps": [
+			{"method": "slow_get", "expect": {"result": true}, "within_ms": `+itoa(c.within)+`}]}`)
+		var out bytes.Buffer
+		res := runner(map[string]Target{roleCN: target}, &out).RunScript(context.Background(), s)
+		if res.ok != c.ok || !c.ok && !strings.Contains(out.String(),
+			"want within 50 ms") {
+			t.Errorf("within_ms %d: ok %t, want %t:\n%s", c.within, res.ok, c.ok, out.String())
+		}
+	}
+}
+
 // TestRunnerBackgroundAndJoin lets steps run while a background call is held,
 // and judges its answer at the join.
 func TestRunnerBackgroundAndJoin(t *testing.T) {
@@ -353,6 +379,121 @@ func TestRunnerFileRemovalFailsTheScript(t *testing.T) {
 	}
 }
 
+// stubProcs is a Procs that records each restart and answers err.
+type stubProcs struct {
+	mu   sync.Mutex
+	seen []string
+	err  error
+}
+
+func (p *stubProcs) Restart(_ context.Context, role string, clean bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.seen = append(p.seen, fmt.Sprintf("%s %t", role, clean))
+	return p.err
+}
+
+// TestRunnerRestartsThroughProcs runs a restart step through Procs with the
+// role and the mode it names, then asks the new process's framework_wait_init
+// until it answers true; a restart that fails, or a process that does not
+// come back, fails the step, and the cleanup still runs.
+func TestRunnerRestartsThroughProcs(t *testing.T) {
+	waits := 0
+	answer := func(method string, _ json.RawMessage, n int) (string, error) {
+		if method == tgt.MethodFrameworkWaitInit {
+			waits++
+			if n < 3 {
+				return "", errors.New("dial unix: connection refused")
+			}
+		}
+		return `true`, nil
+	}
+	cn := &scripted{answer: answer}
+	dn := &scripted{answer: func(string, json.RawMessage, int) (string, error) { return `true`, nil }}
+	s := mustParse(t, `{"name": "r", "doc": "d", "role": "cn", "setup": {"peer": true}, "steps": [
+		{"method": "a"},
+		{"restart": "cn"},
+		{"restart": "dn", "clean": true, "note": "the peer"},
+		{"method": "b"}
+	], "cleanup": [{"method": "undo"}]}`)
+	var out bytes.Buffer
+	r := runner(map[string]Target{roleCN: cn, roleDN: dn}, &out)
+	procs := &stubProcs{}
+	r.Procs = procs
+	if res := r.RunScript(context.Background(), s); !res.ok || res.steps != 4 {
+		t.Fatalf("result %+v:\n%s", res, out.String())
+	}
+	if got := strings.Join(procs.seen, ", "); got != "cn false, dn true" {
+		t.Errorf("restarts %q, want cn killed, then dn stopped in order", got)
+	}
+	if waits != 3 {
+		t.Errorf("framework_wait_init asked %d times on cn, want 3 (two refused, then true)", waits)
+	}
+	for _, want := range []string{"ok   r#2 cn restart cn kill", "ok   r#3 dn restart dn term (the peer)",
+		"ok   r#4 cn b"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+
+	// A restart that fails: the step fails, the steps after it do not run,
+	// the cleanup does.
+	cn = &scripted{answer: answer}
+	out.Reset()
+	r = runner(map[string]Target{roleCN: cn, roleDN: dn}, &out)
+	r.Procs = &stubProcs{err: errors.New("exit status 3")}
+	if res := r.RunScript(context.Background(), s); res.ok || res.failedSteps != 1 {
+		t.Errorf("a failed restart passes (%+v):\n%s", res, out.String())
+	}
+	calls := strings.Join(cn.methods(), " ")
+	if strings.Contains(calls, " b ") || !strings.Contains(calls, "a undo ") {
+		t.Errorf("calls %q, want a, then the cleanup", calls)
+	}
+	if !strings.Contains(out.String(), "FAIL r#2 cn restart cn kill: restart: exit status 3") {
+		t.Errorf("no failed restart line:\n%s", out.String())
+	}
+
+	// A process that never answers framework_wait_init true.
+	defer func(d time.Duration) { restartReady = d }(restartReady)
+	restartReady = 300 * time.Millisecond
+	cn = &scripted{answer: func(method string, _ json.RawMessage, _ int) (string, error) {
+		if method == tgt.MethodFrameworkWaitInit {
+			return "", errors.New("dial unix: no such file or directory")
+		}
+		return `true`, nil
+	}}
+	out.Reset()
+	r = runner(map[string]Target{roleCN: cn, roleDN: dn}, &out)
+	r.Procs = &stubProcs{}
+	if res := r.RunScript(context.Background(), s); res.ok {
+		t.Errorf("a process that does not come back passes:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "framework_wait_init after the restart: dial unix") {
+		t.Errorf("no wait failure:\n%s", out.String())
+	}
+}
+
+// TestRunnerSkipsARestartWithoutProcs skips a script with a restart step in a
+// run that cannot restart a process, and runs the others.
+func TestRunnerSkipsARestartWithoutProcs(t *testing.T) {
+	target := &scripted{answer: func(string, json.RawMessage, int) (string, error) { return `true`, nil }}
+	scripts := []*Script{
+		mustParse(t, `{"name": "r", "doc": "d", "role": "dn", "setup": {}, "steps": [{"method": "x"}, {"restart": "dn"}]}`),
+		mustParse(t, `{"name": "p", "doc": "d", "role": "dn", "setup": {}, "steps": [{"method": "x"}]}`),
+	}
+	var out bytes.Buffer
+	sum := runner(map[string]Target{roleDN: target}, &out).Run(context.Background(), scripts)
+	if sum.Skipped != 1 || sum.Passed != 1 || !sum.OK() {
+		t.Errorf("summary %+v:\n%s", sum, out.String())
+	}
+	if !strings.Contains(out.String(), "SKIP r: needs a restart, which this run cannot make") {
+		t.Errorf("no skip line:\n%s", out.String())
+	}
+	if strings.Count(strings.Join(target.methods(), " "), "x") != 1 {
+		t.Errorf("calls %v: the skipped script ran", target.methods())
+	}
+}
+
 // TestRunnerSkips skips a script whose build or processes this run lacks.
 func TestRunnerSkips(t *testing.T) {
 	target := &scripted{answer: func(string, json.RawMessage, int) (string, error) { return `true`, nil }}
@@ -397,6 +538,29 @@ func TestParseScriptRefusals(t *testing.T) {
 		head + `[{"method": "x", "background": "h", "expect": {"result": true}}, {"join": "h"}]}`,
 		head + `[{"method": "x", "expect": {"result": {"$bad": 1}}}]}`,
 		head + `[{"method": "x"}], "cleanup": [{"method": "y", "expect": {"result": true}}]}`,
+		head + `[{"method": "x", "within_ms": -1}]}`,
+		head + `[{"sleep_ms": 5, "within_ms": 5}]}`,
+		head + `[{"method": "x", "background": "h", "within_ms": 5}, {"join": "h"}]}`,
+		head + `[{"method": "x", "background": "h"}, {"join": "h", "within_ms": 5}]}`,
+		head + `[{"method": "x"}], "cleanup": [{"method": "y", "within_ms": 5}]}`,
+		head + `[{"restart": "dn", "method": "x"}]}`,
+		head + `[{"restart": "dn", "params": {"a": 1}}]}`,
+		head + `[{"restart": "dn", "expect": {"result": true}}]}`,
+		head + `[{"restart": "dn", "expect": {"error": {}}}]}`,
+		head + `[{"restart": "dn", "save": {"a": "b"}}]}`,
+		head + `[{"restart": "dn", "wait_ms": 100}]}`,
+		head + `[{"restart": "dn", "within_ms": 100}]}`,
+		head + `[{"restart": "dn", "sleep_ms": 100}]}`,
+		head + `[{"restart": "dn", "background": "h"}]}`,
+		head + `[{"restart": "dn", "join": "h"}]}`,
+		head + `[{"restart": "dn", "on": "dn"}]}`,
+		head + `[{"restart": "cn"}]}`,
+		head + `[{"restart": "host"}]}`,
+		head + `[{"clean": true}]}`,
+		head + `[{"method": "x", "clean": true}]}`,
+		head + `[{"method": "x"}], "cleanup": [{"restart": "dn"}]}`,
+		head + `[{"method": "x", "background": "h"}, {"restart": "dn"}, {"join": "h"}]}`,
+		`{"name": "s", "doc": "d", "role": "cn", "setup": {}, "steps": [{"restart": "dn"}]}`,
 	} {
 		if _, err := ParseScript([]byte(c)); err == nil {
 			t.Errorf("loads: %s", c)
@@ -404,7 +568,11 @@ func TestParseScriptRefusals(t *testing.T) {
 	}
 	for _, c := range []string{
 		head + `[{"method": "dnvtest_io_status", "params": {"id": 1}, "wait_ms": 100}]}`,
+		head + `[{"method": "nvmf_get_subsystems", "wait_ms": 100, "within_ms": 50}]}`,
 		head + `[{"method": "x", "background": "h"}, {"sleep_ms": 5}, {"join": "h", "expect": {"error": {}}}]}`,
+		head + `[{"restart": "dn"}, {"restart": "dn", "clean": true, "note": "an orderly stop"}]}`,
+		head + `[{"method": "x", "background": "h"}, {"join": "h"}, {"restart": "dn"}]}`,
+		`{"name": "s", "doc": "d", "role": "cn", "setup": {"peer": true}, "steps": [{"restart": "dn"}, {"restart": "cn"}]}`,
 	} {
 		if _, err := ParseScript([]byte(c)); err != nil {
 			t.Errorf("refused: %s: %v", c, err)
@@ -446,6 +614,13 @@ func TestRunUsage(t *testing.T) {
 		}
 	}
 	var stdout, stderr bytes.Buffer
+	if rc := run([]string{"-build", "test", "-dn", "x", "-restart-cmd"}, &stdout, &stderr); rc != 2 ||
+		!strings.Contains(stderr.String(), "flag needs an argument: -restart-cmd") {
+		t.Errorf("-restart-cmd without its command: status %d, want 2 and the flag named (%s)",
+			rc, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
 	if rc := run([]string{"-list"}, &stdout, &stderr); rc != 0 ||
 		!strings.Contains(stdout.String(), "cn_mirror role=cn build=any peer=false") {
 		t.Errorf("-list: status %d:\n%s%s", rc, stdout.String(), stderr.String())
@@ -486,5 +661,57 @@ func TestProgramRunsAgainstSockets(t *testing.T) {
 	}
 	if rc := run([]string{"-build", "product", "-dn", filepath.Join(dir, "none.sock")}, &stdout, &stderr); rc != 2 {
 		t.Errorf("a socket nobody serves: status %d", rc)
+	}
+
+	// -restart-cmd: a restart step runs the command's words with the role
+	// and the mode, its output in the driver's; a script with a restart step
+	// is skipped without it, and a command that fails fails the step.
+	scripts := t.TempDir()
+	body := `{"name": "restarts", "doc": "d", "role": "dn", "setup": {}, "steps": [
+		{"method": "framework_wait_init", "expect": {"result": true}},
+		{"restart": "dn"},
+		{"restart": "dn", "clean": true},
+		{"method": "framework_wait_init", "expect": {"result": true}}]}`
+	if err := os.WriteFile(filepath.Join(scripts, "restarts.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := filepath.Join(scripts, "restart.sh")
+	args := cmd + ".args"
+	if err := os.WriteFile(cmd, []byte("echo \"restart-cmd: $*\"\necho \"$*\" >> \"$0.args\"\nexit ${RC:-0}\n"),
+		0o644); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"-build", "product", "-dn", socks[tgtfake.RoleDN], "-scripts", scripts}
+	stdout.Reset()
+	if rc := run(append(base, "-restart-cmd", "sh "+cmd), &stdout, &stderr); rc != 0 {
+		t.Fatalf("status %d:\n%s%s", rc, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"restart-cmd: dn kill", "ok   restarts#2 dn restart dn kill",
+		"restart-cmd: dn term", "ok   restarts#3 dn restart dn term", "SCRIPT restarts PASS"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, stdout.String())
+		}
+	}
+	if b, err := os.ReadFile(args); err != nil || string(b) != "dn kill\ndn term\n" {
+		t.Errorf("the command got %q (%v), want dn kill, then dn term", b, err)
+	}
+	stdout.Reset()
+	if rc := run(base, &stdout, &stderr); rc != 0 ||
+		!strings.Contains(stdout.String(), "SKIP restarts: needs a restart, which this run cannot make") {
+		t.Errorf("without -restart-cmd: status %d:\n%s", rc, stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := run(append(base, "-restart-cmd", " "), &stdout, &stderr); rc != 2 ||
+		!strings.Contains(stderr.String(), "-restart-cmd names no command") || stdout.Len() != 0 {
+		t.Errorf("a blank -restart-cmd against served sockets: status %d:\n%s%s", rc, stdout.String(),
+			stderr.String())
+	}
+	stdout.Reset()
+	t.Setenv("RC", "3")
+	if rc := run(append(base, "-restart-cmd", "sh "+cmd), &stdout, &stderr); rc != 1 ||
+		!strings.Contains(stdout.String(), "FAIL restarts#2 dn restart dn kill: restart: sh "+cmd+
+			" dn kill: exit status 3") {
+		t.Errorf("a failing command: status %d:\n%s", rc, stdout.String())
 	}
 }

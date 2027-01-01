@@ -67,10 +67,19 @@ type File struct {
 	On      string `json:"on,omitempty"`
 }
 
-// Step is one call and its expectation, or a pause (SleepMs, no Method).
+// Step is one call and its expectation, a pause (SleepMs, no Method), or the
+// end of a process and its start again (Restart, no Method).
 type Step struct {
 	// Note says what the step shows; it is printed with the step.
 	Note string `json:"note,omitempty"`
+	// Restart ends the process of this role ("dn" or "cn") and starts it
+	// again with the same role config, socket, core mask and memory; the
+	// steps after it go to the new instance. The aio files stay: they are
+	// the disks. A step with it has nothing else but Clean and Note.
+	Restart string `json:"restart,omitempty"`
+	// Clean ends the process with SIGTERM and wants its exit status 0;
+	// without it the process is killed (SIGKILL), as a crash ends it.
+	Clean bool `json:"clean,omitempty"`
 	// On is the process the call goes to: "dn" or "cn", default the role.
 	On string `json:"on,omitempty"`
 	// Method and Params are the call; Params absent sends no params member.
@@ -85,6 +94,11 @@ type Step struct {
 	// WaitMs repeats a read until its expectation holds, for at most this
 	// many milliseconds: the target settles some state in the background.
 	WaitMs int `json:"wait_ms,omitempty"`
+	// WithinMs bounds each try's answer: a call answered after this many
+	// milliseconds fails the step, whatever the answer, so that a target
+	// that stalls (its reactor waiting on itself) fails a script whose
+	// client would wait for it.
+	WithinMs int `json:"within_ms,omitempty"`
 	// SleepMs pauses the script; a step with it has no Method.
 	SleepMs int `json:"sleep_ms,omitempty"`
 	// Background sends the call and goes on without its answer, which a
@@ -257,13 +271,16 @@ func (s *Script) checkOn(on string) error {
 }
 
 func (s *Script) checkStep(st *Step, cleanup bool, tags map[string]bool) error {
+	if st.Restart != "" || st.Clean {
+		return s.checkRestart(st, cleanup, tags)
+	}
 	if err := s.checkOn(st.On); err != nil {
 		return err
 	}
 	if st.Join != "" {
 		if cleanup || st.Method != "" || st.SleepMs != 0 || len(st.Params) > 0 || st.WaitMs != 0 ||
-			st.Background != "" || st.On != "" {
-			return fmt.Errorf("a join step has no method, params, on, wait or sleep")
+			st.WithinMs != 0 || st.Background != "" || st.On != "" {
+			return fmt.Errorf("a join step has no method, params, on, wait, bound or sleep")
 		}
 		if !tags[st.Join] {
 			return fmt.Errorf("join %q names no earlier background call", st.Join)
@@ -273,7 +290,8 @@ func (s *Script) checkStep(st *Step, cleanup bool, tags map[string]bool) error {
 	}
 	if st.Method == "" {
 		if st.SleepMs <= 0 || len(st.Params) > 0 || st.Expect.Result != nil ||
-			st.Expect.Error != nil || st.WaitMs != 0 || len(st.Save) > 0 || st.Background != "" {
+			st.Expect.Error != nil || st.WaitMs != 0 || st.WithinMs != 0 || len(st.Save) > 0 ||
+			st.Background != "" {
 			return fmt.Errorf("a step without a method is a sleep_ms or a join and nothing else")
 		}
 		return nil
@@ -283,8 +301,8 @@ func (s *Script) checkStep(st *Step, cleanup bool, tags map[string]bool) error {
 	}
 	if st.Background != "" {
 		if cleanup || st.Expect.Result != nil || st.Expect.Error != nil || len(st.Save) > 0 ||
-			st.WaitMs != 0 {
-			return fmt.Errorf("a background call has no expectation, save or wait: its join has")
+			st.WaitMs != 0 || st.WithinMs != 0 {
+			return fmt.Errorf("a background call has no expectation, save, wait or bound: its join has")
 		}
 		if !nameRE.MatchString(st.Background) || tags[st.Background] {
 			return fmt.Errorf("background %q: a tag of its own, of lower-case letters, digits and _",
@@ -302,15 +320,53 @@ func (s *Script) checkStep(st *Step, cleanup bool, tags map[string]bool) error {
 		}
 	}
 	if cleanup {
-		if st.Expect.Result != nil || st.Expect.Error != nil || len(st.Save) > 0 || st.WaitMs != 0 {
-			return fmt.Errorf("a cleanup step has no expectation, save or wait")
+		if st.Expect.Result != nil || st.Expect.Error != nil || len(st.Save) > 0 || st.WaitMs != 0 ||
+			st.WithinMs != 0 {
+			return fmt.Errorf("a cleanup step has no expectation, save, wait or bound")
 		}
 		return nil
+	}
+	if st.WithinMs < 0 {
+		return fmt.Errorf("within_ms %d: a bound is positive", st.WithinMs)
 	}
 	if st.WaitMs < 0 || st.WaitMs > 0 && !pollable(st.Method) {
 		return fmt.Errorf("wait_ms repeats reads only, and %s is no read", st.Method)
 	}
 	return s.checkExpect(st)
+}
+
+// checkRestart holds a restart step to its rules: a step of its own, never in
+// the cleanup, never while a background call waits for its join (the end of
+// the process would drop that call), and of a process the script talks to.
+func (s *Script) checkRestart(st *Step, cleanup bool, tags map[string]bool) error {
+	switch {
+	case st.Restart == "":
+		return fmt.Errorf("clean belongs to a restart step")
+	case cleanup:
+		return fmt.Errorf("a restart is no cleanup step")
+	case st.Method != "" || len(st.Params) > 0 || st.Expect.Result != nil || st.Expect.Error != nil ||
+		len(st.Save) > 0 || st.WaitMs != 0 || st.WithinMs != 0 || st.SleepMs != 0 ||
+		st.Background != "" || st.Join != "" || st.On != "":
+		return fmt.Errorf("a restart step has no method, params, on, expectation, save, wait, " +
+			"bound, sleep, background or join")
+	case len(tags) > 0:
+		return fmt.Errorf("a restart while background calls %s wait for their join",
+			strings.Join(sortedKeys(tags), ", "))
+	}
+	if st.Restart != s.Role && (st.Restart != roleDN || !s.Setup.Peer) {
+		return fmt.Errorf("restart %q: the script's role, or dn with setup.peer", st.Restart)
+	}
+	return nil
+}
+
+// hasRestart says whether a step of the script ends and starts a process.
+func (s *Script) hasRestart() bool {
+	for _, st := range s.Steps {
+		if st.Restart != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // pollable says whether a step may repeat its call until the answer

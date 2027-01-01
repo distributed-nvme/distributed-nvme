@@ -13,11 +13,11 @@ design in its own way, `mirror/docs/DESIGN_ISSUES.md`.
 
 | Part | Size | What it is |
 |---|---|---|
-| The module (`mirror/module/`) | about 18,300 lines of C | The whole of `DESIGN.md`: on-disk format, start rule, IO path, owner threads, superblock writer, resync, fills, membership, orderly stop, lease and freeze, scrub, the 15 RPCs of section 13, `dnv_mirror_lease_flag` and `dnv_mirror_lease_valid_until` |
-| `dnv_tgt` (`app/dnv_tgt/`) | about 3,100 lines | An spdk_tgt-like application with the module, nvmf and bdev_nvme, plus test RPCs: pattern IO, a journaled load, a verify against the journal, raw block reads |
-| The RPC client (`python/dnv_rpc.py`) | about 580 lines | One method per `dnv_mirror_*` call (and per call of dnv's other modules), the chunked data bitmap, status helpers |
-| Unit tests (`mirror/test/unit/`) | about 10,200 lines | Seven CUnit programs, run on the build host |
-| VM test harness (`mirror/test/harness/`) | about 9,900 lines | Python and shell: SPDK processes, stand-ins for the contracts, the data checker, the module tests, the NVMe-oF scenarios, mutant runs, speed measurements |
+| The module (`mirror/module/`) | about 19,300 lines of C | The whole of `DESIGN.md`: on-disk format, start rule, IO path, owner threads, superblock writer, resync, fills, membership, orderly stop, lease and freeze, scrub, the 15 RPCs of section 13, `dnv_mirror_lease_flag` and `dnv_mirror_lease_valid_until` |
+| `dnv_tgt` (`app/dnv_tgt/`) | about 3,600 lines | An spdk_tgt-like application with the module, nvmf and bdev_nvme, plus its own RPCs (its identity and build, a probe read of one block of a bdev) and test RPCs: pattern IO, a journaled load, a verify against the journal, raw block reads |
+| The RPC client (`python/dnv_rpc.py`) | about 620 lines | One method per `dnv_mirror_*` call (and per call of dnv's other modules), the chunked data bitmap, status helpers |
+| Unit tests (`mirror/test/unit/`) | about 12,500 lines | Nine CUnit programs, run on the build host |
+| VM test harness (`mirror/test/harness/`) | about 10,400 lines | Python and shell: SPDK processes, stand-ins for the contracts, the data checker, the module tests, the NVMe-oF scenarios, mutant runs, speed measurements |
 
 How it is built:
 
@@ -110,8 +110,8 @@ How it is built:
 | What | Expected |
 |---|---|
 | Model (`model/sbmodel.py --mutants`, default limits) | Matches `model/README.md`; about 13 minutes and at most 2 GB of memory (13 min 05 s and 1.97 GB measured) |
-| Unit tests, debug build with ASan and UBSan | 7 programs, all pass with no sanitizer report and no leak: `format_ut` 25 tests, `io_ut` 16, `concurrency_ut` 13 (on SPDK's simulated threads), `dnvtest_ut` 12, `lease_ut` 13; `owner_ut` 20 scenario groups (it prints `all ok`), `fill_ut` 40 scenarios (it prints `ALL OK`) |
-| Module tests (`test_module.py`) | 31 tests, all pass |
+| Unit tests, debug build with ASan and UBSan | 9 programs, all pass with no sanitizer report and no leak: `format_ut` 32 tests, `io_ut` 16, `concurrency_ut` 13 (on SPDK's simulated threads), `dnvtest_ut` 12, `lease_ut` 13, `core_ut` 4 (the create on SPDK's bdev layer), `tgt_probe_ut` 8 (`dnv_tgt`'s probe RPC, on SPDK's simulated threads); `owner_ut` 21 scenario groups (it prints `all ok`), `fill_ut` 42 scenarios (it prints `ALL OK`) |
+| Module tests (`test_module.py`) | 37 tests, all pass |
 | NVMe-oF scenarios (`test_nvmf.py`) | 8 scenarios, all pass |
 | Sanitizers | No ASan, UBSan or leak report in any process log |
 | Mutant builds (`run_mutants.py --bdev-module mirror`) | 11 builds: 10 caught; `no_epoch_drain` missed, judged equivalent (`TEST_PLAN.md` 6) |

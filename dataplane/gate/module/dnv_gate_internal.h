@@ -60,6 +60,12 @@ extern struct spdk_log_flag SPDK_LOG_dnv_gate;
 
 #define DNV_GATE_BLOCK_SIZE_DEFAULT	4096u
 
+/* DESIGN 6: the key of the READ_MANY_WRITE_SHARED claim every read-write
+ * gate takes on its base, the bytes of "dnv_gate". Any non-zero value is a
+ * key, and no other module of dnv_tgt takes a shared claim, so gates share
+ * a base with each other only. */
+#define DNV_GATE_SHARED_CLAIM_KEY	0x646e765f67617465ULL
+
 #define DNV_GATE_ASSERT_APP()		assert(spdk_thread_is_app_thread(NULL))
 
 /* An NVMe status, type and code, in one word (DESIGN 7). */
@@ -71,6 +77,9 @@ extern struct spdk_log_flag SPDK_LOG_dnv_gate;
 #define DNV_GATE_ST_INTERNAL_ERROR	DNV_GATE_ST(SPDK_NVME_SCT_GENERIC, \
 					    SPDK_NVME_SC_INTERNAL_DEVICE_ERROR)
 #define DNV_GATE_ST_SUCCESS		DNV_GATE_ST(SPDK_NVME_SCT_GENERIC, SPDK_NVME_SC_SUCCESS)
+/* What a hold on no-space fails its queue with at its deadline (DESIGN 5.2). */
+#define DNV_GATE_ST_CAPACITY_EXCEEDED	DNV_GATE_ST(SPDK_NVME_SCT_GENERIC, \
+					    SPDK_NVME_SC_CAPACITY_EXCEEDED)
 
 /* ------------------------------------------------------------------ */
 /* Objects (DESIGN 3)                                                  */
@@ -111,6 +120,7 @@ enum dnv_gate_reason {
 	DNV_GATE_REASON_SUSPEND = 0,
 	DNV_GATE_REASON_ERROR,
 	DNV_GATE_REASON_BASE_REMOVED,
+	DNV_GATE_REASON_NO_SPACE,
 };
 
 /*
@@ -128,6 +138,7 @@ struct dnv_gate_pub {
 	uint16_t		over_st;	/* the hold's fail status (DESIGN 5.7) */
 	bool			hold_ok;
 	bool			hold_on_error;
+	bool			hold_on_no_space;
 	uint32_t		queue_limit;
 	const volatile int	*lease;		/* NULL: no lease */
 	const volatile uint64_t	*lease_until;	/* the lease's expiry; NULL when lease is */
@@ -176,6 +187,7 @@ struct dnv_gate_hold {
 struct dnv_gate_counters {
 	uint64_t		suspends;
 	uint64_t		holds;
+	uint64_t		holds_no_space;
 	uint64_t		replayed;
 	uint64_t		failed_deadline;
 	uint64_t		failed_age;
@@ -212,6 +224,53 @@ struct dnv_gate_waiter {
 	TAILQ_ENTRY(dnv_gate_waiter)	link;
 };
 
+/* ------------------------------------------------------------------ */
+/* Walks (dnv_gate_io.c; DESIGN 3 "Publish, then walk")                 */
+/* ------------------------------------------------------------------ */
+
+enum dnv_gate_walk_kind {
+	DNV_GATE_WALK_SYNC = 0,	/* copy the published record only */
+	DNV_GATE_WALK_BASE,	/* take a base channel where there is none (attach, R0, call-off) */
+	DNV_GATE_WALK_DRAIN,	/* put the base channel once the IO at the base ended (5.1) */
+	DNV_GATE_WALK_R1,	/* collect the held IO for a replay (5.3) */
+	DNV_GATE_WALK_R3,	/* end a replay: re-admit what queued since R1 */
+	DNV_GATE_WALK_FAIL,	/* fail held IO with a status */
+	DNV_GATE_WALK_RELEASE,	/* fail held IO with a status, then drain (5.5) */
+	DNV_GATE_WALK_RESET,	/* fail held IO with ABORTED (5.6) */
+	DNV_GATE_WALK_MODE,	/* fail the held IO the mode fails (set_mode) */
+	DNV_GATE_WALK_COUNT,	/* sum the IO in flight (get) */
+};
+
+struct dnv_gate_walk;
+typedef void (*dnv_gate_walk_done)(struct dnv_gate_walk *w);
+
+/*
+ * A walk over every channel of a gate. A transition's walks are parts of
+ * the gate (a drain's, a release's, a hold deadline's fail walk) or of the
+ * running resume (R0, R1, R3, the call-off), so that no transition
+ * allocates memory once it has started (DESIGN 3); such an object is
+ * embedded, and busy from its start to its end. Every other walk is
+ * allocated and freed at its end.
+ */
+struct dnv_gate_walk {
+	struct dnv_gate			*g;
+	enum dnv_gate_walk_kind		kind;
+	bool				embedded;	/* part of the gate or of its resume */
+	bool				busy;		/* embedded: started and not yet ended */
+	uint16_t			st;		/* FAIL, RELEASE: the status */
+	uint64_t			*counter;	/* FAIL, RELEASE: counted failures */
+	uint64_t			drain_id;	/* DRAIN, RELEASE */
+	bool				drain;		/* RELEASE: drain too */
+	uint64_t			sum;		/* COUNT */
+	uint64_t			last_seq;	/* a replay run */
+	struct spdk_bdev_io		*reset_io;	/* RESET: the reset */
+	struct spdk_thread		*reset_thread;
+	dnv_gate_walk_done		done;
+	void				*arg;
+	dnv_gate_cb			cb;		/* for the caller of the walk */
+	void				*cb_arg;
+};
+
 struct dnv_gate {
 	struct spdk_bdev		bdev;		/* ctxt = this; the io_device is this */
 	char				*name;
@@ -222,9 +281,13 @@ struct dnv_gate {
 	enum dnv_gate_state		state;
 	bool				attaching;	/* an attach's walk runs */
 	/* A hold message during the attach's walk, acted on at its end
-	 * (DESIGN 5.2). */
+	 * (DESIGN 5.2): an error other than no-space seen (attach_kept_error,
+	 * its first in attach_error) begins a hold on error, else the no-space
+	 * one (attach_no_space_error) a hold on no-space. */
 	bool				attach_kept;
+	bool				attach_kept_error;
 	struct dnv_gate_error		attach_error;
+	struct dnv_gate_error		attach_no_space_error;
 	bool				deleting;	/* delete or destruct started */
 	bool				destructing;	/* the bdev layer called destruct */
 	bool				unregistering;	/* spdk_bdev_unregister called */
@@ -246,6 +309,7 @@ struct dnv_gate {
 	uint16_t			mode_st_before;
 
 	bool				hold_on_error;
+	bool				hold_on_no_space;	/* DESIGN 1.9 */
 	uint32_t			hold_deadline_ms;
 	uint8_t				hold_sc;
 	uint32_t			queue_limit;
@@ -274,6 +338,13 @@ struct dnv_gate {
 	void				(*release_walked)(struct dnv_gate *g);	/* delete */
 
 	uint32_t			walks;		/* walks running */
+	/* The walks of a drain, of a release and of a hold deadline's fail
+	 * (DESIGN 3). One of a kind runs at a time but for a race a destroyed
+	 * channel allows (dnv_gate.c, gate_walk_obj): a site that finds its
+	 * object busy allocates one instead. */
+	struct dnv_gate_walk		drain_walk;
+	struct dnv_gate_walk		release_walk;
+	struct dnv_gate_walk		deadline_walk;
 	TAILQ_HEAD(, dnv_gate_waiter)	delete_waiters;
 	TAILQ_ENTRY(dnv_gate)		link;
 
@@ -336,24 +407,18 @@ struct dnv_gate_channel {
 	struct spdk_io_channel		*r1_ref;	/* R1's reference (DESIGN 5.3) */
 	struct dnv_gate_walk		*run_ack;	/* a replay run whose ack waits */
 	struct spdk_poller		*age_poller;
+	/* A hold message that could not be allocated (DESIGN 3): its error,
+	 * the channel's r1_gen and its kind, sent again by the age poller
+	 * while the channel holds IO. */
+	bool				hold_unsent;
+	struct dnv_gate_error		unsent_error;
+	uint64_t			unsent_gen;
+	bool				unsent_no_space;
 };
 
 /* ------------------------------------------------------------------ */
-/* Walks (dnv_gate_io.c; DESIGN 3 "Publish, then walk")                 */
+/* Resume and replay (DESIGN 5.3)                                       */
 /* ------------------------------------------------------------------ */
-
-enum dnv_gate_walk_kind {
-	DNV_GATE_WALK_SYNC = 0,	/* copy the published record only */
-	DNV_GATE_WALK_BASE,	/* take a base channel where there is none (attach, R0, call-off) */
-	DNV_GATE_WALK_DRAIN,	/* put the base channel once the IO at the base ended (5.1) */
-	DNV_GATE_WALK_R1,	/* collect the held IO for a replay (5.3) */
-	DNV_GATE_WALK_R3,	/* end a replay: re-admit what queued since R1 */
-	DNV_GATE_WALK_FAIL,	/* fail held IO with a status */
-	DNV_GATE_WALK_RELEASE,	/* fail held IO with a status, then drain (5.5) */
-	DNV_GATE_WALK_RESET,	/* fail held IO with ABORTED (5.6) */
-	DNV_GATE_WALK_MODE,	/* fail the held IO the mode fails (set_mode) */
-	DNV_GATE_WALK_COUNT,	/* sum the IO in flight (get) */
-};
 
 /* A replay run (DESIGN 5.3, R2): consecutive seq on one channel. */
 struct dnv_gate_run_ent {
@@ -373,28 +438,14 @@ struct dnv_gate_rsm {
 	bool			alloc_failed;
 	bool			r1_started;	/* R1's generation is published (DESIGN 5.2) */
 	bool			kept_hold;	/* a hold message during the replay */
+	bool			kept_error_seen;	/* one of an error other than no-space */
 	struct dnv_gate_error	kept_error;
+	struct dnv_gate_error	kept_no_space_error;
 	bool			draining_old;	/* the old base drains (a deadline applies) */
 	bool			from_suspending;	/* a call-off: the suspend already answered */
-};
-
-typedef void (*dnv_gate_walk_done)(struct dnv_gate_walk *w);
-
-struct dnv_gate_walk {
-	struct dnv_gate			*g;
-	enum dnv_gate_walk_kind		kind;
-	uint16_t			st;		/* FAIL, RELEASE: the status */
-	uint64_t			*counter;	/* FAIL, RELEASE: counted failures */
-	uint64_t			drain_id;	/* DRAIN, RELEASE */
-	bool				drain;		/* RELEASE: drain too */
-	uint64_t			sum;		/* COUNT */
-	uint64_t			last_seq;	/* a replay run */
-	struct spdk_bdev_io		*reset_io;	/* RESET: the reset */
-	struct spdk_thread		*reset_thread;
-	dnv_gate_walk_done		done;
-	void				*arg;
-	dnv_gate_cb			cb;		/* for the caller of the walk */
-	void				*cb_arg;
+	/* The walk of R0, R1, R3 and the call-off: they run one after the
+	 * other, each started in the done of the one before it or first. */
+	struct dnv_gate_walk	walk;
 };
 
 /* Gate thread. A walk of kind over every channel of g (NULL without
@@ -403,7 +454,20 @@ struct dnv_gate_walk {
  * written before the start. */
 struct dnv_gate_walk *dnv_gate_walk_new(struct dnv_gate *g, enum dnv_gate_walk_kind kind,
 					dnv_gate_walk_done done);
+/* Gate thread. The same on an embedded object, which must not be busy:
+ * zeroed and set; busy until its end, which does not free it. done(w) may
+ * start the same object again or free what holds it: nothing touches w
+ * after done. */
+void dnv_gate_walk_init(struct dnv_gate_walk *w, struct dnv_gate *g, enum dnv_gate_walk_kind kind,
+			dnv_gate_walk_done done);
 void dnv_gate_walk_start(struct dnv_gate_walk *w);
+
+/* calloc(1, size), for the module's walks, resumes and messages. */
+void *dnv_gate_zalloc(size_t size);
+#ifdef SPDK_UNIT_TEST
+/* Unit tests only: the next that many calls of dnv_gate_zalloc answer NULL. */
+extern int g_dnv_gate_ut_alloc_fail;
+#endif
 
 /* Gate thread. R2: send the run starting at rsm->pos to its channel's
  * thread; the ack calls dnv_gate_run_acked(g) on the gate thread. */
@@ -415,6 +479,7 @@ struct dnv_gate_hold_msg {
 	struct dnv_gate		*g;
 	struct dnv_gate_error	error;
 	uint64_t		r1_gen;		/* the channel's r1_gen when the IO failed */
+	bool			no_space;	/* the base answered no-space (DESIGN 5.2) */
 };
 void dnv_gate_on_hold(void *arg);		/* struct dnv_gate_hold_msg, freed there */
 void dnv_gate_drain_msg(void *arg);		/* the gate: a drain's count reached 0 */
@@ -532,6 +597,8 @@ struct dnv_gate_create_args {
 	const char		*base;		/* NULL: no base */
 	bool			has_hold_on_error;
 	bool			hold_on_error;
+	bool			has_hold_on_no_space;
+	bool			hold_on_no_space;
 	uint32_t		hold_deadline_ms;	/* 0: the default */
 	bool			has_hold_sc;
 	uint32_t		hold_sc;
@@ -548,6 +615,8 @@ int dnv_gate_create(const struct dnv_gate_create_args *args, struct dnv_gate **o
 struct dnv_gate_opts {
 	bool		has_hold_on_error;
 	bool		hold_on_error;
+	bool		has_hold_on_no_space;
+	bool		hold_on_no_space;
 	bool		has_hold_deadline_ms;
 	uint32_t	hold_deadline_ms;
 	bool		has_hold_sc;

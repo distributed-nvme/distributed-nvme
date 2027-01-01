@@ -33,9 +33,10 @@ const sptDrainSteps = 64
 //
 // It is SPD8's derivation in a loop, with no pass and no wake-up: read the
 // SpConf, take the first matching phase, commit it, repeat until the SpConf is
-// gone. Every step is one of the five model ops the worker calls, an SPD15
-// batch cut from a pool load as the worker cuts it, so what this asserts about
-// the END state is what the worker produces.
+// gone. Every step is one of the model ops the worker calls, an SPD15 batch
+// cut from a pool load as the worker cuts it and the SPD16 batch of every
+// listed migration, so what this asserts about the END state is what the
+// worker produces.
 //
 // A step that fails is fatal rather than retried: in a unit test there is no
 // "the world heals later" (SPD6), and a drain that cannot make progress is
@@ -64,6 +65,9 @@ func sptDrain(env *sptEnv, spName string) {
 			_, err = model.DrainSpRepairs(
 				env.ctx, env.cli, env.cid, shard, spId, spName,
 				model.SpDrainRepairBatch(sptLoad(env, spName)), env.cc)
+		case len(conf.GetMigrNameList()) > 0:
+			_, err = model.DrainSpMigrations(
+				env.ctx, env.cli, env.cid, shard, spId, spName, env.cc)
 		case len(conf.GetSliceIdList()) > 0:
 			_, _, err = model.DrainSpSlice(
 				env.ctx, env.cli, env.cid, shard, spId, spName,

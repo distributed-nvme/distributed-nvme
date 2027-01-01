@@ -590,21 +590,20 @@ func volLatchClone(env *volEnv, name string) {
 // TestCloneDrainConsequences pins what gateway.md, Clones, states for the
 // record — the things an operator or a script trips over, ALL of which follow
 // from the Clone key and its `clone_name_list` entry surviving until the final
-// STM:
+// STM, which the worker runs only once the primary reports the clone's
+// volume detached, or once the volume is deleted
+// (dnv-worker.md CLD14):
 //
 //   - the name is NOT reusable until then;
-//   - `DeleteStoragePool` keeps refusing while any clone drains, and the
-//     thin-device refusal is the one a caller meets (architecture.md,
-//     Clones), so this test lifts the td name out to reach the clones row
-//     (`still holds 1 clones`);
-//   - the DESTINATION thin device is held too: `DeleteThinDevice` of it
-//     refuses — so abandoning a clone is
-//     delete-clone, poll until gone, then delete-td / delete-sp;
+//   - the DESTINATION thin device of a clone that is not deleting is held:
+//     `DeleteThinDevice` of it refuses;
+//   - the destination of a DELETING clone is not: its delete is accepted, and
+//     it is what ends a wait for a detach that never comes (a pool with no
+//     primary, a volume opened without its source) — so abandoning a clone is
+//     delete-clone, then poll until gone, or delete its volume;
+//   - `DeleteStoragePool` keeps refusing while any clone drains, its clones
+//     row (`still holds 1 clones`) standing after the volume went;
 //   - and every one of them resumes the instant the drain finishes.
-//
-// The td half is the one a reader is most likely to miss, and the one with the
-// worst shape: deleting the half-hydrated destination is the natural next step
-// after abandoning a clone, and it is the step that fails first.
 func TestCloneDrainConsequences(t *testing.T) {
 	env := newVolEnv(t)
 	env.putTd("dst", 900, 0, true)
@@ -646,43 +645,50 @@ func TestCloneDrainConsequences(t *testing.T) {
 	}
 	volCreateClone(env, "clone-a", "dst")
 	volAppendBm(env, "clone-a", 0, 0)
-	volLatchClone(env, "clone-a")
 
-	volWantCode(t, createClone(), codes.AlreadyExists)
+	// A live clone holds its destination.
 	msg := volWantCode(t, deleteTd(), codes.FailedPrecondition)
 	if msg != "thin device dst is the destination of clone clone-a" {
-		t.Errorf("the td refusal must name the draining clone: got %q", msg)
+		t.Errorf("the td refusal must name the clone: got %q", msg)
 	}
 
-	// The five-list precondition is unchanged; what changed is how long the
-	// name stays. It returns on the FIRST non-empty list, and the destination
-	// td is one, so the td name is lifted out for this one call — otherwise
-	// the assertion below would pass just as happily with the clones row
-	// deleted from the check outright.
-	conf := env.spConf()
-	held := conf.GetTdNameList()
-	conf.TdNameList = nil
-	env.putSpConf(conf)
+	volLatchClone(env, "clone-a")
+	volWantCode(t, createClone(), codes.AlreadyExists)
+	// A latched clone does not: its volume's delete is accepted, and the
+	// clone's record stays until the drain's final STM.
+	if err := deleteTd(); err != nil {
+		t.Fatalf("DeleteThinDevice of a deleting clone's destination: %v",
+			err)
+	}
+	if !env.exists(model.CloneKey(env.cid, volSpId, "clone-a"), &pb.Clone{}) {
+		t.Fatalf("the volume's delete removed the clone's record")
+	}
 	msg = volWantCode(t, deleteSp(), codes.FailedPrecondition)
 	if want := `storage pool "` + volSpName + `" still holds 1 clones`; msg !=
 		want {
 		t.Errorf("sp refusal: got %q, want %q", msg, want)
 	}
-	conf = env.spConf()
-	conf.TdNameList = held
-	env.putSpConf(conf)
 
 	volDrainClone(env, "clone-a")
 
-	// All three resume together, because all three read the same list.
+	// All of them resume together, because all of them read the same list.
+	env.putTd("dst", 901, 0, true)
 	if err := createClone(); err != nil {
 		t.Fatalf("CreateClone after the drain: %v", err)
 	}
-	volLatchClone(env, "clone-a")
-	volDrainClone(env, "clone-a")
-	if err := deleteTd(); err != nil {
-		t.Fatalf("DeleteThinDevice after the drain: %v", err)
+	msg = volWantCode(t, deleteTd(), codes.FailedPrecondition)
+	if msg != "thin device dst is the destination of clone clone-a" {
+		t.Errorf("the td refusal must name the new clone: got %q", msg)
 	}
+	// The volume's delete ends the wait: the worker drains a clone whose
+	// volume is gone, and the pool then deletes.
+	volLatchClone(env, "clone-a")
+	if err := deleteTd(); err != nil {
+		t.Fatalf("DeleteThinDevice of the latched clone's destination: %v",
+			err)
+	}
+	volWantCode(t, deleteSp(), codes.FailedPrecondition)
+	volDrainClone(env, "clone-a")
 	if err := deleteSp(); err != nil {
 		t.Fatalf("DeleteStoragePool after the drain: %v", err)
 	}

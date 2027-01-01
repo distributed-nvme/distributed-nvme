@@ -17,7 +17,8 @@ The record holds dnv's objects under dnv's names:
                volumes (td): [{id, name, size, created {slice: bool}, snapshot_of, torn}],
                subsystems: [{id (ss_id), nqn, serial, hosts, namespaces: [{id, idx, td, uuid,
                              nguid, parked}]}]}
-      group (= one dnv_mirror) {id, kind meta|data, uuid, data_size, created, force, legs}
+      group (= one dnv_mirror) {id, kind meta|data, uuid, data_size, created, force,
+                                forced_term, legs}
         leg {id, state, role, replaces, hold, uuid, side {id, dn, size, provisioned}}
 
 Legs. A leg's role is the worker's intent, which the scripted worker hands the primary's CN
@@ -31,10 +32,14 @@ slot's (healthy, out, filling, failing, removed) or absent (no slot). The agent 
 joining leg done (role member), and a leg the mirror no longer holds gone (the record drops
 it); the CN's sweep then detaches its controller and its DN drops its export and side.
 A group's force {term, legs, by, at} is a person's confirmation of one forced start
-(confirm_forced_start): valid only for that term, consumed by the start's report. A group's
-lineage_ok (confirm_lineage_wipe) is a person's confirmation of the wipe of legs another
-lineage wrote, each with the forced-start record seen: valid only for that term, each leg's
-entry consumed by the agent's report 'lineage_wiped'.
+(confirm_forced_start): valid only for that term, consumed by the primary's report that its
+node force-started the group at that term. A group's forced_term is the term of its last forced
+start that acted (dnv's Group.forced_term): raised from the same report (never lowered, never
+above the pool's term), handed to every request, and the primary refuses an ordinary start of
+the group whose newest superblock is older. A group's lineage_ok (confirm_lineage_wipe) is a
+person's confirmation of the wipe of legs another lineage wrote, each with the forced-start
+record seen: valid only for that term, each leg's entry consumed by the agent's report
+'lineage_wiped'.
 
 Ids: DN, CN and pool ids from per-cluster counters starting at 1; every per-pool object
 (cntlr, slice, group, leg, side, volume, subsystem, namespace) from the pool's one counter
@@ -177,6 +182,7 @@ class Group:
     created: bool = False
     legs: List[Leg] = field(default_factory=list)
     force: Optional[dict] = None        # {term, legs, by, at}: one forced start confirmed
+    forced_term: int = 0                # the term of the last forced start that acted
     # lineage_ok: {term, legs: [{id, forced_term, forced_generation}], by, at}: a person
     # confirmed the wipe of legs another lineage wrote whose superblock carries that forced-start
     # record; for that term only, each leg's entry used once (report 'lineage_wiped')
@@ -206,7 +212,8 @@ class Volume:
     torn: int = 0               # how many times a torn snapshot of it was deleted (retaken)
     # the destination of a clone: {'src_pool', 'src_sp', 'xfer', 'nqn', 'nsid', 'paths':
     # [{'addr', 'port'}], 'has_data': {slice idx (str): [[start cluster, count], ...]},
-    # 'detached': bool} (add_clone)
+    # 'detached': bool, 'parented': bool, 'deleting': bool} (add_clone; set_clone_parented,
+    # latch_clone)
     clone: Optional[dict] = None
 
 
@@ -248,6 +255,9 @@ class Pool:
     deadline_ms: int = DEADLINE_MS
     hold_ms: int = HOLD_MS
     rate_mib_s: int = 0
+    # the pool's own growth mark (store_conf.low_water_mark_pct; above 100: no auto-grow); 0
+    # keeps the relay's (pbconv.bdev_conf)
+    low_water_mark_pct: int = 0
     stripe_unit: int = sz.STRIPE_DEFAULT_UNIT     # dnv's FitStripe (no stripe at 1 slice)
     md_inline: bool = False         # no metadata group: d0 holds the metadata (sizes.py)
     next_id: int = 1
@@ -275,7 +285,8 @@ def _leg(d):
 def _group(d):
     return Group(id=d['id'], kind=d['kind'], uuid=d['uuid'], data_size=d['data_size'],
                  created=d.get('created', False), legs=[_leg(x) for x in d.get('legs', [])],
-                 force=d.get('force'), lineage_ok=d.get('lineage_ok'))
+                 force=d.get('force'), forced_term=int(d.get('forced_term', 0)),
+                 lineage_ok=d.get('lineage_ok'))
 
 
 def _has_data(has_data):
@@ -594,7 +605,8 @@ class Record:
     def create_pool(self, name, cns, dns=None, legs=3, data_size=256 * sz.MiB,
                     max_data_groups=4, ratio=sz.MD_RATIO, slices=1, lease_ms=LEASE_MS,
                     deadline_ms=DEADLINE_MS, hold_ms=HOLD_MS, rate_mib_s=0, primary=True,
-                    cluster_size=sz.CLUSTER_SIZE, md_inline=False, slot_base=0):
+                    cluster_size=sz.CLUSTER_SIZE, md_inline=False, slot_base=0,
+                    low_water_mark_pct=0):
         """Allocate a pool: one cntlr per CN in cns (slots 0, 1, ...), then per slice its
         metadata group and data group 0, each with `legs` legs on the first `legs` DNs of dns
         (default: every DN in id order). primary: promote the first cntlr (term 1). slices: 1
@@ -603,7 +615,7 @@ class Record:
         follow it (sizes.SliceSizes). md_inline (the perf kit's): no metadata group; data group
         0 of D + md_size holds the store's metadata region. slot_base: the first cntlid
         slot, so that two pools that share an NQN (a live migration's) have disjoint cntlid
-        ranges."""
+        ranges. low_water_mark_pct: the pool's own growth mark, 0 for the relay's."""
         if not names.valid_user_name(name):
             raise RecordError('bad pool name %r' % (name,))
         try:
@@ -628,7 +640,7 @@ class Record:
                  max_growable_size=s.max_growable_size, region_size=s.region_size,
                  cluster_size=s.cluster_size, lease_ms=lease_ms, deadline_ms=deadline_ms,
                  hold_ms=hold_ms, rate_mib_s=rate_mib_s, stripe_unit=unit,
-                 md_inline=bool(md_inline))
+                 md_inline=bool(md_inline), low_water_mark_pct=int(low_water_mark_pct))
         self.next_sp += 1
         for slot, c in enumerate(cns, start=slot_base):
             p.cntlrs.append(Cntlr(self._id(p), c.id, slot))
@@ -905,12 +917,14 @@ class Record:
         made), 'volume' (volume obj_id made in slice slc), 'side' (a side ready); the leg
         reports: 'leg' (leg obj_id's uuid, state, and role member once its add or replace is
         done: keywords), 'leg_gone' (the mirror no longer holds leg obj_id: the record drops
-        it), 'forced' (group obj_id's forced start was tried: its confirmation is consumed;
-        keyword term), 'lineage_wiped' (a leg of group obj_id wiped on a person's lineage
-        confirmation: its entry is consumed; keyword leg); the snapshot reports: 'snapshot'
-        (snapshot volume obj_id made in every slice, at one instant: one change, never a partial
-        set) and 'torn' (a torn snapshot of volume obj_id deleted; it is taken again); and
-        'clone_detached' (every slice's lvol of clone volume obj_id detached from its source)."""
+        it), 'forced' (group obj_id's forced start acted at the confirmation's term: the
+        confirmation is consumed; keyword term), 'forced_term' (group obj_id's forced start
+        acted at keyword term: its forced_term is raised to it, never lowered), 'lineage_wiped' (a
+        leg of group obj_id wiped on a person's lineage confirmation: its entry is consumed; keyword
+        leg); the snapshot reports: 'snapshot' (snapshot volume obj_id made in every slice, at one
+        instant: one change, never a partial set) and 'torn' (a torn snapshot of volume obj_id
+        deleted; it is taken again); and 'clone_detached' (every slice's lvol of clone volume obj_id
+        detached from its source)."""
         if kind == 'snapshot':
             return self.set_snapshot_created(pool, obj_id)
         if kind == 'torn':
@@ -929,6 +943,8 @@ class Record:
             return self._report_leg_gone(pool, obj_id)
         if kind == 'forced':
             return self._report_forced(pool, obj_id, kw.get('term'))
+        if kind == 'forced_term':
+            return self._report_forced_term(pool, obj_id, kw['term'])
         if kind == 'lineage_wiped':
             return self._report_lineage_wiped(pool, obj_id, kw.get('leg'))
         if kind == 'clone_detached':
@@ -976,6 +992,14 @@ class Record:
         g = self.group(p, group)
         if g.force is not None and (term is None or int(g.force['term']) == int(term)):
             g.force = None
+            self._changed(p)
+        return g
+
+    def _report_forced_term(self, pool, group, term):
+        p = self.pool(pool)
+        g = self.group(p, group)
+        if int(term) > g.forced_term:
+            g.forced_term = int(term)
             self._changed(p)
         return g
 
@@ -1053,8 +1077,8 @@ class Record:
                 and v.clone.get('src_sp') == _h(p.id) and v.clone.get('xfer') == _h(s.id)]
 
     def remove_transfer(self, pool, xfer):
-        """The transfer's export goes, refused while a clone of it is not detached (its source
-        would go under it)."""
+        """The transfer's export goes, refused while a clone of it is not detached, latched for
+        deletion or not (its source would go under it)."""
         p = self.pool(pool)
         s = self.subsystem(p, xfer)
         if s.transfer is None:
@@ -1093,7 +1117,7 @@ class Record:
         v.clone = {'src_pool': q.name, 'src_sp': _h(q.id), 'xfer': _h(xs.id), 'nqn': xs.nqn,
                    'nsid': 1, 'paths': paths, 'size': src.size,
                    'has_data': None if has_data is None else _has_data(has_data),
-                   'detached': False}
+                   'detached': False, 'parented': False, 'deleting': False}
         self._changed(p)
         return v
 
@@ -1117,6 +1141,49 @@ class Record:
             raise RecordError('volume %s is not a clone' % v.name)
         v.clone['detached'] = bool(value)
         self._changed(p)
+
+    def set_clone_parented(self, pool, td):
+        """The primary reported every slice's lvol of clone volume td an esnap clone of its
+        source (dnv's SetCloneParented, CloneInfo.parented): the copy started, and the agent
+        detaches the clone only once its request says so. Never cleared; nothing is written for
+        a clone that is parented already or latched for deletion. True when it wrote."""
+        p = self.pool(pool)
+        v = self.volume(p, td)
+        if v.clone is None:
+            raise RecordError('volume %s is not a clone' % v.name)
+        if v.clone.get('parented') or v.clone.get('deleting'):
+            return False
+        v.clone['parented'] = True
+        self._changed(p)
+        return True
+
+    def latch_clone(self, pool, td):
+        """A clone deleted with force (dnv's DeleteClone with force, LatchClone): its record
+        flagged deleting, one way. It stays in the requests, flagged, until the primary reports
+        it detached (set_clone_detached): the agent stops its copy and detaches every slice's
+        lvol from the source without the final check, so that the volume keeps the clusters
+        copied and reads zeros in the others. True when it wrote."""
+        p = self.pool(pool)
+        v = self.volume(p, td)
+        if v.clone is None:
+            raise RecordError('volume %s is not a clone' % v.name)
+        if v.clone.get('deleting'):
+            return False
+        v.clone['deleting'] = True
+        self._changed(p)
+        return True
+
+    def forget_clone(self, pool, td):
+        """The clone of volume td dropped from the record with no detach (a record changed by
+        hand: no path of dnv's leads there): the volume stays, a plain volume of the requests,
+        whose lvols are still esnap clones of a source no request names. The clone's record."""
+        p = self.pool(pool)
+        v = self.volume(p, td)
+        if v.clone is None:
+            raise RecordError('volume %s is not a clone' % v.name)
+        c, v.clone = v.clone, None
+        self._changed(p)
+        return c
 
     def add_volume(self, pool, name, size, snapshot_of=None):
         """A thin volume, or (snapshot_of: an origin volume) a snapshot volume of it: the

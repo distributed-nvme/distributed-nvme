@@ -1,5 +1,5 @@
 // The worker half of the sp drain (dnv-worker.md, The sp drain, rules
-// SPD1-SPD15).
+// SPD1-SPD16).
 //
 // DeleteStoragePool LATCHES the SP, committing `deleting = true` plus one
 // SpRev bump (SPD3/SPD4). The staged teardown that follows is the sp
@@ -58,27 +58,30 @@ const (
 )
 
 // The "phase" attribute of the three records: SPD8's D1, the SPD15
-// batches, D2 and D3.
+// batches, the SPD16 batch, D2 and D3.
 const (
-	drainPhaseCntlrs  = "cntlrs"
-	drainPhaseRepairs = "repairs"
-	drainPhaseSlice   = "slice"
-	drainPhaseFinal   = "final"
+	drainPhaseCntlrs     = "cntlrs"
+	drainPhaseRepairs    = "repairs"
+	drainPhaseMigrations = "migrations"
+	drainPhaseSlice      = "slice"
+	drainPhaseFinal      = "final"
 )
 
 // drainStep runs exactly ONE step of the drain of a latched SP (SPD6). The
 // pass's deleting branch and the drain's wake-up (drainTick) both call it,
 // each with the state it loaded and the cluster conf its gate let through,
-// which an SPD15 batch and a D2 batch need for the DN capacity keys they
-// maintain.
+// which an SPD15 batch, the SPD16 batch and a D2 batch need for the DN
+// capacity keys they maintain.
 //
 // SPD8's derivation, first match wins, from the freshly loaded SpConf alone:
 //
 //  1. `cntlr_id_list` non-empty    → D1, every cntlr at once;
 //  2. `repair_name_list` non-empty → one repair batch (SPD15);
-//  3. `slice_id_list` non-empty    → D2, one batch on the LOWEST listed
+//  3. `migr_name_list` non-empty   → one migration batch, every listed
+//     migration (SPD16);
+//  4. `slice_id_list` non-empty    → D2, one batch on the LOWEST listed
 //     slice id;
-//  4. otherwise                    → D3, the final keys.
+//  5. otherwise                    → D3, the final keys.
 //
 // The list decides the phase; the SPD15 batch itself is cut from the
 // records the same load read (model.SpDrainRepairBatch), so that every
@@ -125,6 +128,21 @@ func (w *spWorker) drainStep(
 		w.drainStepped(ctx, drainPhaseRepairs, removed > 0,
 			slog.Any("rep_names", batch),
 			slog.Int("rep_cnt", removed),
+		)
+	case len(conf.GetMigrNameList()) > 0:
+		names := conf.GetMigrNameList()
+		removed, err := ops.drainSpMigrations(
+			ctx, w.cid, w.shard, w.spId, w.desired.handle, cc,
+		)
+		if err != nil {
+			w.drainFailed(ctx, drainPhaseMigrations, err,
+				slog.Any("migr_names", names),
+			)
+			return
+		}
+		w.drainStepped(ctx, drainPhaseMigrations, removed > 0,
+			slog.Any("migr_names", names),
+			slog.Int("migr_cnt", removed),
 		)
 	case len(conf.GetSliceIdList()) > 0:
 		sliceId := sortedIds(conf.GetSliceIdList())[0]

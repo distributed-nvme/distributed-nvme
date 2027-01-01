@@ -4,7 +4,7 @@ What must be tested before the mirror is trusted, and how. The mirror's
 tests follow it: the unit tests in `mirror/test/unit/` (section 3), and
 the module tests, NVMe-oF scenarios and mutant builds of the harness in
 `mirror/test/harness/` (sections 4 to 6), whose README maps each test to
-its item here and adds module tests 28 to 31. A multipath leg is out of
+its item here and adds module tests 28 to 37. A multipath leg is out of
 scope ([docs/DECISIONS.md](../../docs/DECISIONS.md) row 86): a leg moves by
 the mirror's replace (5.7). One item is not tested as written: the full
 stack (5.8), for which the harness runs a stand-in, an lvol store directly on one
@@ -37,25 +37,43 @@ threads) for the parts that need no IO:
 - Superblock encode and decode, CRC, the slot of each generation, choosing
   the valid newest slot, refusing a larger major version, the fork check.
 - The answer of `dnv_mirror_read_superblock` (`DESIGN.md` 13): the reason
-  of each slot that does not decode, and the whole JSON object of a valid
-  and an invalid slot, always both slots in slot order.
+  of each slot that does not decode, a slot whose read failed (`unread`),
+  and the whole JSON object of a valid and an invalid slot, always both
+  slots in slot order; the choice of a leg's superblock when one slot was
+  not read.
 - The start rule, from a table of cases: every leg present; a healthy leg
   missing; the newest superblock on one leg only; a removed leg passed; a
   leg whose UUID is not in the newest superblock's member table; two legs
   with the same UUID; a smaller term; a start whose first superblock fails
-  on a leg (the start fails).
+  on a leg (the start fails). Beside the table: the expected array UUID (a
+  leg of another array named whatever the other legs carry); a leg with a
+  slot that was not read, kept healthy only by a forced start that keeps it
+  alone; the floor of the group's last forced start; the layout checks the
+  start and its dry run share.
 - The forced start: its healthy set (the given legs the newest superblock
   calls healthy); refused with a term that is not larger than every term
   on its legs; refused when no given leg is healthy in it; always unclean.
 - Each kind of superblock change and its targets (`DESIGN.md` 6.3), the
-  anchor rule, the retry after a partial failure, and a remove's two
+  anchor rule, the retry after a partial failure (never in the slot of the
+  durable superblock, so a torn retry leaves it), and a remove's two
   writes with a crash between them.
 - A re-add refused for a leg whose superblock is not older than the
-  mirror's.
+  mirror's; a re-add, an add and a replace refused for a leg with a slot
+  that was not read; a fill whose last healthy leg cannot be read stops
+  and records where.
 - Saved-map area encode and decode, and every reason to ignore it,
   including an out leg whose superblock is newer than the orderly stop.
 - Create with `wipe` over legs whose slot A holds an old array's
   superblock with a larger key.
+- The create's zeroing of the start of the data area (`DESIGN.md` 7.1
+  step 3): how much (`format_ut`, `dnv_create_zero_blocks`), and the create
+  itself on SPDK's real bdev layer over RAM legs (`core_ut`, which
+  includes `dnv_mirror_core.c` and SPDK's `bdev.c` and polls the module's
+  owner threads): the first 1 MiB of every leg's data area zeroed and the
+  next block kept, the Write Zeroes before every superblock write, the
+  same through the bdev layer's emulation for legs without Write Zeroes, a
+  leg that fails it (-EIO and its text, no superblock written, nothing
+  registered), and a create refused before its writes writing nothing.
 - The concurrency rules (`DESIGN.md` 14) on simulated threads: barrier
   handshake with separate write and read counts, epoch drain,
   bitmap-before-mask, durable-before-release, writes parked until a
@@ -153,6 +171,15 @@ checks the data and the mirror's status afterwards:
     refused): a crash during its fill must not start from it.
 27. A fill under a steady read load on the same regions finishes (reads do
     not starve a copy barrier).
+
+The harness adds module test 37 for the create's zeroing (`DESIGN.md` 7.1
+step 3): legs holding a pattern over the first 272 blocks of their data
+area read zeros in the first 256 after a create and the pattern after them,
+the mirror reads zeros in its first 1 MiB, and a create refused for want of
+`wipe` leaves the pattern. A zeroing that fails is not tested there (malloc
+has Write Zeroes, which the error bdev does not fail); `core_ut` and the
+repository's conformance script `cn_test_mirror_zero` (an aio leg without
+Write Zeroes under an error bdev) test it.
 
 ## 5. NVMe-oF tests on the VM
 

@@ -2,6 +2,7 @@ package cnagent
 
 import (
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -73,14 +74,26 @@ func TestCtaStoreLoadBeforeCreate(t *testing.T) {
 				pb.ResStatus_RES_STATUS_OK, pb.ResReason_RES_REASON_NONE)
 		})
 	}
+	// Every answer but "no valid store" on a slice never created, and a load
+	// with no answer, is the row of a failed step, with no reason, which the
+	// verdict names so that the request is sent again; nothing is created,
+	// and the next pass loads again before it creates.
+	refusal := func(e syscall.Errno) tgtfake.Fault {
+		return tgtfake.Fault{Code: -int(e)}
+	}
 	for _, f := range []struct {
 		name  string
 		fault tgtfake.Fault
 	}{
-		{"never created, the load refused", tgtfake.Fault{
-			Code: -int(syscall.EIO)}},
+		{"never created, the load refused", refusal(syscall.EIO)},
 		{"never created, the load unanswered", tgtfake.Fault{
 			Code: -int(syscall.EIO), NoAnswer: true}},
+		{"never created, ENODEV", refusal(syscall.ENODEV)},
+		{"never created, EINVAL", refusal(syscall.EINVAL)},
+		{"never created, ENXIO", refusal(syscall.ENXIO)},
+		{"never created, EEXIST", refusal(syscall.EEXIST)},
+		{"never created, EBUSY", refusal(syscall.EBUSY)},
+		{"never created, ENOMEM", refusal(syscall.ENOMEM)},
 	} {
 		t.Run(f.name, func(t *testing.T) {
 			w := ctaNew(t, 5)
@@ -92,16 +105,30 @@ func TestCtaStoreLoadBeforeCreate(t *testing.T) {
 				nil); len(c) != 0 {
 				t.Fatalf("a create on a load that did not say no store: %v", c)
 			}
-			if s := r.GetCntlrInfo().GetSliceIdToStore()[testSlice]; s.GetStatus() ==
-				pb.ResStatus_RES_STATUS_OK {
-				t.Fatalf("store row %v", s)
+			if ctaSeq(t, w.harness, tgt.MethodBdevLvolLoadLvstore, nil) == 0 {
+				t.Fatal("no load")
+			}
+			ctaStatus(t, "store", r.GetCntlrInfo().GetSliceIdToStore()[testSlice],
+				pb.ResStatus_RES_STATUS_ERROR, pb.ResReason_RES_REASON_NONE)
+			if s := r.GetCntlrInfo().GetSliceIdToStore()[testSlice]; s.GetReason() !=
+				pb.ResReason_RES_REASON_NONE {
+				t.Fatalf("store row %v, want no reason", s)
+			}
+			if d := r.GetAgentReply().GetDetails(); !strings.Contains(d, n.store+": ") ||
+				!strings.Contains(d, "a re-sent syncup runs the step again") {
+				t.Fatalf("the verdict does not name the store: %v", r.GetAgentReply())
 			}
 			ref.Remove()
 			w.fake.ResetCalls()
 			ctaUp(t, w.harness, fenceAll(cntlrReq(3, 5, true)))
+			load := ctaSeq(t, w.harness, tgt.MethodBdevLvolLoadLvstore,
+				map[string]any{"bdev_name": n.concat})
+			create := ctaSeq(t, w.harness, tgt.MethodBdevLvolCreateLvstore,
+				map[string]any{"bdev_name": n.concat})
 			if c := ctaCalls(t, w.harness, tgt.MethodBdevLvolCreateLvstore,
-				nil); len(c) != 1 {
-				t.Fatalf("creates %v once the load says no store", c)
+				nil); len(c) != 1 || load == 0 || create < load {
+				t.Fatalf("load %d, creates %v once the load says no store",
+					load, c)
 			}
 		})
 	}
@@ -127,11 +154,117 @@ func TestCtaStoreLoadBeforeCreate(t *testing.T) {
 	})
 }
 
-// A store of another name on the slice's concat is a deleted pool's
-// leftover on reused extents when the slice was never created: it is
-// unloaded without writing (abandon), then the slice's store is created. On
-// a created slice it is an error row (STORE_LOAD_FAILED), and nothing is
-// created or unloaded over it.
+// A slice never created whose metadata legs carry what a deleted pool left
+// on reused extents (another array's superblock, and a data region with the
+// image of a store whose name the node has loaded): the metadata mirror is
+// created with wipe, and its create zeroes the start of its data area, so
+// the first load of the concat answers "no valid store" and the store is
+// created in the same converge; nothing is unloaded.
+func TestCtaNewSliceOverAStaleStoreImage(t *testing.T) {
+	n := ctaNamesOf()
+	w := ctaNew(t, 5)
+	const stale = "lvs_reused"
+	w.fake.Media().AddFile("/stale", 16<<20, 4096)
+	if _, err := w.client.BdevAioCreate(w.ctx, tgt.BdevAioCreateParams{
+		Name: "stale", Filename: "/stale"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.client.BdevLvolCreateLvstore(w.ctx,
+		tgt.BdevLvolCreateLvstoreParams{BdevName: "stale", LvsName: stale,
+			ClusterSz: 1 << 20, ClearMethod: "none"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range testLegs[testMdGrp] {
+		if err := w.dn.PlantStoreImage("dk"+idKey(id), stale); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.fake.ResetCalls()
+	r := ctaSyncup(t, w.harness, fenceAll(cntlrReq(2, 5, true)))
+	if c := ctaCalls(t, w.harness, tgt.MethodDnvMirrorCreate,
+		map[string]any{"name": n.md, "wipe": true}); len(c) != 1 {
+		t.Fatalf("creates of the metadata mirror with wipe: %v", c)
+	}
+	var loads []tgtfake.Call
+	for _, c := range w.fake.Calls() {
+		if c.Method == tgt.MethodBdevLvolLoadLvstore {
+			loads = append(loads, c)
+		}
+	}
+	if len(loads) != 1 || loads[0].Code != -int(syscall.EILSEQ) {
+		t.Fatalf("loads %v, want one answered EILSEQ", loads)
+	}
+	create := ctaSeq(t, w.harness, tgt.MethodBdevLvolCreateLvstore,
+		map[string]any{"bdev_name": n.concat, "lvs_name": n.store})
+	if create < loads[0].Seq {
+		t.Fatalf("load %d, create %d: %v", loads[0].Seq, create, ctaMuts(w.harness))
+	}
+	ctaStatus(t, "store", r.GetCntlrInfo().GetSliceIdToStore()[testSlice],
+		pb.ResStatus_RES_STATUS_OK, pb.ResReason_RES_REASON_NONE)
+	if slices.Contains(ctaMuts(w.harness), tgt.MethodBdevLvolUnloadLvstore) {
+		t.Fatalf("an unload over the new slice: %v", ctaMuts(w.harness))
+	}
+}
+
+// A store whose create was cut short before its last write: the first
+// converge of a new slice loses its store create unanswered (a failed store
+// row), what such a create leaves is planted on the slice's concat, and the
+// CN's dnv_tgt restarts. The next converge starts the mirrors and creates
+// none, the load answers "no valid store" (EILSEQ), one store create follows
+// it, the store's row reads OK and the made file names the store.
+func TestCtaStoreCreateCutShortIsMadeAgain(t *testing.T) {
+	n := ctaNamesOf()
+	w := ctaNew(t, 5)
+	ref := w.fake.AddFault(tgtfake.Fault{
+		Method: tgt.MethodBdevLvolCreateLvstore, Times: 1,
+		Code: -int(syscall.EIO), NoAnswer: true})
+	r := ctaSyncup(t, w.harness, fenceAll(cntlrReq(2, 5, true)))
+	if s := r.GetCntlrInfo().GetSliceIdToStore()[testSlice]; s.GetStatus() ==
+		pb.ResStatus_RES_STATUS_OK {
+		t.Fatalf("store row %v with its create lost", s)
+	}
+	ref.Remove()
+	if w.pass().made.HasStore(testSlice) {
+		t.Fatal("a lost store create in the made file")
+	}
+	if err := w.fake.PlantCutShortStore(n.concat); err != nil {
+		t.Fatal(err)
+	}
+	ctaLoseStack(t, w, 6)
+	r = ctaSyncup(t, w.harness, fenceAll(cntlrReq(3, 6, true)))
+	if c := ctaCalls(t, w.harness, tgt.MethodDnvMirrorCreate, nil); len(c) != 0 {
+		t.Fatalf("a mirror created again: %v", c)
+	}
+	if ctaSeq(t, w.harness, tgt.MethodDnvMirrorStart, nil) == 0 {
+		t.Fatalf("no mirror started: %v", ctaMuts(w.harness))
+	}
+	var loads []tgtfake.Call
+	for _, c := range w.fake.Calls() {
+		if c.Method == tgt.MethodBdevLvolLoadLvstore {
+			loads = append(loads, c)
+		}
+	}
+	if len(loads) != 1 || loads[0].Code != -int(syscall.EILSEQ) {
+		t.Fatalf("loads %v, want one answered EILSEQ", loads)
+	}
+	creates := ctaCalls(t, w.harness, tgt.MethodBdevLvolCreateLvstore,
+		map[string]any{"bdev_name": n.concat, "lvs_name": n.store})
+	create := ctaSeq(t, w.harness, tgt.MethodBdevLvolCreateLvstore, nil)
+	if len(creates) != 1 || create < loads[0].Seq {
+		t.Fatalf("load %d, creates %v: %v", loads[0].Seq, creates,
+			ctaMuts(w.harness))
+	}
+	ctaStatus(t, "store", r.GetCntlrInfo().GetSliceIdToStore()[testSlice],
+		pb.ResStatus_RES_STATUS_OK, pb.ResReason_RES_REASON_NONE)
+	if !w.pass().made.HasStore(testSlice) {
+		t.Fatal("the store's create is not in the made file")
+	}
+}
+
+// A store of another name on the slice's concat is not the slice's: when
+// the slice was never created it is unloaded without writing (abandon),
+// then the slice's store is created. On a created slice it is an error row
+// (STORE_LOAD_FAILED), and nothing is created or unloaded over it.
 func TestCtaAnotherStoreNameOnTheConcat(t *testing.T) {
 	n := ctaNamesOf()
 	other := common.NewNameFmt("").SliceStoreName(testCluster, 0x77, 0x78)
@@ -197,21 +330,25 @@ func TestCtaAnotherStoreNameOnTheConcat(t *testing.T) {
 	})
 }
 
-// A created slice whose store does not load (a damaged super block answers
-// "no valid store" like a bare concat; an IO error) is an error row,
-// STORE_LOAD_FAILED, the slice not up and the term not served, and never a
-// create, however often the request is sent again; once the load answers,
-// the store stands.
+// A created slice whose store does not load is an error row, the slice not
+// up and the term not served, and never a create, however often the request
+// is sent again; once the load answers, the store stands. A damaged super
+// block answers "no valid store" like a bare concat: STORE_LOAD_FAILED; an
+// IO error proves no store that is not valid: the row of a failed step, with
+// no reason.
 func TestCtaCreatedSliceLoadFails(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		errno syscall.Errno
 		// record: the record says created; else the made file alone.
 		record bool
+		reason pb.ResReason
 	}{
-		{"no valid store, by the record", syscall.EILSEQ, true},
-		{"no valid store, by the made file", syscall.EILSEQ, false},
-		{"io error", syscall.EIO, true},
+		{"no valid store, by the record", syscall.EILSEQ, true,
+			pb.ResReason_RES_REASON_STORE_LOAD_FAILED},
+		{"no valid store, by the made file", syscall.EILSEQ, false,
+			pb.ResReason_RES_REASON_STORE_LOAD_FAILED},
+		{"io error", syscall.EIO, true, pb.ResReason_RES_REASON_NONE},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := ctaNew(t, 5)
@@ -233,9 +370,11 @@ func TestCtaCreatedSliceLoadFails(t *testing.T) {
 			}
 			for rev := uint64(4); rev < 7; rev++ {
 				r := ctaSyncup(t, w.harness, req(rev))
-				ctaStatus(t, "store", r.GetCntlrInfo().GetSliceIdToStore()[testSlice],
-					pb.ResStatus_RES_STATUS_ERROR,
-					pb.ResReason_RES_REASON_STORE_LOAD_FAILED)
+				row := r.GetCntlrInfo().GetSliceIdToStore()[testSlice]
+				if row.GetStatus() != pb.ResStatus_RES_STATUS_ERROR ||
+					row.GetReason() != c.reason {
+					t.Fatalf("store row %v, want ERROR %v", row, c.reason)
+				}
 				ctaNoCreate(t, w.harness)
 				if code(r) == 0 && r.GetCntlrInfo().GetTermServed() != 0 {
 					t.Fatal("served with no store")
@@ -247,6 +386,68 @@ func TestCtaCreatedSliceLoadFails(t *testing.T) {
 			}
 			ref.Remove()
 			r := ctaUp(t, w.harness, req(7))
+			ctaNoCreate(t, w.harness)
+			ctaStatus(t, "store", r.GetCntlrInfo().GetSliceIdToStore()[testSlice],
+				pb.ResStatus_RES_STATUS_OK, pb.ResReason_RES_REASON_NONE)
+		})
+	}
+}
+
+// A created slice's load refused: only a refusal that says the base holds no
+// valid store (EILSEQ, ENXIO, EINVAL; storeInvalid) is an error row with
+// STORE_LOAD_FAILED and a clean verdict; any other refusal
+// (EBUSY, EEXIST, ENOMEM, ENODEV, EIO) is the error row of a failed step,
+// with no reason, which the verdict names, in the converge and in the read
+// after it, so that the worker sends the request again. Neither is followed
+// by a create; once the fault is gone the same request sent again loads the
+// store, and its row reads OK.
+func TestStoreLoadRefusalsOfACreatedSlice(t *testing.T) {
+	n := ctaNamesOf()
+	for _, c := range []struct {
+		errno   syscall.Errno
+		invalid bool
+	}{
+		{syscall.EILSEQ, true}, {syscall.ENXIO, true}, {syscall.EINVAL, true},
+		{syscall.EBUSY, false}, {syscall.EEXIST, false},
+		{syscall.ENOMEM, false}, {syscall.ENODEV, false}, {syscall.EIO, false},
+	} {
+		t.Run(c.errno.Error(), func(t *testing.T) {
+			w := ctaNew(t, 5)
+			ctaRan(t, w)
+			ref := w.fake.AddFault(tgtfake.Fault{
+				Method: tgt.MethodBdevLvolLoadLvstore, Code: -int(c.errno)})
+			req := ctaRecorded(fenceAll(cntlrReq(4, 7, true)))
+			r := ctaSyncup(t, w.harness, req)
+			want, wantText := pb.ResReason_RES_REASON_STORE_LOAD_FAILED,
+				"no valid store (damaged or absent) on "+n.concat
+			if !c.invalid {
+				want, wantText = pb.ResReason_RES_REASON_NONE,
+					"load refused on "+n.concat
+			}
+			row := r.GetCntlrInfo().GetSliceIdToStore()[testSlice]
+			if row.GetStatus() != pb.ResStatus_RES_STATUS_ERROR ||
+				row.GetReason() != want ||
+				!strings.Contains(row.GetDetails(), wantText) {
+				t.Errorf("store row %v, want ERROR %v %q", row, want, wantText)
+			}
+			ctaNoCreate(t, w.harness)
+			_, read := ctaRead(t, w.harness)
+			for what, reply := range map[string]*pb.AgentReply{
+				"converge": r.GetAgentReply(), "read": read} {
+				named := strings.Contains(reply.GetDetails(), n.store+": ") &&
+					strings.Contains(reply.GetDetails(),
+						"a re-sent syncup runs the step again")
+				if named == c.invalid {
+					t.Errorf("%s: the verdict names the store %t: code %d %q",
+						what, named, reply.GetCode(), reply.GetDetails())
+				}
+				if c.invalid && (reply.GetCode() != 0 || reply.GetDetails() != "") {
+					t.Errorf("%s: the verdict is not clean: code %d %q", what,
+						reply.GetCode(), reply.GetDetails())
+				}
+			}
+			ref.Remove()
+			r = ctaUp(t, w.harness, req)
 			ctaNoCreate(t, w.harness)
 			ctaStatus(t, "store", r.GetCntlrInfo().GetSliceIdToStore()[testSlice],
 				pb.ResStatus_RES_STATUS_OK, pb.ResReason_RES_REASON_NONE)

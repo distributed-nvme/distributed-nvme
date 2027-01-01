@@ -212,7 +212,7 @@ func (f *Fake) stripeRegister(s *stripe, uuid string) error {
 	s.b.info = func() any { return map[string]any{s.product(): s.status()} }
 	s.b.backing = func(f *Fake, op ioOp) (*Medium, error) {
 		m := s.members[0]
-		if m.state != concatPresent || s.kind == stripeKindView && op == ioWrite {
+		if m.state != concatPresent || s.kind == stripeKindView && op != ioRead {
 			return nil, errno(syscall.EIO)
 		}
 		return f.mediumOf(m.bdev, op)
@@ -253,6 +253,21 @@ func (f *Fake) stripeDestruct(s *stripe) {
 			break
 		}
 	}
+}
+
+// SetStripeDeleting lists stripe name in the state deleting (operation
+// delete), as dnv_stripe_get shows a stripe whose delete waits for its
+// destruct, or online again with on false. Nothing else of the stripe
+// changes: its IO, its claims and every other answer stay as they are.
+func (f *Fake) SetStripeDeleting(name string, on bool) error {
+	return f.lever("SetStripeDeleting", true, func() error {
+		s := f.stripes().byName[name]
+		if s == nil || s.kind != stripeKindStripe {
+			return errnof(syscall.ENODEV, "no stripe named %s", name)
+		}
+		s.deleting = on
+		return nil
+	})
 }
 
 func dnvStripeCreate(f *Fake, params json.RawMessage) (any, error) {

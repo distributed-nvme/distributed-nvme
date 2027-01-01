@@ -787,7 +787,7 @@ def refusals(ctx):
                                   'md_size': 8})
     check(c.dnv_gate_create(GATE, 8 * MiB // BS, block_size=BS, base=gated) == GATE,
           'the gate %s was not made' % GATE)
-    check(claim_type(c, gated) == 'read_many_write_one', 'the gate does not claim %s' % gated)
+    check(claim_type(c, gated) == 'read_many_write_shared', 'the gate does not claim %s' % gated)
     free = a + [big, held, 'aw', 'n8', 'n300', 'm512', 'mmd']
     good = {}                                       # stripe name -> its members
 
@@ -797,7 +797,8 @@ def refusals(ctx):
         holding = set(m for ms in good.values() for m in ms)
         bad = [b for b in free if b not in holding and claimed(c, b)]
         check(not bad, '%s: left claimed: %r' % (what, bad))
-        check(claim_type(c, gated) == 'read_many_write_one', '%s: the gate lost %s' % (what, gated))
+        check(claim_type(c, gated) == 'read_many_write_shared', '%s: the gate lost %s'
+              % (what, gated))
 
     def refused(code, what, members, unit=UNIT, name='sx', uid=None, words=()):
         existed = bdev_info(c, name) is not None
@@ -1237,7 +1238,7 @@ def delete_claimed(ctx):
     g = gate_st(c)
     check(g.get('state') == 'active' and (g.get('base') or {}).get('name') == STRIPE,
           'the gate over the stripe: %r' % g)
-    check(claim_type(c, STRIPE) == 'read_many_write_one', 'the gate\'s claim on the stripe: %r'
+    check(claim_type(c, STRIPE) == 'read_many_write_shared', 'the gate\'s claim on the stripe: %r'
           % claim_type(c, STRIPE))
     expect_seeds(c, GATE, 0, 2 * U, seed, 'the stripe\'s data read through the gate')
     s2 = expect_io(c, GATE, 'write', U - 8, 16, None, 'a write through the gate across a unit end')
@@ -1249,7 +1250,7 @@ def delete_claimed(ctx):
     check(st.get('state') == 'online' and st.get('operation') is None
           and all(m.get('state') == 'present' for m in st['members']),
           'after the refused delete: %s' % describe_stripe(st))
-    check(claim_type(c, STRIPE) == 'read_many_write_one' and gate_st(c).get('state') == 'active',
+    check(claim_type(c, STRIPE) == 'read_many_write_shared' and gate_st(c).get('state') == 'active',
           'the refused delete changed the gate or its claim')
     for m in members:
         check(claim_type(c, m) == 'read_many_write_one', 'member %s lost its claim' % m)

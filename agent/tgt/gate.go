@@ -27,6 +27,21 @@ const (
 	GateActionFail   = "fail"
 )
 
+// The reasons of a gate's hold (GateHold.Reason): a suspend, an error of
+// the base, the base's removal, and a no-space answer of the base while the
+// gate's hold on no-space is on.
+const (
+	GateHoldSuspend     = "suspend"
+	GateHoldError       = "error"
+	GateHoldBaseRemoved = "base_removed"
+	GateHoldNoSpace     = "no_space"
+)
+
+// GateModeByDeadline is GateMode.By of a mode a hold's deadline set: the
+// fail_all a hold on error leaves once its deadline passed, which a resume
+// or a dnv_gate_set_mode ends.
+const GateModeByDeadline = "hold_deadline"
+
 // GateStatus is an entry of dnv_gate_get; sizes are in blocks.
 type GateStatus struct {
 	Name        string          `json:"name"`
@@ -44,8 +59,11 @@ type GateStatus struct {
 	QueueLimit  uint32          `json:"queue_limit"`
 	Hold        *GateHold       `json:"hold"`
 	HoldOnError GateHoldOnError `json:"hold_on_error"`
-	Lease       *GateLease      `json:"lease"`
-	Counters    GateCounters    `json:"counters"`
+	// HoldOnNoSpace says a no-space answer of the base holds the gate for
+	// its hold's deadline instead of passing up at once.
+	HoldOnNoSpace bool         `json:"hold_on_no_space"`
+	Lease         *GateLease   `json:"lease"`
+	Counters      GateCounters `json:"counters"`
 }
 
 // GateMode is a gate's mode, who set it ("rpc" or "hold_deadline"), and the
@@ -106,6 +124,7 @@ type GateLease struct {
 type GateCounters struct {
 	Suspends       uint64 `json:"suspends"`
 	Holds          uint64 `json:"holds"`
+	HoldsNoSpace   uint64 `json:"holds_no_space"`
 	Replayed       uint64 `json:"replayed"`
 	FailedDeadline uint64 `json:"failed_deadline"`
 	FailedAge      uint64 `json:"failed_age"`
@@ -115,10 +134,10 @@ type GateCounters struct {
 	Overflowed     uint64 `json:"overflowed"`
 }
 
-// DnvGateCreateParams are dnv_gate_create's params. HoldOnError and HoldSc
-// are pointers: absent keeps the module's default, and false and 0 are
-// values; HoldDeadlineMs and QueueLimit refuse an explicit 0. LeaseGroup and
-// LeaseTerm go together.
+// DnvGateCreateParams are dnv_gate_create's params. HoldOnError,
+// HoldOnNoSpace and HoldSc are pointers: absent keeps the module's default,
+// and false and 0 are values; HoldDeadlineMs and QueueLimit refuse an
+// explicit 0. LeaseGroup and LeaseTerm go together.
 type DnvGateCreateParams struct {
 	Name           string  `json:"name"`
 	NumBlocks      uint64  `json:"num_blocks"`
@@ -126,6 +145,7 @@ type DnvGateCreateParams struct {
 	BlockSize      uint32  `json:"block_size,omitempty"`
 	Base           string  `json:"base,omitempty"`
 	HoldOnError    *bool   `json:"hold_on_error,omitempty"`
+	HoldOnNoSpace  *bool   `json:"hold_on_no_space,omitempty"`
 	HoldDeadlineMs uint32  `json:"hold_deadline_ms,omitempty"`
 	HoldSc         *uint32 `json:"hold_sc,omitempty"`
 	QueueLimit     uint32  `json:"queue_limit,omitempty"`
@@ -252,6 +272,7 @@ func (c *Client) DnvGateSetLease(ctx context.Context, p DnvGateSetLeaseParams) (
 type DnvGateSetOptionsParams struct {
 	Name           string  `json:"name"`
 	HoldOnError    *bool   `json:"hold_on_error,omitempty"`
+	HoldOnNoSpace  *bool   `json:"hold_on_no_space,omitempty"`
 	HoldDeadlineMs uint32  `json:"hold_deadline_ms,omitempty"`
 	HoldSc         *uint32 `json:"hold_sc,omitempty"`
 	QueueLimit     uint32  `json:"queue_limit,omitempty"`

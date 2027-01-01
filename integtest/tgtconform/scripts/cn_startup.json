@@ -9,7 +9,7 @@
       "expect": {
         "result": {
           "version": {"$type": "string"},
-          "api_version": 1,
+          "api_version": 2,
           "spdk_version": {"$contains": "SPDK v26.09"},
           "instance": {"$type": "uuid"},
           "pid": {"$type": "number", "$gt": 0},

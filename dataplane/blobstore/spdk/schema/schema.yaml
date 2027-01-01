@@ -4620,14 +4620,16 @@ methods:
       logical volumes, or being unloaded or destroyed), -EBUSY (a load of the bdev that has not
       listed a store yet, or the creation of a store on it, is in progress; a creation that waits
       for a load does not count, it waits for this load too); errors of the load
-      itself, for example -EILSEQ when recovery finds damaged metadata, or -EEXIST when the
-      store's name is taken by another loaded store; and -ENODEV when the bdev is removed during
-      the load. The store is then abandoned and unloaded before the answer; only if the bdev was
-      removed while the logical volumes opened and that unload is refused (an operation in
-      progress, or no memory), the answer comes at once and the abandoned store is unloaded by
-      retries after it, until it is gone. A store that this process could not use is never marked
-      clean. A bdev_lvol_create_lvstore on the bdev sent before the load has read the store waits
-      until the load is over, then runs (and fails with -EPERM if the load left the store loaded).
+      itself, for example -EILSEQ when recovery finds damaged metadata or when the creation of the
+      store never completed (its blobstore names no super blob, or the super blob has no uuid),
+      or -EEXIST when the store's name is taken by another loaded store; and -ENODEV when the bdev
+      is removed during the load. The store is then abandoned and unloaded before the answer;
+      only if the bdev was removed while the logical volumes opened and that unload is refused (an
+      operation in progress, or no memory), the answer comes at once and the abandoned store is
+      unloaded by retries after it, until it is gone. A store that this process could not use is
+      never marked clean. A bdev_lvol_create_lvstore on the bdev sent before the load has read the
+      store waits until the load is over, then runs (and fails with -EPERM if the load left the
+      store loaded).
 
       Until the store has been read from the bdev, it is not listed: bdev_lvol_unload_lvstore does
       not find it (-ENODEV), and neither stops nor abandons the load; while the logical volumes

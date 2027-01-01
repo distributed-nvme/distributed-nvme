@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"strings"
 	"time"
 
 	"github.com/distributed-nvme/distributed-nvme/common"
+	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
 // osBase is the shared plumbing of the agents' OS touches: one process-wide
@@ -30,6 +32,14 @@ func cmdCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 // among them.
 func CmdCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	return cmdCtx(ctx)
+}
+
+// DialAddress is the "host:port" DialTcp dials for a transport: the one
+// spelling of an address a dial takes and a per-address memo keys by. A
+// caller of DialTcp passes a ctx from CmdCtx and a timeout below
+// CmdSoftTimeout (dnagent.md SH15).
+func DialAddress(tr *pb.NvmeTrConf) string {
+	return net.JoinHostPort(tr.GetTrAddr(), tr.GetTrSvcId())
 }
 
 // run executes one command under the soft timeout. It returns the raw

@@ -940,6 +940,93 @@ func TestFinishRepairNeedsTheWholeReplace(t *testing.T) {
 	}
 }
 
+// TestFinishRepairRefusesAnOlderReport pins the revision of FinishRepair's
+// proof (architecture.md, Repairs): a primary's report of a revision below
+// the pool's may describe the mirror from before the pool's last change, so
+// a whole replace in it is FAILED_PRECONDITION naming both revisions, with
+// nothing written; the call repeated once the report is of the pool's
+// revision finishes the repair.
+func TestFinishRepairRefusesAnOlderReport(t *testing.T) {
+	env := newVolEnv(t)
+	created := repCreate(env, "rep-a", volDataLegA, volDnC)
+	repMoveStage(env, "rep-a", pb.RepStage_REP_STAGE_STARTED)
+	agent := repWhole(env, created.GetRepId())
+	poolRev := env.spRev()
+	if poolRev < 2 {
+		t.Fatalf("the pool at revision %d, want one a report can trail",
+			poolRev)
+	}
+	agent.setCntlrRevision(poolRev - 1)
+	before := env.dump()
+	_, err := repFinish(env, "rep-a")
+	msg := volWantCode(t, err, codes.FailedPrecondition)
+	want := fmt.Sprintf("is of revision %d, below the pool's %d", poolRev-1,
+		poolRev)
+	if !strings.Contains(msg, want) || !strings.Contains(msg, "try again") {
+		t.Errorf("message %q does not say %q and to try again", msg, want)
+	}
+	env.wantNoWrite("the refused FinishRepair", before)
+
+	agent.setCntlrRevision(poolRev)
+	reply, err := repFinish(env, "rep-a")
+	if err != nil {
+		t.Fatalf("FinishRepair on a report of the pool's revision: %v", err)
+	}
+	if reply.GetRepId() != created.GetRepId() {
+		t.Errorf("reply rep_id %d, want %d", reply.GetRepId(),
+			created.GetRepId())
+	}
+}
+
+// TestFinishRepairRefusesAChangedRepairId pins the rep_id model.FinishRepair
+// pins: the repair the finish read is cancelled and made again under its
+// name while the gateway reads the primary's report, which still shows the
+// first repair's replace whole. The deciding transaction refuses the record
+// it did not read ("repair id changed", FAILED_PRECONDITION) and writes
+// nothing. The request carries no token, which would refuse the finish
+// earlier for the pool's moved revision.
+func TestFinishRepairRefusesAChangedRepairId(t *testing.T) {
+	env := newVolEnv(t)
+	created := repCreate(env, "rep-a", volDataLegA, volDnC)
+	repMoveStage(env, "rep-a", pb.RepStage_REP_STAGE_STARTED)
+	agent := repWhole(env, created.GetRepId())
+	release := agent.setBlockOn("GetCntlrInfo")
+	defer release()
+	done := make(chan error, 1)
+	go func() {
+		_, err := env.srv.FinishRepair(env.ctx, &pb.FinishRepairRequest{
+			ClusterName: env.cluster,
+			SpName:      volSpName,
+			RepName:     "rep-a",
+		})
+		done <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for agent.callCount("GetCntlrInfo") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("FinishRepair never read the primary's report")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The repair under the name is another record now: its rep_id moved.
+	rep := env.repair("rep-a")
+	rep.RepId = created.GetRepId() + 1000
+	mustPut(t, env.cli, model.RepairKey(env.cid, volSpId, "rep-a"), rep)
+	before := env.dump()
+	release()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("FinishRepair did not answer")
+	}
+	msg := volWantCode(t, err, codes.FailedPrecondition)
+	if !strings.Contains(msg, "repair id changed") {
+		t.Errorf("message %q does not say the repair id changed", msg)
+	}
+	env.wantNoWrite("the refused FinishRepair", before)
+}
+
 // TestCancelRepairGivesTheFreshSideBack pins the abort exchange and
 // CancelRepair with a fresh new leg (architecture.md, Repairs, Repair):
 // TryToAbortRepair sets the flag with one bump and a second one writes
@@ -1489,6 +1576,8 @@ func volMigrateLegB(env *volEnv) error {
 // excluded — offers dn-b alone, at tier 1.
 func TestCreateRepairReplansAroundADnTheGroupGained(t *testing.T) {
 	env := newVolEnv(t)
+	// The interleaved migration's finish reads the primary's report.
+	fsPrimary(env)
 	env.relocateDn(volDnD, volDnC)
 	env.setDnFree(volDnC, volDnCFree)
 	repSetLegEpoch(env, volDataGrpId, volDataLegA, repEpoch)

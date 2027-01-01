@@ -543,6 +543,7 @@ func init() {
 	register(tgt.MethodRpcGetMethods, rpcGetMethods, anyPhase)
 	register(tgt.MethodSpdkGetVersion, spdkGetVersion, anyPhase)
 	register(tgt.MethodDnvTgtGetInfo, dnvTgtGetInfo, anyPhase)
+	register(tgt.MethodDnvTgtProbeBdev, dnvTgtProbeBdev)
 	register(tgt.MethodFrameworkStartInit, frameworkStartInit, startupOnly)
 	register(tgt.MethodFrameworkWaitInit, frameworkWaitInit, anyPhase)
 	register(tgt.MethodFrameworkGetConfig, frameworkGetConfig)
@@ -639,8 +640,21 @@ func spdkGetVersion(f *Fake, params json.RawMessage) (any, error) {
 	}, nil
 }
 
+// tgtInfoAnswer is dnv_tgt_get_info's answer as the fake writes it: the
+// members of tgt.TgtInfo in dnv_tgt's order, build left out when nil.
+type tgtInfoAnswer struct {
+	Version     string  `json:"version"`
+	APIVersion  int     `json:"api_version"`
+	SpdkVersion string  `json:"spdk_version"`
+	Instance    string  `json:"instance"`
+	Pid         int     `json:"pid"`
+	StartTime   int64   `json:"start_time"`
+	Build       *string `json:"build,omitempty"`
+}
+
 // dnvTgtGetInfo answers what dnv_tgt says of itself; the instance is the
-// running instance's. It takes no params at all.
+// running instance's, the build the one played, InfoBuild's in its place,
+// or none under OmitInfoBuild. It takes no params at all.
 func dnvTgtGetInfo(f *Fake, params json.RawMessage) (any, error) {
 	if params != nil {
 		return nil, errCode(codeInvalidParams, "dnv_tgt_get_info method requires no parameters")
@@ -653,8 +667,19 @@ func dnvTgtGetInfo(f *Fake, params json.RawMessage) (any, error) {
 	if api == 0 {
 		api = tgt.APIVersion
 	}
-	return tgt.TgtInfo{Version: v, APIVersion: api, SpdkVersion: "SPDK v26.09",
-		Instance: f.st.instance, Pid: f.st.pid, StartTime: f.st.start}, nil
+	out := tgtInfoAnswer{Version: v, APIVersion: api, SpdkVersion: "SPDK v26.09",
+		Instance: f.st.instance, Pid: f.st.pid, StartTime: f.st.start}
+	if !f.opts.OmitInfoBuild {
+		b := tgt.BuildTest
+		if f.opts.Build == BuildProduct {
+			b = tgt.BuildProduct
+		}
+		if f.opts.InfoBuild != "" {
+			b = f.opts.InfoBuild
+		}
+		out.Build = &b
+	}
+	return out, nil
 }
 
 // frameworkStartInit starts the framework of an instance in the start-up

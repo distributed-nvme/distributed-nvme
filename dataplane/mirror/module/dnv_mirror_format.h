@@ -35,6 +35,10 @@ extern "C" {
 #define DNV_MIRROR_MAP_COUNT		5	/* maps 0..3 = slots, map 4 = unverified */
 #define DNV_MIRROR_MAP_UNVERIFIED	4
 #define DNV_MIRROR_DATA_ALIGN		(1024u * 1024u)	/* data offset rounded up to 1 MiB */
+/* What a create zeroes at the start of each leg's data area (DESIGN 7.1
+ * step 3), before its first superblock. No field of the on-disk format:
+ * nothing reads it back. */
+#define DNV_MIRROR_CREATE_ZERO_BYTES	(1024u * 1024u)
 #define DNV_MIRROR_NO_SOURCE		255
 
 /* superblock flags, offset 80 */
@@ -149,6 +153,15 @@ dnv_sb_slot_of_gen(uint64_t g)
  */
 int dnv_sb_pick(const void *buf8k, struct dnv_sb *out);
 
+/*
+ * dnv_sb_pick for a leg whose two slots were read one by one: slot_rc[i] is
+ * 0 or the error of slot i's read. A slot whose read failed is unread: its
+ * 4096 bytes in buf8k are overwritten with zeros, so that it counts as a slot
+ * with no valid superblock, and the leg's superblock is the other slot's.
+ * Returns -EIO when both reads failed, else dnv_sb_pick's result.
+ */
+int dnv_sb_pick_slots(void *buf8k, const int slot_rc[2], struct dnv_sb *out);
+
 /* ------------------------------------------------------------------ */
 /* Layout (DESIGN 3.1, 3.4, 7.1)                                       */
 /* ------------------------------------------------------------------ */
@@ -175,6 +188,13 @@ struct dnv_layout {
 int dnv_layout_compute(uint64_t leg_blocks, uint64_t region_bytes,
 		       uint64_t want_data_bytes, struct dnv_layout *out);
 
+/*
+ * The blocks (of 4096 B) a create zeroes at the start of each leg's data
+ * area (DESIGN 7.1 step 3): DNV_MIRROR_CREATE_ZERO_BYTES, or the whole data
+ * area when it is smaller (data_blocks).
+ */
+uint64_t dnv_create_zero_blocks(uint64_t data_blocks);
+
 /* ------------------------------------------------------------------ */
 /* The start rule (DESIGN 7.2 steps 2-6, 7.4)                          */
 /* ------------------------------------------------------------------ */
@@ -182,8 +202,10 @@ int dnv_layout_compute(uint64_t leg_blocks, uint64_t region_bytes,
 /* One leg given to a start, after its two slots were read. */
 struct dnv_start_leg {
 	const char	*bdev_name;
-	int		read_rc;	/* 0, or the error reading the 8 KiB (refuses the start) */
-	int		pick_rc;	/* dnv_sb_pick() result */
+	int		read_rc;	/* 0, or the error of the reads: both slots failed, or
+					 * a read passed its deadline (refuses the start) */
+	int		pick_rc;	/* dnv_sb_pick_slots() result */
+	bool		slot_unread;	/* exactly one slot's read failed (dnv_sb_pick_slots) */
 	struct dnv_sb	sb;		/* valid when pick_rc == 0 */
 };
 
@@ -200,6 +222,9 @@ enum dnv_start_verdict {
 	DNV_START_REFUSE_MISSING,	/* the rule: a slot S calls healthy is not given */
 	DNV_START_REFUSE_NO_HEALTHY,	/* forced start, but no given leg is healthy in S */
 	DNV_START_REFUSE_GEOMETRY,	/* block size / region / offsets differ among legs */
+	DNV_START_REFUSE_SLOT_UNREAD,	/* a leg the start would keep healthy has a slot that
+					 * was not read (DESIGN_ISSUES.md 25) */
+	DNV_START_REFUSE_FLOOR,		/* the newest given superblock is below min_term */
 };
 
 struct dnv_start_input {
@@ -208,6 +233,9 @@ struct dnv_start_input {
 	uint64_t			term;		/* the start's term */
 	bool				force;
 	struct spdk_uuid		new_instance;	/* chosen by the caller (random) */
+	bool				has_uuid;	/* the caller names the array: */
+	struct spdk_uuid		uuid;		/* every given leg must carry it */
+	uint64_t			min_term;	/* the floor of an ordinary start, 0 = none */
 };
 
 struct dnv_start_result {
@@ -228,10 +256,24 @@ struct dnv_start_result {
 /*
  * Apply DESIGN 7.2 steps 2 to 6 (and 7.4 when force). Pure. Fills *res and
  * returns 0 for DNV_START_OK, -EPERM-like negative errno otherwise
- * (-EIO unreadable, -EINVAL foreign/duplicate/geometry, -ENOENT removed,
- * -ESTALE term, -EEXIST fork, -EAGAIN missing, -ENODEV no healthy).
+ * (-EIO unreadable or a slot not read, -EINVAL foreign/duplicate/geometry,
+ * -ENOENT removed, -ESTALE term, -EEXIST fork, -EAGAIN missing, -ENODEV no
+ * healthy, -ERANGE below the floor).
  * A forced start is refused with -ESTALE unless in->term is strictly
  * larger than every term on the given legs (DESIGN_ISSUES.md 15).
+ *
+ * With in->has_uuid the start's array is in->uuid: the first given leg of
+ * another array is refused (FOREIGN), whatever the other legs carry. Without
+ * it, the array is the one most given legs carry.
+ *
+ * An ordinary start with in->min_term set is refused (FLOOR, no leg named)
+ * when S, the newest given superblock, has a term below it; a forced start
+ * ignores the floor. The refusals that name a leg for what its superblock
+ * says come first.
+ *
+ * A given leg with slot_unread whose slot the start would keep healthy is
+ * refused (SLOT_UNREAD), unless the start is forced and keeps that leg
+ * healthy alone (DESIGN 7.2 step 2, 7.4; DESIGN_ISSUES.md 25).
  *
  * The start superblock: term = in->term, instance = in->new_instance,
  * generation = S.generation + 1, S's member table with every given leg that
@@ -246,6 +288,19 @@ int dnv_start_decide(const struct dnv_start_input *in, struct dnv_start_result *
 
 /* Human-readable verdict name, for error messages. */
 const char *dnv_start_verdict_str(enum dnv_start_verdict v);
+
+/*
+ * The checks of an accepted start's layout against its legs (DESIGN 3.1,
+ * 3.4), made after dnv_start_decide by the start and by its dry run alike:
+ * S's geometry, the room for the saved-map area before the data, and each
+ * given leg's slot and size. leg_blocks[i] is the size of given leg i in
+ * 4096-byte blocks, leg_names[i] its bdev name. Pure. Returns 0, or -EINVAL
+ * with the message of the refusal in msg ("start refused: ...") and the
+ * index of the leg it names in *bad_leg (-1 for none).
+ */
+int dnv_start_layout_check(const struct dnv_start_result *res, const uint64_t *leg_blocks,
+			   const char *const *leg_names, int nlegs, int *bad_leg, char *msg,
+			   size_t len);
 
 /* ------------------------------------------------------------------ */
 /* Saved-map area (DESIGN 3.4)                                         */
@@ -334,9 +389,13 @@ struct spdk_json_write_ctx;
  * bdev (dnv_mirror_sbjson.c, pure). A slot that dnv_sb_check accepts
  * carries "slot", "valid": true and its decoded fields; any other
  * {"slot", "valid": false, "reason", "unsupported"}, "unsupported" true for
- * the -ENOTSUP case.
+ * the -ENOTSUP case. Bit i of unread_mask marks slot i as one whose read
+ * failed: {"slot", "valid": false, "reason": "read error", "unsupported":
+ * false, "unread": true}, its bytes not looked at. Every other slot ends
+ * with "unread": false.
  */
-void dnv_sb_write_answer(struct spdk_json_write_ctx *w, const char *bdev, const void *buf8k);
+void dnv_sb_write_answer(struct spdk_json_write_ctx *w, const char *bdev, const void *buf8k,
+			 uint8_t unread_mask);
 
 #ifdef __cplusplus
 }

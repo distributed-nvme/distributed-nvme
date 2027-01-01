@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/distributed-nvme/distributed-nvme/agent/tgt"
 	"github.com/distributed-nvme/distributed-nvme/common"
@@ -220,16 +221,22 @@ func TestCtaLegOfAnotherHostIsLeftAlone(t *testing.T) {
 }
 
 // A leg whose controller bdev_nvme gave up (its disk node refused the
-// reconnects past ctrlr_loss_timeout_sec) reads not OK in the cntlr's read,
-// which brings the worker's re-send; the re-send, once the disk node admits
-// the host again, attaches the leg again and puts it back in its mirror,
-// where it fills until healthy.
+// reconnects past ctrlr_loss_timeout_sec) is attached again by the worker's
+// re-send of the same request once its disk node answers, with no change of
+// the pool: the cntlr's read dials the listener of the leg's side and, while
+// the dial is refused, writes the row MISSING ("does not answer") and names
+// nothing; once the dial answers, the read names the leg under the re-drive
+// rule (ReplyCodeLeftover), and the re-send at the same revision attaches the
+// leg and puts it back in its mirror, where it fills until healthy.
 func TestCtaLostLegControllerIsAttachedAgain(t *testing.T) {
 	const term = 5
 	n := ctaNamesOf()
 	w := ctaNew(t, term)
-	ctaUp(t, w.harness, fenceAll(cntlrReq(2, term, true)))
+	req := fenceAll(cntlrReq(2, term, true))
+	ctaUp(t, w.harness, req)
 	ctrlr := w.pass().legCtrl(0x24)
+	addr := "127.0.0.1:4421"
+	w.dial.Set(addr, common.DialRefused)
 	if err := w.dc.NvmfSubsystemRemoveHost(w.ctx,
 		tgt.NvmfSubsystemRemoveHostParams{NQN: legsNqn(0x24),
 			Host: legsHost(term)}); err != nil {
@@ -238,17 +245,35 @@ func TestCtaLostLegControllerIsAttachedAgain(t *testing.T) {
 	if err := w.fake.LoseController(ctrlr); err != nil {
 		t.Fatal(err)
 	}
-	info, _ := ctaRead(t, w.harness)
-	if s := legRow(info, 0x24).GetStatus(); s == pb.ResStatus_RES_STATUS_OK {
-		t.Fatalf("a lost leg reads %v", legRow(info, 0x24))
+	w.dial.Reset()
+	info, v := ctaRead(t, w.harness)
+	if v.GetCode() != 0 {
+		t.Fatalf("a read while the disk node does not answer: %v", v)
+	}
+	if r := legRow(info, 0x24); r.GetStatus() != pb.ResStatus_RES_STATUS_MISSING ||
+		!strings.Contains(r.GetDetails(), "does not answer") {
+		t.Fatalf("the lost leg's row %v", r)
+	}
+	if c := w.dial.Count(addr); c != 1 {
+		t.Fatalf("%d dials of %s", c, addr)
 	}
 
+	w.dial.Set(addr, common.DialAnswers)
 	if err := w.dc.NvmfSubsystemAddHost(w.ctx, legsNqn(0x24),
 		legsHost(term)); err != nil {
 		t.Fatal(err)
 	}
+	w.clock.advance(legDialFresh + time.Second)
+	info, v = ctaRead(t, w.harness)
+	rdNamed(t, v, "leg "+idKey(0x24))
+	if r := legRow(info, 0x24); r.GetStatus() != pb.ResStatus_RES_STATUS_MISSING ||
+		!strings.Contains(r.GetDetails(), "answers") ||
+		strings.Contains(r.GetDetails(), "does not answer") {
+		t.Fatalf("the lost leg's row %v once its disk node answers", r)
+	}
+
 	w.fake.ResetCalls()
-	ctaSyncup(t, w.harness, fenceAll(cntlrReq(3, term, true)))
+	ctaSyncup(t, w.harness, req)
 	if c := ctaCalls(t, w.harness, tgt.MethodBdevNvmeAttachController,
 		map[string]any{"name": ctrlr, "hostnqn": legsHost(term)}); len(c) != 1 {
 		t.Fatalf("attaches %v", c)
@@ -265,7 +290,10 @@ func TestCtaLostLegControllerIsAttachedAgain(t *testing.T) {
 		s := mirrorsSlotOf(w.status(n.data), 0x24)
 		return s != nil && s.State == tgt.LegHealthy
 	})
-	info, _ = ctaRead(t, w.harness)
+	info, v = ctaRead(t, w.harness)
+	if v.GetCode() != 0 {
+		t.Fatalf("a read once the leg is back: %v", v)
+	}
 	ctaStatus(t, "leg back", legRow(info, 0x24), pb.ResStatus_RES_STATUS_OK,
 		pb.ResReason_RES_REASON_NONE)
 }
@@ -379,4 +407,224 @@ func TestCtaSpLevelBeatsProvisioning(t *testing.T) {
 	}
 	ctaStatus(t, "subsystem", ctaSs(r.GetCntlrInfo()), pb.ResStatus_RES_STATUS_OK,
 		pb.ResReason_RES_REASON_NONE)
+}
+
+// ctaLoseLeg takes leg id's controller the way a disk node away past
+// ctrlr_loss_timeout_sec does: its host removed on the disk node, then the
+// controller's reconnects given up.
+func ctaLoseLeg(t *testing.T, w *legsWorld, term, id uint64) {
+	t.Helper()
+	if err := w.dc.NvmfSubsystemRemoveHost(w.ctx,
+		tgt.NvmfSubsystemRemoveHostParams{NQN: legsNqn(id),
+			Host: legsHost(term)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.fake.LoseController(w.pass().legCtrl(id)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// One read dials each distinct listener once, whatever the number of legs
+// with no controller behind it: two legs on one address and one on another
+// make two dials.
+func TestLegGoneDialsOncePerAddress(t *testing.T) {
+	const term = 5
+	w := ctaNew(t, term, tbLegs2...)
+	ctaUp(t, w.harness, tbTwoSlices(2, term))
+	for _, id := range []uint64{0x22, 0x24, 0x26} {
+		ctaLoseLeg(t, w, term, id)
+	}
+	// The request held gives leg 0x26's side another listener.
+	req := tbTwoSlices(2, term)
+	for _, l := range legsOf(req) {
+		if l.leg.GetLegId() == 0x26 {
+			l.leg.GetSideList()[0].NvmeTrConf.TrAddr = "127.0.0.2"
+		}
+	}
+	w.hold(req)
+	w.dial.Reset()
+	ctaRead(t, w.harness)
+	calls := w.dial.Calls()
+	if len(calls) != 2 || w.dial.Count("127.0.0.1:4421") != 1 ||
+		w.dial.Count("127.0.0.2:4421") != 1 {
+		t.Fatalf("dials %v, want one per address", calls)
+	}
+	for _, c := range calls {
+		if c.Timeout != common.LegDialTimeoutMs*time.Millisecond {
+			t.Fatalf("dial %v, want the bound %d ms", c, common.LegDialTimeoutMs)
+		}
+	}
+}
+
+// A read of a primary whose legs are all attached dials nothing.
+func TestLegGoneNoDialWhenAttached(t *testing.T) {
+	w := ctaNew(t, 5)
+	ctaUp(t, w.harness, fenceAll(cntlrReq(2, 5, true)))
+	w.dial.Reset()
+	if _, v := ctaRead(t, w.harness); v.GetCode() != 0 {
+		t.Fatalf("the read: %v", v)
+	}
+	if c := w.dial.Calls(); len(c) != 0 {
+		t.Fatalf("dials %v of a primary with every leg attached", c)
+	}
+}
+
+// A dial that times out names nothing: the row says the disk node does not
+// answer, and the verdict is clean.
+func TestLegGoneDialTimesOut(t *testing.T) {
+	const term = 5
+	w := ctaNew(t, term)
+	ctaUp(t, w.harness, fenceAll(cntlrReq(2, term, true)))
+	w.dial.SetDefault(common.DialTimesOut)
+	ctaLoseLeg(t, w, term, 0x24)
+	info, v := ctaRead(t, w.harness)
+	if v.GetCode() != 0 {
+		t.Fatalf("the read: %v", v)
+	}
+	if r := legRow(info, 0x24); r.GetStatus() != pb.ResStatus_RES_STATUS_MISSING ||
+		!strings.Contains(r.GetDetails(), "does not answer at 127.0.0.1:4421") {
+		t.Fatalf("the lost leg's row %v", r)
+	}
+}
+
+// A leg whose last converge's attach failed keeps that row in a read, which
+// names it as a failed step, and is not dialled.
+func TestLegGoneKeepsAFailedAttachRow(t *testing.T) {
+	const term = 5
+	w := ctaNew(t, term)
+	req := fenceAll(cntlrReq(2, term, true))
+	ctaUp(t, w.harness, req)
+	ctaLoseLeg(t, w, term, 0x24)
+	r := ctaSyncup(t, w.harness, req)
+	if lr := legRow(r.GetCntlrInfo(), 0x24); lr.GetStatus() !=
+		pb.ResStatus_RES_STATUS_ERROR || !strings.Contains(lr.GetDetails(), "attach: ") {
+		t.Fatalf("the refused attach's row %v", lr)
+	}
+	w.dial.Reset()
+	info, v := ctaRead(t, w.harness)
+	if lr := legRow(info, 0x24); lr.GetStatus() != pb.ResStatus_RES_STATUS_ERROR ||
+		!strings.Contains(lr.GetDetails(), "attach: ") {
+		t.Fatalf("the read's row %v", lr)
+	}
+	if v.GetCode() != common.ReplyCodeLeftover ||
+		!strings.Contains(v.GetDetails(), "a re-sent syncup runs the step again") ||
+		strings.Contains(v.GetDetails(), "a new converge advances it") {
+		t.Fatalf("the read: %v", v)
+	}
+	if c := w.dial.Calls(); len(c) != 0 {
+		t.Fatalf("dials %v for a failed attach's row", c)
+	}
+}
+
+// A converge that ran while the leg's controller still reconnected wrote the
+// leg's row PENDING (out, unreachable); once the controller is given up, the
+// read does not carry that row over: it names the leg when the dial
+// answers.
+func TestLegGoneAfterAPendingRowIsNamed(t *testing.T) {
+	const term = 5
+	n := ctaNamesOf()
+	w := ctaNew(t, term)
+	req := fenceAll(cntlrReq(2, term, true))
+	ctaUp(t, w.harness, req)
+	if err := w.fake.FailMirrorLeg(n.data, legsBdev(0x24)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.dc.NvmfSubsystemRemoveHost(w.ctx,
+		tgt.NvmfSubsystemRemoveHostParams{NQN: legsNqn(0x24),
+			Host: legsHost(term)}); err != nil {
+		t.Fatal(err)
+	}
+	r := ctaSyncup(t, w.harness, req)
+	ctaStatus(t, "the reconnecting leg", legRow(r.GetCntlrInfo(), 0x24),
+		pb.ResStatus_RES_STATUS_PENDING, pb.ResReason_RES_REASON_NONE)
+	if err := w.fake.LoseController(w.pass().legCtrl(0x24)); err != nil {
+		t.Fatal(err)
+	}
+	info, v := ctaRead(t, w.harness)
+	rdNamed(t, v, "leg "+idKey(0x24))
+	ctaStatus(t, "the lost leg", legRow(info, 0x24),
+		pb.ResStatus_RES_STATUS_MISSING, pb.ResReason_RES_REASON_NONE)
+}
+
+// A leaving leg, a leg the lineage rule holds and the legs of a deposed
+// primary are never dialled, whatever their controllers.
+func TestLegGoneLeavingHeldAndDeposedAreNotDialled(t *testing.T) {
+	const term = 5
+	t.Run("leaving", func(t *testing.T) {
+		w := ctaNew(t, term, 0x25)
+		w.fake.HoldMirrorProgress(true)
+		req := fenceAll(cntlrReq(2, term, true))
+		req.LegIdToFence[0x25] = &pb.Fence{Term: term, HostNqn: legsHost(term)}
+		mirrorsGrp(req, testDataGrp).RepName = "r1"
+		req.NameToRepair = map[string]*pb.Repair{"r1": {RepId: 0x61,
+			GrpId: testDataGrp, SliceId: testSlice,
+			NewLegList: []*pb.Leg{mirrorsLeg(0x25)}, BadLegIdList: []uint64{0x24}}}
+		ctaUp(t, w.harness, req)
+		req.NameToRepair["r1"].TryToAbort = true
+		w.hold(req)
+		ctaLoseLeg(t, w, term, 0x25)
+		w.dial.Reset()
+		info, _ := ctaRead(t, w.harness)
+		if c := w.dial.Calls(); len(c) != 0 {
+			t.Fatalf("dials %v of a leaving leg", c)
+		}
+		if lr := legRow(info, 0x25); strings.Contains(lr.GetDetails(), "answer") {
+			t.Fatalf("the leaving leg's row %v", lr)
+		}
+	})
+	t.Run("held", func(t *testing.T) {
+		w := ctaNew(t, term)
+		ctaUp(t, w.harness, fenceAll(cntlrReq(2, term, true)))
+		w.held().held[0x24] = &pb.CntlrInfo_HeldLeg{LegId: 0x24,
+			GrpId: testDataGrp, ForcedTerm: 6, ForcedGeneration: 1}
+		ctaLoseLeg(t, w, term, 0x24)
+		w.dial.Reset()
+		info, _ := ctaRead(t, w.harness)
+		if c := w.dial.Calls(); len(c) != 0 {
+			t.Fatalf("dials %v of a held leg", c)
+		}
+		ctaStatus(t, "the held leg", legRow(info, 0x24),
+			pb.ResStatus_RES_STATUS_PENDING, pb.ResReason_RES_REASON_LINEAGE_HELD)
+	})
+	t.Run("deposed", func(t *testing.T) {
+		w := ctaNew(t, term)
+		ctaUp(t, w.harness, fenceAll(cntlrReq(2, term, true)))
+		if err := w.fake.LoseMirrorLease(
+			common.NewNameFmt("").LeaseGroupName(testCluster, testSp),
+			term); err != nil {
+			t.Fatal(err)
+		}
+		w.runFenceRound()
+		if w.held().deposed != term {
+			t.Fatalf("not deposed: %d", w.held().deposed)
+		}
+		w.dial.Reset()
+		ctaRead(t, w.harness)
+		if c := w.dial.Calls(); len(c) != 0 {
+			t.Fatalf("dials %v of a deposed primary", c)
+		}
+	})
+}
+
+// A repair's new leg (joining) whose controller is given up is named once
+// its disk node answers, as a member is: nothing else brings the converge
+// that attaches it, and its copy would never go on.
+func TestLegGoneJoiningLegIsNamed(t *testing.T) {
+	const term = 5
+	w := ctaNew(t, term, 0x25)
+	w.fake.HoldMirrorProgress(true)
+	req := fenceAll(cntlrReq(2, term, true))
+	req.LegIdToFence[0x25] = &pb.Fence{Term: term, HostNqn: legsHost(term)}
+	mirrorsGrp(req, testDataGrp).RepName = "r1"
+	req.NameToRepair = map[string]*pb.Repair{"r1": {RepId: 0x61,
+		GrpId: testDataGrp, SliceId: testSlice,
+		NewLegList: []*pb.Leg{mirrorsLeg(0x25)}, BadLegIdList: []uint64{0x24}}}
+	ctaUp(t, w.harness, req)
+	ctaLoseLeg(t, w, term, 0x25)
+	info, v := ctaRead(t, w.harness)
+	rdNamed(t, v, "leg "+idKey(0x25))
+	if lr := legRow(info, 0x25); lr.GetStatus() != pb.ResStatus_RES_STATUS_MISSING ||
+		!strings.Contains(lr.GetDetails(), "answers at 127.0.0.1:4421") {
+		t.Fatalf("the joining leg's row %v", lr)
+	}
 }

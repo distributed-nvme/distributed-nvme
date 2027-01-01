@@ -11,7 +11,7 @@ SPDK v26.09 with dnv's own lvol stack and bdev modules, and the suites that test
 it from this source and ships it with its Go programs. The folder holds, in one build:
 
 - **The blobstore fork** ([blobstore/](blobstore/README.md)), the thin-provisioning layer: copies of
-  SPDK's `lib/blob`, `lib/lvol` and `module/bdev/lvol` with 66 changes of fixes and additions, one
+  SPDK's `lib/blob`, `lib/lvol` and `module/bdev/lvol` with 69 changes of fixes and additions, one
   row each in the fork's change table, built out of tree against an unmodified SPDK.
 - **`dnv_mirror`** ([mirror/](mirror/README.md)), the redundancy layer: an out-of-tree RAID1-like
   bdev module with its design, unit tests and a VM test harness.
@@ -29,8 +29,9 @@ it from this source and ships it with its Go programs. The folder holds, in one 
   measurement and the AWS runbook ([perf/aws/](perf/aws/README.md)).
 
 One program, `dnv_tgt` ([app/dnv_tgt/](app/dnv_tgt/)), holds SPDK, the forked lvol stack, the five
-bdev modules, its own RPC `dnv_tgt_get_info` (its version, API version and instance, by which an
-agent checks it and tells a restart: row 145) and a few test RPCs; the F-suite, the mirror
+bdev modules, its own RPCs `dnv_tgt_get_info` (its version, API version, build and instance, by
+which an agent checks it and tells a restart: row 145) and `dnv_tgt_probe_bdev` (a read of one
+block of a bdev, by which a disk node's agent probes its disk: row 160) and a few test RPCs; the F-suite, the mirror
 harness, the modules' lane suites, the lab, the campaign and the kit run against it (SPDK's own
 suites run SPDK's programs linked with the fork, the stock baseline stock SPDK programs). Its
 product build, without the test RPCs and SPDK's other bdev modules, is the one the release ships
@@ -43,11 +44,11 @@ What it holds, in numbers (sections 3 and 4 give the commands and the expected r
 
 | Part | Tests |
 |---|---|
-| the fork | 66 changes against SPDK v26.09 (`scripts/fork-diff.sh --stat`: 87 files, about +36,300 and -480 lines); its unit tests `blob_ut` 996, `lvol_ut` 58, `vbdev_lvol_ut` 65; the F-suite, 18 scripts with 61 cases; the stock baseline, 12 of those scripts on stock SPDK, 23 outcomes |
-| the C unit tests | 19 CUnit programs: the fork's 3, the mirror's 7, 2 each of the concat, the gate and the stripe, 3 of the adapter |
-| the mirror harness | 39 tests (31 module tests, 8 NVMe-oF scenarios); the mutants: 19 broken builds of `dnv_tgt` (the mirror's 11, the gate's 7, the stripe's 1), 18 caught and `no_epoch_drain` judged equivalent |
-| the module lane suites | concat 7 cases, gate 18, stripe 11, blk4k 10 |
-| the lab | 60 cases at one slice, 28 of them also at four slices, each on dnv's Go agents; the campaign's 13 scenarios; 704 unit tests on the build host |
+| the fork | 69 changes against SPDK v26.09 (`scripts/fork-diff.sh --stat`: 93 files, about +37,800 and -510 lines); its unit tests `blob_ut` 1021, `lvol_ut` 59, `vbdev_lvol_ut` 65; the F-suite, 20 scripts with 67 cases; the stock baseline, 12 of those scripts on stock SPDK, 23 outcomes |
+| the C unit tests | 21 CUnit programs: the fork's 3, the mirror's 9 (`tgt_probe_ut`, of `dnv_tgt`'s probe, among them), 2 each of the concat, the gate and the stripe, 3 of the adapter |
+| the mirror harness | 45 tests (37 module tests, 8 NVMe-oF scenarios); the mutants: 19 broken builds of `dnv_tgt` (the mirror's 11, the gate's 7, the stripe's 1), 18 caught and `no_epoch_drain` judged equivalent |
+| the module lane suites | concat 7 cases, gate 20, stripe 11, blk4k 10 |
+| the lab | 65 cases at one slice, 30 of them also at four slices, each on dnv's Go agents; the campaign's 13 scenarios; 749 unit tests on the build host |
 | the performance kit | the lane matrix's 19 cases, its run on 512-byte blocks 3, its `failover` matrix 3 (`x_failover`, `x_unclean`, `x_stale_read`); 575 unit tests on the build host |
 
 **Failover**, as the lab and the kit run it: a lease of 4 s, a leg deadline of 2 s and a margin of 3
@@ -101,7 +102,9 @@ These rules hold for every change to this folder.
 5. **The mirror's design is changed in the open.** Where the design is wrong or unclear, write it
    down in [mirror/docs/DESIGN_ISSUES.md](mirror/docs/DESIGN_ISSUES.md) with the reading you chose.
    The rules its model checked (superblock changes, the start rule, the anchor rule, a start being
-   all or nothing) must not be weakened. No code is copied from Linux or any GPL source.
+   all or nothing) must not be weakened; `make check` runs the model on the configurations that
+   finish ([section 3](#3-quick-start-on-a-build-host)). No code is copied from Linux or any GPL
+   source.
 6. **The folder stays self-contained and anonymous:** no path outside it, no user name, host name,
    VM address or build-host path in any file, and no symbolic link or gitlink that leads out of
    it. Outside things are named with the labels below. The folder lives in dnv's repository
@@ -142,7 +145,7 @@ scripts/install-deps.sh --yes         # runs it (as root or through sudo)
 scripts/bootstrap.sh                  # clones SPDK v26.09 into spdk-26.09/ and builds it (debug, ASan, UBSan)
 scripts/bootstrap.sh --release        # adds spdk-26.09-rel/ (release); needed for VARIANT=release
 make                                  # everything, debug variant, into build/ (both dnv_tgt builds)
-make unit-run                         # the fork's 3, the mirror's 7, 2 each of the concat, the gate and the stripe, 3 of the adapter
+make unit-run                         # the fork's 3, the mirror's 9, 2 each of the concat, the gate and the stripe, 3 of the adapter
 make check                            # static checks
 make VARIANT=release                  # the release variant, into build-rel/
 ```
@@ -173,7 +176,11 @@ repository's, described in its `doc/llm/`.
 The release ships `build-rel/product/bin/dnv_tgt` (`make VARIANT=release product`); the dnv stage
 carries it as `dnv/build/product/bin/dnv_tgt` ([scripts/stage-files.txt](scripts/stage-files.txt)).
 Both builds carry their version, `git describe --tags --always --dirty` of the repository
-("unknown" without git), as `DNV_TGT_VERSION`; a new version rebuilds the app's objects.
+("unknown" without git), as `DNV_TGT_VERSION`; a new version rebuilds the app's objects. Each says
+which it is: `dnv_tgt_get_info` answers `"build": "product"` or `"test"` (row 145), and the start
+notice in the log names the build. No macro tells the two apart (both builds compile the same
+objects, and the product link leaves out `dnvtest.o`): the value follows from whether dnvtest is
+linked.
 
 Two warnings are harmless. A newer git prints "warning: refs/tags/v26.09 e1a7838a1213... is not a
 commit!" while the bootstrap clones: v26.09 is an annotated tag (tag object `e1a7838a`, commit
@@ -187,26 +194,28 @@ of the code; `-Werror` is not affected. gcc 13 (Ubuntu 24.04) prints nothing.
 
 ```
   program          result   tests  passed  failed   asserts  sanitizer  seconds  expected
-  blob_ut          PASS       996     996       0    405731          0       14  996 tests
-  lvol_ut          PASS        58      58       0      2655          0        0  58 tests
+  blob_ut          PASS      1021    1021       0    408197          0       15  1021 tests
+  lvol_ut          PASS        59      59       0      2689          0        0  59 tests
   vbdev_lvol_ut    PASS        65      65       0      4738          0        0  65 tests
-  concurrency_ut   PASS        13      13       0      2037          0        0  13 tests
+  concurrency_ut   PASS        13      13       0      2039          0        0  13 tests
+  core_ut          PASS         4       4       0       257          0        1  4 tests
   dnvtest_ut       PASS        12      12       0      3253          0        0  12 tests
   fill_ut          PASS         -       -       -         -          0        2  "all ok"
-  format_ut        PASS        25      25       0      2968          0        0  25 tests
+  format_ut        PASS        32      32       0      3099          0        0  32 tests
   io_ut            PASS        16      16       0       481          0        0  16 tests
   lease_ut         PASS        13      13       0       185          0        0  13 tests
   owner_ut         PASS         -       -       -         -          0        0  "all ok"
+  tgt_probe_ut     PASS         8       8       0       796          0        0  8 tests
   concat_ctl_ut    PASS         9       9       0      5975          0        0  9 tests
   concat_io_ut     PASS         8       8       0      7875          0        0  8 tests
-  gate_ctl_ut      PASS        13      13       0      3412          0        0  13 tests
-  gate_io_ut       PASS        13      13       0      3328          0        0  13 tests
+  gate_ctl_ut      PASS        15      15       0      5585          0        0  15 tests
+  gate_io_ut       PASS        15      15       0      4251          0        0  15 tests
   stripe_ctl_ut    PASS         6       6       0      3342          0        0  6 tests
   stripe_io_ut     PASS        11      11       0     26165          0        0  11 tests
   blk4k_ctl_ut     PASS         6       6       0      1401          0        0  6 tests
   blk4k_io_ut      PASS         8       8       0     76631          0        0  8 tests
   blk4k_layer_ut   PASS         7       7       0     66043          0        1  7 tests
-all 19 unit-test programs passed (logs: unit-logs)
+all 21 unit-test programs passed (logs: unit-logs)
 ```
 
 Paths in this output are relative to `build/` (`build-rel/` for `VARIANT=release`): each program's
@@ -214,17 +223,23 @@ log is `build/unit-logs/<program>.log`. The expected "all ok" is matched without
 ([mk/unit-run.sh](mk/unit-run.sh)): `owner_ut` prints "all ok", `fill_ut` "ALL OK". The unmodified
 SPDK v26.09 has 500, 37 and 23 tests in the first three. `make check` runs the portability check,
 the citation check (every quote of SPDK source in the `CITATIONS.md` of `mirror/design/`, 131
-quotes, and of the `design/` folder of each other module, against `spdk-26.09/`), the checksum of the generated RPC
-header, the guard and the `nm` audit (these two each with a negative control that must fire), and
-the product audit (`make check-product`, [scripts/nm-audit.sh](scripts/nm-audit.sh) `product`: the
-product's bdev modules, the RPCs it must carry and the RPC families it must not, with two negative
+quotes, and of the `design/` folder of each other module, against `spdk-26.09/`), the mirror's
+model (`make check-model`, which needs no SPDK tree: [the model](mirror/design/model/README.md) of
+the superblock and start rules on its three configurations that finish below its state limit,
+each of which must end with an `ok:` line, and the mutant `any-start`, a negative control it must
+catch; about two minutes), the checksum of the generated RPC header, the third-party notices
+(`make check-notices`: `THIRD_PARTY_NOTICES` made again from the SPDK tree and compared, and no
+static archive in the link that it does not cover; section 11), the guard and the `nm` audit
+(these two each with a negative control that must fire), and the product audit
+(`make check-product`, [scripts/nm-audit.sh](scripts/nm-audit.sh) `product`: the product's bdev
+modules, the RPCs it must carry and the RPC families it must not, with two negative
 controls: the test build's `dnv_tgt` and SPDK's own `spdk_tgt` must be refused, each rule firing);
 it ends with `make check: all checks passed`.
 
 The Python unit tests of the lab and of the performance kit also run on the build host (no SPDK,
 no socket, no device), from this folder, after `make pb` (the lab's message classes of the
 repository's `pb/schema.proto`, made by `/usr/bin/protoc` into `build/pb/`):
-`python3 -m unittest discover -s lab/tests/unit` (704 tests) and
+`python3 -m unittest discover -s lab/tests/unit` (749 tests) and
 `python3 -m unittest discover -s perf/tests/unit` (575 tests); `make pyunit` makes the classes and
 runs both.
 
@@ -285,19 +300,19 @@ regression's list of them in one call.
 
 | Command | Runs | Expected |
 |---|---|---|
-| `scripts/vm-run.sh f-smoke` | one F-suite script (`f-<name>` for any of the 18) | `DNV-RESULT smoke.smoke PASS` |
-| `scripts/vm-run.sh --rounds 1 fsuite` | the 18 F-suite scripts ([blobstore/README.md](blobstore/README.md), "Tests") on `dnv_tgt`, debug with sanitizers, one round of `snapshot_md0_race` (its default is 10) | 61 of 61 `DNV-RESULT` lines PASS, no sanitizer report |
-| `scripts/vm-run.sh --variant release --rounds 30 fsuite` | the same on the release stage, 30 rounds of `snapshot_md0_race`; not in the regression ([open_questions.md](open_questions.md) C8) | 61 of 61 PASS, no sanitizer report |
+| `scripts/vm-run.sh f-smoke` | one F-suite script (`f-<name>` for any of the 20) | `DNV-RESULT smoke.smoke PASS` |
+| `scripts/vm-run.sh --rounds 1 fsuite` | the 20 F-suite scripts ([blobstore/README.md](blobstore/README.md), "Tests") on `dnv_tgt`, debug with sanitizers, one round of `snapshot_md0_race` (its default is 10) | 67 of 67 `DNV-RESULT` lines PASS, no sanitizer report |
+| `scripts/vm-run.sh --variant release --rounds 30 fsuite` | the same on the release stage, 30 rounds of `snapshot_md0_race`; not in the regression ([open_questions.md](open_questions.md) C8) | 67 of 67 PASS, no sanitizer report |
 | `scripts/vm-run.sh stock-baseline` | the 12 F-suite scripts of `PHASE1` ([scripts/vm-run.sh](scripts/vm-run.sh)), as they are in this folder, on stock SPDK programs | 23 outcomes, each the one `STOCK_EXPECTED` lists: the 14 cases that detect a stock defect the fork fixes FAIL (the expected outcome here), the 9 control cases PASS; the verdict is PASS when all 23 match |
 | `scripts/vm-run.sh spdk-all` (also with `--variant release`) | SPDK's `lvol.sh`, `blobstore_grow.sh`, `max_growable.sh`, `nvmf_lvs_grow.sh` with fork-linked programs | each exits 0; `END TEST` lines 70, 0, 0, 2 |
-| `scripts/vm-run.sh mirror --repeat 1` | the mirror harness: 31 module tests and 8 NVMe-oF scenarios, once ([mirror/test/harness/README.md](mirror/test/harness/README.md)) | 39 passed (module 31 of 31, NVMe-oF 8 of 8), no sanitizer report |
+| `scripts/vm-run.sh mirror --repeat 1` | the mirror harness: 37 module tests and 8 NVMe-oF scenarios, once ([mirror/test/harness/README.md](mirror/test/harness/README.md)) | 45 passed (module 37 of 37, NVMe-oF 8 of 8), no sanitizer report |
 | `scripts/vm-run.sh mutants --repeat 2 --timeout 300` | 19 broken builds of `dnv_tgt` (the mirror's 11, the gate's 7 and the stripe's `stripe_view_member`, a member view that maps another member's blocks), each against the tests that should catch it, up to twice: a mutant stops at its first catch | 18 CAUGHT, `no_epoch_drain` MISSED (judged equivalent: [open_questions.md](open_questions.md) B14); any other MISSED mutant makes the run exit 1 (VERDICT FAIL). Module test 28 (`freeze_fails_parked_writes`) catches `no_freeze_guard` (a frozen mirror still writes) in every run (row 30), `stripe.view_clone` catches `stripe_view_member` (all 4096 blocks of the stripe over the views' clones read wrong). `--bdev-module mirror` runs the mirror's 11 alone (10 CAUGHT, `no_epoch_drain` MISSED), `--bdev-module gate` the gate's 7 (7 CAUGHT). Two more mutants are not builds of `dnv_tgt`: `make mutant-hydrate-race` (the fork's `blob_ut` on a patched copy, on the build host: CAUGHT, its test failing in 5 of 5 configurations) and the CN agent's test-build mutant `DNV_LAB_MUTANT=clone_no_final_check` (`agent/cnagent`'s `TestClonesMutantNoFinalCheck`: a served clone detached at once, before its copy ends, with no final check) |
 | `scripts/vm-run.sh concat --repeat 1` | the concat's lane suite (7 cases, [concat/README.md](concat/README.md)), once | 7 of 7 `DNV-RESULT concat.*` lines PASS, no sanitizer report |
-| `scripts/vm-run.sh gate --repeat 1` | the gate's lane suite (18 cases, 4 of them through the lane's kernel NVMe/TCP host, [gate/README.md](gate/README.md)), once | 18 of 18 `DNV-RESULT gate.*` lines PASS, no sanitizer report |
+| `scripts/vm-run.sh gate --repeat 1` | the gate's lane suite (20 cases, 4 of them through the lane's kernel NVMe/TCP host, [gate/README.md](gate/README.md)), once | 20 of 20 `DNV-RESULT gate.*` lines PASS, no sanitizer report |
 | `scripts/vm-run.sh stripe --repeat 1` | the stripe's lane suite (11 cases: 8 on stripes, 3 on member views, [stripe/README.md](stripe/README.md)), once | 11 of 11 `DNV-RESULT stripe.*` lines PASS, no sanitizer report |
 | `scripts/vm-run.sh blk4k --repeat 1` | the block-size adapter's lane suite (10 cases over AIO bases of 512-byte blocks, one with a mirror over NVMe/TCP on adapter-backed lvols, the last two the lab's DN role, the Go DN agent, with the adapter under every DN's store and the kit's clear of a store an earlier run left on a DN's drive, [blk4k/README.md](blk4k/README.md)), once | 10 of 10 `DNV-RESULT blk4k.*` lines PASS, no sanitizer report |
-| `scripts/vm-run.sh lab` | the lab's suite ([lab/README.md](lab/README.md)): dnv's Go agents (the stage's `dnv-agent-test`) beside every node's `dnv_tgt`, driven by the lab's scripted worker over their gRPC, over the full stack, through the lane's kernel NVMe/TCP host and an SPDK host process, 60 cases at one slice: the 12 of `flows.py` (pools, volumes, host IO, growth, the converge), the 9 failover cases of `flows_m5.py` (every part of them runs: `lab.takeover` gives its processes loopback addresses of their own), the 9 leg-operation cases of `flows_m6.py` (a raw compare of every leg after each operation), the 4 snapshot cases of `flows_m7.py`, `stripe_no_space` of `flows_m8.py` (always at four slices), the 6 clone and transfer cases of `flows_m10.py`, `single_path` of `flows_m11.py` (a Linux host on one path) and the 18 of `flows_go.py` (the agents' own rules: an agent's restart and the data plane's, the reply codes, the planned handover's hold and flip, the non-destructive creation, the served term before a handover, the forced start's one attempt, and the faults under them); `--only NAME[,NAME...]` runs a subset, `lab-<case>` one case | 60 of 60 `DNV-RESULT lab.*` lines PASS, no sanitizer report and no assertion line |
-| `scripts/vm-run.sh lab --slices=4` | the same suite at four slices (one `dnv_stripe` per volume over the slices' lvols): 28 cases, those of `flows.py`, `flows_m5.py` and `flows_m7.py`, `stripe_no_space`, and `clone` and `clone_takeover` (through member views); the leg-operation cases, the other four clone and transfer cases, `single_path` and the cases of `flows_go.py` run at one slice only (`LAB_ONE_SLICE` of `scripts/vm-run.sh`) | 28 of 28 `DNV-RESULT lab.*` lines PASS, no sanitizer report and no assertion line |
+| `scripts/vm-run.sh lab` | the lab's suite ([lab/README.md](lab/README.md)): dnv's Go agents (the stage's `dnv-agent-test`) beside every node's `dnv_tgt`, driven by the lab's scripted worker over their gRPC, over the full stack, through the lane's kernel NVMe/TCP host and an SPDK host process, 65 cases at one slice: the 12 of `flows.py` (pools, volumes, host IO, growth, the converge), the 9 failover cases of `flows_m5.py` (every part of them runs: `lab.takeover` gives its processes loopback addresses of their own), the 10 leg-operation cases of `flows_m6.py` (a raw compare of every leg after each operation), the 4 snapshot cases of `flows_m7.py`, `stripe_no_space` of `flows_m8.py` (always at four slices), the 7 clone and transfer cases of `flows_m10.py`, `single_path` of `flows_m11.py` (a Linux host on one path) and the 21 of `flows_go.py` (the agents' own rules: an agent's restart and the data plane's, the reply codes, the planned handover's hold and flip, the non-destructive creation, the served term before a handover, the forced start's one attempt, the faults under them, a new slice over a crafted store super block on reused extents, the gate watch's resume of a held gate, and two namespaces of one volume); `--only NAME[,NAME...]` runs a subset, `lab-<case>` one case | 65 of 65 `DNV-RESULT lab.*` lines PASS, no sanitizer report and no assertion line |
+| `scripts/vm-run.sh lab --slices=4` | the same suite at four slices (one `dnv_stripe` per volume over the slices' lvols): 30 cases, those of `flows.py`, `flows_m5.py` and `flows_m7.py`, `stripe_no_space`, `clone`, `clone_takeover` and `clone_force_delete` (through member views), and `shared_volume` of `flows_go.py` (two gates on the volume's stripe); the leg-operation cases, the other four clone and transfer cases, `single_path` and the other cases of `flows_go.py` run at one slice only (`LAB_ONE_SLICE` of `scripts/vm-run.sh`) | 30 of 30 `DNV-RESULT lab.*` lines PASS, no sanitizer report and no assertion line |
 | `scripts/vm-run.sh campaign` (`--repeat N` runs each scenario N times; on the release stage with `--variant release`) | the consistency campaign ([lab/README.md](lab/README.md), "The consistency campaign"): 13 scenarios, each a case `campaign.<scenario>` in a World of the lab's, on dnv's Go agents: kill -9 or SIGSTOP of the CN primary, every process killed at once, a DN killed or cut from the primary past the lease, kills inside a snapshot create, a merge, a large delete, a leg replace's copy, a growth and a clone's hydration, a failed metadata write at an allocation, a snapshot, a clone and a merge, an error bdev under one leg; under steady writes and allocation storms, every scenario judged by one oracle (the journals: no acknowledged write lost, no read back in time; a raw compare of every leg; `bsinspect.py` on the stores' metadata; the cluster owners after the snapshot and clone scenarios) | 13 of 13 `DNV-RESULT campaign.*` lines PASS, no sanitizer report and no assertion line; in `dn_cut` every mirror of the cut primary loses its lease or freezes, and the lease losses and the legs out are counted ([lab/README.md](lab/README.md), "The consistency campaign") |
 | `scripts/vm-run.sh --variant release speed --reps 3` | the mirror's speed measurements ([mirror/README.md](mirror/README.md)) | completes (a measurement, not a gate); with 2048 hugepages item 5 ends "Cannot allocate memory" and the run exits 1 (VERDICT FAIL): measure it with `--only 5 --replace-leg-mb 256` ([open_questions.md](open_questions.md) B27) |
 | `scripts/vm-run.sh --variant release measure-unclean` | [perf/unclean_load.py](perf/README.md): the load time of an lvol store after a clean unload and after a kill, against the size of its metadata region (ratios 10, 25, 100 on a 256 GiB aio store); `-- --quick` for a smoke; on a machine with drives `-- --bases nvme,malloc --nvme-traddr <bdf>`, with `--nvme-blk4k` for a drive of 512-byte blocks (its base under `dnv_blk4k`) | numbers, no pass bar: `DNV-RESULT measure.unclean PASS` when every configuration ran to the end with its checks, no sanitizer report; release stage (a debug stage gets a warning) |
@@ -362,16 +377,16 @@ stage):
 | Suite string | Cases | Expected | Seconds |
 |---|---|---|---|
 | `--stage build/stage-dnv preflight` | the debug dnv stage deployed; the VM and `ldd` of every staged binary checked | exit 0 | 2 |
-| `--rounds 1 fsuite` | the 18 F-suite scripts, 61 cases | 61 of 61 PASS | about 390 |
+| `--rounds 1 fsuite` | the 20 F-suite scripts, 67 cases | 67 of 67 PASS | about 390 |
 | `spdk-all` | SPDK's four suites | each exits 0; `END TEST` lines 70, 0, 0, 2 | about 225 |
-| `mirror --repeat 1` | 31 module tests, 8 NVMe-oF scenarios | 39 passed | about 390 |
+| `mirror --repeat 1` | 37 module tests, 8 NVMe-oF scenarios | 45 passed | about 390 |
 | `mutants --repeat 2 --timeout 300` | 19 mutant builds | 18 CAUGHT, `no_epoch_drain` MISSED | about 335 |
 | `concat --repeat 1` | 7 | 7 of 7 PASS | about 20 |
-| `gate --repeat 1` | 18 | 18 of 18 PASS | about 145 |
+| `gate --repeat 1` | 20 | 20 of 20 PASS | about 145 |
 | `stripe --repeat 1` | 11 | 11 of 11 PASS | about 50 |
 | `blk4k --repeat 1` | 10 | 10 of 10 PASS | about 135 |
-| `--timeout 7800 lab` | 60 at one slice | 60 of 60 PASS | about 5,050 (84 min) |
-| `--timeout 4800 lab --slices=4` | 28 at four slices | 28 of 28 PASS | about 3,220 (54 min) |
+| `--timeout 7800 lab` | 65 at one slice | 65 of 65 PASS | about 5,050 (84 min) without `crafted_store_image`, `gate_hold_resumed`, `shared_volume`, `clone_force_delete` and part (e) of `clone_source`, which no timed run holds |
+| `--timeout 4800 lab --slices=4` | 30 at four slices | 30 of 30 PASS | about 3,220 (54 min) without `shared_volume` and `clone_force_delete`, which no timed run holds |
 | `--timeout 2400 campaign` | 13 scenarios, once each | 13 of 13 PASS | about 1,060 (18 min) |
 | `stock-baseline` | 12 scripts on stock SPDK, 23 outcomes | 14 FAIL and 9 PASS, as `STOCK_EXPECTED` lists them | about 335 |
 | `--stage build-rel/stage-dnv preflight` | the release dnv stage deployed and checked | exit 0 | 2 |
@@ -395,13 +410,15 @@ scripts/                the build host's scripts and the checks; scripts/vm/ run
 local.env.example       template for the ignored local.env (test VMs, jobs)
 open_questions.md       everything still unresolved: decisions for the owner, known limits and
                         defects, work not done, product design questions
+THIRD_PARTY_NOTICES     the licence notices of the code dnv_tgt links statically, which the
+                        release archive carries (section 11)
 blobstore/README.md     the fork: what, why, its change table, how it is built, tested and changed
 blobstore/spdk/         the fork, in SPDK's own layout (BSD-3-Clause, SPDK's LICENSE)
 blobstore/docs/upstream/  the six upstream Gerrit reviews the fork carries, as saved from Gerrit,
                         and the reproducer of SPDK issue 3113 (byte-identical)
 mirror/README.md        dnv_mirror: what, how it is built and tested, the design reading order
 mirror/module/          the module's C sources and its public header
-mirror/test/unit/       seven CUnit programs
+mirror/test/unit/       nine CUnit programs (tgt_probe_ut tests app/dnv_tgt/dnv_tgt_probe.c)
 mirror/test/harness/    the Python VM tests (module, NVMe-oF, mutants, speed)
 mirror/design/          the design: requirements, decisions, design, contracts, test plan, model
 mirror/docs/            how the code realizes the design (ARCHITECTURE.md), the design issues
@@ -416,11 +433,12 @@ stripe/                 dnv_stripe and its member views: README, design/, module
                         test/lane/
 blk4k/                  dnv_blk4k, 4096-byte blocks over a 512-byte drive: README, design/,
                         module/, test/unit/, test/lane/
-app/dnv_tgt/            dnv_tgt, its RPC dnv_tgt_get_info (dnv_tgt_info.c) and its test RPCs
-                        (dnvtest); built twice, the test build (bin/) and the product build
-                        (product/bin/; section 3)
+app/dnv_tgt/            dnv_tgt, its RPCs dnv_tgt_get_info (dnv_tgt_info.c) and
+                        dnv_tgt_probe_bdev (dnv_tgt_probe.c) and its test RPCs (dnvtest); built
+                        twice, the test build (bin/) and the product build (product/bin/;
+                        section 3)
 python/                 dnv_rpc.py: a JSON-RPC client for SPDK, dnv_mirror, dnv_concat, dnv_gate,
-                        dnv_stripe, dnv_blk4k and dnv_tgt_get_info; dnv_lane.py: the runner of
+                        dnv_stripe, dnv_blk4k and dnv_tgt's own RPCs; dnv_lane.py: the runner of
                         the other modules' and the lab's VM tests
 perf/                   measurements on a test VM (README.md): unclean_load.py; the performance
                         kit: run_perf.py, its package dnvperf/, layouts/; aws/, the AWS runbook,
@@ -480,7 +498,7 @@ A controller node's stack, from the legs up:
 | a slice's groups as one device | `dnv_concat` under the lvol store, member 0 the metadata mirror (row 13): [concat/README.md](concat/README.md); a lane suite of 7 cases |
 | thin provisioning, snapshots, clones | thin lvols in SPDK lvol stores: **the blobstore fork**; one lvol store per slice, above the mirror (row 13) |
 | striping across slices | `dnv_stripe` (not SPDK's raid0; rows 16 and 19), with member views for clones (row 24): [stripe/README.md](stripe/README.md); a lane suite of 11 cases |
-| a device under each namespace that holds, fails and replays IO | `dnv_gate` at the top of each namespace (rows 14 and 27): [gate/README.md](gate/README.md); a lane suite of 18 cases, and seven mutants that its tests catch |
+| a device under each namespace that holds, fails and replays IO | `dnv_gate` at the top of each namespace (rows 14 and 27): [gate/README.md](gate/README.md); a lane suite of 20 cases, and seven mutants that its tests catch |
 | export to hosts | SPDK's NVMe-oF target |
 
 On a data node the side is a thick lvol in one lvol store per disk, whose cluster is the disk's
@@ -511,10 +529,15 @@ over the whole stack: [lab/README.md](lab/README.md), "The cases".
 
 Everything still unresolved is in [open_questions.md](open_questions.md), one entry each, in four
 sections: A, decisions for the owner; B, known limits and defects (the stock SPDK defects that the
-fork leaves unfixed are B1 to B8, with their reports in [docs/upstream/](docs/upstream/README.md));
-C, work not done; D, product design questions. An entry closed keeps its id unused. The fork's own
-limits and choices are also in [blobstore/README.md](blobstore/README.md), "Known limits and the
-fork's choices"; the mirror's design readings in
+fork leaves unfixed are B1 to B8, B33 and B34, with their reports in
+[docs/upstream/](docs/upstream/README.md) but for B4's failed metadata write of a set external
+parent, and B35 and B36, read and not run, with none; B37, read
+and not run, is a latent defect of fork change 4, an upstream review the fork carries); C, work
+not done; D, product design
+questions. An entry
+closed keeps its id unused. The fork's own limits and choices are also in
+[blobstore/README.md](blobstore/README.md), "Known limits and the fork's choices"; the mirror's
+design readings in
 [mirror/docs/DESIGN_ISSUES.md](mirror/docs/DESIGN_ISSUES.md).
 
 ## 8. Open decisions
@@ -547,7 +570,7 @@ unmodified clone `spdk-26.09/` (`--spdk-dir DIR` for another tree), reads the fi
 uses no git:
 
 ```
-scripts/fork-diff.sh --stat                 # one line per changed file, "(new)" for a file upstream lacks; 87 files, about +36,300 -480
+scripts/fork-diff.sh --stat                 # one line per changed file, "(new)" for a file upstream lacks; 93 files, about +37,800 -510
 scripts/fork-diff.sh                        # the unified diff, file by file
 scripts/fork-diff.sh > fork.patch           # one patch of the whole fork: patch -p1 < fork.patch at the top of an SPDK v26.09 tree
 ```
@@ -634,6 +657,13 @@ on the build host's own address, one port per distribution, set up outside this 
   call, give the pool back by hand on the lane (`sudo sh -c 'echo 0 >
   /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages'`), and delete the table (`sudo nft delete
   table ip filter`) only when `sudo nft list table ip filter` shows no rule in its chains.
+- **A kernel that cannot give 4096 pages.** The lane shares a kernel that runs for weeks; its memory
+  can end too fragmented for 4096 free 2 MiB blocks, though most of it is free, and then every
+  reserve step stops short and the preflight of the blobstore and fullstack suites fails. Two
+  marker lines, edited on the lane by hand, let such a lane run: `hugepages=N` (the pool the clean
+  and reserve steps aim at) and `hugepages_floor=N` (the preflight's minimum in place of 4096; the
+  preflight refuses a floor below 3456, what the processes of the largest suite take at once).
+  Restore both to 4096 once the kernel is fresh.
 - **Kernel-wide effects.** The clean step's `nvme disconnect-all` and the module unloads of SPDK's
   NVMe-oF test scripts act on the shared kernel, so the build host never holds a kernel NVMe-oF
   connection of its own. The Go-driven suites' lane mode deploys with `scripts/vm-run.sh
@@ -646,8 +676,20 @@ on the build host's own address, one port per distribution, set up outside this 
 
 - `blobstore/spdk/` is SPDK's code under SPDK's BSD-3-Clause licence,
   [blobstore/spdk/LICENSE](blobstore/spdk/LICENSE). Every file there keeps its own header, also the
-  21 files of `test/lvol/dnv/`, which the fork's changes wrote with the same identifier.
+  23 files of `test/lvol/dnv/`, which the fork's changes wrote with the same identifier.
 - Everything else is MIT, under the repository's `LICENSE` file one level above this folder. New
   source files carry `SPDX-License-Identifier: MIT`. Nothing is copied from the Linux kernel.
-- The binaries link SPDK statically: whoever distributes them must meet the licences of SPDK and
-  the libraries it bundles.
+- The binaries link SPDK, the DPDK that SPDK builds and ISA-L statically: whoever distributes them
+  must meet the licences of all three. [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) carries their
+  notices, each project's version and licence files copied whole from the SPDK tree, and the
+  repository's release copies it into its archive beside `LICENSE`. ISA-L's licence file holds its
+  copyright notice; SPDK and DPDK keep theirs in the header of each source file, so the parts of
+  these two end with the copyright notices of the C sources and headers under `include/` and the
+  folders of the product's SPDK libraries (`PRODUCT_SPDK_LIBS`), and under `dpdk/config/`,
+  `dpdk/kernel/linux/` and the folders of SPDK's DPDK libraries (`spdk_dpdklibs`), each notice
+  once. The file is tracked, since a release build has no SPDK tree. `make notices` writes it with
+  [scripts/gen-notices.sh](scripts/gen-notices.sh) from `SPDK_DIR` and those two lists of
+  libraries; `make check-notices`, a part of `make check`, fails when the tracked file differs from
+  what the SPDK tree gives, and when the link's system libraries hold a static archive besides
+  ISA-L's `libisal.a`. A new SPDK release or a change to the product's libraries changes the file:
+  run `make notices` and commit it.

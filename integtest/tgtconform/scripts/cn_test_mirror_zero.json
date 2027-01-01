@@ -1,0 +1,140 @@
+{
+  "name": "cn_test_mirror_zero",
+  "doc": "A mirror's create with wipe whose zeroing of the start of the data area fails on a leg that holds another array's superblocks (that array's generation 1 in slot B, its stop's generation 2 in slot A): the leg is an aio bdev made without fallocate, which has no Write Zeroes of its own, so the bdev layer writes zeros through the error bdev over it, which fails that write; the create answers EIO naming the zeroing, no superblock slot of the leg was written (both slots still hold the other array's superblocks, with its uuid and their generations) and no mirror is registered. Over an aio bdev made with fallocate, which has Write Zeroes, the error bdev passes the zeroing on and fails none: the armed write failure meets the create's next write, slot A's zeros.",
+  "role": "cn",
+  "build": "test",
+  "setup": {
+    "files": [
+      {"name": "leg0", "size_mib": 17},
+      {"name": "leg1", "size_mib": 17}
+    ]
+  },
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg0", "filename": "${file.leg0}", "block_size": 4096},
+      "expect": {"result": "leg0"}
+    },
+    {
+      "method": "bdev_error_create",
+      "params": {"base_name": "leg0"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "another array over the leg",
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000011-0000000000000002",
+        "legs": ["EE_leg0"],
+        "region_size": 1048576,
+        "term": 1,
+        "lease_group": "dnv-0000000000000001-0000000000000011",
+        "uuid": "7c4e2a1b-9d3f-4b6a-8e5c-1f2a3b4c5d6e",
+        "size": 16777216
+      },
+      "expect": {"result": {"state": "running", "uuid": "7c4e2a1b-9d3f-4b6a-8e5c-1f2a3b4c5d6e"}}
+    },
+    {
+      "method": "dnv_mirror_stop",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000011-0000000000000002"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "its generation 1 in slot B, its stop's generation 2 in slot A",
+      "method": "dnv_mirror_read_superblock",
+      "params": {"bdev": "EE_leg0"},
+      "expect": {
+        "result": {
+          "bdev": "EE_leg0",
+          "slots": [
+            {"slot": 0, "valid": true, "array_uuid": "7c4e2a1b-9d3f-4b6a-8e5c-1f2a3b4c5d6e", "generation": 2, "unread": false},
+            {"slot": 1, "valid": true, "array_uuid": "7c4e2a1b-9d3f-4b6a-8e5c-1f2a3b4c5d6e", "generation": 1, "unread": false}
+          ]
+        }
+      }
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_leg0", "io_type": "write", "error_type": "failure", "num": 1},
+      "expect": {"result": true}
+    },
+    {
+      "note": "the zeroing is the create's first write: it fails, and nothing else is written",
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000011-0000000000000001",
+        "legs": ["EE_leg0"],
+        "region_size": 1048576,
+        "term": 1,
+        "lease_group": "dnv-0000000000000001-0000000000000011",
+        "uuid": "2f3e4d5c-6b7a-4891-a2b3-c4d5e6f70819",
+        "size": 16777216,
+        "wipe": true
+      },
+      "expect": {"error": {"errno": "EIO", "contains": "zeroing the start of the data area failed on leg EE_leg0"}}
+    },
+    {
+      "note": "no slot written: both still hold the other array's superblocks",
+      "method": "dnv_mirror_read_superblock",
+      "params": {"bdev": "EE_leg0"},
+      "expect": {
+        "result": {
+          "bdev": "EE_leg0",
+          "slots": [
+            {"slot": 0, "valid": true, "array_uuid": "7c4e2a1b-9d3f-4b6a-8e5c-1f2a3b4c5d6e", "generation": 2, "unread": false},
+            {"slot": 1, "valid": true, "array_uuid": "7c4e2a1b-9d3f-4b6a-8e5c-1f2a3b4c5d6e", "generation": 1, "unread": false}
+          ]
+        }
+      }
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000011-0000000000000001"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "note": "an aio bdev with Write Zeroes of its own",
+      "method": "bdev_aio_create",
+      "params": {"name": "leg1", "filename": "${file.leg1}", "block_size": 4096, "fallocate": true},
+      "expect": {"result": "leg1"}
+    },
+    {
+      "method": "bdev_error_create",
+      "params": {"base_name": "leg1"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_leg1", "io_type": "write", "error_type": "failure", "num": 1},
+      "expect": {"result": true}
+    },
+    {
+      "note": "the error bdev passes the zeroing on unfailed; slot A's zeros, a write, fail",
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000011-0000000000000001",
+        "legs": ["EE_leg1"],
+        "region_size": 1048576,
+        "term": 2,
+        "lease_group": "dnv-0000000000000001-0000000000000011",
+        "uuid": "2f3e4d5c-6b7a-4891-a2b3-c4d5e6f70819",
+        "size": 16777216,
+        "wipe": true
+      },
+      "expect": {"error": {"errno": "EIO", "contains": "zeroing superblock slot A failed on leg EE_leg1"}}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000011-0000000000000001"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
+    }
+  ],
+  "cleanup": [
+    {"method": "dnv_mirror_delete", "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000011-0000000000000002"}},
+    {"method": "dnv_mirror_delete", "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000011-0000000000000001"}},
+    {"method": "bdev_error_delete", "params": {"name": "EE_leg0"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg0"}},
+    {"method": "bdev_error_delete", "params": {"name": "EE_leg1"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg1"}}
+  ]
+}

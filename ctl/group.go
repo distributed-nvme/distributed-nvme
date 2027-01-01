@@ -8,15 +8,18 @@
 //
 // ForceStartGroup writes a mark on the group record that names one leg, and
 // any further legs, and re-promotes the pool's primary under a new term; the
-// primary then starts the group's mirror from the legs the mark gives, once
-// per group and term, while no mirror of the group runs. The mirror keeps
+// primary then starts the group's mirror from the legs the mark gives, while
+// no mirror of the group runs, once per group and term once a call may have
+// written (a refusal that wrote nothing is tried again). The mirror keeps
 // healthy those legs its newest superblock calls healthy and leaves every
 // other leg out, to be brought back from them, so a write only a left-out
 // leg holds is lost. The mark is a field of the group record, so `sp get`
 // shows it (CT4), and the sp worker clears it once the primary reports the
-// mirror running at the mark's term. A start from an older copy restores the
-// group alone, not the pool, whose other groups keep their newer state
-// (architecture.md, Known limits).
+// forced start at the mark's term (grp_id_to_forced_term), whatever the
+// mirror does since. A forced start carries the pool's other standing marks
+// to its term (architecture.md, Repairs). A start from an older copy
+// restores the group alone, not the pool, whose other groups keep their
+// newer state (architecture.md, Known limits).
 //
 // UpdateGroupOperatorInCharge sets or clears the group's operator_in_charge
 // flag. While it is set the sp worker creates no repair of the group, so the

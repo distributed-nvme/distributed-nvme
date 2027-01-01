@@ -348,9 +348,11 @@ class PureHelpers(unittest.TestCase):
 
 class CloneSteps(unittest.TestCase):
     """flows_m10's worker steps on the protocol: the hydration's knobs in the relay (tune, hold),
-    the hydrate calls read from the agent's log, the has-data read (GetThinDeviceBm's
-    bitmaps mapped through the stripes), the rows a converge may have while a clone hydrates,
-    an agent record's time."""
+    the wait for a hydrate call running and the source's read limit, the hydrate calls read from
+    the agent's log, the has-data read (GetThinDeviceBm's
+    bitmaps mapped through the stripes), the rows a converge may have while a clone hydrates or
+    while a volume is degraded with no clone, an agent record's time, and a detach (a normal
+    one and a forced one) as the agent's log shows it."""
 
     def world(self, slices=1):
         tmp = tempfile.TemporaryDirectory()
@@ -396,6 +398,41 @@ class CloneSteps(unittest.TestCase):
         with mock.patch.object(flows_m10.time, 'sleep'), \
                 self.assertRaises(flows_m10.lrpc.RpcError):  # busy past the bound
             flows_m10.busy_retry(fn, 'x', timeout=0.0)
+
+    def test_wait_hydrate_call_and_read_limit(self):
+        """wait_hydrate_call: the clone's lvols read on the primary, round after round, until one
+        answers -EBUSY (a hydrate call runs on it): that lvol's alias; another error ends the
+        wait; never busy, the bound. source_read_limit: the read limit on the volume's bdev at
+        the pool's primary."""
+        w = self.world(slices=2)
+        r = w.record
+        p2 = r.pool('p2')
+        a0, a1 = sorted(names.volume_alias(r.cluster, p2.id, x.id, 9) for x in p2.slices)
+        busy = flows_m10.lrpc.RpcError(-16, 'Device or resource busy')
+        cl = mock.Mock()
+        cl.call.side_effect = [{}, {}, {}, busy]
+        with mock.patch.object(flows_m10.flows, 'prim_name', return_value='cn_b'), \
+                mock.patch.object(flows_m10.flows, 'clients', return_value=lambda _n: cl), \
+                mock.patch.object(flows_m10.flows, 'volume_bdev', return_value='bd') as vb, \
+                mock.patch.object(common.time, 'sleep'):
+            self.assertEqual(flows_m10.wait_hydrate_call(w, 'p2', 9, 'x'), a1)
+            self.assertEqual([c.args[1]['name'] for c in cl.call.call_args_list],
+                             [a0, a1, a0, a1])
+            self.assertEqual({c.args[0] for c in cl.call.call_args_list},
+                             {'bdev_lvol_get_allocated_clusters'})
+            cl.call.side_effect = flows_m10.lrpc.RpcError(-19, 'No such device')
+            with self.assertRaises(common.TestFail):
+                flows_m10.wait_hydrate_call(w, 'p2', 9, 'x')
+            cl.call.side_effect = None
+            cl.call.return_value = {}
+            with self.assertRaises(common.TestFail):
+                flows_m10.wait_hydrate_call(w, 'p2', 9, 'x', timeout=0.0)
+            cl.call.reset_mock()
+            v = r.add_volume(r.pool('p1'), 'v1', 64 * MiB)
+            flows_m10.source_read_limit(w, r.pool('p1'), v, flows_m10.SLOW_MIB_S)
+        cl.call.assert_called_once_with('bdev_set_qos_limit', {
+            'name': 'bd', 'r_mbytes_per_sec': flows_m10.SLOW_MIB_S})
+        self.assertEqual(vb.call_args.args[2:], (v, 'cn_b'))
 
     def test_has_data(self):
         w = self.world()
@@ -453,6 +490,161 @@ class CloneSteps(unittest.TestCase):
         self.assertTrue(flows_m10.allow_p71(p71))
         self.assertFalse(flows_m10.allow_p71(bad))
 
+    @staticmethod
+    def rpc(method, err=None, **params):
+        x = {'msg': 'tgt rpc', 'method': method, 'params': params}
+        if err:
+            x['error'] = err
+        return x
+
+    @staticmethod
+    def detached(td, forced):
+        return {'msg': 'cn timeline', 'event': 'clone_detached', 'td': names.hex16(td),
+                'forced': forced}
+
+    def test_detach_problems(self):
+        """detach_problems: every slice's lvol a detach that answered before the agent's
+        clone_detached event of the volume (a confirming call with no parent counts), the
+        event's forced flag; a call that failed or came after the event does not count."""
+        w = self.world(slices=2)
+        r = w.record
+        p2 = r.pool('p2')
+        a0, a1 = (names.volume_alias(r.cluster, p2.id, x.id, 9) for x in p2.slices)
+        det = 'bdev_lvol_detach_parent_bdev'
+        logs = AgentLogs({'cn_b': [
+            self.rpc(det, name=a0, parent='src'), self.rpc(det, name=a1),
+            self.detached(9, False)]})
+        w.agent_records = logs.agent_records
+        self.assertEqual(flows_m10.detach_problems(w, 'p2', 9, 'cn_b'), [])
+        self.assertEqual(flows_m10.detach_problems(w, 'p2', 9, 'cn_b', forced=False), [])
+        self.assertEqual(len(flows_m10.detach_problems(w, 'p2', 9, 'cn_b', forced=True)), 1)
+        # a1's call failed and its answer came after the event: a1 is named
+        logs.logs['cn_b'] = [self.rpc(det, name=a0, parent='src'),
+                             self.rpc(det, 'EIO', name=a1), self.detached(9, False),
+                             self.rpc(det, name=a1)]
+        probs = flows_m10.detach_problems(w, 'p2', 9, 'cn_b')
+        self.assertEqual(len(probs), 1)
+        self.assertIn(a1, probs[0])
+        # no event: the agent never held it detached
+        logs.logs['cn_b'] = [self.rpc(det, name=a0), self.rpc(det, name=a1)]
+        self.assertIn('no clone_detached', flows_m10.detach_problems(w, 'p2', 9, 'cn_b')[0])
+        # from a mark on
+        logs.logs['cn_b'] = [self.rpc(det, name=a0), self.rpc(det, name=a1),
+                             self.detached(9, False), self.detached(9, False)]
+        self.assertEqual(len(flows_m10.detach_problems(w, 'p2', 9, 'cn_b', since=2)), 2)
+
+    def forced_log(self, r, p2, td, cn, slices, **bad):
+        """An agent log of a forced detach of volume td of p2 on CN cn as the agent sends it,
+        with the defects named in bad: a part missing (suspend, resume, views, ctrlr), a
+        detach with no parent (parent), a hydrate call after the suspend (hydrate), the forced
+        pass's reset of the source (reset: a read of the lvols answered busy)."""
+        al = [names.volume_alias(r.cluster, p2.id, x.id, td) for x in p2.slices]
+        gate = names.ns_gate(r.cluster, cn, p2.id, 5)
+        ctrlr = names.clone_src_ctrlr(r.cluster, cn, p2.id, td)
+        log = [self.rpc('bdev_lvol_hydrate', name=al[0], start_cluster=0, num_clusters=1)]
+        if bad.get('reset'):
+            log.append({'msg': 'cn timeline', 'event': 'source_reset',
+                        'clone_id': names.hex16(td), 'why': 'forced_detach',
+                        'cause': 'a read of the clone\'s lvols answered busy'})
+        if not bad.get('suspend'):
+            log.append(self.rpc('dnv_gate_suspend', name=gate, deadline_ms=10000,
+                                action='resume'))
+        if bad.get('hydrate'):
+            log.append(self.rpc('bdev_lvol_hydrate', name=al[0], start_cluster=1,
+                                num_clusters=1))
+        for a in al:
+            log.append(self.rpc('bdev_lvol_detach_parent_bdev', name=a,
+                                parent='' if bad.get('parent') else ctrlr + 'n1'))
+        if not bad.get('resume'):
+            log.append(self.rpc('dnv_gate_resume', name=gate))
+        log.append(self.detached(td, True))
+        if slices > 1 and not bad.get('views'):
+            for x in p2.slices:
+                log.append(self.rpc('dnv_stripe_view_delete',
+                                    name=names.clone_view(r.cluster, cn, p2.id, td, x.idx)))
+        if not bad.get('ctrlr'):
+            log.append(self.rpc('bdev_nvme_detach_controller', name=ctrlr))
+        return log
+
+    def test_forced_detach_problems(self):
+        """forced_detach_problems: the gate suspended (deadline, action resume) before the
+        detaches and resumed after, one detach per slice naming its parent, no hydrate call from
+        the suspend on (one before it, the call in flight the stop waited for, is fine), no
+        reset of the clone's source, the event forced, the views deleted and the source's
+        controller detached after."""
+        for slices in (1, 4):
+            w = self.world(slices=slices)
+            r = w.record
+            p2 = r.pool('p2')
+            cn = r.cn('cn_b').id
+            exp = types.SimpleNamespace(ns=5)
+            logs = AgentLogs({'cn_b': self.forced_log(r, p2, 9, cn, slices)})
+            w.agent_records = logs.agent_records
+            self.assertEqual(flows_m10.forced_detach_problems(w, 'p2', 9, exp, 'cn_b'), [],
+                             slices)
+            parts = ['suspend', 'hydrate', 'parent', 'resume', 'ctrlr', 'reset'] + (
+                ['views'] if slices > 1 else [])
+            for part in parts:
+                logs.logs['cn_b'] = self.forced_log(r, p2, 9, cn, slices, **{part: True})
+                self.assertTrue(flows_m10.forced_detach_problems(w, 'p2', 9, exp, 'cn_b'),
+                                (slices, part))
+            # a reset of another clone's source is not this one's
+            logs.logs['cn_b'] = self.forced_log(r, p2, 9, cn, slices)
+            logs.logs['cn_b'].insert(0, {'msg': 'cn timeline', 'event': 'source_reset',
+                                         'clone_id': names.hex16(10)})
+            self.assertEqual(flows_m10.forced_detach_problems(w, 'p2', 9, exp, 'cn_b'), [])
+            # a second detach of a slice is not the forced path's one
+            logs.logs['cn_b'] = self.forced_log(r, p2, 9, cn, slices)
+            logs.logs['cn_b'].insert(-1, self.rpc('bdev_lvol_detach_parent_bdev', name=(
+                names.volume_alias(r.cluster, p2.id, p2.slices[0].id, 9))))
+            self.assertTrue(flows_m10.forced_detach_problems(w, 'p2', 9, exp, 'cn_b'))
+            # a normal detach's event
+            logs.logs['cn_b'] = [x if x.get('event') != 'clone_detached' else
+                                 self.detached(9, False)
+                                 for x in self.forced_log(r, p2, 9, cn, slices)]
+            self.assertTrue(flows_m10.forced_detach_problems(w, 'p2', 9, exp, 'cn_b'))
+
+    def test_allow_degraded_and_volume_rows(self):
+        """allow_degraded: allow_clone's rows, and the volume's own rows while its lvols are
+        degraded with no clone (the lvol's error with RES_REASON_VOLUME_DEGRADED, the pending
+        rows of the volume and of its namespaces' gates, the stripe's missing row), of its pool
+        only, never another missing row; volume_rows picks
+        a field's rows of one id of one pool."""
+        w = self.world()
+        r = w.record
+        p1, p2 = r.pool('p1'), r.pool('p2')
+        v = r.add_volume(p2, 'v3', 64 * MiB)
+        ss = r.add_subsystem(p2, hosts=[])
+        ns = r.add_namespace(p2, ss.id, v.id)
+        alias = names.volume_alias(r.cluster, p2.id, p2.slices[0].id, v.id)
+        gate = names.ns_gate(r.cluster, r.cn('cn_a').id, p2.id, ns.id)
+        lv = {'status': 'error', 'field': 'td_id_to_volume.slice_id_to_lvol', 'object': alias,
+              'ids': (v.id, p2.slices[0].id), 'reason': flows_m10.DEGRADED, 'text': 'degraded'}
+        gr = {'status': 'pending', 'field': 'ns_id_to_gate', 'object': gate, 'ids': (ns.id,),
+              'reason': 'RES_REASON_NONE', 'text': 'volume not ready: no base'}
+        other = dict(lv, object=names.volume_alias(r.cluster, p1.id, p1.slices[0].id, v.id))
+        lost = dict(lv, reason='RES_REASON_VOLUME_LOST')
+        allow = flows_m10.allow_degraded(w, 'p2', v.id)
+        self.assertTrue(allow(lv) and allow(gr))
+        self.assertTrue(allow({'status': 'pending', 'field': 'agent_reply', 'code': 4,
+                               'object': 'cn_a leftover'}))
+        self.assertFalse(allow(other) or allow(lost))
+        self.assertFalse(allow(dict(gr, ids=(ns.id + 1,))))
+        self.assertFalse(allow(dict(lv, ids=(v.id + 1, p2.slices[0].id))))
+        st = {'status': 'missing', 'field': 'td_id_to_volume.stripe_info',
+              'object': names.stripe(r.cluster, r.cn('cn_a').id, p2.id, v.id), 'ids': (v.id,),
+              'reason': 'RES_REASON_NONE', 'text': 'no stripe'}
+        self.assertTrue(allow(st))
+        self.assertFalse(allow(dict(st, ids=(v.id + 1,))))
+        self.assertFalse(allow(dict(st, object=names.stripe(r.cluster, r.cn('cn_a').id, p1.id,
+                                                             v.id))))
+        self.assertFalse(allow(dict(lv, status='missing', reason='RES_REASON_NONE',
+                                    text='no lvol')))
+        rows = [lv, gr, other, dict(lv, ids=(v.id + 1, 0))]
+        self.assertEqual(flows_m10.volume_rows(rows, p2, v.id,
+                                               'td_id_to_volume.slice_id_to_lvol'), [lv])
+        self.assertEqual(flows_m10.volume_rows(rows, p2, ns.id, 'ns_id_to_gate'), [gr])
+
 
 class SinglePath(unittest.TestCase):
     """flows_m11.single_path (a): the old primary's deposed teardown (its agent's timeline: the
@@ -507,24 +699,30 @@ class SuiteAgreement(unittest.TestCase):
         self.assertEqual(flows_m8.sliced_flows(),
                          flows.M4_FLOWS + flows_m5.M5_FLOWS + flows_m7.M7_FLOWS
                          + flows_m8.M8_FLOWS)
-        # the clone and transfer cases after the stripe case; clone and clone_takeover also at
-        # several slices
+        # the clone and transfer cases after the stripe case; clone, clone_takeover and
+        # clone_force_delete also at several slices
         self.assertEqual(flows_m10.LAB_FLOWS, flows_m8.LAB_FLOWS + flows_m10.M10_FLOWS)
         self.assertEqual(flows_m10.ONE_SLICE_FLOWS,
                          flows_m8.ONE_SLICE_FLOWS + flows_m10.M10_ONE_SLICE)
         self.assertEqual(flows_m10.sliced_flows(),
-                         flows_m8.sliced_flows() + ('clone', 'clone_takeover'))
+                         flows_m8.sliced_flows() + ('clone', 'clone_takeover',
+                                                    'clone_force_delete'))
         for n in flows_m10.M10_FLOWS:
             self.assertTrue(callable(getattr(flows_m10, n)), n)
         # single_path after the clone and transfer cases, at one slice only
         self.assertEqual(flows_m11.LAB_FLOWS, flows_m10.LAB_FLOWS + flows_m11.M11_FLOWS)
         self.assertEqual(flows_m11.ONE_SLICE_FLOWS,
                          flows_m10.ONE_SLICE_FLOWS + flows_m11.M11_FLOWS)
-        # the cases the Go agents add, after single_path, every one at one slice only
+        # the cases the Go agents add, after single_path, every one at one slice only but
+        # shared_volume
         self.assertEqual(flows_go.LAB_FLOWS, flows_m11.LAB_FLOWS + flows_go.GO_FLOWS)
         self.assertEqual(flows_go.ONE_SLICE_FLOWS,
                          flows_m11.ONE_SLICE_FLOWS + flows_go.GO_ONE_SLICE)
-        self.assertEqual(flows_go.sliced_flows(), flows_m11.sliced_flows())
+        self.assertEqual(flows_go.sliced_flows(), flows_m11.sliced_flows() + ('shared_volume',))
+        # the suite's own description (--help, --list) states both counts
+        self.assertIn('"lab", %d at one slice.' % len(flows_go.LAB_FLOWS), self.run_lab.__doc__)
+        self.assertIn('%d cases at four slices' % len(flows_go.sliced_flows()),
+                      self.run_lab.__doc__)
         for n in flows_go.GO_FLOWS:
             self.assertTrue(callable(getattr(flows_go, n)), n)
         for n in flows.M4_FLOWS:
@@ -623,7 +821,13 @@ class SuiteAgreement(unittest.TestCase):
                         cases[name](ctx)
                     fn.assert_not_called()
                 self.assertEqual(made, [], name)
-                self.assertIn('one slice only', str(e.exception))
+                msg = str(e.exception)
+                self.assertIn('one slice only', msg)
+                # it names the one-slice cases from the lists, and no outside ids
+                self.assertNotRegex(msg, r'\bplan\b|\bM\d+\b')
+                if name in flows_m11.ONE_SLICE_FLOWS:
+                    for n in flows_m10.M10_ONE_SLICE + flows_m11.M11_FLOWS:
+                        self.assertIn(n, msg)
         for name in ('md_leg_fail_readd', 'host_io', 'stripe_no_space', 'clone', 'transfer'):
             made.clear()
             mod = flows_m6 if name in flows_m6.M6_FLOWS else (
@@ -706,6 +910,68 @@ class SuiteAgreement(unittest.TestCase):
         with open(os.path.join(ROOT, 'scripts', 'stage-files.txt')) as f:
             entries = [ln.split() for ln in f if ln.strip() and not ln.startswith('#')]
         self.assertIn(['dnv', 'repo', 'lab/', 'dnv/lab/'], entries)
+
+
+class NoSpaceRoom(unittest.TestCase):
+    """no_space's end (_no_space_room): every slice at its ceiling and every store full, the
+    host process unmaps the last member cluster the fills wrote in each slice, through the
+    stripe's map, and each store lists one free cluster after it; a store that frees nothing
+    fails the case. no_space gives the stores that room before the shared end."""
+
+    TOTAL = 128
+
+    class Stores:
+        """Every slice's store full of volume v1's clusters; a whole-cluster unmap of the
+        volume frees its member cluster (frees False: nothing)."""
+
+        def __init__(self, p, total, frees):
+            self.p, self.total, self.frees = p, total, frees
+            self.alloc = [set(range(total)) for _ in p.slices]
+            self.unmaps = []
+
+        def state(self, _w, _pool, slc=0):
+            used = len(self.alloc[slc])
+            return flows.Result(free=self.total - used, total=self.total, used=used)
+
+        def clusters(self, _w, _pool, _td):
+            return [set(x) for x in self.alloc]
+
+        def discard(self, lba, count, zeroout=False):
+            cpb = self.p.cluster_size // flows.BLOCK
+            self.unmaps.append((lba, count))
+            if self.frees and not zeroout and count == cpb and lba % cpb == 0:
+                i, m = flows.locate_cluster(self.p, lba // cpb)
+                self.alloc[i].discard(m)
+            return {'ok': True}
+
+    def end(self, n, frees=True):
+        p = types.SimpleNamespace(slices=[object()] * n, cluster_size=MiB, stripe_unit=MiB)
+        st = self.Stores(p, self.TOTAL, frees)
+        full = [st.state(None, p, i) for i in range(n)]
+        with mock.patch.object(flows, 'store_state', st.state), \
+                mock.patch.object(flows, '_volume_clusters', st.clusters):
+            got = flows._no_space_room(None, p, types.SimpleNamespace(td=1),
+                                       types.SimpleNamespace(discard=st.discard), full)
+        return p, st, got
+
+    def test_room_in_every_slice(self):
+        cpb = MiB // flows.BLOCK
+        for n in (1, 4):
+            p, st, got = self.end(n)
+            self.assertEqual(sorted(got), list(range(n)))
+            self.assertEqual(st.unmaps, [(got[i] * cpb, cpb) for i in range(n)])
+            for i in range(n):
+                self.assertEqual(flows.locate_cluster(p, got[i]), (i, self.TOTAL - 1))
+                self.assertEqual(st.state(None, p, i).free, 1)
+
+    def test_a_store_that_frees_nothing_fails(self):
+        for n in (1, 4):
+            with self.assertRaises(common.TestFail):
+                self.end(n, frees=False)
+
+    def test_before_the_end(self):
+        src = inspect.getsource(flows.no_space)
+        self.assertLess(src.index('_no_space_room('), src.index('finish('))
 
 
 class PoolRatio(unittest.TestCase):

@@ -14,13 +14,14 @@ import (
 // create: the cancel of a worker's ABORTED repair whose new leg is due on a
 // repair clock, while its bad leg still needs a repair on its clocks, creates
 // the group's next repair in the same transaction, the scan black-listing
-// that new leg's disk node; with no new
-// leg due — a young health epoch included — a bad leg that came back,
-// another leg due, a hold of the create other than a stale report, no disk
-// node left, or a refusal of the create other than a changed candidate, the
-// cancel runs alone. While the primary's report is older than the snapshot,
-// the cancel waits and the walk goes on to the next repair; a scan that
-// fails ends the pass.
+// that new leg's disk node, though another leg is due while a third one is
+// healthy; with no new leg due — a young health epoch included — a bad leg
+// that came back, another leg due with no healthy leg beside the bad one, a
+// hold of the create other than a stale report, no disk node left, or a
+// refusal of the create other than a changed candidate, the cancel runs
+// alone. While the primary's report is older than the snapshot, the cancel
+// waits and the walk goes on to the next repair; a scan that fails ends the
+// pass.
 func TestLegRepairCancelJoinsTheNextCreate(t *testing.T) {
 	build := func(t *testing.T) (*reactHarness, *pb.Repair) {
 		h := newReactHarness(t, reactFixture(t))
@@ -77,13 +78,23 @@ func TestLegRepairCancelJoinsTheNextCreate(t *testing.T) {
 			h.metaGrp(), reactMetaLegA, pb.RepStage_REP_STAGE_STARTED, false,
 			reactRepId+100)
 	}
+	// A second worker's repair, CREATED, after the aborted one, whose new
+	// leg is due on its clock: the drive step tries to abort it only when
+	// the walk goes on past the aborted one. A stale report holds a
+	// STARTED repair's finish too, so this one shows the walk.
+	created := func(h *reactHarness) {
+		rep := withRepair(h, common.WorkerRepName(testSpId, reactMetaGrp, 2),
+			h.metaGrp(), reactMetaLegA, pb.RepStage_REP_STAGE_CREATED, false,
+			reactRepId+100)
+		rep.NewLegList[0].ErrEpoch = h.ago(common.DefaultLegUnhealthy)
+	}
 	t.Run("a report older than the snapshot", func(t *testing.T) {
 		h, rep := build(t)
 		rep.NewLegList[0].ErrEpoch = h.ago(common.DefaultLegUnhealthy)
-		started(h)
+		created(h)
 		h.state.SpRevision = 1 << 40
 		h.pass()
-		h.wantOps("finish_repair")
+		h.wantOps("abort_repair")
 		h.wantSkipped(reactionRepairCancel, reasonMirrorStale)
 	})
 	t.Run("the scan fails", func(t *testing.T) {
@@ -105,7 +116,12 @@ func TestLegRepairCancelJoinsTheNextCreate(t *testing.T) {
 				Provisioned: true}}})
 		h.setGrpInfo(reactDataGrp, false, 5555)
 		h.pass()
-		h.wantOps("cancel_repair")
+		calls := h.wantOps("cancel_and_create_repair")
+		if calls[0].badLegId != reactDataLegA ||
+			calls[0].legs[0].AddrPort != reactDnD {
+			t.Fatalf("joined call %+v, want leg A's next repair on dn D",
+				calls[0])
+		}
 	})
 	t.Run("the create refused", func(t *testing.T) {
 		h, rep := build(t)

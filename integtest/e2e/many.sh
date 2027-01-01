@@ -429,7 +429,7 @@ tail -n +"$from" "$f" | grep -aF "${args[@]}" || [ $? -eq 1 ]' \
 }
 
 # ---------------------------------------------------------------------------
-# host1, the SPDK host process: its calls (plan D.2.7, host1 on the lane)
+# host1, the SPDK host: its calls (e2e_integtest.md, Topology and parameters)
 # ---------------------------------------------------------------------------
 #
 # host1 is a test-build dnv_tgt with the host's start-up config
@@ -757,8 +757,9 @@ MANY_TD=mt
 MANY_TD_SIZE=$((20 << 20))
 
 # The seconds from a packet cut to each moved pool's namespace optimized on
-# both hosts that the case asserts (many_judge): an "eventually" bound (plan
-# 5.5), the hosts' IO timeout twice over.
+# both hosts that the case asserts (many_judge): an "eventually" bound
+# (e2e_integtest.md, Topology and parameters, Timing), the hosts' IO timeout
+# twice over.
 MANY_ANA_BOUND=60
 
 # host1's keep-alive timeout (SPDK's default, keep_alive_timeout_ms 10000):
@@ -778,13 +779,6 @@ MANY_TIMER_SLACK=300
 # the gateway would mint a random one, so host1's bdev of a namespace carries
 # its uuid only so.
 MANY_UUID_BASE=2b6f0cc9-04d2-4f1a-9c3e-1d0a5e7d
-
-# The records' times as epoch seconds: the log records' `time`, an RFC 3339
-# time with a fraction and a zone, in jq.
-MANY_EPOCH_JQ='def epoch: capture("^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?<f>\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:[0-9]{2})$")
-	| ((.d + "Z") | fromdateiso8601) + ((.f // ".0") | ("0" + .) | tonumber)
-	- (if .z == "Z" then 0 else ((.z[1:3] | tonumber) * 3600
-	   + (.z[4:6] | tonumber) * 60) * (if .z[0:1] == "-" then -1 else 1 end) end);'
 
 # Per pool i, 0 for setup's: its name, ids, subsystem, namespace index and
 # uuid, the roles many_read_roles last read, and host1's bdev of its
@@ -1063,7 +1057,7 @@ many_round_report() { # <what> <epoch>
 	if ! many_worker_recs '"msg":"check round failed"' \
 		'"msg":"check stream open failed"' '"msg":"check stream send failed"' \
 		'"msg":"health changed"' '"msg":"late observation"' |
-		"$JQ" -R -c "$MANY_EPOCH_JQ"' fromjson? // empty
+		"$JQ" -R -c "$LOG_EPOCH_JQ"' fromjson? // empty
 			| select((.time | epoch) >= '"$2"')' >"$tmp"; then
 		rm -f "$tmp"
 		die "reading the worker's round records failed"
@@ -1074,7 +1068,7 @@ many_round_report() { # <what> <epoch>
 	rm -f "$tmp"
 	out=$(many_worker_recs '"msg":"reaction applied"') ||
 		die "reading the worker's reaction records failed"
-	printf '%s\n' "$out" | "$JQ" -R -r "$MANY_EPOCH_JQ"' fromjson? // empty
+	printf '%s\n' "$out" | "$JQ" -R -r "$LOG_EPOCH_JQ"' fromjson? // empty
 		| (.time | epoch) as $t | select($t >= '"$2"')
 		| "    \(.kind) of sp \(.sp_id) at +\($t - '"$2"' | floor)s: cntlr \(.old_cntlr_id // "-") to \(.new_cntlr_id // "-")"' >&2
 }
@@ -1378,7 +1372,7 @@ many_records() { # <epoch>
 	lines=$(many_worker_recs '"msg":"reaction applied"' '"msg":"sp demotion unsynced"') ||
 		die "cannot read the failover records in the worker's log"
 	[ -n "$lines" ] || return 0
-	printf '%s\n' "$lines" | "$JQ" -R -r "$MANY_EPOCH_JQ"'
+	printf '%s\n' "$lines" | "$JQ" -R -r "$LOG_EPOCH_JQ"'
 		fromjson? // empty
 		| select((.msg == "reaction applied" and .kind == "failover")
 		         or .msg == "sp demotion unsynced")

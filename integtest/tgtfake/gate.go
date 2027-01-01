@@ -23,9 +23,10 @@ import (
 // module. Deadlines are read
 // against the clock at each call of the dnv_gate and dnv_mirror families
 // (gateTick), and while a call waits: a deadline that passed between two
-// calls takes effect at the second. A base error that starts a hold on error
-// is played by FailGateIO. Since no IO is held, a hold's deadline and a
-// release fail none: failed_deadline and failed_release stay 0.
+// calls takes effect at the second. A base error that starts a hold, on
+// error or on no-space, is played by FailGateIO. Since no IO is held, a
+// hold's deadline and a release fail none: failed_deadline and
+// failed_release stay 0.
 
 // The constants of the gate module (dnv_gate_internal.h).
 const (
@@ -38,16 +39,26 @@ const (
 	gateQueueLimitMax    = 65535
 	gateBlockSizeDefault = 4096
 
+	// gateSharedClaimKey is DNV_GATE_SHARED_CLAIM_KEY, the key of the
+	// read_many_write_shared claim every read-write gate takes on its base
+	// (the bytes of "dnv_gate"): gates share a base with each other only.
+	gateSharedClaimKey uint64 = 0x646e765f67617465
+
 	// The NVMe statuses the gate fails IO with: path, ANA inaccessible;
 	// generic, internal device error.
 	gateSctPath         = 3
 	gateScInaccessible  = 2
 	gateSctGeneric      = 0
 	gateScInternalError = 6
+	// gateScCapacityExceeded is the generic Capacity Exceeded, the status
+	// of a no-space answer of the base and of a hold on no-space's
+	// deadline.
+	gateScCapacityExceeded = 0x81
 
 	gateReasonSuspend     = "suspend"
 	gateReasonError       = "error"
 	gateReasonBaseRemoved = "base_removed"
+	gateReasonNoSpace     = "no_space"
 )
 
 type gateModule struct {
@@ -84,6 +95,7 @@ type gate struct {
 	queueLimit     uint32
 	hold           *gateHold
 	holdOnError    bool
+	holdOnNoSpace  bool
 	holdDeadlineMs uint32
 	holdSc         uint32
 
@@ -202,6 +214,7 @@ func (g *gate) holdSt() (uint32, uint32) { return gateSctPath, g.holdSc }
 // gateOpts are the hold options a create or set_options gives.
 type gateOpts struct {
 	HoldOnError    *bool   `json:"hold_on_error"`
+	HoldOnNoSpace  *bool   `json:"hold_on_no_space"`
 	HoldDeadlineMs *uint32 `json:"hold_deadline_ms"`
 	HoldSc         *uint32 `json:"hold_sc"`
 	QueueLimit     *uint32 `json:"queue_limit"`
@@ -223,6 +236,9 @@ func (o *gateOpts) check() error {
 func (g *gate) applyOpts(o *gateOpts) {
 	if o.HoldOnError != nil {
 		g.holdOnError = *o.HoldOnError
+	}
+	if o.HoldOnNoSpace != nil {
+		g.holdOnNoSpace = *o.HoldOnNoSpace
 	}
 	if o.HoldDeadlineMs != nil {
 		g.holdDeadlineMs = *o.HoldDeadlineMs
@@ -249,7 +265,8 @@ func dnvGateCreate(f *Fake, params json.RawMessage) (any, error) {
 	}
 	if !decodeParams(params, &p, "name", "num_blocks") {
 		return nil, errCode(codeInvalidParams, "expected name (string), num_blocks and optional uuid, "+
-			"block_size, base, hold_on_error, hold_deadline_ms, hold_sc, queue_limit, lease_group, lease_term")
+			"block_size, base, hold_on_error, hold_on_no_space, hold_deadline_ms, hold_sc, queue_limit, "+
+			"lease_group, lease_term")
 	}
 	if (p.LeaseGroup != nil) != (p.LeaseTerm != nil) {
 		return nil, errCode(codeInvalidParams, "lease_group and lease_term go together")
@@ -319,7 +336,9 @@ func dnvGateCreate(f *Fake, params json.RawMessage) (any, error) {
 }
 
 // gateOpenBase opens, checks and (unless read-only) claims the base name of
-// g, as gate_open_base does; wantUUID, when set, is the UUID it must have.
+// g, as gate_open_base does: the open is read-only always, and the shared
+// claim of a read-write base makes its descriptor a writer; wantUUID, when
+// set, is the UUID it must have.
 func (f *Fake) gateOpenBase(g *gate, name string, readOnly bool, wantUUID string) (*gateBase, error) {
 	if name == "" {
 		return nil, errnof(syscall.EINVAL, "no base bdev name")
@@ -332,14 +351,10 @@ func (f *Fake) gateOpenBase(g *gate, name string, readOnly bool, wantUUID string
 		return nil, errnof(syscall.EINVAL, "%s is a dnv_gate; a gate cannot be the base of a gate", name)
 	}
 	gb := &gateBase{name: name, readOnly: readOnly}
-	d, err := f.openBdev(name, !readOnly, modGate, func(f *Fake) { f.gateBaseRemoved(g, gb) })
+	d, err := f.openBdev(name, false, modGate, func(f *Fake) { f.gateBaseRemoved(g, gb) })
 	if err != nil {
 		e := mirrorErrno(err)
-		w := " for writing"
-		if readOnly {
-			w = ""
-		}
-		return nil, errnof(e, "cannot open %s%s: %s", name, w, strerror(e))
+		return nil, errnof(e, "cannot open %s: %s", name, strerror(e))
 	}
 	gb.d, gb.uuid = d, d.b.uuid
 	fail := func(err error) (*gateBase, error) {
@@ -369,7 +384,7 @@ func (f *Fake) gateOpenBase(g *gate, name string, readOnly bool, wantUUID string
 		return fail(errnof(syscall.ENOTSUP, "%s lacks native read%s", name, w))
 	}
 	if !readOnly {
-		if err := d.claim(claimReadManyWriteOne, "dnv_gate"); err != nil {
+		if err := d.claimShared(gateSharedClaimKey, "dnv_gate"); err != nil {
 			e := mirrorErrno(err)
 			return fail(errnof(e, "cannot claim %s: %s", name, strerror(e)))
 		}
@@ -399,7 +414,7 @@ func (g *gate) closeBase(remember bool) {
 func (f *Fake) gateBacking(g *gate, op ioOp) (*Medium, error) {
 	switch {
 	case g.base == nil || g.state != tgt.GateActive || g.mode == tgt.GateModeFailAll,
-		g.mode == tgt.GateModeFailWrites && op == ioWrite,
+		g.mode == tgt.GateModeFailWrites && op != ioRead,
 		g.lease != nil && g.lease.flag != mirrorLeaseServing:
 		return nil, errno(syscall.EIO)
 	}
@@ -640,9 +655,10 @@ func (f *Fake) gateTick() {
 }
 
 // gateHoldDeadline is the held row at a hold's deadline: mode fail_all by
-// the deadline (unless the agent's is fail_all), the base kept, active.
+// the deadline (unless the agent's is fail_all), the base kept, active. A
+// hold on no-space leaves the mode as it is.
 func (f *Fake) gateHoldDeadline(g *gate) {
-	if g.mode != tgt.GateModeFailAll {
+	if g.hold.reason != gateReasonNoSpace && g.mode != tgt.GateModeFailAll {
 		g.modeBefore, g.beforeSct, g.beforeSc = g.mode, g.modeSct, g.modeSc
 		g.mode, g.modeByDeadline = tgt.GateModeFailAll, true
 		g.modeSct, g.modeSc = g.hold.sct, g.hold.sc
@@ -976,8 +992,8 @@ func dnvGateSetOptions(f *Fake, params json.RawMessage) (any, error) {
 		Name string `json:"name"`
 	}
 	if !decodeParams(params, &p, "name") {
-		return nil, errCode(codeInvalidParams, "expected name, optional hold_on_error, hold_deadline_ms, "+
-			"hold_sc and queue_limit")
+		return nil, errCode(codeInvalidParams, "expected name, optional hold_on_error, hold_on_no_space, "+
+			"hold_deadline_ms, hold_sc and queue_limit")
 	}
 	g, err := f.gateLookup(p.Name)
 	if err != nil {
@@ -1030,8 +1046,10 @@ type gateStatusJSON struct {
 	QueueLimit  uint32              `json:"queue_limit"`
 	Hold        *gateHoldJSON       `json:"hold"`
 	HoldOnError tgt.GateHoldOnError `json:"hold_on_error"`
-	Lease       *tgt.GateLease      `json:"lease"`
-	Counters    tgt.GateCounters    `json:"counters"`
+	// HoldOnNoSpace is the option of a hold on no-space.
+	HoldOnNoSpace bool             `json:"hold_on_no_space"`
+	Lease         *tgt.GateLease   `json:"lease"`
+	Counters      tgt.GateCounters `json:"counters"`
 }
 
 type gateHoldJSON struct {
@@ -1050,7 +1068,7 @@ func (g *gate) status(inFlight *uint64) gateStatusJSON {
 	now := time.Now()
 	st := gateStatusJSON{Name: g.name, UUID: g.b.uuid, BlockSize: g.blockSize, NumBlocks: g.numBlocks,
 		State: g.stateText(), Mode: tgt.GateMode{Mode: g.mode, By: "rpc"}, InFlight: inFlight,
-		QueueLimit: g.queueLimit, Counters: g.cnt,
+		QueueLimit: g.queueLimit, Counters: g.cnt, HoldOnNoSpace: g.holdOnNoSpace,
 		HoldOnError: tgt.GateHoldOnError{Enabled: g.holdOnError, DeadlineMs: g.holdDeadlineMs, Sc: g.holdSc}}
 	if g.modeByDeadline {
 		st.Mode.By = "hold_deadline"
@@ -1100,21 +1118,54 @@ func (f *Fake) SetGateInFlight(name string, n uint64) error {
 }
 
 // FailGateIO plays an IO of gate name that its base fails with NVMe status
-// sct, sc: an active gate with a hold on error holds new IO until a resume
-// or the hold's deadline; without one, the error passes up.
+// sct, sc. Capacity Exceeded (0/0x81) is a no-space answer, a write's: with
+// the gate's hold on no-space off it passes up, and on a gate whose mode
+// fails writes (fail_writes, fail_all) the write gets the mode's status;
+// neither starts or counts a hold. Otherwise an active gate holds new IO
+// on no-space (fail status 0/0x81) until a resume or the hold's deadline,
+// and during another hold it only counts. Any other error is a write's, a
+// read's on a fail_writes gate (whose mode would fail a write): with the
+// gate's hold on error on, it holds an active gate not in fail_all on
+// error, and turns a hold on no-space into one on error (the gate's hold
+// status, the deadline kept), also while a resume onto another base drains
+// the old one, where that hold's deadline still applies; during another
+// hold it only counts; without the hold on error it passes up.
 func (f *Fake) FailGateIO(name string, sct, sc uint32) error {
 	return f.lever("FailGateIO", true, func() error {
 		g := f.gates().byName[name]
 		if g == nil {
 			return errnof(syscall.ENODEV, "no gate named %s", name)
 		}
+		noSpace := sct == gateSctGeneric && sc == gateScCapacityExceeded
+		ioType := "write"
+		if !noSpace && g.mode == tgt.GateModeFailWrites {
+			ioType = "read"
+		}
+		ioErr := &tgt.GateError{NvmeSct: sct, NvmeSc: sc, IoType: ioType, NumBlocks: 1, Count: 1}
+		// A held gate's hold, also in resuming: a resume onto another base
+		// waits there for the old base's drain, the hold and its deadline
+		// in force.
+		held := (g.state == tgt.GateHeld || g.state == tgt.GateResuming) && g.hold != nil
 		switch {
-		case g.state == tgt.GateHeld && g.hold != nil && g.hold.err != nil:
+		case noSpace && (!g.holdOnNoSpace || g.mode != tgt.GateModePass):
+		case !noSpace && !g.holdOnError:
+		case held && !noSpace && g.hold.reason == gateReasonNoSpace:
+			g.hold.reason = gateReasonError
+			g.hold.sct, g.hold.sc = g.holdSt()
+			g.hold.err = ioErr
+			g.cnt.Holds++
+		case held && g.hold.err != nil:
 			g.hold.err.Count++
-		case g.state == tgt.GateActive && g.holdOnError && g.mode != tgt.GateModeFailAll:
+		case g.state == tgt.GateActive && noSpace:
+			g.holdStart(gateReasonNoSpace, g.holdDeadlineMs, tgt.GateActionFail, gateSctGeneric,
+				gateScCapacityExceeded)
+			g.hold.err = ioErr
+			g.cnt.HoldsNoSpace++
+			g.state = tgt.GateHeld
+		case g.state == tgt.GateActive && g.mode != tgt.GateModeFailAll:
 			hsct, hsc := g.holdSt()
 			g.holdStart(gateReasonError, g.holdDeadlineMs, tgt.GateActionFail, hsct, hsc)
-			g.hold.err = &tgt.GateError{NvmeSct: sct, NvmeSc: sc, IoType: "write", NumBlocks: 1, Count: 1}
+			g.hold.err = ioErr
 			g.cnt.Holds++
 			g.state = tgt.GateHeld
 		}

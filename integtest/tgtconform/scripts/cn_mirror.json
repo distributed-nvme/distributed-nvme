@@ -1,6 +1,6 @@
 {
   "name": "cn_mirror",
-  "doc": "A CN agent's mirror over local legs: the superblock read of a fresh bdev, create, status, options, the data bitmap, scrub, a leg failed and re-added, removed, added and replaced, the orderly stop and the start (refused with healthy legs missing, which is pending, and, naming the leg the agent leaves out next time, for a removed leg with ENOENT, an unreadable one with EIO and another array's with EINVAL), freeze and delete, a start and a create under the term the freeze lost (EPERM naming the lease); and the refusals of re-add (EALREADY; EINVAL with no usable superblock and for another array's leg; ESTALE for a leg holding the newest superblock; EPERM for a leg removed from this one), remove (EBUSY: the last healthy leg, which the agent never removes, and a filling leg, which is pending) and add (ENOSPC with every slot taken).",
+  "doc": "A CN agent's mirror over local legs: the superblock read of a fresh bdev, create, status, options, the data bitmap, scrub, a leg failed and re-added, removed, added and replaced, the orderly stop and the start (refused with healthy legs missing, which is pending, and, naming the leg the agent leaves out next time, for a removed leg with ENOENT, an unreadable one with EIO and another array's with EINVAL, also when the array the start is given is another; each refusal says that nothing was written; refused below the group's forced-start term with ERANGE; its dry run, which would start and registers nothing), freeze and delete, a start and a create under the term the freeze lost (EPERM naming the lease), a leg the fill made healthy failed and left out of the next start, whose slot comes back out with the leg's UUID and no bdev and goes by a remove of that UUID; and the refusals of re-add (EALREADY; EINVAL with no usable superblock and for another array's leg; ESTALE for a leg holding the newest superblock; EPERM for a leg removed from this one), remove (EBUSY: the last healthy leg, which the agent never removes, and a filling leg, which is pending) and add (ENOSPC with every slot taken).",
   "role": "cn",
   "setup": {
     "files": [
@@ -51,8 +51,8 @@
         "result": {
           "bdev": "leg0",
           "slots": [
-            {"slot": 0, "valid": false, "reason": {"$type": "string"}, "unsupported": false},
-            {"slot": 1, "valid": false, "reason": {"$type": "string"}, "unsupported": false}
+            {"slot": 0, "valid": false, "reason": {"$type": "string"}, "unsupported": false, "unread": false},
+            {"slot": 1, "valid": false, "reason": {"$type": "string"}, "unsupported": false, "unread": false}
           ]
         }
       }
@@ -89,6 +89,7 @@
           "size": 16777216,
           "forced": false,
           "clean_start": false,
+          "fill_stop": null,
           "legs": {
             "$len": 4,
             "$includes": [
@@ -135,7 +136,7 @@
     {
       "method": "dnv_mirror_get",
       "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
-      "expect": {"result": [{"state": "running", "term": 3}]}
+      "expect": {"result": [{"state": "running", "term": 3, "fill_stop": null}]}
     },
     {
       "method": "dnv_mirror_get",
@@ -541,7 +542,7 @@
         "lease_ms": 4000,
         "deadline_ms": 2000
       },
-      "expect": {"error": {"errno": "EAGAIN", "contains": "healthy legs missing:"}}
+      "expect": {"error": {"errno": "EAGAIN", "contains": "nothing written: start refused: healthy legs missing:"}}
     },
     {
       "note": "a leg removed from the array: ENOENT naming it, the agent retries without it",
@@ -552,7 +553,7 @@
         "term": 4,
         "lease_group": "dnv-0000000000000001-0000000000000005"
       },
-      "expect": {"error": {"errno": "ENOENT", "contains": "leg leg1"}}
+      "expect": {"error": {"errno": "ENOENT", "contains": "nothing written: start refused: leg was removed from the array: leg leg1"}}
     },
     {
       "note": "an unreadable leg (no superblock): EIO naming it",
@@ -563,7 +564,7 @@
         "term": 4,
         "lease_group": "dnv-0000000000000001-0000000000000005"
       },
-      "expect": {"error": {"errno": "EIO", "contains": "leg leg5"}}
+      "expect": {"error": {"errno": "EIO", "contains": "nothing written: start refused: leg unreadable (read error, no valid superblock, or newer major version): leg leg5"}}
     },
     {
       "note": "a leg of another array: EINVAL naming it",
@@ -574,7 +575,69 @@
         "term": 4,
         "lease_group": "dnv-0000000000000001-0000000000000005"
       },
-      "expect": {"error": {"errno": "EINVAL", "contains": "leg leg4"}}
+      "expect": {"error": {"errno": "EINVAL", "contains": "nothing written: start refused: leg belongs to another array: leg leg4"}}
+    },
+    {
+      "note": "the array the agent expects is another: the first given leg is named, whatever the other legs carry",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2", "leg3"],
+        "term": 4,
+        "lease_group": "dnv-0000000000000001-0000000000000005",
+        "uuid": "2c5f39cb-3fb2-42e3-994f-1127e4ddb538"
+      },
+      "expect": {"error": {"errno": "EINVAL", "contains": "leg belongs to another array: leg leg0"}}
+    },
+    {
+      "note": "a floor above the legs' term: ERANGE, naming no leg, which the agent reads as a start that waits",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2", "leg3"],
+        "term": 4,
+        "lease_group": "dnv-0000000000000001-0000000000000005",
+        "uuid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427",
+        "min_term": 4
+      },
+      "expect": {"error": {"errno": "ERANGE", "contains": "below the group's forced-start term"}}
+    },
+    {
+      "note": "the dry run of the start that follows: it would start, and nothing is registered",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2", "leg3"],
+        "term": 4,
+        "lease_group": "dnv-0000000000000001-0000000000000005",
+        "uuid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427",
+        "min_term": 3,
+        "deadline_ms": 2000,
+        "dry_run": true
+      },
+      "expect": {
+        "result": {
+          "dry_run": true,
+          "would_start": true,
+          "refusal": null,
+          "array_uuid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427",
+          "clean": true,
+          "legs": {
+            "$len": 3,
+            "$includes": [
+              {"bdev": "leg0", "read": "ok", "state": "healthy"},
+              {"bdev": "leg2", "read": "ok", "state": "healthy"},
+              {"bdev": "leg3", "read": "ok", "state": "healthy"}
+            ]
+          },
+          "left_out": []
+        }
+      }
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
     },
     {
       "method": "dnv_mirror_start",
@@ -584,7 +647,9 @@
         "term": 4,
         "lease_group": "dnv-0000000000000001-0000000000000005",
         "lease_ms": 4000,
-        "deadline_ms": 2000
+        "deadline_ms": 2000,
+        "uuid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427",
+        "min_term": 3
       },
       "expect": {
         "result": {
@@ -672,6 +737,110 @@
       "method": "dnv_mirror_get",
       "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
       "expect": {"error": {"code": -19, "class": "not_found"}}
+    },
+    {
+      "note": "the slot a forced cancel of a migration leaves: a later term starts the three legs again, and leg3, which the replace's fill made healthy, is failed, out in the durable superblock",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2", "leg3"],
+        "term": 5,
+        "lease_group": "dnv-0000000000000001-0000000000000005",
+        "lease_ms": 4000,
+        "deadline_ms": 2000,
+        "uuid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427"
+      },
+      "expect": {
+        "result": {
+          "state": "running",
+          "term": 5,
+          "legs": {
+            "$includes": [
+              {"slot": 0, "bdev": "leg0", "state": "healthy"},
+              {"slot": 1, "bdev": "leg2", "state": "healthy"},
+              {"slot": 3, "bdev": "leg3", "state": "healthy"}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "method": "dnv_mirror_fail_leg",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001", "leg": "leg3"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": [{"legs": {"$includes": [{"slot": 3, "bdev": "leg3", "state": "out", "uuid": {"$type": "uuid"}}]}}]},
+      "save": {"leg3_uuid": "[0].legs[3].uuid"},
+      "wait_ms": 10000
+    },
+    {
+      "method": "dnv_mirror_stop",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "a start given the other legs alone sets the slot from their superblock: out, with the leg's UUID and no bdev",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001",
+        "legs": ["leg0", "leg2"],
+        "term": 6,
+        "lease_group": "dnv-0000000000000001-0000000000000005",
+        "lease_ms": 4000,
+        "deadline_ms": 2000,
+        "uuid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427"
+      },
+      "expect": {
+        "result": {
+          "state": "running",
+          "term": 6,
+          "legs": {
+            "$includes": [
+              {"slot": 0, "bdev": "leg0", "state": "healthy"},
+              {"slot": 1, "bdev": "leg2", "state": "healthy"},
+              {"slot": 3, "uuid": "${leg3_uuid}", "bdev": null, "state": "out"}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": [{"legs": {"$includes": [{"slot": 3, "uuid": "${leg3_uuid}", "bdev": null, "state": "out"}]}}]}
+    },
+    {
+      "note": "the CN agent's leg step removes that slot by its UUID, which the mirror resolves first",
+      "method": "dnv_mirror_remove_leg",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001", "leg": "${leg3_uuid}"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "state": "running",
+            "legs": {
+              "$includes": [
+                {"slot": 0, "bdev": "leg0", "state": "healthy"},
+                {"slot": 1, "bdev": "leg2", "state": "healthy"}
+              ],
+              "$none": {"uuid": "${leg3_uuid}"}
+            }
+          }
+        ]
+      },
+      "wait_ms": 30000
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000005-0000000000000001"},
+      "expect": {"result": true}
     },
     {"method": "bdev_aio_delete", "params": {"name": "leg0"}, "expect": {"result": true}},
     {"method": "bdev_aio_delete", "params": {"name": "leg1"}, "expect": {"result": true}},

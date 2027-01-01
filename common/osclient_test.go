@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -231,6 +233,9 @@ func TestLimitBlocksAndCanceledCtxDoesNotRun(t *testing.T) {
 	if err := client.WriteFile(ctx, filepath.Join(t.TempDir(), "f"), "x"); err != context.Canceled {
 		t.Errorf("WriteFile err = %v, want context.Canceled", err)
 	}
+	if err := client.DialTcp(ctx, "127.0.0.1:1", time.Second); err != context.Canceled {
+		t.Errorf("DialTcp err = %v, want context.Canceled", err)
+	}
 
 	// A semaphore-acquire failure logs nothing: the operation never happened.
 	if recs := capture.records(t); len(recs) != 0 {
@@ -264,18 +269,22 @@ func (c *endsOnErrCtx) Err() error {
 	return context.Canceled
 }
 
-// TestInProcessReadsCheckTheCtxAfterTheirSlot: an mtime read and a
-// device-number read check the ctx once more after they take their slot
-// (osclient.md, ReadMtime and ReadDevNo; dnagent.md SH13). A ctx that ended
-// while the call took its slot returns the ctx error, performs nothing and
-// logs nothing, and the slot goes back. TestLimitBlocksAndCanceledCtxDoesNotRun
-// cannot show this: a ctx that ended before the call never gets a slot.
+// TestInProcessReadsCheckTheCtxAfterTheirSlot: an mtime read, a
+// device-number read and a dial check the ctx once more after they take
+// their slot (osclient.md, ReadMtime, ReadDevNo and DialTcp; dnagent.md
+// SH13). A ctx that ended while the call took its slot returns the ctx
+// error, performs nothing and logs nothing, and the slot goes back.
+// TestLimitBlocksAndCanceledCtxDoesNotRun cannot show this: a ctx that
+// ended before the call never gets a slot.
 func TestInProcessReadsCheckTheCtxAfterTheirSlot(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "plain")
 	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
 		t.Fatalf("create: %v", err)
 	}
+	// A dial's peer, which would answer: a dial whose ctx ended after its
+	// slot must not reach it.
+	peer, _ := listenOnce(t)
 
 	for _, tc := range []struct {
 		name string
@@ -288,6 +297,9 @@ func TestInProcessReadsCheckTheCtxAfterTheirSlot(t *testing.T) {
 		{"ReadDevNo", func(c *LimitedOsClient, ctx context.Context) (bool, error) {
 			devNo, err := c.ReadDevNo(ctx, file)
 			return devNo == "", err
+		}},
+		{"DialTcp", func(c *LimitedOsClient, ctx context.Context) (bool, error) {
+			return true, c.DialTcp(ctx, peer, time.Second)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1283,6 +1295,48 @@ func TestOsClientLogRecords(t *testing.T) {
 				"%v", want.path, has, want.failed, rec)
 		}
 	}
+
+	// 9. dials: the address, the source bound, the timeout and how long it
+	// took, and a refused one its error
+	addr, _ := listenOnce(t)
+	if err := client.DialTcp(ctx, addr, 1500*time.Millisecond); err != nil {
+		t.Fatalf("DialTcp: %v", err)
+	}
+	refused, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	refusedAddr := refused.Addr().String()
+	refused.Close()
+	if err := client.DialTcp(ctx, refusedAddr, time.Second); err == nil {
+		t.Fatal("a dial of a closed port connected")
+	}
+	dialRecs := capture.withMsg(t, "os dial")
+	if len(dialRecs) != 2 {
+		t.Fatalf("%d os dial records for 2 dials\n%s", len(dialRecs),
+			capture.buf.String())
+	}
+	for i, want := range []struct {
+		address   string
+		timeoutMs float64
+		failed    bool
+	}{
+		{address: addr, timeoutMs: 1500},
+		{address: refusedAddr, timeoutMs: 1000, failed: true},
+	} {
+		rec := dialRecs[i]
+		hasAttrs(t, rec, "address", "source", "timeout_ms", "duration_ms",
+			TraceIdLogKey)
+		if rec["address"] != want.address || rec["source"] != "" ||
+			rec["timeout_ms"] != want.timeoutMs {
+			t.Errorf("os dial record %v, want address %s, no source, "+
+				"timeout_ms %v", rec, want.address, want.timeoutMs)
+		}
+		if _, has := rec["error"]; has != want.failed {
+			t.Errorf("os dial %s: error attr present = %v, want %v: %v",
+				want.address, has, want.failed, rec)
+		}
+	}
 }
 
 // toAny is a []string as a decoded JSON array holds it.
@@ -1331,6 +1385,32 @@ func TestFakeOsClientDefaultsAndOverrides(t *testing.T) {
 	// An unset OpenExclusiveFn grants the open: nothing holds the device.
 	if err := fake.OpenExclusive(ctx, "/dev/x"); err != nil {
 		t.Errorf("unset OpenExclusiveFn = %v", err)
+	}
+	// An unset DialTcpFn answers: the address is reached.
+	if err := fake.DialTcp(ctx, "127.0.0.21:4421", time.Second); err != nil {
+		t.Errorf("unset DialTcpFn = %v", err)
+	}
+	var gotDial DialCall
+	fake.DialTcpFn = func(_ context.Context, address string, timeout time.Duration) error {
+		gotDial = DialCall{Address: address, Timeout: timeout}
+		return ErrDialTimeout
+	}
+	if err := fake.DialTcp(ctx, "127.0.0.21:4421", time.Second); !errors.Is(err, ErrDialTimeout) ||
+		gotDial != (DialCall{"127.0.0.21:4421", time.Second}) {
+		t.Errorf("stubbed DialTcp = %v, stub saw %v", err, gotDial)
+	}
+	// An unset BindTcpFn grants the bind: the machine holds the address.
+	if err := fake.BindTcp(ctx, "192.0.2.31"); err != nil {
+		t.Errorf("unset BindTcpFn = %v", err)
+	}
+	var gotHost string
+	fake.BindTcpFn = func(_ context.Context, host string) error {
+		gotHost = host
+		return syscall.EADDRNOTAVAIL
+	}
+	if err := fake.BindTcp(ctx, "192.0.2.31"); !errors.Is(err,
+		syscall.EADDRNOTAVAIL) || gotHost != "192.0.2.31" {
+		t.Errorf("stubbed BindTcp = %v, stub saw %q", err, gotHost)
 	}
 
 	var gotName string
@@ -1595,5 +1675,380 @@ func TestRunCommandNotFound(t *testing.T) {
 		"sh", []string{"-c", "exit 127"}, "")
 	if errors.Is(err, ErrCommandNotFound) {
 		t.Errorf("a tool that exits 127 reads as not found: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// DialTcp (osclient.md, DialTcp)
+// ---------------------------------------------------------------------------
+
+// peerSaw is what the accepting side of a dial saw of its one connection:
+// the remote address and the bytes it read before EOF.
+type peerSaw struct {
+	remote string
+	read   int
+	err    error
+}
+
+// listenOnce listens on a loopback port and accepts one connection, which
+// it reads to EOF; the result comes on the returned channel.
+func listenOnce(t *testing.T) (string, <-chan peerSaw) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { lis.Close() })
+	got := make(chan peerSaw, 1)
+	go func() {
+		conn, err := lis.Accept()
+		if err != nil {
+			got <- peerSaw{err: err}
+			return
+		}
+		defer conn.Close()
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, err := io.Copy(io.Discard, conn)
+		got <- peerSaw{remote: conn.RemoteAddr().String(), read: int(n),
+			err: err}
+	}()
+	return lis.Addr().String(), got
+}
+
+// TestDialTcpClosesAtOnceAndSendsNothing pins a dial that the address
+// answers: DialTcp returns nil once the connection opened and closes it
+// itself before it returns, with no hold and no byte sent. The peer accepts
+// the connection only after DialTcp returned and must read EOF, and nothing
+// else, within 100 ms: a FIN sent before the return is already there over
+// loopback, while a close left to a later goroutine comes after it. One
+// "os dial" record covers the call, with no error and no source.
+func TestDialTcpClosesAtOnceAndSendsNothing(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer lis.Close()
+	addr := lis.Addr().String()
+	capture := captureLogs(t)
+	if err := NewLimitedOsClient(0).DialTcp(context.Background(), addr,
+		time.Second); err != nil {
+		t.Fatalf("DialTcp: %v", err)
+	}
+	lis.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+	conn, err := lis.Accept()
+	if err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, err := io.Copy(io.Discard, conn); err != nil || n != 0 {
+		t.Fatalf("the peer read %d bytes before %v, want EOF with none "+
+			"within 100ms of DialTcp's return", n, err)
+	}
+	rec := capture.onlyMsg(t, "os dial")
+	hasAttrs(t, rec, "address", "source", "timeout_ms", "duration_ms")
+	if rec["address"] != addr || rec["source"] != "" ||
+		rec["timeout_ms"] != float64(1000) || rec["error"] != nil {
+		t.Fatalf("record %v", rec)
+	}
+}
+
+// TestDialTcpTellsATimeoutFromARefusal pins the one outcome a caller decides
+// by: an address that did not answer within the timeout is an error wrapping
+// ErrDialTimeout that names the address, while a refusal, and a dial the
+// caller's ctx ended, are errors that do not wrap it.
+func TestDialTcpTellsATimeoutFromARefusal(t *testing.T) {
+	client := NewLimitedOsClient(0)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := lis.Addr().String()
+	lis.Close()
+	err = client.DialTcp(context.Background(), addr, time.Second)
+	if err == nil || errors.Is(err, ErrDialTimeout) ||
+		!errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("a refused dial: %v, want ECONNREFUSED, not ErrDialTimeout",
+			err)
+	}
+	// A timeout already over when the dial starts ends it the way a peer
+	// that never answers does, without a peer that drops SYNs.
+	err = client.DialTcp(context.Background(), addr, time.Nanosecond)
+	if !errors.Is(err, ErrDialTimeout) ||
+		!strings.Contains(err.Error(), "dial tcp "+addr+": timed out") {
+		t.Fatalf("a timed-out dial: %v, want ErrDialTimeout with the "+
+			"address", err)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(),
+		time.Now().Add(-time.Second))
+	defer cancel()
+	err = client.DialTcp(ctx, addr, time.Second)
+	if !errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrDialTimeout) {
+		t.Fatalf("a dial whose ctx ended: %v, want ctx's error, not "+
+			"ErrDialTimeout", err)
+	}
+	// The dial itself, past the slot and its ctx check: a ctx that ended is
+	// the ctx's error, whatever the dialer said.
+	if err := dialTcp(ctx, addr, time.Second, nil); err == nil ||
+		errors.Is(err, ErrDialTimeout) ||
+		!errors.Is(err, context.DeadlineExceeded) ||
+		!strings.Contains(err.Error(), "dial tcp "+addr) {
+		t.Fatalf("dialTcp under an ended ctx: %v, want ctx's error naming "+
+			"the address, not ErrDialTimeout", err)
+	}
+}
+
+// TestDialTcpLeavesFromItsSource: a client given a dial source binds every
+// dial to an IP literal of the source's family to it, so the peer sees the
+// source as the connection's remote address; a dial to the other family
+// binds nothing, as a client with no source does, and a source the machine
+// does not hold fails the dial with EADDRNOTAVAIL, which is no timeout.
+func TestDialTcpLeavesFromItsSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, wantSource string
+		wantErr                  error
+	}{
+		{name: "an IPv4 source", source: "127.0.0.2", wantSource: "127.0.0.2"},
+		{name: "a source of the other family", source: "::1"},
+		{name: "no source"},
+		{name: "a source the machine does not hold", source: "192.0.2.1",
+			wantErr: syscall.EADDRNOTAVAIL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewLimitedOsClient(0)
+			if err := client.SetDialSource(tc.source); err != nil {
+				t.Fatalf("SetDialSource(%q): %v", tc.source, err)
+			}
+			addr, got := listenOnce(t)
+			capture := captureLogs(t)
+			err := client.DialTcp(context.Background(), addr, time.Second)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) || errors.Is(err, ErrDialTimeout) {
+					t.Fatalf("DialTcp from %s = %v, want %v and not "+
+						"ErrDialTimeout", tc.source, err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("DialTcp from %q: %v", tc.source, err)
+			}
+			rec := capture.onlyMsg(t, "os dial")
+			wantRecSource := tc.wantSource
+			if tc.wantErr != nil {
+				wantRecSource = tc.source
+			}
+			if rec["source"] != wantRecSource {
+				t.Errorf("record's source = %v, want %q", rec["source"],
+					wantRecSource)
+			}
+			if tc.wantErr != nil {
+				return
+			}
+			saw := <-got
+			host, _, _ := net.SplitHostPort(saw.remote)
+			if tc.wantSource != "" && host != tc.wantSource {
+				t.Errorf("the peer saw the dial from %s, want %s", host,
+					tc.wantSource)
+			}
+			if tc.wantSource == "" && host != "127.0.0.1" {
+				t.Errorf("the peer saw the dial from %s, want the routing "+
+					"table's 127.0.0.1", host)
+			}
+		})
+	}
+}
+
+// TestSetDialSource: "" clears the source; a value that is no IP literal,
+// or the unspecified address, is refused and leaves the source as it was;
+// DialSource answers the canonical text.
+func TestSetDialSource(t *testing.T) {
+	client := NewLimitedOsClient(0)
+	if got := client.DialSource(); got != "" {
+		t.Fatalf("a new client's source = %q, want none", got)
+	}
+	if err := client.SetDialSource("fd00:0:0:0:0:0:0:31"); err != nil {
+		t.Fatalf("SetDialSource: %v", err)
+	}
+	if got := client.DialSource(); got != "fd00::31" {
+		t.Errorf("DialSource = %q, want the canonical fd00::31", got)
+	}
+	if err := client.SetDialSource("127.0.0.2"); err != nil {
+		t.Fatalf("SetDialSource: %v", err)
+	}
+	for _, bad := range []string{"host", "10.0.0.300", "0.0.0.0", "::",
+		"127.0.0.2:4420"} {
+		err := client.SetDialSource(bad)
+		if err == nil || !strings.Contains(err.Error(),
+			fmt.Sprintf("dial source %q is no IPv4 or IPv6 address", bad)) {
+			t.Errorf("SetDialSource(%q) = %v, want a refusal", bad, err)
+		}
+		if got := client.DialSource(); got != "127.0.0.2" {
+			t.Errorf("after the refused %q the source is %q, want the "+
+				"earlier 127.0.0.2", bad, got)
+		}
+	}
+	if err := client.SetDialSource(""); err != nil || client.DialSource() != "" {
+		t.Errorf("SetDialSource(\"\") = %v, source %q; want none",
+			err, client.DialSource())
+	}
+}
+
+// TestFakeDialer: a FakeDialer answers by address, its default first,
+// records every call, and answers in the error shapes of the real client
+// without waiting.
+func TestFakeDialer(t *testing.T) {
+	ctx := context.Background()
+	d := NewFakeDialer()
+	if err := d.Dial(ctx, "127.0.0.21:4421", time.Second); err != nil {
+		t.Errorf("the default = %v, want an answer", err)
+	}
+	d.Set("127.0.0.22:4421", DialRefused)
+	d.Set("127.0.0.23:4421", DialTimesOut)
+	err := d.Dial(ctx, "127.0.0.22:4421", time.Second)
+	if !errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, ErrDialTimeout) {
+		t.Errorf("a refused address = %v, want ECONNREFUSED, not "+
+			"ErrDialTimeout", err)
+	}
+	start := time.Now()
+	err = d.Dial(ctx, "127.0.0.23:4421", 10*time.Second)
+	if took := time.Since(start); took > 100*time.Millisecond {
+		t.Errorf("a timed-out dial waited %v", took)
+	}
+	if !errors.Is(err, ErrDialTimeout) ||
+		!strings.Contains(err.Error(), "dial tcp 127.0.0.23:4421: timed out") {
+		t.Errorf("a timed-out address = %v, want ErrDialTimeout naming it",
+			err)
+	}
+	d.SetDefault(DialRefused)
+	if err := d.Dial(ctx, "127.0.0.24:4421", time.Second); !errors.Is(err,
+		syscall.ECONNREFUSED) {
+		t.Errorf("the changed default = %v, want ECONNREFUSED", err)
+	}
+	if err := d.Dial(ctx, "127.0.0.21:4421", time.Second); !errors.Is(err,
+		syscall.ECONNREFUSED) {
+		t.Errorf("an address Set did not name = %v, want the default", err)
+	}
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	err = d.Dial(ended, "127.0.0.23:4421", time.Second)
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrDialTimeout) {
+		t.Errorf("a dial whose ctx ended = %v, want ctx's error", err)
+	}
+	want := []DialCall{
+		{"127.0.0.21:4421", time.Second},
+		{"127.0.0.22:4421", time.Second},
+		{"127.0.0.23:4421", 10 * time.Second},
+		{"127.0.0.24:4421", time.Second},
+		{"127.0.0.21:4421", time.Second},
+		{"127.0.0.23:4421", time.Second},
+	}
+	if got := d.Calls(); !slices.Equal(got, want) {
+		t.Errorf("Calls = %v, want %v", got, want)
+	}
+	if got := d.Count("127.0.0.23:4421"); got != 2 {
+		t.Errorf("Count = %d, want 2", got)
+	}
+	d.Reset()
+	if got := d.Calls(); len(got) != 0 {
+		t.Errorf("Calls after Reset = %v, want none", got)
+	}
+	if err := d.Dial(ctx, "127.0.0.22:4421", time.Second); !errors.Is(err,
+		syscall.ECONNREFUSED) {
+		t.Errorf("after Reset = %v: the outcomes were not kept", err)
+	}
+	if got := d.Count("127.0.0.22:4421"); got != 1 {
+		t.Errorf("Count after Reset = %d, want 1", got)
+	}
+	// Concurrent dials are safe (go test -race).
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.Dial(ctx, "127.0.0.21:4421", time.Second)
+			d.Set("127.0.0.25:4421", DialAnswers)
+			_ = d.Calls()
+		}()
+	}
+	wg.Wait()
+	if got := d.Count("127.0.0.21:4421"); got != 8 {
+		t.Errorf("Count after 8 concurrent dials = %d", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// BindTcp (osclient.md, BindTcp)
+// ---------------------------------------------------------------------------
+
+// TestBindTcp: an address the machine holds binds, one it does not hold is
+// refused with EADDRNOTAVAIL, and a host that is no IP literal is refused
+// before any system call. One "os bind" record covers each call: at Debug
+// for a bind that was granted, at Info with its error otherwise.
+func TestBindTcp(t *testing.T) {
+	client := NewLimitedOsClient(1)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		host    string
+		wantErr error
+		noIp    bool
+	}{
+		{host: "127.0.0.1"},
+		{host: "127.0.0.2"},
+		{host: "192.0.2.1", wantErr: syscall.EADDRNOTAVAIL},
+		{host: "localhost", noIp: true},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			capture := captureLogs(t)
+			err := client.BindTcp(ctx, tc.host)
+			var errno syscall.Errno
+			switch {
+			case tc.wantErr != nil:
+				if !errors.Is(err, tc.wantErr) ||
+					!strings.Contains(err.Error(), "bind tcp "+tc.host) {
+					t.Fatalf("BindTcp(%s) = %v, want %v naming the host",
+						tc.host, err, tc.wantErr)
+				}
+			case tc.noIp:
+				if err == nil || errors.As(err, &errno) ||
+					err.Error() != "bind tcp "+tc.host+": not an IP address" {
+					t.Fatalf("BindTcp(%s) = %v, want the refusal of a host "+
+						"that is no IP address, with no errno", tc.host, err)
+				}
+			default:
+				if err != nil {
+					t.Fatalf("BindTcp(%s): %v", tc.host, err)
+				}
+			}
+			rec := capture.onlyMsg(t, "os bind")
+			wantLevel := "DEBUG"
+			if err != nil {
+				wantLevel = "INFO"
+			}
+			if rec["address"] != tc.host || rec["level"] != wantLevel ||
+				(rec["error"] != nil) != (err != nil) {
+				t.Errorf("record %v, want address %s at %s", rec, tc.host,
+					wantLevel)
+			}
+		})
+	}
+	// A ctx that ended binds nothing and logs nothing, and every bind gave
+	// the only slot back.
+	capture := captureLogs(t)
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := client.BindTcp(ended, "127.0.0.1"); err != context.Canceled {
+		t.Errorf("BindTcp on an ended ctx = %v, want context.Canceled", err)
+	}
+	if err := client.BindTcp(newEndsOnErrCtx(), "127.0.0.1"); err != context.Canceled {
+		t.Errorf("BindTcp whose ctx ended after its slot = %v, want "+
+			"context.Canceled", err)
+	}
+	if got := len(capture.withMsg(t, "os bind")); got != 0 {
+		t.Errorf("%d records of binds that did not run", got)
+	}
+	short, cancelShort := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancelShort()
+	if err := client.BindTcp(short, "127.0.0.1"); err != nil {
+		t.Errorf("a bind after the others = %v: a bind kept the only slot",
+			err)
 	}
 }

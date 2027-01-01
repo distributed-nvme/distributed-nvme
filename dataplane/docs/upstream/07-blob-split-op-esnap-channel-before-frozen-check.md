@@ -130,6 +130,10 @@ same in master (`blob_request_submit_op_split()` at `lib/blob/blobstore.c:3129-3
   stock `blob_set_back_bs_dev()`. The claim that a later IO passes the old device's channel to the
   new device is from the lookup by blob id; what that does depends on the device and was not
   followed further.
-- dnv's flows: set parent and set external parent are not used; a degraded lvol has no bdev, so
-  no host IO, when its external snapshot comes back; a snapshot of a volume that still hydrates is
-  deferred by the lab (decision row 72).
+- dnv's flows: set parent is not used. Set external parent is: the CN agent makes a created,
+  empty volume an esnap clone of a clone's source with `bdev_lvol_set_parent_bdev` (the
+  repository's `doc/llm/cnagent.md` CN14), with every gate that reads the volume suspended for
+  the call, so a host's unmap or Write Zeroes across a cluster meets the swap only when a
+  suspend ends at its deadline during the call ([open_questions.md](../../open_questions.md) B4).
+  A degraded lvol has no bdev, so no host IO, when its external snapshot comes back; a snapshot
+  of a volume that still hydrates is deferred by the lab (decision row 72).

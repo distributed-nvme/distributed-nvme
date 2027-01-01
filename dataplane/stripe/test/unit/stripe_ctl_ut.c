@@ -203,7 +203,7 @@ test_create_refusals(void)
 
 	bad = fms[2];
 	names[1] = "m2";
-	bad->claim_type = SPDK_BDEV_CLAIM_READ_MANY_WRITE_ONE;	/* claimed elsewhere (a gate) */
+	bad->claim_type = SPDK_BDEV_CLAIM_READ_MANY_WRITE_SHARED;	/* claimed elsewhere (a gate) */
 	CU_ASSERT(ut_create_names("s1", 2, names, U8, &rc) == NULL);
 	CU_ASSERT(rc == -EPERM);
 	bad->claim_type = SPDK_BDEV_CLAIM_NONE;

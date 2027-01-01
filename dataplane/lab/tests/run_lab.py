@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 dnv authors
-"""The lab's lane suite: every flow of the lab as a case of the suite "lab", 60 at one slice.
+"""The lab's lane suite: every flow of the lab as a case of the suite "lab", 65 at one slice.
 
 Each case runs one flow of lab/dnvlab/flows*.py in a World of its own (lab/dnvlab/world.py):
 two CNs and three DNs, each a dnv_tgt started from the stage with its role's start-up config
@@ -34,7 +34,9 @@ The cases of lab/dnvlab/flows.py (flows.M4_FLOWS), in order (one slice per pool)
   growth                a data mirror appended and the store grown under a journaled load
   data_bitmap           F3 and F4 exact; token 0 after a mirror start; a request answered
   discard               discards free whole clusters; fstrim; a deleted volume's clusters
-  no_space              Capacity Exceeded at once from a full slice; writes after a growth
+  no_space              a write past a full store waits in the gate for the pool's gate
+                        hold, then Capacity Exceeded; a grow resumes it in its pass; a stuck
+                        store (several slices) answers within a second; at the ceiling at once
   status                every status read against the record; the "pool sound" predicate
                         names each break, and the converge repairs it
   converge_idempotent   converges with nothing to do issue reads only; stale syncups refused
@@ -89,6 +91,8 @@ dn1 and dn2:
                         skip in full, a replacement side holding a superblock, wiped by the
                         replace, the new leg alone serving
   leg_repair            a dead DN's legs of both mirrors repaired onto dn4, remove then add
+  leg_repair_restart    a takeover between such a repair's remove and its add: each start
+                        refuses the removed old leg by name and starts again without it
   scrub                 clean scrubs, a corrupted data and metadata copy found and repaired,
                         a read error during a scrub
   md_forced_start       the start rule; the in-sync leg dying during a repair copy, the
@@ -119,10 +123,10 @@ at most one clone, no torn file on the primary, no suspect store, the space addi
 
 The stripe case (dnv_stripe, lab/dnvlab/flows_m8.py), after the snapshot cases; its pool has
 four slices whatever --slices says:
-  stripe_no_space       one full slice of four: Capacity Exceeded at once through both hosts
-                        for a new cluster on it and for a write across a unit end into the next
-                        member, writes elsewhere and an overwrite fine, the gate holds nothing;
-                        after a growth of that slice the writes succeed
+  stripe_no_space       one full slice of four, auto-grow off: Capacity Exceeded at once through
+                        both hosts for a new cluster on it and for a write across a unit end
+                        into the next member, writes elsewhere and an overwrite fine, the gate
+                        holds nothing; after a growth of that slice the writes succeed
 
 The clone and transfer cases (lab/dnvlab/flows_m10.py), after it, in order; each starts as the
 failover cases do, with a source pool p1 and a destination pool p2:
@@ -140,11 +144,18 @@ failover cases do, with a source pool p1 and a destination pool p2:
   clone_takeover        the destination's primary killed a quarter into a running copy: the
                         clone not degraded on the new primary, which hydrates no cluster
                         mapped at the kill; the legs equal
+  clone_force_delete    (a) a clone deleted with force a share into its copy, under a load:
+                        detached under the gates' suspend with no final check before the
+                        record drops it, copied clusters kept, the others zeros; (b, c, d) one
+                        takeover: the detached clone kept with no source, a clone latched
+                        before the kill detached by the new primary, a volume whose clone the
+                        record dropped refused as degraded until its delete
   clone_source          (a) the transfer's listener removed for 4 s while the clone hydrates:
                         the hydrator waits, reads of clusters not copied are held, then
                         complete; (c) the listener's packets dropped (silent): the agent's
                         reset at 10 s, a copied cluster read at once; (b) a handover of the
-                        source pool with hydrate calls across it
+                        source pool with hydrate calls across it; (e) a source slowed by a
+                        read limit: a hydrate call past 10 s is slow, not reset
   clone_snapshot        a snapshot of the hydrating clone waits (a pending row), and is taken
                         after the detach
   live_migration        a served volume moved to p2 under the same NQN and identity, disjoint
@@ -155,21 +166,23 @@ The single-path case (lab/dnvlab/flows_m11.py), after them:
                         never fails, when the primary is deposed (it completes once a path to
                         the new primary exists) and at no_thinpool (once the pool is back)
 The cases the Go agents add (lab/dnvlab/flows_go.py, its GO_FLOWS, declared by
-flows_go.register), after them, at one slice only: agent_restart, data_plane_restart,
-reply_codes, hold_flip_handover, non_destructive_create (core cases), then shared_dn_process,
-store_full, dn_disk_error, dn_side_held, attach_silent_dn, group_cut_long, metadata_damage,
-volume_lost, handover_waits_served, release_unserved, forced_start_once, clone_agent_restart,
-dn_partition (that module's docstring says what each shows).
+flows_go.register), after them, at one slice only but the last: agent_restart,
+data_plane_restart, reply_codes, hold_flip_handover, non_destructive_create (core cases), then
+shared_dn_process, store_full, dn_disk_error, dn_side_held, attach_silent_dn, group_cut_long,
+metadata_damage, volume_lost, handover_waits_served, release_unserved, forced_start_once,
+clone_agent_restart, dn_partition, crafted_store_image, gate_hold_resumed, and shared_volume, at
+several slices too (that module's docstring says what each shows).
 (The consistency campaign is a suite of its own: lab/campaign/run_campaign.py.)
 
 Several slices (--slices 2 or 4; stripe/design/DESIGN.md 13.4): the cases of flows.py, the
-failover and the snapshot cases, and clone and clone_takeover, run with the same names, every
-pool over that many slices (each volume a dnv_stripe over its slices' lvols; a clone's lvols over
-member views), the checks of the one slice made for each slice: 28 cases at four slices. The
-leg-operation cases, transfer, clone_source, clone_snapshot and live_migration, single_path and
-the cases of flows_go.py are recorded at one slice only (flows_go.ONE_SLICE_FLOWS): at --slices
-above 1 each fails at once, before any process starts, naming the reason; scripts/vm-run.sh runs
-a lab run at several slices without them (its LAB_ONE_SLICE) and refuses one that names them.
+failover and the snapshot cases, clone, clone_takeover and clone_force_delete, and shared_volume
+run with the same names, every pool over that many slices (each volume a dnv_stripe over its
+slices' lvols; a clone's lvols over member views), the checks of the one slice made for each
+slice: 30 cases at four slices. The leg-operation cases, transfer, clone_source, clone_snapshot and
+live_migration, single_path and the other cases of flows_go.py are recorded at one slice only
+(flows_go.ONE_SLICE_FLOWS): at --slices above 1 each fails at once, before any process starts,
+naming the reason; scripts/vm-run.sh runs a lab run at several slices without them (its
+LAB_ONE_SLICE) and refuses one that names them.
 
 The lab's options (world.add_args, then failover.add_args, then flows_m7.add_args, then
 flows_m10.add_args) follow the runner's own; --list prints the cases.
@@ -258,8 +271,9 @@ def discard(ctx):
 
 @S.case('no_space')
 def no_space(ctx):
-    """A full slice answers Capacity Exceeded at once, nothing held; writes succeed after a
-    growth."""
+    """A write past a full store waits in the gate for the pool's gate hold, then Capacity
+    Exceeded; a grow resumes it in its pass; a stuck store (several slices) answers within a
+    second; at the ceiling at once."""
     run_flow(ctx, flows.no_space)
 
 
@@ -365,11 +379,11 @@ def one_slice_only(ctx, name):
     before any process starts."""
     slices = world.options(getattr(ctx, 'args', None)).slices
     if isinstance(slices, int) and slices != 1 and name in flows_m11.ONE_SLICE_FLOWS:
-        raise TestFail('lab.%s runs at one slice only (--slices %d): the leg operations of M6 '
-                       'and M10\'s transfer, source, snapshot and migration cases are recorded '
-                       'at one slice, plan 7 row M8 re-runs the M4, M5 and M7 cases and plan '
-                       '8.6 M10\'s clone and clone_takeover at four (scripts/vm-run.sh leaves '
-                       'it out of a run at several slices)' % (name, slices))
+        rest = flows_m10.M10_ONE_SLICE + flows_m11.M11_FLOWS
+        raise TestFail('lab.%s runs at one slice only (--slices %d): the leg operations, %s and '
+                       '%s are recorded at one slice (flows_m11.ONE_SLICE_FLOWS; '
+                       'scripts/vm-run.sh leaves them out of a run at several slices)'
+                       % (name, slices, ', '.join(rest[:-1]), rest[-1]))
 
 
 def run_m6(ctx, name):
@@ -421,6 +435,14 @@ def data_leg_replace(ctx):
 def leg_repair(ctx):
     """A dead DN's legs of both mirrors repaired onto dn4, remove then add, at once."""
     run_m6(ctx, 'leg_repair')
+
+
+@S.case('leg_repair_restart')
+def leg_repair_restart(ctx):
+    """A takeover between the remove and the add of a repair at three legs, both mirrors: the
+    new primary's start refuses the removed old leg (ENOENT), starts again without it with no
+    error row, then the adds and fills."""
+    run_m6(ctx, 'leg_repair_restart')
 
 
 @S.case('scrub')
@@ -505,12 +527,22 @@ def clone_takeover(ctx):
     run_flow(ctx, flows_m10.clone_takeover)
 
 
+@S.case('clone_force_delete')
+def clone_force_delete(ctx):
+    """A clone deleted with force a share into its copy: detached from its source, with no
+    final check, before the record drops it, the copied clusters kept and the others zeros; one
+    takeover: the detached clone kept with no source, a clone latched before the kill detached
+    by the new primary, a volume whose clone the record dropped refused as degraded until its
+    delete."""
+    run_flow(ctx, flows_m10.clone_force_delete)
+
+
 @S.case('clone_source')
 def clone_source(ctx):
     """The source's export cut and given back in mid-clone: hydration waits, host reads held
     and completed; the source's path silent: the agent's reset at the keep-alive timeout
-    (decision row 73); a handover of the source pool in mid-clone. One
-    slice."""
+    (decision row 73); a handover of the source pool in mid-clone; a source slowed by a read
+    limit, whose hydrate call runs past its bound: slow, not reset. One slice."""
     one_slice_only(ctx, 'clone_source')
     run_flow(ctx, flows_m10.clone_source)
 

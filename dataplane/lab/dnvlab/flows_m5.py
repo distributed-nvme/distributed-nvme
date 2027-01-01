@@ -42,9 +42,11 @@ that --parts a,c runs some of them alone; the recorded run runs them all.
                       fence held at one DN (the worker's round leaves it out: no start, no
                       stack, the hosts wait); (d) three pools
                       and one CN cut off by nftables (the case's world gives every process a
-                      loopback address of its own, --addrs, and DN disks of 8 GiB for the
-                      three pools at four slices), each moved pool's promotion checked and its
-                      pause guarded
+                      loopback address of its own, --addrs, each CN agent --leg-src-addr, and
+                      DN disks of 8 GiB for the three pools at four slices), each moved pool's
+                      promotion checked and its pause guarded; while the drops stand, the cut
+                      CN frozen by its own fence watch and a read through its gate answering a
+                      path status
   deposed_primary     (a) fenced while serving (the worker's
                       fence round one DN at a time): DN-side write counters and superblock
                       bytes flat from each DN's confirmation to the new primary's first attach,
@@ -92,13 +94,14 @@ for the agent's own snapshot barrier, a test's suspend too (host_cut b); the DN-
 counters (bdev_get_iostat) do not count Write Zeroes (inspect).
 """
 
+import collections
 import errno
 import os
 import threading
 import time
 
 from . import PYTHON_DIR  # noqa: F401  (sets sys.path)
-from . import bitmap, faults, faults_m6, flows, goagents, names, pbconv, world
+from . import bitmap, faults, faults_m6, flows, goagents, hazard, names, pbconv, world
 from . import failover as fo
 from . import host as lhost
 from . import hostcheck as hck
@@ -118,6 +121,8 @@ VOL_MIB = 192                   # SPDK load [0, n/2), kernel [n/2, 3n/4), fresh
 SMALL_MIB = 64
 NO_PAUSE_MS = 1000              # a host that should see no pause
 HOST_BACK_S = 30.0              # takeover (d): the host process's paths back after the cut
+CUT_READ_GAP_S = 0.1            # takeover (d): between two reads through the cut CN's gate
+READ_OK = ('zeros', 'data')     # the kinds of a read that succeeded (hazard.read_kind)
 LEVEL_HOLD_S = 10.0             # teardown_ladder (a): the time at no_thinpool
 SINGLE_CTRLR = 'labsingle'      # deposed_primary (e): the host process's one-path controller
 SINGLE_VOLUME = 'vsingle'       # its volume, in a subsystem of its own
@@ -234,6 +239,81 @@ def slice_counts(p):
     n = len(p.slices)
     stripes = sum(1 for v in p.volumes if all(v.created.values())) if n > 1 else 0
     return {'stores': n, 'concats': n, 'stripes': stripes}
+
+
+def source_problems(entries, ctrlrs, addr):
+    """Texts naming each controller of ctrlrs (names) that entries (lstatus.nvme_controllers:
+    {name: bdev_nvme_get_controllers entry}) does not list or lists with no path, and each path
+    of a listed one whose source address (its "host" object's addr) is not addr. [] when every
+    path leaves from addr, as a CN agent started with --leg-src-addr addr attaches its legs
+    (takeover d: a drop of that address's packets cuts them)."""
+    out = []
+    for name in ctrlrs:
+        e = (entries or {}).get(name)
+        if e is None:
+            out.append('%s: not listed' % name)
+            continue
+        paths = e.get('ctrlrs') or ()
+        if not paths:
+            out.append('%s: no path' % name)
+        for i, x in enumerate(paths):
+            have = (x.get('host') or {}).get('addr')
+            if have != addr:
+                trid = x.get('trid') or {}
+                out.append('%s path %d (to %s:%s): source address %r, want %r'
+                           % (name, i, trid.get('traddr'), trid.get('trsvcid'), have, addr))
+    return out
+
+
+def _read_text(x):
+    """A read record's answer as a problem names it: its kind, a failure's NVMe status, an
+    error's text."""
+    if x['kind'] == 'failed':
+        return 'failed %s' % hazard.nvme_text(x)
+    if x.get('error'):
+        return '%s (%s)' % (x['kind'], x['error'])
+    return x['kind']
+
+
+def cut_read_problems(reads, t_cut, t_open, bound_s):
+    """Texts of the reads through the cut CN's gate (hazard.OldReads records: start, end, kind,
+    sct, ...; monotonic times) that break takeover (d)'s rule: at least hazard.READS_BEFORE reads
+    succeeded and ended before the cut (t_cut); every read that started more than bound_s after
+    the cut failed with a path status (NVMe status code type 3: the gate's lease lost, or its
+    base gone); no read that started after the new primary's listener turned optimized (t_open;
+    None: it never did) succeeded, and at least one started after it. A read is judged by its
+    start: one that the cut caught in flight may end either way. [] when the rule holds."""
+    out = []
+    before = sum(1 for x in reads if x['kind'] in READ_OK and x['end'] < t_cut)
+    if before < hazard.READS_BEFORE:
+        out.append('%d read(s) succeeded and ended before the cut, want at least %d'
+                   % (before, hazard.READS_BEFORE))
+    for x in reads:
+        if x['start'] > t_cut + bound_s and not (x['kind'] == 'failed' and x.get('sct') == 3):
+            out.append('a read started %.3f s after the cut answered %s, want a path status '
+                       '(type 3)' % (x['start'] - t_cut, _read_text(x)))
+    if t_open is None:
+        out.append('the new primary\'s listener never turned optimized: no read after it')
+        return out
+    for x in reads:
+        if x['start'] > t_open and x['kind'] in READ_OK:
+            out.append('a read started %.3f s after the new primary opened succeeded (%s)'
+                       % (x['start'] - t_open, x['kind']))
+    if not any(x['start'] > t_open for x in reads):
+        out.append('no read started after the new primary opened')
+    return out
+
+
+def _cut_reads_record(reads, t_cut):
+    """The reads through the cut CN's gate for takeover (d)'s record: their count by kind, the
+    end of the last that succeeded and the start of the first of kind failed (an NVMe status;
+    a timeout or an RPC with no answer is no failure here), each in seconds after the cut
+    (t_cut), None when there is none."""
+    ok = [x for x in reads if x['kind'] in READ_OK]
+    failed = [x for x in reads if x['kind'] == 'failed']
+    return {'reads': dict(collections.Counter(x['kind'] for x in reads)),
+            'last_ok_end_s': hazard.rel(ok[-1]['end'], t_cut) if ok else None,
+            'first_failed_start_s': hazard.rel(failed[0]['start'], t_cut) if failed else None}
 
 
 # -- the case's setup and small tools --------------------------------------------------------------
@@ -1126,16 +1206,138 @@ def _host_paths_back(w, exps, addr, port, bound=HOST_BACK_S):
     return {'syn_sent_reset': rs['ports'], 'back_s': round(time.monotonic() - t0, 3)}
 
 
+def _cut_bound_s(p):
+    """takeover (d): the time after the cut by which the cut CN's lease of pool p has ended and
+    its fence watch has frozen the pool (one lease, the leg deadline and 3 s, the bound of
+    _silence_window)."""
+    return p.lease_ms / 1000.0 + p.deadline_ms / 1000.0 + 3.0
+
+
+def _cut_sources(w, X, moved):
+    """takeover (d), before the cut: CN X lists one leg controller for each leg of each pool
+    of moved, and every path of each leaves from X's own address (source_problems: its agent's
+    --leg-src-addr), so that the pair drops cut them. {pool: X's host NQN of the pool's term},
+    the old term's once the pools are promoted."""
+    r = w.record
+    cid = r.cn(X).id
+    entries = lstatus.nvme_controllers(flows.clients(w)(X))
+    old_hosts = {}
+    for pi in moved:
+        want = sorted(names.leg_ctrlr(r.cluster, cid, pi.id, lg.id) for _s, _g, lg in r.legs(pi))
+        have = fo.pool_objects(w, X, pi)['ctrlrs']
+        check(have == want, 'takeover (d): pool %s on %s: leg controllers %s, want one for '
+              'each leg: %s' % (pi.name, X, have, want))
+        probs = source_problems(entries, have, w.addr(X))
+        check(not probs, 'takeover (d): pool %s on %s: leg paths that do not leave from its '
+              'address (its agent\'s --leg-src-addr): %s' % (pi.name, X, '; '.join(probs[:10])))
+        old_hosts[pi.name] = host_nqn(w, pi, X)
+    return old_hosts
+
+
+def _halt_readers(readers):
+    """Halt every reader of {pool: hazard.OldReads} and wait for it: a read in flight ends
+    first (within its timeout), then the reader closes dnvtest's descriptor of its gate."""
+    for rd in readers.values():
+        rd.halt()
+    for rd in readers.values():
+        rd.join(hazard.READ_TIMEOUT_MS / 1000.0 + hazard.JOIN_SLACK_S)
+
+
+def _cut_checks(c, X, Y, moved, fw, m, t0, old_hosts, readers):
+    """takeover (d), while the drops still stand (the drops of fw, the cut at t0, the agents'
+    log marks m taken before it): both pair rules of each DN of a moved pool dropped packets
+    (Firewall.hits); every leg export of a moved pool admits Y's host of the new term alone and
+    lists no controller of X's host of the old term (old_hosts); X's own fence watch froze each
+    moved pool within _cut_bound_s of the cut (its timeline event frozen), every mirror of the
+    pool there frozen with its lease lost, or gone; each pool's reader through X's gate
+    (readers) halted and judged by cut_read_problems from Y's first ana_optimized of the pool,
+    the gate's lease lost or its base gone; every leg attach of Y carries Y's address as
+    hostaddr and the pool's leg deadline as fabrics_connect_timeout_us. The record:
+    {'hits': {rule: packets}, 'pools': {pool: frozen_after_cut_s and _cut_reads_record's
+    fields}}."""
+    w, r = c.w, c.r
+    xa = w.addr(X)
+    hits = fw.hits()
+    miss = []
+    for d in sorted({d.name for pi in moved for d in r.dns_of(pi)}):
+        for rule in faults.pair_rules(xa, w.port(d)):
+            if not hits.get(rule):
+                miss.append('%s (%s): %s packets' % (rule, d, hits.get(rule)))
+    check(not miss, 'takeover (d): drops between %s and a DN that dropped no packet: %s'
+          % (X, '; '.join(miss)))
+    pools = {}
+    for pi in moved:
+        bound = _cut_bound_s(pi)
+        host_y = host_nqn(w, pi, Y)
+        for d in r.dns_of(pi):
+            cl = flows.clients(w)(d.name)
+            subs = lstatus.subsystems(cl)
+            for nqn in leg_nqns_on(w, pi, d.name):
+                hosts = lstatus.hosts_of(subs.get(nqn) or {})
+                check(hosts == [host_y], 'takeover (d): pool %s: %s admits %s on %s during the '
+                      'cut, want [%s]' % (pi.name, d.name, hosts, nqn, host_y))
+                old = [x for x in lstatus.controllers(cl, nqn)
+                       if x.get('hostnqn') == old_hosts[pi.name]]
+                check(not old, 'takeover (d): pool %s: %s lists controllers of %s\'s host of the '
+                      'old term on %s during the cut: %s' % (pi.name, d.name, X, nqn, old))
+        frozen = next((e['mono'] for e in faults.agent_events(w, X, m[X], sp=pi.id)
+                       if e['event'] == 'frozen'), None)
+        check(frozen is not None and frozen <= t0 + bound, 'takeover (d): pool %s: %s\'s fence '
+              'watch froze it %s s after the cut, want within %.1f s'
+              % (pi.name, X, None if frozen is None else round(frozen - t0, 3), bound))
+        ms = mirror_states(w, X, pi)
+        check(all(v is None or (v[0] == 'frozen' and v[1] is False) for v in ms.values()),
+              'takeover (d): pool %s on %s during the cut: mirrors %s, want frozen with the '
+              'lease lost, or gone' % (pi.name, X, ms))
+        rd = readers[pi.name]
+        _halt_readers({pi.name: rd})
+        reads = rd.snapshot()
+        check(rd.closed is True, 'takeover (d): pool %s: the reader of %s on %s did not close '
+              'its descriptor: %s' % (pi.name, rd.gate, X, rd.closed))
+        t_open = next((e['mono'] for e in faults.agent_events(w, Y, m[Y], sp=pi.id)
+                       if e['event'] == 'ana_optimized'), None)
+        probs = cut_read_problems(reads, t0, t_open, bound)
+        check(not probs, 'takeover (d): pool %s: reads through %s on %s: %s (%d problems; '
+              'reads %s)' % (pi.name, rd.gate, X, '; '.join(probs[:8]), len(probs),
+                             hazard.kinds_text(reads)))
+        g = gate_state(w, X, rd.gate)
+        check((g['lease'] or {}).get('lost') is True or g['state'] == 'no_base',
+              'takeover (d): pool %s: %s gate %s during the cut: %s, want its lease lost or no '
+              'base' % (pi.name, X, rd.gate, g))
+        cid = r.cn(Y).id
+        ctrlrs = {names.leg_ctrlr(r.cluster, cid, pi.id, lg.id) for _s, _g, lg in r.legs(pi)}
+        recs = fo.pool_attaches(faults.agent_rpcs(w, Y, m[Y], ['bdev_nvme_attach_controller']),
+                                ctrlrs)
+        want = {'hostaddr': w.addr(Y), 'fabrics_connect_timeout_us': pi.deadline_ms * 1000}
+        bad = ['%s: %s' % ((x.get('params') or {}).get('name'),
+                           ', '.join(subset_problems(x.get('params'), want)))
+               for x in recs if subset_problems(x.get('params'), want)]
+        bad += ['%s: no attach' % n for n in
+                sorted(ctrlrs - {(x.get('params') or {}).get('name') for x in recs})]
+        check(not bad, 'takeover (d): pool %s: %s\'s leg attaches: %s'
+              % (pi.name, Y, '; '.join(bad)))
+        pools[pi.name] = dict(frozen_after_cut_s=round(frozen - t0, 3),
+                              **_cut_reads_record(reads, t0))
+    return {'hits': hits, 'pools': pools}
+
+
 def _takeover_d(c, hc):
-    """takeover (d) (--pools pools, at least 3): pools with primaries on
-    both CNs; every packet of the primary of p1 dropped (its listener, address and port, for
-    the hosts; its address to each DN's port for the legs); the pools it served fail over once
-    each to the other CN (one converge brings them all up; each pool's promotion checked on its
-    own, its pause within the takeover's guard), the pools the other CN served see no pause at
-    either host and keep their lease, their running mirrors and every leg; once the drops are
-    restored (checked) the cut CN's fence watch tears its stacks down. p1's loads run under
-    the case's host check hc (its journals go on from parts a to c), each new pool's under a
-    host check of its own."""
+    """takeover (d) (--pools pools, at least 3): pools with primaries on both CNs; every packet
+    of the primary of p1, X, dropped (its listener, address and port, for the hosts; its
+    address to each DN's port, both ways, for the legs, which leave from that address: its
+    agent's --leg-src-addr, checked before the cut, with reads through each moved pool's gate
+    from X's own process succeeding); the pools it served fail over once each to the other CN
+    (one converge brings them all up; each pool's promotion checked on its own, its pause
+    within the takeover's guard), the pools the other CN served see no pause at either host and
+    keep their lease, their running mirrors and every leg. While the drops still stand
+    (_cut_checks): the drops matched both ways, the DNs admit the new primary alone, X's own
+    fence watch froze the moved pools within one lease, the leg deadline and 3 s of the cut and
+    starts its teardown there, the reads through X's gates answer a path status from then on
+    and none succeeds after the new primary opened, and the new primary's leg attaches carry
+    its address and the leg deadline. Once the drops are restored (checked), the watch waits for
+    the end of X's teardown: its stacks gone, its gates released. p1's loads run under the
+    case's host check hc (its journals go on from parts a to c), each new pool's under a host
+    check of its own."""
     w, r = c.w, c.r
     check(w.args.addrs, 'takeover (d) needs one loopback address per process (the case\'s '
           'world_needs), without which a CN cannot be cut from the DNs alone')
@@ -1153,83 +1355,111 @@ def _takeover_d(c, hc):
     pools = [r.pool(x) for x in sorted(exps)]
     moved = [pi for pi in pools if flows.prim_name(w, pi) == X]
     stayed = [pi for pi in pools if pi not in moved]
-    hcs = {pi.name: (hc if pi.name == c.p.name else
-                     hck.HostCheck(w, exps[pi.name], c.kh, c.sh, name='cut_%s' % pi.name))
-           for pi in pools}
-    for h in hcs.values():
-        h.begin('cn_cut')
-    fw = faults.Firewall.for_world(w)
-    xa, xp = w.listen(X)
-    m = marks(w)
-    # the cut CN's listener (its address and port: nothing else on the VM), and its address
-    # to each DN's port
-    fw.drop_listener(xa, xp)
-    for d in w.dn_names():
-        fw.drop_pair(xa, w.port(d))
-    t0 = fo.cut(w, X)
-    for h in hcs.values():
-        h.fault_at(t0)
-    host_reset = {}
-
-    def kato_expiry():
-        # the host process's keep-alive expiry, which SPDK's initiator does not act on
-        try:
-            host_reset.update(faults.reset_process_conns(w, world.HOST, xa, xp))
-            faults.event(w, 'host_paths_reset', node=world.HOST, addr=xa, port=xp,
-                         ports=host_reset['ports'])
-        except Exception as e:  # noqa: BLE001  (checked below)
-            host_reset['error'] = '%s: %s' % (type(e).__name__, e)
-    tmr = threading.Timer(max(0.0, t0 + lhost.SPDK_KATO_S - time.monotonic()), kato_expiry)
-    tmr.start()
-    terms = {pi.name: r.promote(pi, Y) for pi in moved}
-    faults.event(w, 'promote', terms=terms, node=Y)
+    old_hosts = _cut_sources(w, X, moved)
+    # reads through each moved pool's gate from X's own process, from before the cut to the
+    # checks while the drops still stand; every reader halted (its descriptor of the gate
+    # closed) on every path
+    readers = {}
     try:
         for pi in moved:
-            fr = goagents.fence_round(w, pi)
-            faults.event(w, 'fence_confirmed', term=terms[pi.name], pool=pi.name,
-                         legs=len(fr.confirmed))
-        fo.sync_cns(w, 'CN converge (the pools of the cut %s)' % X,
-                    allow=lambda x: x['status'] == 'pending')
-        for pi in moved:
-            goagents.wait_term_served(w, pi)
-        fo.sync_cns(w, 'CN converge (the pools of the cut %s, served)' % X)
-        flows.sync_dns(w, what='DN converge (the pools of the cut %s)' % X)
+            rd = hazard.OldReads(lambda: w.client(X, actor=lrpc.TEST),
+                                 fo.gate_name(w, pi, exps[pi.name].ns, X), 0,
+                                 gap_s=CUT_READ_GAP_S)
+            rd.start()
+            readers[pi.name] = rd
+        for name, rd in readers.items():
+            check(rd.wait_answers(hazard.READS_BEFORE, hazard.READS_BEFORE_S), 'takeover (d): '
+                  'pool %s: %d read(s) through %s on %s answered in %.0f s, want %d'
+                  % (name, len(rd.snapshot()), rd.gate, X, hazard.READS_BEFORE_S,
+                     hazard.READS_BEFORE))
+            bad = [x for x in rd.snapshot() if x['kind'] not in READ_OK]
+            check(not bad, 'takeover (d): pool %s: reads through %s on %s before the cut: %s'
+                  % (name, rd.gate, X, hazard.kinds_text(rd.snapshot())))
+        hcs = {pi.name: (hc if pi.name == c.p.name else
+                         hck.HostCheck(w, exps[pi.name], c.kh, c.sh, name='cut_%s' % pi.name))
+               for pi in pools}
+        for h in hcs.values():
+            h.begin('cn_cut')
+        fw = faults.Firewall.for_world(w)
+        xa, xp = w.listen(X)
+        m = marks(w)
+        # the cut CN's listener (its address and port: nothing else on the VM), and its address
+        # to each DN's port
+        fw.drop_listener(xa, xp)
+        for d in w.dn_names():
+            fw.drop_pair(xa, w.port(d))
+        t0 = fo.cut(w, X)
+        for h in hcs.values():
+            h.fault_at(t0)
+        host_reset = {}
+
+        def kato_expiry():
+            # the host process's keep-alive expiry, which SPDK's initiator does not act on
+            try:
+                host_reset.update(faults.reset_process_conns(w, world.HOST, xa, xp))
+                faults.event(w, 'host_paths_reset', node=world.HOST, addr=xa, port=xp,
+                             ports=host_reset['ports'])
+            except Exception as e:  # noqa: BLE001  (checked below)
+                host_reset['error'] = '%s: %s' % (type(e).__name__, e)
+        tmr = threading.Timer(max(0.0, t0 + lhost.SPDK_KATO_S - time.monotonic()), kato_expiry)
+        tmr.start()
+        terms = {pi.name: r.promote(pi, Y) for pi in moved}
+        faults.event(w, 'promote', terms=terms, node=Y)
+        try:
+            for pi in moved:
+                fr = goagents.fence_round(w, pi)
+                faults.event(w, 'fence_confirmed', term=terms[pi.name], pool=pi.name,
+                             legs=len(fr.confirmed))
+            fo.sync_cns(w, 'CN converge (the pools of the cut %s)' % X,
+                        allow=lambda x: x['status'] == 'pending')
+            for pi in moved:
+                goagents.wait_term_served(w, pi)
+            fo.sync_cns(w, 'CN converge (the pools of the cut %s, served)' % X)
+            flows.sync_dns(w, what='DN converge (the pools of the cut %s)' % X)
+        finally:
+            tmr.join()
+        check('error' not in host_reset and host_reset.get('ports'), 'takeover (d): the host '
+              'process\'s connections to %s:%s at its keep-alive timeout: %s'
+              % (xa, xp, host_reset))
+        host_reset['after_cut_s'] = round(host_reset['mono'] - t0, 3)
+        # every promotion checked, per pool (the converge brought both up)
+        lease_waits = {pi.name: fo.promotion_checks(w, pi, Y, m[Y], m[Y], terms[pi.name],
+                                                    expect='wait')
+                       for pi in moved}
+        readds = {pi.name: fo.legs_back(w, pi) for pi in moved}
+        kept = {}
+        for pi in stayed:
+            ms = mirror_states(w, Y, pi)
+            check(all(v is not None and v[0] == 'running' and v[1] is True
+                      for v in ms.values()),
+                  'takeover (d): pool %s on %s: mirrors %s, want running with the lease held'
+                  % (pi.name, Y, ms))
+            outs = {k: v for k, v in fo.out_legs(w, pi).items() if v}
+            check(not outs, 'takeover (d): pool %s on %s, which the cut did not touch: legs '
+                  'out %s' % (pi.name, Y, outs))
+            kept[pi.name] = ms
+        host = {}
+        guards = {}
+        for pi in pools:
+            res = hcs[pi.name].end()
+            host[pi.name] = {k: res.get(k) for k in ('spdk', 'kernel')}
+            if pi in stayed:
+                ok = res['spdk']['max_ok_pause_ms']
+                check(ok < NO_PAUSE_MS, 'takeover (d): pool %s, served by %s: the SPDK host '
+                      'paused %s ms' % (pi.name, Y, ok))
+                if 'kernel' in res:
+                    check(res['kernel']['max_io_ms'] < NO_PAUSE_MS, 'takeover (d): pool %s, '
+                          'served by %s: a kernel IO took %s ms'
+                          % (pi.name, Y, res['kernel']['max_io_ms']))
+            else:
+                guards[pi.name] = pause_guard(c, res, 'takeover',
+                                              'takeover (d): pool %s' % pi.name)
+        cut = _cut_checks(c, X, Y, moved, fw, m, t0, old_hosts, readers)
     finally:
-        tmr.join()
-    check('error' not in host_reset and host_reset.get('ports'), 'takeover (d): the host '
-          'process\'s connections to %s:%s at its keep-alive timeout: %s' % (xa, xp, host_reset))
-    host_reset['after_cut_s'] = round(host_reset['mono'] - t0, 3)
-    # every promotion checked, per pool (the converge brought both up)
-    lease_waits = {pi.name: fo.promotion_checks(w, pi, Y, m[Y], m[Y], terms[pi.name],
-                                                expect='wait')
-                   for pi in moved}
-    readds = {pi.name: fo.legs_back(w, pi) for pi in moved}
-    kept = {}
-    for pi in stayed:
-        ms = mirror_states(w, Y, pi)
-        check(all(v is not None and v[0] == 'running' and v[1] is True for v in ms.values()),
-              'takeover (d): pool %s on %s: mirrors %s, want running with the lease held'
-              % (pi.name, Y, ms))
-        outs = {k: v for k, v in fo.out_legs(w, pi).items() if v}
-        check(not outs, 'takeover (d): pool %s on %s, which the cut did not touch: legs out %s'
-              % (pi.name, Y, outs))
-        kept[pi.name] = ms
-    host = {}
-    guards = {}
-    for pi in pools:
-        res = hcs[pi.name].end()
-        host[pi.name] = {k: res.get(k) for k in ('spdk', 'kernel')}
-        if pi in stayed:
-            ok = res['spdk']['max_ok_pause_ms']
-            check(ok < NO_PAUSE_MS, 'takeover (d): pool %s, served by %s: the SPDK host paused '
-                  '%s ms' % (pi.name, Y, ok))
-            if 'kernel' in res:
-                check(res['kernel']['max_io_ms'] < NO_PAUSE_MS, 'takeover (d): pool %s, served '
-                      'by %s: a kernel IO took %s ms' % (pi.name, Y, res['kernel']['max_io_ms']))
-        else:
-            guards[pi.name] = pause_guard(c, res, 'takeover', 'takeover (d): pool %s' % pi.name)
+        _halt_readers(readers)
     probs = fw.restore()
     check(not probs, 'takeover (d): the drops not restored: %s' % '; '.join(probs))
+    # X's teardown, which its fence watch started during the cut, ends
     fo.watch(w, [X], lambda: all(fo.no_stack(w, X, pi)() and fo.gates_released(w, X, pi)()
                                  for pi in moved))
     host_reset['back'] = _host_paths_back(w, [exps[pi.name] for pi in pools], xa, xp)
@@ -1237,7 +1467,7 @@ def _takeover_d(c, hc):
     fo.sync_cns(w, 'CN converge (%s back)' % X)
     return {'pools': [pi.name for pi in pools], 'moved': terms, 'lease_wait_s': lease_waits,
             'stayed': [pi.name for pi in stayed], 'readds': readds, 'kept': kept, 'host': host,
-            'pause_guard_s': guards, 'host_process_reset': host_reset}
+            'pause_guard_s': guards, 'host_process_reset': host_reset, 'cut': cut}
 
 
 def takeover(w):
@@ -1261,9 +1491,13 @@ def takeover(w):
 
 
 # Part (d) cuts one CN from the DNs alone: every process of the case gets a loopback address
-# of its own (--addrs), whatever the run's options. Its three pools take three times a pool's
-# sides on each DN: at four slices 3 x 1536 MiB (sides of whole 64 MiB extents, world.py),
-# more than the default 4 GiB disk holds, so the DNs' disks are 8 GiB (sparse images)
+# of its own (--addrs), whatever the run's options, and each CN agent starts with
+# --leg-src-addr, its own address (World.agent_command), so that its legs leave from it and a
+# drop of that address's packets cuts them. The cut CN's teardown starts during the cut, by its
+# own fence watch, and the watch after the drops are restored waits for its end. Its three
+# pools take three times a pool's sides on each DN: at four slices 3 x 1536 MiB (sides of whole
+# 64 MiB extents, world.py), more than the default 4 GiB disk holds, so the DNs' disks are
+# 8 GiB (sparse images)
 TAKEOVER_DN_DISK_GIB = 8
 takeover.world_needs = {'addrs': True, 'dn_disk_gib': TAKEOVER_DN_DISK_GIB}
 
@@ -1330,17 +1564,32 @@ def _converge_with_snapshot(c, new, heads):
     return rows, s1, b1
 
 
-def _deposed_writes(c, node, mark, what):
+def _deposed_writes(c, node, mark, what, watch=True):
     """The deposed teardown's exact RPCs since mark: freeze first, the listener, the gates'
     release, the abandoned unload, the concat, mirror deletes, the detaches (those bdev_nvme
-    has not deleted already); no dnv_mirror_stop, every unload with abandon."""
+    has not deleted already); no dnv_mirror_stop, every unload with abandon. Before the freeze
+    (failover.deposed_split): with watch (a primary fenced while it serves), only the gate
+    watch's dnv_gate_resume, at most one answered per gate of the pool, each with its
+    gate_watch_resumed event (why error) before the frozen event, a failed one with the watch's
+    record of it, and none after the freeze: legs fenced before the lease is lost fail the IO up
+    to the gates, which the watch resumes once while the lease still reads held; without watch
+    (deposed while every leg still admits it, no gate holds), nothing, and no event or failure
+    record of the gate watch at all."""
     w, r, p = c.w, c.r, c.p
-    have = writes(w, node, mark)
+    recs = write_records(w, node, mark)
+    have = [x['method'] for x in recs]
     n_ns = len(r.namespaces(p))
     pat = fo.teardown_pattern(False, gates=n_ns, mirrors=len(r.groups(p)),
                               ctrlrs=len(r.legs(p)), ana_groups=n_ns, set_mode=(0, 1),
                               detach_lo=0, **slice_counts(p))
-    probs = fo.match_sequence(have, pat)
+    calls = [(x['method'], (x.get('params') or {}).get('name'), not x.get('error'))
+             for x in recs]
+    events = [(e.get('event'), e.get('gate'), e.get('why'))
+              for e in faults.agent_events(w, node, mark, sp=p.id)]
+    failed = fo.watch_failures(w.agent_records(node, mark), names.hex16(p.id))
+    gates = {fo.gate_name(w, p, ns, node) for _ss, ns in r.namespaces(p)}
+    probs, tear = fo.deposed_split(calls, events, failed, gates, watch=watch)
+    probs += fo.match_sequence(tear, pat)
     unl = agent_rpcs(w, node, mark, ['bdev_lvol_unload_lvstore'])
     probs += ['an unload without abandon: %s' % (x.get('params'),) for x in unl
               if not (x.get('params') or {}).get('abandon')]
@@ -1634,7 +1883,7 @@ def _deposed_b(c, hc):
     rose = lin.rose(before, S0['entry'])
     check(rose, 'deposed (b): no side\'s write counter rose under the load up to the freeze '
           '(the positive control)')
-    tear = _deposed_writes(c, cur, m[cur], 'deposed (b)')
+    tear = _deposed_writes(c, cur, m[cur], 'deposed (b)', watch=False)
     # the old primary's teardown with the case's hold and snapshots in it, and the hashing
     # after it: the case's own, before the new primary's converge
     own_s = time.monotonic() - hc.t_fault

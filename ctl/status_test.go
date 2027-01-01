@@ -251,3 +251,41 @@ func TestRootHelpNamesTheStatusTable(t *testing.T) {
 		}
 	}
 }
+
+// TestClusterStatusPrintsAStandbyRow pins the kind of a standby the
+// failover passes over (STATUS_KIND_STANDBY): the table prints it as
+// "standby", with the row's object and text.
+func TestClusterStatusPrintsAStandbyRow(t *testing.T) {
+	client := &recordingClient{
+		want: "GetClusterStatus",
+		reply: &pb.GetClusterStatusReply{SpCnt: 1, RowList: []*pb.StatusRow{{
+			SpName:  "pool0",
+			Kind:    pb.StatusKind_STATUS_KIND_STANDBY,
+			Object:  "cntlr 2 (standby, cn cn-b:9000)",
+			Text:    "reaches no leg of group 3: the failover passes over it",
+			CntlrId: 2,
+			GrpId:   3,
+		}}},
+	}
+	res := runCLI(t, client, globalArgv("cluster", "get-status")...)
+	if res.code != 0 || res.stderr != "" {
+		t.Fatalf("exit %d, stderr %q", res.code, res.stderr)
+	}
+	lines := strings.Split(strings.TrimSuffix(res.stdout, "\n"), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("stdout %q, want a header and the row", res.stdout)
+	}
+	fields := strings.Fields(lines[1])
+	if len(fields) < 6 || fields[0] != "pool0" ||
+		!strings.Contains(lines[1], "cntlr 2 (standby, cn cn-b:9000)") ||
+		!strings.Contains(lines[1], " standby ") ||
+		!strings.Contains(lines[1], "reaches no leg of group 3") {
+		t.Errorf("the row's line %q, want the pool, the object, the kind "+
+			"standby and the text", lines[1])
+	}
+	starts := columnStarts(lines[0],
+		[]string{"POOL", "OBJECT", "STATUS", "AGE", "TEXT"})
+	if !strings.HasPrefix(lines[1][starts[2]:], "standby ") {
+		t.Errorf("the STATUS column of %q does not read standby", lines[1])
+	}
+}

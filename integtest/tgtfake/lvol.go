@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/distributed-nvme/distributed-nvme/agent/tgt"
 )
@@ -23,7 +24,10 @@ import (
 // each blob carries a Medium of its own, where data written to the lvol's
 // bdev lands (a mirror's superblock on a DN's side lvol). Every acknowledged
 // metadata change is on that content at once: a crash loses nothing that was
-// answered, and the next load finds the store dirty, as SPDK does. The
+// answered, and the next load finds the store dirty, as SPDK does. A create
+// is one step: what a create cut short before its last write leaves (a
+// blobstore whose super blob carries no uuid and no name) is played by
+// Fake.PlantCutShortStore, an image with no UUID and no name. The
 // instance holds what a loaded store has in memory: its lvols, their bdevs,
 // the snapshot list, the abandon switch and the claims on the base and on the
 // external snapshots.
@@ -55,17 +59,41 @@ import (
 // hydrate and its detach are refused with -ENODEV. A clone of a degraded
 // snapshot is degraded too, as the fork's degradation passes up the chain.
 //
-// Simplifications. Every call completes at once, so nothing is "in
-// progress" but what SetLvolBusy plays (a hydrate or a detach in flight);
-// there are no claims in flight, so a dirty load's recovery finds the same
-// state as a clean one. A snapshot's own Medium starts empty: the content a
-// module wrote through the origin stays the origin's. A detach whose
-// metadata write fails changes nothing (SPDK detaches in memory first); its
-// retry succeeds as SPDK's does. Examine never runs, so a store is loaded
-// only by bdev_lvol_load_lvstore, and a missing external snapshot that
-// appears later does not undegrade its clone. A load opens each snapshot
-// before its clones and lists the lvols in the order they were made (SPDK's
-// order follows their metadata pages), and an unmap never frees a cluster.
+// A detach changes the lvol in memory first, then writes its metadata: the
+// sync's write and, when that fails, the close's. When both fail the lvol is
+// detached in memory alone (lvol.detachDirty) and the call answers -EIO;
+// the next detach call, a snapshot of the lvol or a clean unload writes it,
+// and the end of the instance loses it, so that the next load opens an
+// esnap clone, as the fork's dirty blob does.
+//
+// A hydrate copies one cluster after the other and counts one read per
+// cluster copied from the external snapshot on each bdev of the snapshot's
+// stack. It runs, and keeps its lvol busy (the fork's operation lock), while
+// a Fault delays or holds the call, and while a delay bdev of the snapshot's
+// stack makes each copy from it last its read latency; such a hydrate looks
+// at each cluster as its walk reaches it, as the fork's does, so that a
+// cluster that a write mapped before the walk reached it gets no copy, and
+// each copy takes its store cluster, and the metadata pages its mapping
+// takes, before it reads.
+//
+// Simplifications. Every other call completes at once, so nothing else is
+// "in progress" but what SetLvolBusy plays (a detach in flight); the only
+// store cluster and metadata pages taken in flight are those of a slow
+// hydrate's copy, and every load makes the clusters and the metadata pages
+// in use again from the blobs' maps (lvsImage.rebuildUsed), so a dirty
+// load's recovery finds the same state as a clean one. The removal of a
+// store's base unloads the store at once (lvsBaseGone), also while a call
+// runs on one of its lvols, where the fork refuses that unload and retries
+// it until the call ends; a slow hydrate whose store went fails with -EIO.
+// A snapshot's own Medium starts empty: the content a module wrote through
+// the origin stays the origin's. A metadata change other than a detach that
+// fails its write changes nothing, and a write of a cluster's data never
+// writes a detach memory alone held. Examine never runs, so a store is
+// loaded only by bdev_lvol_load_lvstore, and a missing external snapshot
+// that appears later does not undegrade its clone. A load opens each
+// snapshot before its clones and lists the lvols in the order they were
+// made (SPDK's order follows their metadata pages), and an unmap never
+// frees a cluster.
 //
 // The removal of an external snapshot's bdev. The fork's clone ignores the
 // hot-remove event of its external snapshot and keeps its descriptor, so in
@@ -261,7 +289,9 @@ func lvMdLenForMdClusters(mdClusters, ppc, pageSize, total, reserve uint64) (uin
 	return lo, true
 }
 
-// lvsImage is a store as its base holds it.
+// lvsImage is a store as its base holds it. One with no uuid and no name is
+// what a create cut short before its last write leaves, which loads as no
+// valid store.
 type lvsImage struct {
 	bstype      string
 	uuid        string
@@ -281,6 +311,10 @@ type lvsImage struct {
 	nextID        uint64
 	blobs         []*lvBlob
 	used          *lvBits
+	// mdHeld is the metadata pages that copies in flight took along with
+	// their store clusters (lvolTakeCluster): in use, though no blob's
+	// metadata holds them yet.
+	mdHeld uint64
 	// left is what deleted lvols whose clear method is none left on the
 	// free store clusters that were their first: their Media.
 	left map[uint64]*Medium
@@ -321,10 +355,10 @@ func (i *lvsImage) maxGrowableSize() uint64 {
 	return n * i.clusterSize
 }
 
-// usedMdPages is the metadata pages in use: the super blob's and every
-// blob's.
+// usedMdPages is the metadata pages in use: the super blob's, every blob's
+// and those that copies in flight hold (mdHeld).
 func (i *lvsImage) usedMdPages() uint64 {
-	n := uint64(1)
+	n := 1 + i.mdHeld
 	for _, b := range i.blobs {
 		n += b.mdPages()
 	}
@@ -389,10 +423,12 @@ func (i *lvsImage) free(b *lvBlob) {
 	}
 }
 
-// rebuildUsed makes the used set again from the metadata clusters and the
-// blobs' maps, as a load's recovery does.
+// rebuildUsed makes the used set and the metadata pages in use again from
+// the metadata clusters and the blobs' maps, as a load's recovery does: no
+// copy holds a cluster or a metadata page.
 func (i *lvsImage) rebuildUsed() {
 	i.used = newLvBits(i.totalClusters)
+	i.mdHeld = 0
 	for c := uint64(0); c < i.mdClusters(); c++ {
 		i.used.set(c, true)
 	}
@@ -506,6 +542,9 @@ type lvstore struct {
 	snaps     map[uint64]bool
 	abandoned bool
 	gone      bool
+	// failWrites is how many of the store's next metadata writes answer
+	// -EIO (Fake.FailStoreWrites).
+	failWrites int
 }
 
 // lvol is an open lvol.
@@ -520,7 +559,39 @@ type lvol struct {
 	esnapDesc    *desc
 	esnapGone    bool
 	esnapMissing bool
-	busy         bool
+	// leverBusy is the operation in progress SetLvolBusy plays; inFlight
+	// counts the calls that run on the lvol: a bdev_lvol_hydrate that a
+	// Fault delays or holds, or one that lasts through its source's read
+	// latency. Either makes the lvol busy.
+	leverBusy bool
+	inFlight  int
+	// detachDirty says the lvol is detached from its external snapshot in
+	// memory alone: a detach whose metadata writes (the sync's and the
+	// close's) both failed. The listing and the allocated clusters show no
+	// external snapshot and the hold on it is released, while the blob on
+	// the Medium keeps it: a later detach call or a clean unload writes it,
+	// and the end of the instance or an abandoned unload loses the mark, so
+	// that the next load opens an esnap clone.
+	detachDirty bool
+}
+
+// esnap is the external snapshot the open lvol holds in memory: the blob's,
+// none once a detach whose writes failed left it detached in memory
+// (detachDirty).
+func (l *lvol) esnap() string {
+	if l.detachDirty {
+		return ""
+	}
+	return l.blob.esnap
+}
+
+// writeDetach writes a detach that only memory holds (detachDirty): the
+// blob on the Medium loses its external snapshot.
+func (l *lvol) writeDetach() {
+	if l.detachDirty {
+		l.blob.esnap = ""
+		l.detachDirty = false
+	}
 }
 
 // parentLvol is the open lvol of the snapshot l is a clone of, or nil.
@@ -543,11 +614,15 @@ func (l *lvol) isDegraded() bool {
 	return false
 }
 
+// busy says whether an operation is in progress on the lvol: the fork's
+// blob holds its operation lock (locked_operation_in_progress).
+func (l *lvol) busy() bool { return l.leverBusy || l.inFlight > 0 }
+
 // chainBusy says whether an operation is in progress on the lvol or on a
 // snapshot it descends from.
 func (l *lvol) chainBusy() bool {
 	for cur := l; cur != nil; cur = cur.parentLvol() {
-		if cur.busy {
+		if cur.busy() {
 			return true
 		}
 	}
@@ -582,7 +657,7 @@ func init() {
 	register(tgt.MethodBdevLvolClone, bdevLvolClone)
 	register(tgt.MethodBdevLvolCloneBdev, bdevLvolCloneBdev)
 	register(tgt.MethodBdevLvolGetAllocatedClusters, bdevLvolGetAllocatedClusters)
-	register(tgt.MethodBdevLvolHydrate, bdevLvolHydrate)
+	register(tgt.MethodBdevLvolHydrate, bdevLvolHydrate, whileHeld(lvolHydrateHeld))
 	register(tgt.MethodBdevLvolDetachParentBdev, bdevLvolDetachParentBdev)
 	register(tgt.MethodBdevLvolSetParentBdev, bdevLvolSetParentBdev)
 
@@ -715,7 +790,7 @@ func (s *lvstore) lvolOf(blob *lvBlob) *lvol {
 // busy says whether an operation is in progress on one of its lvols.
 func (s *lvstore) busy() bool {
 	for _, l := range s.lvols {
-		if l.busy {
+		if l.busy() {
 			return true
 		}
 	}
@@ -748,9 +823,13 @@ func (f *Fake) lvsBaseMedium(s *lvstore, op ioOp) (*Medium, error) {
 }
 
 // lvsWrite is a metadata write to the store's base: -EIO when the store is
-// abandoned or the base fails it.
+// abandoned, when a FailStoreWrites lever arms it, or when the base fails it.
 func (f *Fake) lvsWrite(s *lvstore) error {
 	if s.abandoned || s.gone {
+		return errno(syscall.EIO)
+	}
+	if s.failWrites > 0 {
+		s.failWrites--
 		return errno(syscall.EIO)
 	}
 	if _, err := f.lvsBaseMedium(s, ioWrite); err != nil {
@@ -856,7 +935,7 @@ func (f *Fake) lvolRegister(l *lvol) error {
 		ioTypes:   lvolIoTypes(blob.readOnly)}
 	b.info = func() any { return map[string]any{"lvol": owner.lvolInfo(l)} }
 	b.backing = func(_ *Fake, op ioOp) (*Medium, error) {
-		if op == ioWrite && (blob.readOnly || s.abandoned) || s.gone {
+		if op != ioRead && (blob.readOnly || s.abandoned) || s.gone {
 			return nil, errno(syscall.EIO)
 		}
 		if _, err := owner.lvsBaseMedium(s, op); err != nil {
@@ -906,9 +985,9 @@ func (f *Fake) lvolInfo(l *lvol) map[string]any {
 			out["clones"] = names
 		}
 	}
-	out["esnap_clone"] = blob.esnap != ""
-	if blob.esnap != "" {
-		out["external_snapshot_name"] = blob.esnap
+	out["esnap_clone"] = l.esnap() != ""
+	if l.esnap() != "" {
+		out["external_snapshot_name"] = l.esnap()
 	}
 	return out
 }
@@ -950,12 +1029,19 @@ func (f *Fake) lvsCloseAll(s *lvstore) {
 // is abandoned, its base released. It answers -EIO when the clean state
 // could not be written; the store is unloaded all the same.
 func (f *Fake) lvsUnload(s *lvstore) error {
+	dirty := slices.DeleteFunc(slices.Clone(s.lvols), func(l *lvol) bool {
+		return !l.detachDirty
+	})
 	f.lvsCloseAll(s)
 	var err error
 	if !s.abandoned {
-		if _, e := f.lvsBaseMedium(s, ioWrite); e != nil {
+		if e := f.lvsWrite(s); e != nil {
 			err = errno(syscall.EIO)
 		} else {
+			// The close of each blob writes a detach memory alone held.
+			for _, l := range dirty {
+				l.writeDetach()
+			}
 			s.img.clean = true
 		}
 	}
@@ -966,7 +1052,9 @@ func (f *Fake) lvsUnload(s *lvstore) error {
 // lvsBaseGone is the store's hot-remove event of its base: the store is
 // unloaded as bdev_lvol_unload_lvstore unloads it (the fork's
 // vbdev_lvs_unload), its lvol bdevs go, and its clean state is written
-// unless it is abandoned or the base being removed fails the write.
+// unless it is abandoned or the base being removed fails the write. It is
+// unloaded at once, also while a call runs on one of its lvols, which the
+// fork's unload refuses then retries until the call ends.
 func (f *Fake) lvsBaseGone(s *lvstore) {
 	if s.gone {
 		return
@@ -1117,7 +1205,10 @@ type lvsLoadResult struct {
 // errors are the errno as the code: -EPERM while auto examine is on, or
 // when the bdev is claimed; -ENODEV, no such bdev; -EEXIST, the bdev holds
 // a loaded store, or the store's name is taken; -EILSEQ, the bdev holds no
-// valid store; -ENXIO, a blobstore of another type; -EIO, the base fails.
+// valid store, or a store whose create never completed (an image with no
+// UUID and no name: the blobstore names no super blob, or its super blob
+// has no uuid), which is not loaded and leaves the bdev unclaimed; -ENXIO,
+// a blobstore of another type; -EIO, the base fails.
 func bdevLvolLoadLvstore(f *Fake, params json.RawMessage) (any, error) {
 	var p struct {
 		BdevName     string `json:"bdev_name"`
@@ -1156,6 +1247,10 @@ func bdevLvolLoadLvstore(f *Fake, params json.RawMessage) (any, error) {
 	case img.bstype != lvsBstype:
 		return fail(syscall.ENXIO)
 	case img.size > b.numBlocks*uint64(b.blockSize):
+		return fail(syscall.EILSEQ)
+	case img.name == "":
+		// What a create cut short before its last write leaves: no other
+		// image has an empty name, since the create refuses one.
 		return fail(syscall.EILSEQ)
 	case m.lvsByName(img.name) != nil:
 		return fail(syscall.EEXIST)
@@ -1411,7 +1506,7 @@ func (l *lvol) listing() lvolListing {
 	s, b := l.s, l.blob
 	out := lvolListing{Alias: s.img.name + "/" + b.name, UUID: b.uuid, Name: b.name,
 		IsThinProvisioned: b.thin, IsSnapshot: s.snaps[b.id], IsClone: b.parent != 0,
-		IsEsnapClone: b.esnap != "", IsDegraded: l.isDegraded(), NumAllocatedClusters: b.allocated()}
+		IsEsnapClone: l.esnap() != "", IsDegraded: l.isDegraded(), NumAllocatedClusters: b.allocated()}
 	out.Lvs.Name, out.Lvs.UUID = s.img.name, s.img.uuid
 	return out
 }
@@ -1543,7 +1638,7 @@ func (f *Fake) lvolDelete(l *lvol) error {
 	img := s.img
 	clones := img.clonesOf(b.id)
 	if len(clones) == 1 {
-		if cl := s.lvolOf(clones[0]); cl != nil && cl.busy {
+		if cl := s.lvolOf(clones[0]); cl != nil && cl.busy() {
 			// The blobstore refuses the delete of a snapshot whose clone
 			// is busy after the lvol closed; lib/lvol removes the lvol
 			// all the same, and its blob stays.
@@ -1592,7 +1687,7 @@ func bdevLvolDelete(f *Fake, params json.RawMessage) (any, error) {
 	switch {
 	case l == nil:
 		return nil, errno(syscall.ENODEV)
-	case l.busy:
+	case l.busy():
 		return nil, lvsInternal(syscall.EBUSY)
 	case len(l.s.img.clonesOf(l.blob.id)) > 1:
 		return nil, lvsInternal(syscall.EPERM)
@@ -1635,13 +1730,15 @@ func bdevLvolSnapshot(f *Fake, params json.RawMessage) (any, error) {
 	switch {
 	case ob.readOnly:
 		return nil, lvsInvalid(syscall.EINVAL)
-	case o.busy:
+	case o.busy():
 		return nil, lvsInvalid(syscall.EBUSY)
 	}
 	img := s.img
 	snap := lvsNewBlob(img, p.SnapshotName, 0)
 	snap.thin, snap.readOnly, snap.clear = true, true, ob.clear
-	snap.clusters, snap.parent, snap.esnap = ob.clusters, ob.parent, ob.esnap
+	// The snapshot takes what the lvol holds in memory, and the take writes
+	// the lvol's metadata: a detach memory alone held is written.
+	snap.clusters, snap.parent, snap.esnap = ob.clusters, ob.parent, o.esnap()
 	after := *ob
 	after.clusters, after.parent, after.esnap = make([]uint64, len(ob.clusters)), snap.id, ""
 	if !lvsMdRoom(img, []*lvBlob{ob}, []*lvBlob{snap, &after}) {
@@ -1651,6 +1748,7 @@ func bdevLvolSnapshot(f *Fake, params json.RawMessage) (any, error) {
 		return nil, lvsInvalid(syscall.EIO)
 	}
 	ob.clusters, ob.parent, ob.esnap, ob.thin = after.clusters, snap.id, "", true
+	o.detachDirty = false
 	s.snaps[snap.id] = true
 	// The hold on an external snapshot passes to the snapshot.
 	return f.lvsAddBlob(s, snap, o)
@@ -1678,7 +1776,7 @@ func bdevLvolClone(f *Fake, params json.RawMessage) (any, error) {
 	switch {
 	case !sb.readOnly:
 		return nil, lvsInvalid(syscall.EINVAL)
-	case sl.busy:
+	case sl.busy():
 		return nil, lvsInvalid(syscall.EBUSY)
 	}
 	img := s.img
@@ -1766,8 +1864,12 @@ func (l *lvol) lvolHasData() (*lvBits, string) {
 				out.set(i, true)
 			}
 		}
-		if cur.esnap != "" {
-			return out, cur.esnap
+		esnap := cur.esnap
+		if cur == b {
+			esnap = l.esnap()
+		}
+		if esnap != "" {
+			return out, esnap
 		}
 		if cur.parent == 0 {
 			break
@@ -1813,21 +1915,13 @@ func bdevLvolGetAllocatedClusters(f *Fake, params json.RawMessage) (any, error) 
 
 // lvolAllocate maps cluster i of the lvol to a new store cluster: -ENOSPC,
 // with nothing mapped, when the store has no free cluster, or not the
-// metadata pages the mapping takes (a new extent page, and a root page more
-// when the extent table outgrows the blob's root chain). room is the
-// metadata pages left, which the mapping takes from.
+// metadata pages the mapping takes (lvolMdNeed). room is the metadata pages
+// left, which the mapping takes from.
 func (f *Fake) lvolAllocate(l *lvol, i uint64, room *uint64) error {
 	img, b := l.s.img, l.blob
-	var need uint64
-	if !b.epAllocated(i / lvsExtentsPerPage) {
-		before := b.mdPages()
-		// A stand-in store cluster: mdPages asks only whether one is mapped.
-		b.clusters[i] = 1
-		need = b.mdPages() - before
-		b.clusters[i] = 0
-		if need > *room {
-			return errno(syscall.ENOSPC)
-		}
+	need := lvolMdNeed(b, i)
+	if need > *room {
+		return errno(syscall.ENOSPC)
 	}
 	c, _, ok := img.alloc()
 	if !ok {
@@ -1836,6 +1930,50 @@ func (f *Fake) lvolAllocate(l *lvol, i uint64, room *uint64) error {
 	b.clusters[i] = c
 	*room -= need
 	return nil
+}
+
+// lvolMdNeed is the metadata pages that mapping cluster i of blob b, which
+// b does not map, takes: a new extent page, and a root page more when the
+// extent table outgrows the blob's root chain.
+func lvolMdNeed(b *lvBlob, i uint64) uint64 {
+	if b.epAllocated(i / lvsExtentsPerPage) {
+		return 0
+	}
+	before := b.mdPages()
+	// A stand-in store cluster: mdPages asks only whether one is mapped.
+	b.clusters[i] = 1
+	need := b.mdPages() - before
+	b.clusters[i] = 0
+	return need
+}
+
+// lvolTakeCluster takes what a copy into cluster i of the lvol fills and
+// maps with, before the copy reads, as the fork's bs_allocate_cluster
+// claims the store cluster and the metadata page of an extent page not yet
+// allocated: store cluster c, and the md metadata pages that mapping i
+// takes (lvolMdNeed, which also counts the root page the extent table's
+// growth takes), held in the store's mdHeld until lvolHydrateInsert maps i
+// or lvolCopyRelease gives them back. -ENOSPC, with nothing taken, when the
+// store has no free cluster or not those pages.
+func lvolTakeCluster(l *lvol, i uint64) (c, md uint64, err error) {
+	img := l.s.img
+	md = lvolMdNeed(l.blob, i)
+	if md > lvsMdLeft(img) {
+		return 0, 0, errno(syscall.ENOSPC)
+	}
+	c, _, ok := img.alloc()
+	if !ok {
+		return 0, 0, errno(syscall.ENOSPC)
+	}
+	img.mdHeld += md
+	return c, md, nil
+}
+
+// lvolCopyRelease gives back store cluster c and the md metadata pages that
+// a copy took (lvolTakeCluster) and maps nothing with.
+func lvolCopyRelease(img *lvsImage, c, md uint64) {
+	img.used.set(c, false)
+	img.mdHeld -= md
 }
 
 // lvsMdLeft is the metadata pages the store has left.
@@ -1854,7 +1992,7 @@ func lvsMdLeft(img *lvsImage) uint64 {
 func (l *lvol) lvolParentSource(i uint64) (bool, *lvBlob) {
 	img, b := l.s.img, l.blob
 	limit := uint64(len(b.clusters))
-	if b.esnap != "" {
+	if l.esnap() != "" {
 		return i < limit, b
 	}
 	for id := b.parent; id != 0; {
@@ -1901,11 +2039,16 @@ type lvolHydrateResult struct {
 // bdevLvolHydrate allocates every cluster of the range that the lvol does
 // not map and whose parent holds data there; a range with no such cluster
 // answers at once, with no read and no write, as the fork's walk copies
-// nothing and closes a blob that is not dirty. Its errors are the errno as
-// the code: -ENODEV, no such lvol or a degraded one; -EBUSY, an operation
-// runs on it; -EINVAL, no parent, an empty range or one past the end;
-// -EPERM, a read-only lvol; -ENOSPC, the store is full (the clusters done
-// stay); -EIO, a read of the external snapshot or a write failed.
+// nothing and closes a blob that is not dirty. Each cluster copied from the
+// external snapshot counts one read on every bdev of the snapshot's stack
+// (lvolEsnapStack). When a delay bdev of that stack has a read latency the
+// call lasts that latency per cluster it copies from the external snapshot,
+// its lvol busy meanwhile, and looks at each cluster as its walk reaches it
+// (lvolHydrateSlow). Its errors are the errno as the code: -ENODEV, no such
+// lvol or a degraded one; -EBUSY, an operation runs on it; -EINVAL, no
+// parent, an empty range or one past the end; -EPERM, a read-only lvol;
+// -ENOSPC, the store is full (the clusters done stay); -EIO, a read of the
+// external snapshot or a write failed.
 func bdevLvolHydrate(f *Fake, params json.RawMessage) (any, error) {
 	var p struct {
 		Name         string `json:"name"`
@@ -1924,18 +2067,18 @@ func bdevLvolHydrate(f *Fake, params json.RawMessage) (any, error) {
 	switch {
 	case l.isDegraded():
 		return nil, errno(syscall.ENODEV)
-	case l.busy:
+	case l.busy():
 		return nil, errno(syscall.EBUSY)
 	case p.NumClusters == 0 || end < p.StartCluster:
 		return nil, errLvolEINVAL
-	case b.parent == 0 && b.esnap == "":
+	case b.parent == 0 && l.esnap() == "":
 		return nil, errLvolEINVAL
 	case b.readOnly:
 		return nil, errno(syscall.EPERM)
 	case end > uint64(len(b.clusters)):
 		return nil, errLvolEINVAL
 	}
-	var copies []uint64
+	var copies []lvolCopy
 	var esnap *lvBlob
 	for i := p.StartCluster; i < end; i++ {
 		if b.clusters[i] != 0 {
@@ -1945,44 +2088,215 @@ func bdevLvolHydrate(f *Fake, params json.RawMessage) (any, error) {
 		if !has {
 			continue
 		}
-		copies = append(copies, i)
+		copies = append(copies, lvolCopy{cluster: i, external: from != nil})
 		if from != nil {
 			esnap = from
 		}
 	}
-	if len(copies) > 0 {
-		if esnap != nil {
-			if err := f.lvolEsnapRead(l.s, esnap); err != nil {
-				return nil, err
+	answer := func() any {
+		res := lvolHydrateResult{ClusterSize: l.s.img.clusterSize, StartCluster: p.StartCluster,
+			NumClusters: p.NumClusters}
+		for i := p.StartCluster; i < end; i++ {
+			if b.clusters[i] == 0 {
+				res.UnallocatedClusters++
 			}
 		}
-		if err := f.lvsWrite(l.s); err != nil {
+		return res
+	}
+	if len(copies) == 0 {
+		return answer(), nil
+	}
+	stack := f.lvolEsnapStack(l.s, esnap)
+	if lat := f.readLatency(stack); lat > 0 {
+		return f.lvolHydrateSlow(l, p.StartCluster, end, esnap, stack, lat, answer), nil
+	}
+	if esnap != nil {
+		if err := f.lvolEsnapRead(l.s, esnap); err != nil {
 			return nil, err
 		}
-		room := lvsMdLeft(l.s.img)
-		for _, i := range copies {
-			if err := f.lvolAllocate(l, i, &room); err != nil {
-				return nil, err
+	}
+	if err := f.lvsWrite(l.s); err != nil {
+		return nil, err
+	}
+	room := lvsMdLeft(l.s.img)
+	for _, c := range copies {
+		if err := f.lvolAllocate(l, c.cluster, &room); err != nil {
+			return nil, err
+		}
+		if c.external {
+			countReads(stack, 1, l.s.img.clusterSize)
+		}
+	}
+	return answer(), nil
+}
+
+// lvolCopy is a cluster a hydrate copies, and whether it reads the external
+// snapshot (else an ancestor snapshot of the store maps it).
+type lvolCopy struct {
+	cluster  uint64
+	external bool
+}
+
+// lvolHydrateSlow is a hydrate of [start, end) whose external snapshot
+// (held by esnap) reads with latency lat. The lvol is busy from the call's
+// start, and the call walks the range as the fork's hydrate does, one
+// cluster after the other, looking at each one when the walk reaches it. A
+// cluster that needs no copy then (the lvol maps it, a write having mapped
+// it meanwhile, or its parent holds no data there) is passed at once, with
+// no read. A copy first takes its store cluster and the metadata pages its
+// mapping takes (lvolTakeCluster), before it reads, as the fork's does:
+// when the store has no free cluster or not those pages, the call fails
+// with -ENOSPC there, with no read and no wait. A cluster that an ancestor
+// snapshot of the store maps is copied at once, as the fork reads it from
+// the store's own base, past the delay bdev. One that the external snapshot
+// holds is copied once lat passed since the copy from the external snapshot
+// before it ended (the first: since the call's start), its store cluster
+// and metadata pages in use meanwhile: the external snapshot's read,
+// counted on each bdev of stack, then the cluster mapped
+// (lvolHydrateInsert); a read that fails gives the cluster and the pages
+// back, as the fork's does, and fails the call with -EIO. A store unloaded
+// while the call runs (its base removed) fails the call with -EIO at its
+// next poll, with nothing given back: the store's next load makes the
+// clusters and the metadata pages in use again from the blobs' maps. The
+// call answers once the walk passed the range's end, or with the error of
+// the copy that failed (the clusters done stay).
+func (f *Fake) lvolHydrateSlow(l *lvol, start, end uint64, esnap *lvBlob, stack []*bdev,
+	lat time.Duration, answer func() any) *await {
+	l.inFlight++
+	img := l.s.img
+	// next is the cluster the walk looks at; held, when not 0 (a metadata
+	// cluster), is the store cluster that its copy from the external
+	// snapshot took, with heldMd metadata pages, the copy to end at
+	// base+lat.
+	next, base := start, time.Now()
+	var held, heldMd uint64
+	wrote := false
+	var failed error
+	step := func(f *Fake) bool {
+		for failed == nil && next < end {
+			if l.s.gone {
+				failed = errno(syscall.EIO)
+				break
 			}
+			if held == 0 {
+				has, from := l.lvolParentSource(next)
+				switch {
+				case l.blob.clusters[next] != 0 || !has:
+				case from == nil:
+					var c, md uint64
+					if c, md, failed = lvolTakeCluster(l, next); failed == nil {
+						failed = f.lvolHydrateInsert(l, next, c, md, &wrote)
+					}
+				default:
+					held, heldMd, failed = lvolTakeCluster(l, next)
+					continue
+				}
+				next++
+				continue
+			}
+			due := base.Add(lat)
+			if time.Now().Before(due) {
+				return false
+			}
+			c, md := held, heldMd
+			held, heldMd, base = 0, 0, due
+			if failed = f.lvolEsnapRead(l.s, esnap); failed != nil {
+				lvolCopyRelease(img, c, md)
+				break
+			}
+			countReads(stack, 1, img.clusterSize)
+			failed = f.lvolHydrateInsert(l, next, c, md, &wrote)
+			next++
 		}
+		return true
 	}
-	res := lvolHydrateResult{ClusterSize: l.s.img.clusterSize, StartCluster: p.StartCluster,
-		NumClusters: p.NumClusters}
-	for i := p.StartCluster; i < end; i++ {
-		if b.clusters[i] == 0 {
-			res.UnallocatedClusters++
+	// The walk starts as the call is handled, so that the copy of the
+	// range's first cluster runs from the call's start.
+	step(f)
+	return &await{cond: step, done: func(*Fake, bool) (any, error) {
+		l.inFlight--
+		if failed != nil {
+			return nil, failed
 		}
+		return answer(), nil
+	}}
+}
+
+// lvolHydrateInsert maps cluster i of the lvol to store cluster c, which a
+// slow hydrate's copy took with md metadata pages (lvolTakeCluster) and
+// filled: the pages held go to the mapping, or back with c. A write that
+// mapped i while the copy ran keeps its mapping: c is given back, as the
+// fork's conditional insert gives the loser's cluster back. Else the
+// store's metadata write comes first, once per call (wrote): when it fails,
+// c is given back and the copy fails with -EIO. -ENOSPC, c given back, when
+// the mapping now takes more pages than the copy held (the root chain's
+// growth depends on the extent pages the lvol maps, which a write may have
+// changed meanwhile) and the store has no more.
+func (f *Fake) lvolHydrateInsert(l *lvol, i, c, md uint64, wrote *bool) error {
+	img, b := l.s.img, l.blob
+	img.mdHeld -= md
+	if b.clusters[i] != 0 {
+		img.used.set(c, false)
+		return nil
 	}
-	return res, nil
+	if !*wrote {
+		if err := f.lvsWrite(l.s); err != nil {
+			img.used.set(c, false)
+			return err
+		}
+		*wrote = true
+	}
+	if lvolMdNeed(b, i) > lvsMdLeft(img) {
+		img.used.set(c, false)
+		return errno(syscall.ENOSPC)
+	}
+	b.clusters[i] = c
+	return nil
+}
+
+// lvolHydrateHeld is bdev_lvol_hydrate's heldHook: a call that a Fault
+// delays or holds runs in dnv_tgt, and keeps its lvol busy, from its
+// receipt until it is applied or dropped.
+func lvolHydrateHeld(f *Fake, params json.RawMessage) func() {
+	v, _ := paramValue(params, "name")
+	name, _ := v.(string)
+	l := f.lvolByName(name)
+	if l == nil {
+		return nil
+	}
+	l.inFlight++
+	return func() { l.inFlight-- }
+}
+
+// lvolEsnapStack is the read stack (Fake.readStack) of the external
+// snapshot that blob holds open, nil when it holds none.
+func (f *Fake) lvolEsnapStack(s *lvstore, blob *lvBlob) []*bdev {
+	if blob == nil {
+		return nil
+	}
+	h := s.lvolOf(blob)
+	if h == nil || h.esnapDesc == nil {
+		return nil
+	}
+	return f.readStack(h.esnapDesc.b)
 }
 
 // bdevLvolDetachParentBdev makes an esnap clone a thin lvol without a parent
 // and releases its claim on the external snapshot. With parent, the clone's
 // external snapshot must be that id (case ignored), else -EINVAL; a thin
-// lvol without a parent is detached already. Its errors are the errno as
-// the code: -ENODEV, no such lvol or a degraded one; -EINVAL, a clone of a
-// snapshot or a thick lvol; -EBUSY, an operation runs on it; -EIO, the
-// metadata write failed.
+// lvol without a parent is detached already: the call writes a detach that
+// memory alone holds (detachDirty) and writes nothing otherwise. As the
+// fork does, the detach changes the lvol in memory first, then makes the
+// sync's metadata write and, when that fails, the close's: when the close's
+// succeeds the blob on the Medium is detached, when both fail the lvol is
+// detached in memory alone; either way the call answers -EIO. The call on an
+// lvol detached in memory alone makes the same two writes (the fork's sync,
+// then its close, which writes the blob again while it is dirty): either
+// one that succeeds writes the detach, and a sync's write that failed is
+// the answer, -EIO, whatever the close's did. Its errors are
+// the errno as the code: -ENODEV, no such lvol or a degraded one; -EINVAL, a
+// clone of a snapshot or a thick lvol; -EBUSY, an operation runs on it;
+// -EIO, the metadata write failed.
 func bdevLvolDetachParentBdev(f *Fake, params json.RawMessage) (any, error) {
 	var p struct {
 		Name   string  `json:"name"`
@@ -1996,28 +2310,42 @@ func bdevLvolDetachParentBdev(f *Fake, params json.RawMessage) (any, error) {
 		return nil, errno(syscall.ENODEV)
 	}
 	b := l.blob
-	if p.Parent != nil && !l.isDegraded() && b.esnap != "" && !strings.EqualFold(b.esnap, *p.Parent) {
+	if p.Parent != nil && !l.isDegraded() && l.esnap() != "" && !strings.EqualFold(l.esnap(), *p.Parent) {
 		return nil, errLvolEINVAL
 	}
 	switch {
 	case l.isDegraded():
 		return nil, errno(syscall.ENODEV)
-	case l.busy:
+	case l.busy():
 		return nil, errno(syscall.EBUSY)
+	case l.detachDirty:
+		if err := f.lvsWrite(l.s); err != nil {
+			if f.lvsWrite(l.s) == nil {
+				l.writeDetach()
+			}
+			return nil, err
+		}
+		l.writeDetach()
+		return true, nil
 	case b.esnap == "" && b.parent == 0 && b.thin:
 		return true, nil
 	case b.esnap == "":
 		return nil, errLvolEINVAL
 	}
-	if err := f.lvsWrite(l.s); err != nil {
-		return nil, err
-	}
-	b.esnap = ""
 	if l.esnapDesc != nil {
 		l.esnapDesc.close()
 		l.esnapDesc = nil
 	}
 	l.esnapGone = false
+	if err := f.lvsWrite(l.s); err != nil {
+		if f.lvsWrite(l.s) != nil {
+			l.detachDirty = true
+		} else {
+			b.esnap = ""
+		}
+		return nil, err
+	}
+	b.esnap = ""
 	return true, nil
 }
 
@@ -2055,11 +2383,11 @@ func bdevLvolSetParentBdev(f *Fake, params json.RawMessage) (any, error) {
 		return nil, lvsInvalid(syscall.EINVAL)
 	case (eb.numBlocks*uint64(eb.blockSize))%img.clusterSize != 0:
 		return nil, lvsInvalid(syscall.EINVAL)
-	case strings.EqualFold(b.esnap, eb.uuid):
+	case strings.EqualFold(l.esnap(), eb.uuid):
 		return nil, lvsInvalid(syscall.EEXIST)
 	case !b.thin, b.parent != 0, l.s.snaps[b.id]:
 		return nil, lvsInvalid(syscall.EINVAL)
-	case l.busy:
+	case l.busy():
 		return nil, lvsInvalid(syscall.EBUSY)
 	}
 	d, err := f.openBdev(eb.uuid, false, modLvol, func(*Fake) { l.esnapGone = true })
@@ -2079,6 +2407,7 @@ func bdevLvolSetParentBdev(f *Fake, params json.RawMessage) (any, error) {
 		l.esnapDesc.close()
 	}
 	b.esnap, l.esnapDesc, l.esnapGone, l.esnapMissing = eb.uuid, d, false, false
+	l.detachDirty = false
 	return true, nil
 }
 
@@ -2119,21 +2448,79 @@ func (f *Fake) WriteClusters(lvol string, clusters ...uint64) error {
 	})
 }
 
-// SetLvolBusy plays an operation in progress on lvol (a hydrate or a detach
-// in flight): while busy, its delete, its snapshot, its clone, its hydrate,
-// its detach and the reading of its allocated clusters, the delete of the
-// snapshot it is the one clone of, the reading of the allocated clusters of
-// every clone below it, and the unload and the destroy of its store, are
-// refused with EBUSY as the fork refuses them.
+// SetLvolBusy plays an operation in progress on lvol (a detach in flight,
+// or a hydrate the test did not send): while busy, its delete, its
+// snapshot, its clone, its hydrate, its detach and the reading of its
+// allocated clusters, the delete of the snapshot it is the one clone of,
+// the reading of the allocated clusters of every clone below it, and the
+// unload and the destroy of its store, are refused with EBUSY as the fork
+// refuses them. A hydrate call in flight keeps the lvol busy on its own;
+// the lever's mark is apart from it.
 func (f *Fake) SetLvolBusy(lvol string, busy bool) error {
 	return f.lever("SetLvolBusy", true, func() error {
 		l := f.lvolByName(lvol)
 		if l == nil {
 			return errno(syscall.ENODEV)
 		}
-		l.busy = busy
+		l.leverBusy = busy
 		return nil
 	})
+}
+
+// FailStoreWrites makes the next n metadata writes of the loaded store
+// lvsName answer EIO, as a base that fails them does: a change that writes
+// the store's metadata (an lvol's create, delete, snapshot, clone,
+// hydrate, detach or parent set, a grow, the unload's clean state) fails
+// with EIO; a detach makes the fork's two writes (the sync's, then the
+// close's). ENODEV when no such store is loaded.
+func (f *Fake) FailStoreWrites(lvsName string, n int) error {
+	return f.lever("FailStoreWrites", true, func() error {
+		s := f.lvolMod().lvsByName(lvsName)
+		if s == nil {
+			return errno(syscall.ENODEV)
+		}
+		s.failWrites = n
+		return nil
+	})
+}
+
+// The answers of ClusterReads.
+const (
+	// ClusterOwn is a cluster the lvol maps.
+	ClusterOwn = "own"
+	// ClusterParent is a cluster an ancestor snapshot maps or the external
+	// snapshot covers: a read returns the parent's data.
+	ClusterParent = "parent"
+	// ClusterZeros is a cluster nothing maps: a read returns zeros.
+	ClusterZeros = "zeros"
+)
+
+// ClusterReads says where a read of cluster of lvol (by its bdev's name or
+// alias, its UUID, or lvs_name/lvol_name) finds its data, as the lvol holds
+// it in memory: ClusterOwn, ClusterParent or ClusterZeros (a detached lvol's
+// unmapped cluster reads zeros). ENODEV for no such lvol, EINVAL for a
+// cluster past its end.
+func (f *Fake) ClusterReads(lvol string, cluster uint64) (string, error) {
+	var out string
+	err := f.lever("ClusterReads", true, func() error {
+		l := f.lvolByName(lvol)
+		if l == nil {
+			return errno(syscall.ENODEV)
+		}
+		if cluster >= uint64(len(l.blob.clusters)) {
+			return errLvolEINVAL
+		}
+		switch has, _ := l.lvolParentSource(cluster); {
+		case l.blob.clusters[cluster] != 0:
+			out = ClusterOwn
+		case has:
+			out = ClusterParent
+		default:
+			out = ClusterZeros
+		}
+		return nil
+	})
+	return out, err
 }
 
 // LvolStore describes a store as a Medium holds it, for tests that look at

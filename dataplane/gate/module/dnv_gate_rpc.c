@@ -155,6 +155,7 @@ dnv_gate_write_status_fields(struct spdk_json_write_ctx *w, const struct dnv_gat
 	spdk_json_write_named_uint32(w, "deadline_ms", g->hold_deadline_ms);
 	spdk_json_write_named_uint32(w, "sc", g->hold_sc);
 	spdk_json_write_object_end(w);
+	spdk_json_write_named_bool(w, "hold_on_no_space", g->hold_on_no_space);
 
 	if (g->lease != NULL) {
 		spdk_json_write_named_object_begin(w, "lease");
@@ -170,6 +171,7 @@ dnv_gate_write_status_fields(struct spdk_json_write_ctx *w, const struct dnv_gat
 	spdk_json_write_named_object_begin(w, "counters");
 	spdk_json_write_named_uint64(w, "suspends", dnv_gate_cnt_get(&c->suspends));
 	spdk_json_write_named_uint64(w, "holds", dnv_gate_cnt_get(&c->holds));
+	spdk_json_write_named_uint64(w, "holds_no_space", dnv_gate_cnt_get(&c->holds_no_space));
 	spdk_json_write_named_uint64(w, "replayed", dnv_gate_cnt_get(&c->replayed));
 	spdk_json_write_named_uint64(w, "failed_deadline", dnv_gate_cnt_get(&c->failed_deadline));
 	spdk_json_write_named_uint64(w, "failed_age", dnv_gate_cnt_get(&c->failed_age));
@@ -378,6 +380,7 @@ struct rpc_gate_create {
 	uint32_t	block_size;
 	char		*base;
 	int		hold_on_error;
+	int		hold_on_no_space;
 	uint32_t	hold_deadline_ms;
 	uint32_t	hold_sc;
 	uint32_t	queue_limit;
@@ -405,6 +408,7 @@ static const struct spdk_json_object_decoder rpc_gate_create_decoders[] = {
 	{"block_size", offsetof(struct rpc_gate_create, block_size), spdk_json_decode_uint32, true},
 	{"base", offsetof(struct rpc_gate_create, base), spdk_json_decode_string, true},
 	{"hold_on_error", offsetof(struct rpc_gate_create, hold_on_error), rpc_gate_decode_tri, true},
+	{"hold_on_no_space", offsetof(struct rpc_gate_create, hold_on_no_space), rpc_gate_decode_tri, true},
 	{"hold_deadline_ms", offsetof(struct rpc_gate_create, hold_deadline_ms), spdk_json_decode_uint32, true},
 	{"hold_sc", offsetof(struct rpc_gate_create, hold_sc), spdk_json_decode_uint32, true},
 	{"queue_limit", offsetof(struct rpc_gate_create, queue_limit), spdk_json_decode_uint32, true},
@@ -417,6 +421,7 @@ rpc_dnv_gate_create(struct spdk_jsonrpc_request *request, const struct spdk_json
 {
 	struct rpc_gate_create req = {
 		.hold_on_error = -1,
+		.hold_on_no_space = -1,
 		.hold_deadline_ms = RPC_GATE_UNSET,
 		.hold_sc = RPC_GATE_UNSET,
 		.queue_limit = RPC_GATE_UNSET,
@@ -435,8 +440,9 @@ rpc_dnv_gate_create(struct spdk_jsonrpc_request *request, const struct spdk_json
 				    SPDK_COUNTOF(rpc_gate_create_decoders), &req) != 0) {
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
 						 "expected name (string), num_blocks and optional uuid, "
-						 "block_size, base, hold_on_error, hold_deadline_ms, "
-						 "hold_sc, queue_limit, lease_group, lease_term");
+						 "block_size, base, hold_on_error, hold_on_no_space, "
+						 "hold_deadline_ms, hold_sc, queue_limit, lease_group, "
+						 "lease_term");
 		goto out;
 	}
 	/* A lease is a group and a term, as dnv_gate_set_lease takes it (DESIGN 8). */
@@ -465,6 +471,8 @@ rpc_dnv_gate_create(struct spdk_jsonrpc_request *request, const struct spdk_json
 	a.base = req.base;
 	a.has_hold_on_error = req.hold_on_error >= 0;
 	a.hold_on_error = req.hold_on_error > 0;
+	a.has_hold_on_no_space = req.hold_on_no_space >= 0;
+	a.hold_on_no_space = req.hold_on_no_space > 0;
 	a.hold_deadline_ms = req.hold_deadline_ms != RPC_GATE_UNSET ? req.hold_deadline_ms : 0;
 	a.has_hold_sc = req.hold_sc != RPC_GATE_UNSET;
 	a.hold_sc = req.hold_sc;
@@ -783,6 +791,7 @@ SPDK_RPC_REGISTER("dnv_gate_set_lease", rpc_dnv_gate_set_lease, SPDK_RPC_RUNTIME
 struct rpc_gate_set_options {
 	char		*name;
 	int		hold_on_error;
+	int		hold_on_no_space;
 	uint32_t	hold_deadline_ms;
 	uint32_t	hold_sc;
 	uint32_t	queue_limit;
@@ -791,6 +800,7 @@ struct rpc_gate_set_options {
 static const struct spdk_json_object_decoder rpc_gate_set_options_decoders[] = {
 	{"name", offsetof(struct rpc_gate_set_options, name), spdk_json_decode_string},
 	{"hold_on_error", offsetof(struct rpc_gate_set_options, hold_on_error), rpc_gate_decode_tri, true},
+	{"hold_on_no_space", offsetof(struct rpc_gate_set_options, hold_on_no_space), rpc_gate_decode_tri, true},
 	{"hold_deadline_ms", offsetof(struct rpc_gate_set_options, hold_deadline_ms), spdk_json_decode_uint32, true},
 	{"hold_sc", offsetof(struct rpc_gate_set_options, hold_sc), spdk_json_decode_uint32, true},
 	{"queue_limit", offsetof(struct rpc_gate_set_options, queue_limit), spdk_json_decode_uint32, true},
@@ -801,6 +811,7 @@ rpc_dnv_gate_set_options(struct spdk_jsonrpc_request *request, const struct spdk
 {
 	struct rpc_gate_set_options req = {
 		.hold_on_error = -1,
+		.hold_on_no_space = -1,
 		.hold_deadline_ms = RPC_GATE_UNSET,
 		.hold_sc = RPC_GATE_UNSET,
 		.queue_limit = RPC_GATE_UNSET,
@@ -813,11 +824,14 @@ rpc_dnv_gate_set_options(struct spdk_jsonrpc_request *request, const struct spdk
 				    SPDK_COUNTOF(rpc_gate_set_options_decoders), &req) != 0) {
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
 						 "expected name, optional hold_on_error, "
-						 "hold_deadline_ms, hold_sc and queue_limit");
+						 "hold_on_no_space, hold_deadline_ms, hold_sc and "
+						 "queue_limit");
 		goto out;
 	}
 	o.has_hold_on_error = req.hold_on_error >= 0;
 	o.hold_on_error = req.hold_on_error > 0;
+	o.has_hold_on_no_space = req.hold_on_no_space >= 0;
+	o.hold_on_no_space = req.hold_on_no_space > 0;
 	o.has_hold_deadline_ms = req.hold_deadline_ms != RPC_GATE_UNSET;
 	o.hold_deadline_ms = req.hold_deadline_ms;
 	o.has_hold_sc = req.hold_sc != RPC_GATE_UNSET;

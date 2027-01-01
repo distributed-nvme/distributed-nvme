@@ -249,20 +249,26 @@ func spCreateCmd() *cobra.Command {
 			"slice count)", common.DefaultStripeUnit))
 	flags.Uint32("lease-ms", 0,
 		fmt.Sprintf("bdev_conf.lease_conf.lease_ms, the mirrors' lease, "+
-			"fixed for the pool's life (0 = not sent: the cluster's, else "+
-			"%d)", common.DefaultLeaseMs))
+			"fixed for the pool's life, %d to %d (0 = not sent: the "+
+			"cluster's, else %d)", common.MinLeaseMs, common.MaxLeaseMs,
+			common.DefaultLeaseMs))
 	flags.Uint32("deadline-ms", 0,
 		fmt.Sprintf("bdev_conf.lease_conf.deadline_ms, the mirrors' leg "+
-			"deadline (0 = not sent: the cluster's, else %d)",
-			common.DefaultDeadlineMs))
+			"deadline, at least %d and below 11/16 of the lease less %d "+
+			"(0 = not sent: the cluster's, else %d)", common.MinDeadlineMs,
+			common.LegDeadlinePollMs, common.DefaultDeadlineMs))
 	flags.Uint32("margin-ms", 0,
 		fmt.Sprintf("bdev_conf.lease_conf.margin_ms, what a new primary "+
-			"waits beyond the lease (0 = not sent: the cluster's, else %d)",
-			common.DefaultMarginMs))
+			"waits beyond the lease, at least the leg deadline and a "+
+			"sixteenth of the lease plus %d, at most %d (0 = not sent: the "+
+			"cluster's, else %d)", common.MinLeaseMarginMs,
+			common.MaxMarginMs, common.DefaultMarginMs))
 	flags.Uint32("hold-ms", 0,
 		fmt.Sprintf("bdev_conf.lease_conf.hold_ms, how long a gate holds "+
-			"an IO that failed below it (0 = not sent: the cluster's, "+
-			"else %d)", common.DefaultHoldMs))
+			"an IO that failed below it, %d to %d, and below %d less the "+
+			"lease (0 = not sent: the cluster's, else %d)",
+			common.MinGateHoldMs, common.MaxGateHoldMs,
+			common.HostIoTimeoutMs, common.DefaultHoldMs))
 	flags.Uint32("fill-rate-mib-s", 0,
 		"bdev_conf.fill_rate_mib_s, the cap of each mirror's fill and "+
 			"scrub in MiB/s (0 = not sent: the cluster's, else no cap)")

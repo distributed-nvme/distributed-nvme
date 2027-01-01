@@ -32,6 +32,7 @@ CLONE_IDX=2
 MIGR0=m0
 MIGR1=m1
 MIGR2=m2
+MIGR3=m3
 COPY_REP=r0
 
 # The fill rate of the copy case's pool, MiB/s: one 8 MiB region in 8 s.
@@ -82,8 +83,27 @@ TD_CLONE1=c1
 CLONE1_IDX=3
 UUID_CLONE1=2b6f0cc9-04d2-4f1a-9c3e-1d0a5e7b8c07
 COPY_HYD_SLOW_PAUSE_MS=6000
+# Stage 08's three clones of the same source, each into a volume of its
+# own: one host1 wrote (refused), one a TD_UNIT larger than the source
+# (refused), and one deleted with force in the middle of its copy. Index 2,
+# stage 02's clone's, which stage 03 deleted, and index 3 again, which stage
+# 07's clone left.
+CLONE_WRITTEN=k2
+TD_WRITTEN=c5
+WRITTEN_IDX=2
+UUID_WRITTEN=2b6f0cc9-04d2-4f1a-9c3e-1d0a5e7b8c08
+CLONE_LARGER=k3
+TD_LARGER=c6
+CLONE_FORCED=k4
+TD_FORCED=c8
+FORCED_IDX=3
+UUID_FORCED=2b6f0cc9-04d2-4f1a-9c3e-1d0a5e7b8c0a
 SRC_SP_ID=""
 COPY_SRC_BUILT=0
+# The seed of host1's stamp of the whole source (copy_src_build), and the
+# NQN of the source's transfer (stage 07): stage 08 clones the same source.
+COPY_SRC_SEED=""
+XFER1_NQN=""
 
 # Seeds of host1's writes: each stamp above every earlier one.
 COPY_SEED=5000000
@@ -110,7 +130,6 @@ COPY_BM_RECS=""
 COPY_REP_LAST=""
 COPY_REP_STAY_NAME=""
 MD_STATE_LAST=""
-MIGR_HYD_LAST=""
 PRIMARY_CN_ID=""
 SRC_STACK_LAST=""
 SWRITE_UNITS=16
@@ -670,7 +689,8 @@ copy_migration() {
 	wait_until "$WAIT_PROVISION" "$MIGR0 to be whole" copy_migr_is "$MIGR0" MIGR_STATE_WHOLE
 	t1=$(ls_now)
 	log "  copy_s=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }') ($MIGR0 from its create to whole)"
-	ctl_ok migr finish --name "$MIGR0"
+	ctl_migr_finish "$MIGR0" ||
+		die "migr finish --name $MIGR0 failed: ${CTL_ERR:-dnvctl exit code $CTL_RC}"
 	wait_until "$WAIT_PROVISION" "$MIGR0 to be gone" copy_migr_is "$MIGR0" gone
 	sp_refresh
 	assert_jq "$SP_JSON" "[$CA_GRPS | select(.grp_id == \"$COPY_GID\") | .leg_list[].leg_id] |
@@ -851,7 +871,8 @@ copy_migr_crash() {
 	na=$(ca_rpc_count "$role" agent "$mark" dnv_mirror_add_leg "(.params.bdev == \"$bdev\")")
 	log "  the agent's calls on leg $COPY_NEW_LEG since the create: $n replace, $na add, $nr re-add"
 	assert_ge "$((n + na + nr))" 2 "the new leg was taken into the mirror again once $dnrole was back"
-	ctl_ok migr finish --name "$MIGR2"
+	ctl_migr_finish "$MIGR2" ||
+		die "migr finish --name $MIGR2 failed: ${CTL_ERR:-dnvctl exit code $CTL_RC}"
 	wait_until "$WAIT_PROVISION" "$MIGR2 to be gone" copy_migr_is "$MIGR2" gone
 	wait_until "$WAIT_PROVISION" "the old side $COPY_SRC_SIDE to be freed on $COPY_SRC_ADDR" \
 		copy_side_freed "$COPY_SRC_ADDR" "$COPY_SRC_SIDE"
@@ -931,6 +952,204 @@ copy_migr_crash_unflushed() {
 }
 
 # ---------------------------------------------------------------------------
+# Stage 04d — a disk-node machine away past the controller-loss give-up
+# ---------------------------------------------------------------------------
+#
+# The moved leg's disk-node machine is killed and kept away until the
+# primary's bdev_nvme has given up every controller of its legs (its
+# ctrlr_loss_timeout_sec, 30 s); while it stays away the primary's agent asks
+# for nothing (its read's dial of the machine's listener fails), and once it
+# is back the agent's read names its legs (cnagent.md CN10, CN63), the worker
+# sends the same request again, and the converge attaches every leg again and
+# re-adds it: the pool's revision does not move, no repair and no failover
+# follow, and host1's writer loses nothing.
+
+# copy_ctrls_gone <cn vm> <traddr>: controller node v's dnv_tgt answers its
+# controller listing and lists no controller with a path to traddr.
+copy_ctrls_gone() {
+	local j n
+	j=$(cn_leg_ctrls "$1" 2>/dev/null) || return 1
+	n=$(printf '%s' "$j" | "$JQ" -r --arg a "$2" \
+		'[.[]? | .ctrlrs[]? | select(.trid.traddr == $a)] | length')
+	COPY_LAST="$n controllers with a path to $2"
+	[ "$n" = 0 ]
+}
+
+# copy_leg_row <cntlr id> <leg id>: "<status> <details>" of the leg's row in
+# the cntlr's latest report.
+copy_leg_row() {
+	ca_inspect "$1" || return 1
+	jq_of "$CTL_OUT" "(.cntlr_info.leg_id_to_leg // {})[\"$2\"] // {} |
+		\"\\(.status // \"none\") \\(.details // \"\")\""
+}
+
+copy_dn_away() {
+	stage 04d "a disk-node machine away for more than 30 s comes back: its legs are attached again and re-added, with no other change of the pool"
+	local role mark dnrole addr traddr rev legs fo t0 t1 t2 n nr row reps
+	if [ "$LEGS" -lt 2 ]; then
+		log "  one leg per group: a machine's death takes its legs' slices with it; the stage needs two legs"
+		return 0
+	fi
+	copy_primary_ids
+	role=$COPY_PROLE
+	addr=$(copy_leg_field "$COPY_MOVED_LEG" '.side_list[0].addr_port')
+	traddr=$(copy_leg_field "$COPY_MOVED_LEG" '.side_list[0].nvme_tr_conf.tr_addr')
+	dnrole=$(ca_dn_role "$addr")
+	rev=$(sp_field '.sp_rev.revision')
+	legs=$(sp_field "[$CA_LEGS | select(.side_list[0].nvme_tr_conf.tr_addr == \"$traddr\") | .leg_id] | length")
+	fo=$(worker_failover_cnt)
+	log "  $dnrole ($traddr) holds $legs legs of $SP; the pool at revision $rev"
+	copy_sw_start copy-dn-away
+	sleep 3
+	t0=$(ls_node_kill "$dnrole") || die "the kill of $dnrole failed"
+	log "  $dnrole killed under the writer at $t0"
+	COPY_LAST=""
+	wait_until "$WAIT_PROVISION" "the primary's dnv_tgt to give up every controller of $dnrole's legs" \
+		copy_ctrls_gone "${role#cn}" "$traddr"
+	t1=$(ls_now)
+	ca_pause "$dnrole's kill to the primary's controllers of it given up" "$t0" "$t1"
+	mark=$(ca_log_mark "$role" agent)
+	sleep $((3 * DEFAULT_HC_INTERVAL))
+	n=$(ca_rpc_calls "$role" agent "$mark" bdev_nvme_attach_controller | grep -c . || true)
+	assert_eq "${n:-0}" 0 "the primary's agent attached nothing while $dnrole is away"
+	row=$(copy_leg_row "$PRIMARY_CNTLR_ID" "$COPY_MOVED_LEG") ||
+		die "cannot read the primary's report"
+	log "  the moved leg $COPY_MOVED_LEG's row while $dnrole is away: $row"
+	case $row in
+	"RES_STATUS_MISSING "*"does not answer"*) ;;
+	*) die "the moved leg's row while $dnrole is away: $row, want RES_STATUS_MISSING that says its disk node does not answer" ;;
+	esac
+	ca_h1_load_ok copy-dn-away || die "host1's writer met a failure with $dnrole away"
+	ls_node_restart "$dnrole" || die "$dnrole did not start again"
+	wait_until "$WAIT_PROVISION" "every disk node agent of $dnrole to be ready again" \
+		copy_machine_ready "$dnrole"
+	copy_wait_whole "$dnrole's return after the controllers were given up"
+	t2=$(ls_now)
+	ca_pause "$dnrole's kill to every mirror whole" "$t0" "$t2"
+	n=$(ca_rpc_count "$role" agent "$mark" bdev_nvme_attach_controller)
+	nr=$(ca_rpc_count "$role" agent "$mark" dnv_mirror_readd_leg)
+	log "  the agent's calls since the controllers were given up: $n attaches, $nr re-adds"
+	assert_ge "$n" "$legs" "the primary's agent attached each of $dnrole's legs again"
+	assert_ge "$nr" 1 "the primary's agent re-added $dnrole's legs (dnv_mirror_readd_leg)"
+	sp_refresh
+	assert_eq "$(sp_field '.sp_rev.revision')" "$rev" "the pool's revision across $dnrole's absence"
+	ctl_ok repair list
+	reps=$(jq_of "$CTL_OUT" '(.name_to_repair // {}) | length')
+	assert_eq "$reps" 0 "the repairs of $SP after $dnrole's absence"
+	assert_eq "$(worker_failover_cnt)" "$fo" "the worker's failovers across $dnrole's absence"
+	copy_sw_end copy-dn-away "the writer across $dnrole's absence"
+	copy_alone_begin "$COPY_GID" "$COPY_MOVED_LEG"
+	ca_h1_verify "$SW_BDEV" 0 "$SW_BLOCKS" sw "every acknowledged write, from the moved leg alone"
+	copy_alone_end "the read from the moved leg alone"
+	check_sha0 "after the moved leg's machine came back from past the controller-loss give-up"
+}
+
+# ---------------------------------------------------------------------------
+# Stage 04e — a role change between a migration's whole copy and its finish
+# (lab.leg_repair_restart)
+# ---------------------------------------------------------------------------
+#
+# A fourth migration of the moved leg copies whole and is not finished: the
+# mirror replaced the old leg, whose own superblock copy marks it removed,
+# while the pool's record still names it a leg of the group. The primary's
+# dnv_tgt alone is killed and started again and its cntlr disabled, so that
+# the worker fails the pool over to another cntlr (dnv-worker.md AR5). The
+# new primary's start is given every attached leg of the group, the old one
+# too: the mirror refuses that one by name as removed (ENOENT), and the agent
+# starts again without it (cnagent.md CN12), so the group serves at the new
+# term and the migration stays whole until its finish, which runs over the
+# new primary's running mirror. host1's blocks read back through the new
+# primary; the old cntlr, enabled again, takes the standby's shape. With one
+# leg a group the same holds: the new leg alone starts.
+
+# copy_h1_reads <bdev>: host1 reads the bdev's first block (host1_io): a path
+# of it serves IO.
+copy_h1_reads() {
+	local out
+	out=$(host1_io "$1" read 0 1 2>/dev/null) || return 1
+	[ "$(jq_of "$out" '.status')" = success ]
+}
+
+# copy_runs_without <cntlr id> <grp id> <new leg> <old leg>: the group's
+# mirror on the cntlr runs with the new leg healthy and no slot of the old.
+copy_runs_without() {
+	ca_inspect "$1" || return 1
+	COPY_LAST=$(jq_of "$CTL_OUT" "(.cntlr_info.grp_id_to_mirror_info // {})[\"$2\"] // {} |
+		\"\\(.state // \"none\") \\([.slot_list[]? | \"\\(.leg_id)=\\(.state)\"] | join(\" \"))\"")
+	[ "$(jq_of "$CTL_OUT" "(.cntlr_info.grp_id_to_mirror_info // {})[\"$2\"] // {} |
+		.state == \"MIRROR_STATE_RUNNING\" and
+		([.slot_list[]? | select(.leg_id == \"$3\" and .state == \"MIRROR_SLOT_STATE_HEALTHY\")] | length) == 1 and
+		([.slot_list[]? | select(.leg_id == \"$4\")] | length) == 0")" = true ]
+}
+
+copy_migr_takeover() {
+	stage 04e "a migration whole and not finished when the primary's dnv_tgt dies and its cntlr is disabled: the new primary's start refuses the old leg as removed and starts without it, the finish runs over its mirror"
+	local role old oldleg i r mname nrole ncnid starts n
+	local -A marks=()
+	copy_primary_ids
+	role=$COPY_PROLE
+	old=$PRIMARY_CNTLR_ID
+	ca_h1_verify "$SW_BDEV" 0 "$SW_BLOCKS" sw "before $MIGR3, no writer running"
+	oldleg=$COPY_MOVED_LEG
+	copy_migrate "$MIGR3" "$oldleg"
+	COPY_LAST=""
+	wait_until "$WAIT_PROVISION" "$MIGR3 to be whole" copy_migr_is "$MIGR3" MIGR_STATE_WHOLE
+	log "  $MIGR3 is whole: leg $oldleg replaced by $COPY_NEW_LEG; not finished"
+	for ((i = 0; i < ${#CNTLR_IDS[@]}; i++)); do
+		[ "${CNTLR_IDS[$i]}" != "$old" ] || continue
+		r=$(ca_cn_role "${CNTLR_ADDRS[$i]}")
+		marks[$r]=$(ca_log_mark "$r" agent)
+	done
+	ls_tgt_kill "$role" > /dev/null || die "the kill of $role's dnv_tgt failed"
+	log "  $role's dnv_tgt killed (its agents go on)"
+	ls_tgt_restart "$role" || die "$role's dnv_tgt did not start again"
+	ctl_ok cntlr set-enabled --id "$old" --enabled=false
+	wait_until "$WAIT_PROVISION" "another cntlr of $SP to be its primary and serve its term" \
+		copy_new_primary "$old"
+	# shellcheck disable=SC2086 # the reading's three words
+	set -- $COPY_NEWP
+	nrole=$(ca_cn_role "$3")
+	ncnid=$(ca_cn_id "$3")
+	[ -n "${marks[$nrole]:-}" ] || die "the new primary on $nrole carried no cntlr of $SP before the kill"
+	log "  the new primary: cntlr $1 at term $2 on $nrole"
+	mname=$(ca_mirror_name "$ncnid" "$COPY_GID")
+	starts=$(ca_rpc_calls "$nrole" agent "${marks[$nrole]}" dnv_mirror_start \
+		"(.params.name == \"$mname\") and ((.params.dry_run // false) == false)" |
+		"$JQ" -s -c .)
+	log "  the new primary's starts of $mname: $(printf '%s' "$starts" | "$JQ" -c \
+		'[.[] | {legs: (.params.legs | length), error: (.error // null)}]')"
+	assert_jq "$starts" '[to_entries[] | select(.value.error // "" | tostring
+		| contains("leg was removed from the array")) | .key] as $r
+		| ($r | length) > 0
+		and ([to_entries[] | select(.key > $r[0] and .value.error == null)] | length) > 0' \
+		"the new primary's start of $mname refused the old leg as removed, then a start without it answered"
+	n=$(ca_rpc_count "$nrole" agent "${marks[$nrole]}" dnv_mirror_start \
+		"(.params.name == \"$mname\") and ((.params.dry_run // false) == false)")
+	assert_ge "$n" 1 "a start of $mname on the new primary answered"
+	COPY_LAST=""
+	wait_until "$WAIT_HOST" "group $COPY_GID's mirror on the new primary to run with leg $COPY_NEW_LEG healthy and no slot of leg $oldleg" \
+		copy_runs_without "$1" "$COPY_GID" "$COPY_NEW_LEG" "$oldleg"
+	log "  group $COPY_GID on the new primary: $COPY_LAST"
+	assert_eq "$(copy_migr_state "$MIGR3")" MIGR_STATE_WHOLE "$MIGR3 across the role change"
+	wait_until "$WAIT_HOST" "host1 to read ${SW_BDEV} through the new primary" copy_h1_reads "$SW_BDEV"
+	ca_h1_verify "$SW_BDEV" 0 "$SW_BLOCKS" sw "the same blocks through the new primary"
+	ctl_migr_finish "$MIGR3" ||
+		die "migr finish --name $MIGR3 failed: ${CTL_ERR:-dnvctl exit code $CTL_RC}"
+	wait_until "$WAIT_PROVISION" "$MIGR3 to be gone" copy_migr_is "$MIGR3" gone
+	wait_until "$WAIT_PROVISION" "the old side $COPY_SRC_SIDE to be freed on $COPY_SRC_ADDR" \
+		copy_side_freed "$COPY_SRC_ADDR" "$COPY_SRC_SIDE"
+	copy_wait_whole "the role change before $MIGR3's finish"
+	check_sha0 "after a role change between a migration's whole copy and its finish"
+	ctl_ok cntlr set-enabled --id "$old" --enabled=true
+	wait_all_listed "$WAIT_PROVISION" "every cntlr of $SP to be in its discovery records again"
+	wait_until "$WAIT_PROVISION" "the old primary $old to report the standby's shape" \
+		ops_standby_ready "$old" "$NS1_ID"
+	COPY_MOVED_LEG=$COPY_NEW_LEG
+	sp_refresh
+	sp_read_roles
+}
+
+# ---------------------------------------------------------------------------
 # Stage 05 — an operator's repair (lab.leg_repair)
 # ---------------------------------------------------------------------------
 #
@@ -939,8 +1158,11 @@ copy_migr_crash_unflushed() {
 # dnv_tgt. Once the primary has failed the leg and the worker has set its
 # health epoch, `repair create` places a new leg outside the group's disk
 # nodes; it reaches STARTED, a cancel is refused at STARTED and a finish while
-# the replace is not whole; once whole the finish puts the new leg in the bad
-# leg's place and frees the bad side. host1's writer runs across it and loses
+# the primary's report of the pool's revision does not show the replace whole
+# (the gateway refuses an older report on its revision first, so the case
+# waits for a current one: rep_report_current); once whole the finish puts
+# the new leg in the bad leg's place and frees the bad side. host1's writer
+# runs across it and loses
 # nothing; no failover happens; the dead agent's return removes the side no
 # record names and its counts agree with its record.
 
@@ -961,10 +1183,54 @@ copy_rep_stage_is() { # <rep name> <REP_STAGE_*>
 	[ "$COPY_LAST" = "$2" ]
 }
 
+# copy_rep_whole <rep id>: the primary's report, of the pool's revision or
+# later (rep_report_current), shows the repair's replace whole.
 copy_rep_whole() { # <rep id>
-	ca_inspect "$PRIMARY_CNTLR_ID" || return 1
+	if ! rep_report_current "$PRIMARY_CNTLR_ID"; then
+		COPY_LAST=$REP_REPORT_LAST
+		return 1
+	fi
 	COPY_LAST=$(jq_of "$CTL_OUT" "(.cntlr_info.rep_id_to_repair_info // {})[\"$1\"] // {} | tojson")
 	[ "$(jq_of "$COPY_LAST" '.whole // false')" = true ]
+}
+
+# copy_finish_refused <rep name> <rep id> is the early finish of step 5, for a
+# wait: true once the gateway refuses the finish because the primary's report,
+# of the pool's revision or later, does not show the replace whole, the
+# refusal's shape checked as ctl_fail_grep checks it; true with COPY_EARLY
+# whole, the finish not tried, once such a report shows the replace whole,
+# which leaves nothing to refuse; false, to be tried again, while the report
+# is older than the pool or the gateway refuses on its revision
+# (rep_report_current says why).
+COPY_EARLY=""
+copy_finish_refused() { # <rep name> <rep id>
+	local want="does not show the replace whole" hit
+	COPY_EARLY=""
+	if ! rep_report_current "$PRIMARY_CNTLR_ID"; then
+		COPY_LAST=$REP_REPORT_LAST
+		return 1
+	fi
+	if [ "$(jq_of "$CTL_OUT" "(.cntlr_info.rep_id_to_repair_info // {})[\"$2\"].whole // false")" = true ]; then
+		COPY_EARLY=whole
+		return 0
+	fi
+	ctl_exec repair finish --name "$1"
+	case "$CTL_ERR" in
+	"dnvctl: FAILED_PRECONDITION: "*"the primary's report is of revision"*"below the pool's"*)
+		COPY_LAST=$CTL_ERR
+		return 1
+		;;
+	esac
+	assert_eq "$CTL_RC" "1" "exit code of: dnvctl repair finish --name $1"
+	assert_eq "$CTL_OUT" "" "stdout of a failure must be empty"
+	assert_eq "$(printf '%s\n' "$CTL_ERR" | grep -c . || true)" "1" \
+		"stderr of a failure must be exactly one line"
+	hit=$(printf '%s\n' "$CTL_ERR" |
+		grep -c "^dnvctl: FAILED_PRECONDITION: .* (trace_id $TRACE)\$" || true)
+	assert_ne "$hit" "0" \
+		"stderr must be 'dnvctl: FAILED_PRECONDITION: … (trace_id $TRACE)', got '$CTL_ERR'"
+	hit=$(printf '%s\n' "$CTL_ERR" | grep -cF -- "$want" || true)
+	assert_ne "$hit" "0" "the failure message must contain '$want', got '$CTL_ERR'"
 }
 
 copy_rep_gone() { # <rep name>
@@ -1026,13 +1292,19 @@ copy_repair() {
 	wait_until "$WAIT_PROVISION" "$COPY_REP to reach REP_STAGE_STARTED" \
 		copy_rep_stage_is "$COPY_REP" REP_STAGE_STARTED
 	ctl_fail_grep FAILED_PRECONDITION REP_STAGE_STARTED repair cancel --name "$COPY_REP"
-	if ! copy_rep_whole "$rep"; then
-		ctl_fail_grep FAILED_PRECONDITION "does not show the replace whole" repair finish --name "$COPY_REP"
+	COPY_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"the gateway to refuse $COPY_REP's finish on a report of the pool's revision that does not show the replace whole" \
+		copy_finish_refused "$COPY_REP" "$rep"
+	if [ "$COPY_EARLY" = whole ]; then
+		log "  the primary's first report of the pool's revision shows $COPY_REP whole: no early finish to refuse"
 	fi
 	check_sha0 "while the new leg fills"
 	COPY_LAST=""
-	wait_until "$WAIT_PROVISION" "the primary to report $COPY_REP's replace whole" copy_rep_whole "$rep"
-	ctl_ok repair finish --name "$COPY_REP"
+	wait_until "$WAIT_PROVISION" "the primary to report $COPY_REP's replace whole at the pool's revision" \
+		copy_rep_whole "$rep"
+	wait_until "$WAIT_PROVISION" "the gateway to take $COPY_REP's finish" \
+		rep_finish_try "$COPY_REP"
 	wait_until "$WAIT_PROVISION" "$COPY_REP to be gone" copy_rep_gone "$COPY_REP"
 	t1=$(ls_now)
 	log "  copy_s=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }') (the disk node's death to the repair's finish)"
@@ -1074,14 +1346,16 @@ copy_repair() {
 # the controller node with no cntlr of the case's pool and whose standby is
 # on the case's primary's node, exported through a transfer; the destination
 # a fresh volume of the case's pool under a namespace that exists, parked,
-# before the clone and serves from the create (auto_resume). The copy is
-# slowed by its hydrate pause. Once a quarter is copied the case's primary is
+# before the clone and serves once the primary has started the copy
+# (auto_resume), its lvols reading the source. The copy is slowed by its
+# hydrate pause. Once a quarter is copied the case's primary is
 # disabled: a planned handover moves the role, the new primary goes on from
 # the clusters already copied, the clone not degraded, and host1's writer
 # loses nothing. With clusters left, the source pool's primary is disabled:
 # the copy goes on through the source's new primary. Both old primaries are
 # enabled again as standbys; the clone ends detached and the worker drains
-# it; the destination reads the source's blocks.
+# it; the destination reads the source's blocks. The source pool and its
+# transfer stay for stage 08.
 
 copy_src_ready() { # <cntlr id> <term>
 	ca_inspect "$1" "$SP_SRC" || return 1
@@ -1101,12 +1375,14 @@ copy_src_primary() { # → "<cntlr id> <term> <addr_port>" of the second pool's 
 
 copy_src_build() {
 	local idleaddr paddr out c1 term srcss srcns sides seed whole
-	# The clone of stage 07 makes each slice's lvol of the case's pool a
-	# clone of the source's share of that slice, whose size must be whole
-	# clusters of the slice's store, as an lvol's external parent must be
-	# (architecture.md, Clones, the precondition of CreateClone): the
-	# source a whole number of SLICE_CNT clusters, so 32 MiB at 32 slices
-	# of 1 MiB clusters.
+	# The clones of stages 07 and 08 copy this volume into volumes of the
+	# case's pool of its size, the primary refusing a source of another size
+	# (architecture.md, Clones, the precondition of CreateClone), and make
+	# each slice's lvol of such a volume a clone of the source's share of
+	# that slice, whose size must be whole clusters of the slice's store, as
+	# an lvol's external parent must be: the source a whole number of
+	# SLICE_CNT clusters, so 32 MiB at 32 slices of 1 MiB clusters, and a
+	# whole number of TD_UNIT, which stage 07 asserts.
 	whole=$((SLICE_CNT * STORE_CLUSTER))
 	[ "$whole" -gt 0 ] || die "the store cluster ($STORE_CLUSTER) is not read yet"
 	TD_SRC_MIB=$(((((TD_SRC_MIB_BASE << 20) + whole - 1) / whole * whole) >> 20))
@@ -1147,6 +1423,7 @@ copy_src_build() {
 	ca_h1_bdev_wait "${H1_SRC}n1"
 	copy_seed
 	seed=$COPY_SEED
+	COPY_SRC_SEED=$seed
 	ca_h1_stamp "${H1_SRC}n1" 0 "$((TD_SRC_MIB * 256))" "$seed" src
 	ca_h1_verify "${H1_SRC}n1" 0 "$((TD_SRC_MIB * 256))" src "the second pool's source"
 	ca_h1_detach "$H1_SRC"
@@ -1163,9 +1440,10 @@ copy_src_td_created() {
 	[ "$(jq_of "$CTL_OUT" ".name_to_td.$TD_SRC.created")" = true ]
 }
 
+# copy_src_teardown: the source pool deleted, after stage 08 has deleted its
+# transfer once no clone record named it.
 copy_src_teardown() {
 	[ "$COPY_SRC_BUILT" = 1 ] || return 0
-	ctl_ok xfer delete --sp "$SP_SRC" --name "$XFER1" --force
 	ctl_ok ns delete --sp "$SP_SRC" --nqn "$SS_SRC" --idx 1
 	ctl_ok ss delete --sp "$SP_SRC" --nqn "$SS_SRC"
 	ctl_ok td delete --sp "$SP_SRC" --name "$TD_SRC"
@@ -1222,7 +1500,7 @@ copy_new_primary() {
 
 copy_failover() {
 	stage 07 "a clone's copy, slowed, survives a planned handover of its primary in its middle, then one of its source pool"
-	local xid xnqn1 unit cl dst nsid t0 t1 h0 total old old_src w_mark k1
+	local xid unit cl dst nsid t0 t1 h0 total old old_src w_mark k1
 	copy_src_build
 	# shellcheck disable=SC2046 # the reading's three words
 	set -- $(copy_src_primary)
@@ -1230,7 +1508,7 @@ copy_failover() {
 	ctl_ok xfer create --sp "$SP_SRC" --name "$XFER1" --ori-nqn "$SS_SRC" --ori-idx 1 \
 		--hosts "${HOST_NQN[1]}"
 	xid=$(jq_of "$CTL_OUT" '.xfer_id')
-	xnqn1=$(ca_xfer_nqn "$xid" "$SRC_SP_ID")
+	XFER1_NQN=$(ca_xfer_nqn "$xid" "$SRC_SP_ID")
 	wait_until "$WAIT_PROVISION" "$SP_SRC's primary to export $XFER1" \
 		copy_xfer_exported "$old_src" "$xid" "$SP_SRC"
 	copy_src_sp
@@ -1239,7 +1517,12 @@ copy_failover() {
 
 	sp_refresh
 	sp_read_roles
+	# The destination in whole TD_UNIT, the source in whole clusters of the
+	# case's pool's slices (copy_src_build): the two must be one size, as
+	# CreateClone's precondition asks, or the primary refuses the clone.
 	dst=$((((TD_SRC_MIB << 20) + TD_UNIT - 1) / TD_UNIT * TD_UNIT))
+	assert_eq "$dst" "$((TD_SRC_MIB << 20))" \
+		"the clone's destination, in whole TD_UNIT ($TD_UNIT), is its source's size"
 	ctl_ok td create --name "$TD_CLONE1" --size "$dst"
 	wait_until "$WAIT_PROVISION" "$TD_CLONE1 to report created" td_created "$TD_CLONE1"
 	ctl_ok ns create --nqn "$SS0" --idx "$CLONE1_IDX" --td "$TD_CLONE1" --uuid "$UUID_CLONE1" --suspended
@@ -1247,18 +1530,18 @@ copy_failover() {
 
 	w_mark=$(ca_log_mark cp0 worker)
 	t0=$(ls_now)
-	ctl_ok clone create --name "$CLONE1" --dst-td "$TD_CLONE1" --src-nqn "$xnqn1" --src-idx 1 \
+	ctl_ok clone create --name "$CLONE1" --dst-td "$TD_CLONE1" --src-nqn "$XFER1_NQN" --src-idx 1 \
 		--src-slices 1 --src-stripe "$unit" --src-cluster "$cl" \
 		--hydrate-batch 1 --hydrate-pause-ms "$COPY_HYD_SLOW_PAUSE_MS" --auto-resume
 	k1=$(jq_of "$CTL_OUT" '.clone_id')
 	ctl_ok clone get --name "$CLONE1"
-	assert_jq "$CTL_OUT" ".clone.auto_resume and .clone.src_nqn == \"$xnqn1\"" \
+	assert_jq "$CTL_OUT" ".clone.auto_resume and .clone.src_nqn == \"$XFER1_NQN\"" \
 		"the clone stores its source and auto_resume"
 	wait_ns_exported "$PRIMARY_CNTLR_ID" "$SS0 ns $CLONE1_IDX on cn$PRIMARY_CN" "$SS0_ID" "$nsid"
 	host_wait_ana 0 "$SS0" "$PRIMARY_TRADDR" "$UUID_CLONE1" optimized
 	t1=$(ls_now)
 	log "  the host's wait at the clone's creation: $(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }')s" \
-		"from the create to host0 reading the destination optimized"
+		"from the create, through the primary's start of the copy, to host0 reading the destination optimized"
 	wait_dev 0 "$UUID_CLONE1"
 	host_io_sizes_check 0 "$UUID_CLONE1" 1 "the copying clone's ns $CLONE1_IDX of $SS0"
 
@@ -1337,13 +1620,6 @@ copy_failover() {
 	ctl_ok td delete --name "$TD_CLONE1"
 	wait_until "$WAIT_PROVISION" "the controller nodes to drop their connections to the clone's source" \
 		copy_src_unlinked
-	copy_src_teardown
-
-	# The case's own volumes and host1's controller go before the ending.
-	copy_volume_delete "$TD_SW" "$SW_IDX" "$UUID_SW"
-	ca_h1_detach "$H1_COPY"
-	ctl_ok td list
-	assert_jq "$CTL_OUT" ".name_to_td | keys == [\"$TD0\"]" "only $TD0 is left for the ending"
 }
 
 # copy_src_unlinked: no controller node holds a clone-source controller of
@@ -1357,6 +1633,386 @@ copy_src_unlinked() {
 	done
 }
 
+# ---------------------------------------------------------------------------
+# Stage 08 — clones the primary refuses, and a clone deleted with force
+# (lab.clone_force_delete)
+# ---------------------------------------------------------------------------
+#
+# Three more clones of stage 07's source, through its transfer, each into a
+# volume of the case's pool of its own. A clone into a volume host1 wrote is
+# refused: its source row an error that says the destination holds data,
+# nothing copied, no role moved, the volume serving what it holds; a delete
+# without force is refused, the forced one takes the clone away, and the
+# volume keeps its blocks. A clone into a volume one TD_UNIT larger than the
+# source is refused the same way for the two sizes, the volume built with no
+# parent. A third clone, slowed by its hydrate pause, is deleted with force a
+# quarter into its copy: the transfer's delete is refused while the clone's
+# record names it; the primary detaches the volume from the source, with no
+# final check, under the suspend of its gate, before the worker drains the
+# record (the order of the agent's timeline event clone_detached and the
+# worker's `clone drained` record); the volume keeps the clusters copied and
+# reads zeros in the others, serves writes, and, with the transfer gone,
+# reads the same through a new primary after a planned handover, which
+# attaches no source.
+
+# copy_clone_create <clone name> <td>: `clone create` of the source pool's
+# volume into <td> through its transfer, one cluster per hydrate call
+# COPY_HYD_SLOW_PAUSE_MS apart; COPY_CLONE_ID the clone's id.
+COPY_CLONE_ID=""
+copy_clone_create() {
+	local unit cl
+	copy_src_sp
+	unit=$(jq_of "$CTL_OUT" '.sp_conf.bdev_conf.stripe_conf.unit')
+	cl=$(jq_of "$CTL_OUT" '.sp_conf.bdev_conf.store_conf.cluster_size')
+	ctl_ok clone create --name "$1" --dst-td "$2" --src-nqn "$XFER1_NQN" --src-idx 1 \
+		--src-slices 1 --src-stripe "$unit" --src-cluster "$cl" \
+		--hydrate-batch 1 --hydrate-pause-ms "$COPY_HYD_SLOW_PAUSE_MS"
+	COPY_CLONE_ID=$(jq_of "$CTL_OUT" '.clone_id')
+	case "$COPY_CLONE_ID" in
+	'' | *[!0-9]* | 0) die "clone create of $1 returned clone_id '$COPY_CLONE_ID'" ;;
+	esac
+}
+
+# copy_clone_refused <clone id> <text>: the primary's source row of the
+# clone reads ERROR with RES_REASON_CLONE_REFUSED and details that begin
+# with <text> (cnagent.md CN14, CN18); COPY_CLONE_LAST the row.
+copy_clone_refused() {
+	ca_inspect "$PRIMARY_CNTLR_ID" || return 1
+	COPY_CLONE_LAST=$(jq_of "$CTL_OUT" "(.cntlr_info.clone_id_to_source // {})[\"$1\"] // {} | tojson")
+	[ "$(jq_of "$COPY_CLONE_LAST" ".status == \"RES_STATUS_ERROR\" and
+		.reason == \"RES_REASON_CLONE_REFUSED\" and ((.details // \"\") | startswith(\"$2\"))")" = true ]
+}
+
+# copy_clone_not_started <clone name> <clone id>: the primary's typed
+# reading of a refused clone shows it neither parented nor detached with
+# nothing copied, and its record is neither parented nor deleting.
+copy_clone_not_started() {
+	ca_inspect "$PRIMARY_CNTLR_ID" || die "the primary $PRIMARY_CNTLR_ID cannot be inspected"
+	assert_jq "$CTL_OUT" "(.cntlr_info.clone_id_to_clone_info // {})[\"$2\"] // {} |
+		((.parented // false) | not) and ((.detached // false) | not) and
+		((.hydrated // \"0\") | tostring) == \"0\"" \
+		"the primary reads $1 neither parented nor detached, nothing copied"
+	ctl_ok clone get --name "$1"
+	assert_jq "$CTL_OUT" '((.clone.parented // false) | not) and ((.clone.deleting // false) | not)' \
+		"the record of $1 is neither parented nor deleting"
+}
+
+# copy_clone_force_delete <clone name>: `clone delete --force`, the
+# primary's detach of the volume and the worker's drain of the record, then
+# no controller node left holding a connection to the source.
+copy_clone_force_delete() {
+	ctl_ok clone delete --name "$1" --force
+	wait_until "$WAIT_PROVISION" "the primary to detach $1's volume and the worker to drain $1" \
+		copy_clone_gone "$1"
+	wait_until "$WAIT_PROVISION" "the controller nodes to drop their connections to the clone's source" \
+		copy_src_unlinked
+}
+
+# copy_vol_aliases <td id>: the volume's lvol in each slice's store of the
+# case's pool, <store>/c3-<td>, one per line in slice-index order (SP_JSON).
+copy_vol_aliases() {
+	local i sid
+	for ((i = 0; i < SLICE_CNT; i++)); do
+		sid=$(sp_field ".sp_conf.slice_id_list[$i]")
+		printf '%s/c3-%s\n' "$(slice_store_name "$SP_ID" "$sid")" "$(hex16 "$1")"
+	done
+}
+
+# copy_vol_lvols_plain <role> <td id>: the role's dnv_tgt lists the volume's
+# lvol of every slice, none an esnap clone and none degraded; COPY_LAST what
+# it lists of them.
+copy_vol_lvols_plain() {
+	local out want
+	out=$(ls_rpc "$1" bdev_lvol_get_lvols) || return 1
+	want=$(copy_vol_aliases "$2" | "$JQ" -R . | "$JQ" -s -c .)
+	COPY_LAST=$(jq_of "$out" "[.[] | select(.alias as \$a | any(${want}[]; . == \$a)) |
+		{alias, is_esnap_clone, is_degraded, num_allocated_clusters}] | tojson")
+	[ "$(jq_of "$COPY_LAST" "length == $SLICE_CNT and
+		all(.[]; (.is_esnap_clone | not) and (.is_degraded | not))")" = true ]
+}
+
+# copy_fdel_journal <role> <td id> <seed>: the journal fdel of the volume a
+# forced delete detached, from the clusters each slice's lvol holds
+# (bdev_lvol_get_allocated_clusters on the role's dnv_tgt): the bytes of a
+# held cluster are the source's, stamped under <seed> (an "I" and a "W"
+# line, as the stamp writes them), the others zeros (an "A" line). Cluster
+# k of slice index i's lvol holds the lvol's bytes [k*C, (k+1)*C), and the
+# lvol's byte b is the volume's byte (u*n + i)*U + b%U, u = b/U (n slices,
+# stripe unit U, store cluster C; the identity at one slice). COPY_FDEL_HELD
+# and COPY_FDEL_FREE count the clusters held and not held,
+# COPY_FDEL_FREE_LBA is the first block of a cluster not held and
+# COPY_FDEL_PIECE the blocks of a piece of it in one stripe unit.
+COPY_FDEL_HELD=0
+COPY_FDEL_FREE=0
+COPY_FDEL_FREE_LBA=""
+COPY_FDEL_PIECE=0
+copy_fdel_journal() {
+	local role=$1 tdid=$2 seed=$3 n=$SLICE_CNT unit cl piece size i alias out f
+	local q x v off s u b k state run_state="" run_lba=0 run_cnt=0 blocks
+	local -a held=()
+	sp_refresh
+	unit=$(sp_field '.sp_conf.bdev_conf.stripe_conf.unit')
+	cl=""
+	i=0
+	COPY_FDEL_HELD=0
+	COPY_FDEL_FREE=0
+	COPY_FDEL_FREE_LBA=""
+	COPY_FDEL_LINES=""
+	while IFS= read -r alias; do
+		out=$(ca_rpc "$role" bdev_lvol_get_allocated_clusters "{\"name\":\"$alias\"}")
+		assert_jq "$out" '.external_snapshot == null and (.is_degraded | not) and (.more | not)' \
+			"$alias reads no source, is not degraded and lists its clusters in one page"
+		[ -n "$cl" ] || cl=$(jq_of "$out" '.cluster_size')
+		# The clusters of the lvol, one character each: 1 held, 0 not.
+		# shellcheck disable=SC2016 # jq's own variables
+		f=$(jq_of "$out" '. as $o | [range(0; $o.num_clusters) | . as $k |
+			if any($o.ranges[]; .[0] <= $k and $k < .[0] + .[1]) then "1" else "0" end] | join("")')
+		log "  $alias: clusters held $f"
+		held[i]=$f
+		s=${f//0/}
+		COPY_FDEL_HELD=$((COPY_FDEL_HELD + ${#s}))
+		COPY_FDEL_FREE=$((COPY_FDEL_FREE + ${#f} - ${#s}))
+		i=$((i + 1))
+	done < <(copy_vol_aliases "$tdid")
+	assert_eq "$i" "$n" "an lvol of the volume per slice"
+	case "$unit:$cl" in
+	*[!0-9:]* | :* | *: | 0:* | *:0) die "the pool's stripe unit '$unit' or store cluster '$cl' is not a size" ;;
+	esac
+	# A piece is a stripe unit's part of one cluster: both are powers of two.
+	piece=$((unit < cl ? unit : cl))
+	COPY_FDEL_PIECE=$((piece / 4096))
+	size=$((TD_SRC_MIB << 20))
+	for ((q = 0; q < size / piece; q++)); do
+		x=$((q * piece))
+		v=$((x / unit))
+		off=$((x % unit))
+		i=$((v % n))
+		u=$((v / n))
+		b=$((u * unit + off))
+		k=$((b / cl))
+		state=${held[i]:k:1}
+		[ -n "$state" ] || die "the lvol of slice $i lists no cluster $k"
+		if [ "$state" = 0 ] && [ -z "$COPY_FDEL_FREE_LBA" ]; then
+			COPY_FDEL_FREE_LBA=$((x / 4096))
+		fi
+		if [ "$state" = "$run_state" ]; then
+			run_cnt=$((run_cnt + piece / 4096))
+			continue
+		fi
+		copy_fdel_run "$run_state" "$run_lba" "$run_cnt" "$seed"
+		run_state=$state
+		run_lba=$((x / 4096))
+		run_cnt=$((piece / 4096))
+	done
+	copy_fdel_run "$run_state" "$run_lba" "$run_cnt" "$seed"
+	blocks=$((size / 4096))
+	log "  the volume's journal fdel: $COPY_FDEL_HELD clusters held, $COPY_FDEL_FREE not, over $blocks blocks"
+	# The lines in one call: one ssh per line would cost seconds per piece.
+	ca_h1_jadd fdel "${COPY_FDEL_LINES%$'\n'}"
+}
+
+# copy_fdel_run <state> <lba> <blocks> <seed>: a run of pieces of one state
+# appended to COPY_FDEL_LINES, each line ending in a newline; nothing for an
+# empty run.
+COPY_FDEL_LINES=""
+copy_fdel_run() {
+	[ "$3" -gt 0 ] || return 0
+	if [ "$1" = 1 ]; then
+		COPY_FDEL_LINES+="I $2 $3 $4"$'\n'"W $2 $3 $4"$'\n'
+	else
+		COPY_FDEL_LINES+="A $2 $3"$'\n'
+	fi
+}
+
+# copy_rec_epoch <one log record>: its `time` as epoch seconds with the
+# fraction (LOG_EPOCH_JQ), so that the records of two processes of the lane
+# are put in order.
+copy_rec_epoch() {
+	local t
+	t=$(jq_of "$1" "$LOG_EPOCH_JQ .time | epoch") || die "a log record's time cannot be read: $1"
+	case "$t" in
+	'' | *[!0-9.e+]*) die "a log record's time reads '$t': $1" ;;
+	esac
+	printf '%s' "$t"
+}
+
+copy_force_delete() {
+	stage 08 "clones into a written volume and into one of another size refused; a clone deleted with force a quarter in, detached by the primary before the worker drains it, its volume keeping what was copied"
+	local blocks units k tdid nsid role a_mark w_mark det drn t_det t_drn alias n old t0 t1 out gate xid
+	# The premise: stage 07's source, its seed and its transfer, exported by
+	# the source pool's primary, and no connection to it left.
+	[ -n "$XFER1_NQN" ] && [ -n "$COPY_SRC_SEED" ] ||
+		die "stage 08 clones stage 07's source: its transfer's NQN or its seed is unknown"
+	ctl_ok xfer get --sp "$SP_SRC" --name "$XFER1"
+	xid=$(jq_of "$CTL_OUT" '.xfer.xfer_id')
+	assert_eq "$(ca_xfer_nqn "$xid" "$SRC_SP_ID")" "$XFER1_NQN" "the source's transfer $XFER1 stands"
+	# shellcheck disable=SC2046 # the reading's three words
+	set -- $(copy_src_primary)
+	wait_until "$WAIT_PROVISION" "$SP_SRC's primary $1 to export $XFER1" \
+		copy_xfer_exported "$1" "$xid" "$SP_SRC"
+	sp_refresh
+	sp_read_roles
+	blocks=$((TD_SRC_MIB * 256))
+	units=$(((TD_SRC_MIB << 20) / TD_UNIT))
+	old=$PRIMARY_CNTLR_ID
+	wait_until "$WAIT_PROVISION" "no controller node to hold a connection to the clone's source" \
+		copy_src_unlinked
+
+	# A clone into a volume that holds data: host1's 256 blocks under a new
+	# seed, zeros elsewhere.
+	copy_volume "$TD_WRITTEN" "$WRITTEN_IDX" "$UUID_WRITTEN" "$units"
+	ca_h1_jadd fdat "A 0 $blocks"
+	copy_seed
+	ca_h1_stamp "${H1_COPY}n$WRITTEN_IDX" 0 256 "$COPY_SEED" fdat
+	copy_clone_create "$CLONE_WRITTEN" "$TD_WRITTEN"
+	k=$COPY_CLONE_ID
+	wait_until "$WAIT_PROVISION" "the primary to refuse $CLONE_WRITTEN: its destination holds data" \
+		copy_clone_refused "$k" "destination holds data"
+	log "  the refusal: $COPY_CLONE_LAST"
+	copy_clone_not_started "$CLONE_WRITTEN" "$k"
+	ca_h1_verify "${H1_COPY}n$WRITTEN_IDX" 0 "$blocks" fdat \
+		"the refused clone's volume holds host1's blocks and zeros elsewhere"
+	ctl_fail_grep FAILED_PRECONDITION "has not finished hydrating" clone delete --name "$CLONE_WRITTEN"
+	copy_clone_force_delete "$CLONE_WRITTEN"
+	ca_h1_verify "${H1_COPY}n$WRITTEN_IDX" 0 "$blocks" fdat \
+		"the volume keeps host1's blocks after its refused clone's forced delete"
+	sp_refresh
+	sp_read_roles
+	assert_eq "$PRIMARY_CNTLR_ID" "$old" "the refused clone moved no role"
+	copy_volume_delete "$TD_WRITTEN" "$WRITTEN_IDX" "$UUID_WRITTEN"
+
+	# A clone into a volume one TD_UNIT larger than its source: refused, the
+	# volume built as one with no clone.
+	ctl_ok td create --name "$TD_LARGER" --size "$(((TD_SRC_MIB << 20) + TD_UNIT))"
+	copy_clone_create "$CLONE_LARGER" "$TD_LARGER"
+	k=$COPY_CLONE_ID
+	wait_until "$WAIT_PROVISION" "the primary to refuse $CLONE_LARGER: its source's size differs" \
+		copy_clone_refused "$k" "source size differs"
+	log "  the refusal: $COPY_CLONE_LAST"
+	wait_until "$WAIT_PROVISION" "$TD_LARGER to report created" td_created "$TD_LARGER"
+	copy_clone_not_started "$CLONE_LARGER" "$k"
+	tdid=$(ops_td_id "$TD_LARGER")
+	role=$(ca_cn_role "$PRIMARY_ADDR")
+	wait_until "$WAIT_PROVISION" "the primary to list $TD_LARGER's lvols, none an esnap clone" \
+		copy_vol_lvols_plain "$role" "$tdid"
+	log "  $TD_LARGER's lvols: $COPY_LAST"
+	out=$(ls_tgt_listing "$role") || die "$role's dnv_tgt cannot be listed"
+	assert_jq "$out" "[.bdevs[] | select(test(\"-cd-$(hex16 "$SP_ID")-\"))] | length == 0" \
+		"the primary makes no member view of the refused clone's source"
+	copy_clone_force_delete "$CLONE_LARGER"
+	ctl_ok td delete --name "$TD_LARGER"
+
+	# A clone deleted with force a quarter into its slowed copy.
+	ctl_ok td create --name "$TD_FORCED" --size "$((TD_SRC_MIB << 20))"
+	wait_until "$WAIT_PROVISION" "$TD_FORCED to report created" td_created "$TD_FORCED"
+	tdid=$(ops_td_id "$TD_FORCED")
+	ctl_ok ns create --nqn "$SS0" --idx "$FORCED_IDX" --td "$TD_FORCED" --uuid "$UUID_FORCED"
+	nsid=$(jq_of "$CTL_OUT" '.ns_id')
+	wait_ns_exported "$PRIMARY_CNTLR_ID" "$SS0 ns $FORCED_IDX on cn$PRIMARY_CN" "$SS0_ID" "$nsid"
+	copy_clone_create "$CLONE_FORCED" "$TD_FORCED"
+	k=$COPY_CLONE_ID
+	wait_until "$WAIT_PROVISION" "the clone $CLONE_FORCED to have a quarter of its clusters copied" \
+		copy_hyd_quarter "$k" "$PRIMARY_CNTLR_ID"
+	log "  the clone before its forced delete: $COPY_HYD (hydrated total detached degraded)"
+
+	copy_primary_ids
+	role=$COPY_PROLE
+	gate=$(ca_gate_name "$COPY_PCNID" "$nsid")
+	a_mark=$(ca_log_mark "$role" agent)
+	w_mark=$(ca_log_mark cp0 worker)
+	ctl_fail_grep FAILED_PRECONDITION "which is not detached" \
+		xfer delete --sp "$SP_SRC" --name "$XFER1" --force
+	copy_clone_force_delete "$CLONE_FORCED"
+	log "  the worker's waits for the detach: $(ca_log_find cp0 worker "$w_mark" \
+		'"msg":"clone drain waits"' "\"clone_name\":\"$CLONE_FORCED\"" | grep -c . || true)"
+
+	# The primary detached the volume, then the worker drained the record.
+	det=$(ca_log_find "$role" agent "$a_mark" '"msg":"cn timeline"' '"event":"clone_detached"' \
+		"\"sp_id\":\"$(hex16 "$SP_ID")\"" "\"td\":\"$(hex16 "$tdid")\"" '"forced":true')
+	[ -n "$det" ] || die "the primary's agent logged no forced clone_detached of $TD_FORCED"
+	drn=$(ca_log_find cp0 worker "$w_mark" '"msg":"clone drained"' "\"sp_id\":$SP_ID," \
+		"\"clone_name\":\"$CLONE_FORCED\"")
+	[ -n "$drn" ] || die "the worker logged no \`clone drained\` of $CLONE_FORCED"
+	t_det=$(copy_rec_epoch "$(printf '%s\n' "$det" | head -n 1)")
+	t_drn=$(copy_rec_epoch "$(printf '%s\n' "$drn" | tail -n 1)")
+	[ -n "$t_det" ] && [ -n "$t_drn" ] ||
+		die "the times of the forced detach ('$t_det') and of the drain's end ('$t_drn') cannot be read"
+	log "  the forced detach at $t_det, the drain's end at $t_drn"
+	awk -v a="$t_det" -v b="$t_drn" 'BEGIN { exit !(b + 0 > a + 0) }' ||
+		die "the worker drained $CLONE_FORCED ($t_drn) before the primary detached its volume ($t_det)"
+	n=0
+	while IFS= read -r alias; do
+		[ "$(ca_rpc_count "$role" agent "$a_mark" bdev_lvol_detach_parent_bdev \
+			"(.params.name == \"$alias\") and ((.params.parent // \"\") != \"\")")" -ge 1 ] ||
+			die "the primary's agent detached no parent of $alias"
+		n=$((n + 1))
+	done < <(copy_vol_aliases "$tdid")
+	assert_eq "$n" "$SLICE_CNT" "a detach of every slice's lvol"
+	assert_ge "$(ca_rpc_count "$role" agent "$a_mark" dnv_gate_suspend \
+		"(.params.name == \"$gate\") and (.params.action == \"resume\")")" 1 \
+		"the primary suspended the volume's gate $gate around the detach"
+	copy_vol_lvols_plain "$role" "$tdid" ||
+		die "the primary lists $TD_FORCED's lvols as esnap clones or degraded: $COPY_LAST"
+	out=$(ls_tgt_listing "$role") || die "$role's dnv_tgt cannot be listed"
+	assert_jq "$out" "[.bdevs[] | select(test(\"-cd-$(hex16 "$SP_ID")-\"))] | length == 0" \
+		"no member view of the clone's source is left on the primary"
+
+	# What the volume holds: the clusters copied read the source, the
+	# others zeros; it serves a write into a cluster not copied.
+	copy_fdel_journal "$role" "$tdid" "$COPY_SRC_SEED"
+	assert_ge "$COPY_FDEL_HELD" 1 "the forced delete kept clusters the copy reached"
+	assert_ge "$COPY_FDEL_FREE" 1 "the forced delete left clusters the copy did not reach"
+	ca_h1_bdev_wait "${H1_COPY}n$FORCED_IDX"
+	ca_h1_verify "${H1_COPY}n$FORCED_IDX" 0 "$blocks" fdel \
+		"the volume reads the source where the copy reached and zeros elsewhere"
+	copy_seed
+	ca_h1_stamp "${H1_COPY}n$FORCED_IDX" "$COPY_FDEL_FREE_LBA" "$COPY_FDEL_PIECE" "$COPY_SEED" fdel
+	ca_h1_verify "${H1_COPY}n$FORCED_IDX" 0 "$blocks" fdel \
+		"the volume serves a write into a cluster the copy did not reach"
+
+	# The transfer's delete, no clone record naming it any more.
+	ctl_ok xfer delete --sp "$SP_SRC" --name "$XFER1" --force
+
+	# A planned handover: the new primary opens the lvols with no source.
+	sp_refresh
+	sp_read_roles
+	old=$PRIMARY_CNTLR_ID
+	t0=$(ls_now)
+	ctl_ok cntlr set-enabled --id "$old" --enabled=false
+	wait_until "$WAIT_PROVISION" "another cntlr of $SP to be its primary and serve its term" \
+		copy_new_primary "$old"
+	t1=$(ls_now)
+	ca_pause "the planned handover of $SP's primary after the forced delete" "$t0" "$t1"
+	sp_refresh
+	sp_read_roles
+	role=$(ca_cn_role "$PRIMARY_ADDR")
+	wait_until "$WAIT_PROVISION" "the new primary to list $TD_FORCED's lvols, none an esnap clone or degraded" \
+		copy_vol_lvols_plain "$role" "$tdid"
+	out=$(ls_tgt_listing "$role") || die "$role's dnv_tgt cannot be listed"
+	assert_jq "$out" "[.controllers[] | select(test(\"-c7-$(hex16 "$SP_ID")-\"))] | length == 0" \
+		"the new primary attaches no clone source"
+	host_wait_ana 0 "$SS0" "$PRIMARY_TRADDR" "$UUID_FORCED" optimized
+	ca_h1_verify "${H1_COPY}n$FORCED_IDX" 0 "$blocks" fdel \
+		"the volume reads the same through the new primary"
+	ctl_ok cntlr set-enabled --id "$old" --enabled=true
+	sp_refresh
+	sp_read_roles
+	assert_field "$SP_JSON" '.cntlr_list | length' "$CNTLR_CNT" "both cntlrs of $SP are listed again"
+	assert_jq "$SP_JSON" '[.cntlr_list[] | select(.disabled)] | length == 0' "no cntlr of $SP is disabled"
+	wait_all_listed "$WAIT_PROVISION" "both cntlrs of $SP to be in its discovery records again"
+	wait_until "$WAIT_PROVISION" "the old primary $old to report the standby's shape" \
+		ops_standby_ready "$old" "$NS1_ID"
+	check_sha0 "after the forced delete of a clone and a handover"
+	copy_volume_delete "$TD_FORCED" "$FORCED_IDX" "$UUID_FORCED"
+	copy_src_teardown
+
+	# The case's own volumes and host1's controller go before the ending.
+	copy_volume_delete "$TD_SW" "$SW_IDX" "$UUID_SW"
+	ca_h1_detach "$H1_COPY"
+	ctl_ok td list
+	assert_jq "$CTL_OUT" ".name_to_td | keys == [\"$TD0\"]" "only $TD0 is left for the ending"
+}
+
 case_copy() {
 	CASE=copy
 	copy_transfer
@@ -1365,7 +2021,10 @@ case_copy() {
 	copy_migration
 	copy_migr_crash
 	copy_migr_crash_unflushed
+	copy_dn_away
+	copy_migr_takeover
 	copy_repair
 	copy_failover
+	copy_force_delete
 	case_finish
 }

@@ -23,7 +23,7 @@ role builds in `dnv_tgt` and when, on `log.md` for the records, and on
 |---|---|---|
 | the client | `agent/tgt/` | package `tgt`: the JSON-RPC client of `dnv_tgt`, its timeouts and error classes, the records of its calls, and a typed method for every RPC the agents call, with SPDK's and the modules' exact JSON names; it imports `common` and the standard library only |
 | the fake | `integtest/tgtfake/` | package `tgtfake`: a fake `dnv_tgt` for the Go unit tests (The fake dnv_tgt) |
-| the conformance suite | `integtest/tgtconform/` | the driver, its scripts and `run_lane.sh` (Conformance suite) |
+| the conformance suite | `integtest/tgtconform/` | the driver, its scripts, `run_lane.sh` and its restart helper `restart_lane.sh` (Conformance suite) |
 | the lane harness | `integtest/lanelib.sh` | what a Go-driven suite needs to run `dnv_tgt` on the lane (The lane harness) |
 | the data plane's lab | `dataplane/lab/` | the agents on the full stack, driven by a scripted worker, and the consistency campaign (DP27) |
 | the unit | `deploy/systemd/dnv-tgt@.service` | one `dnv_tgt` per role of a machine (DP6) |
@@ -42,7 +42,8 @@ initiator's settings, the lease); `dataplane/gate/design/DESIGN.md`,
 and `dataplane/blk4k/design/DESIGN.md` for the other four modules;
 `dataplane/blobstore/README.md` for the fork's changes to SPDK's lvol
 stack and its lvol RPCs; `dataplane/app/dnv_tgt/dnv_tgt_info.c` for
-`dnv_tgt_get_info`; `dataplane/lab/README.md` for the lab's cases and
+`dnv_tgt_get_info` and `dataplane/app/dnv_tgt/dnv_tgt_probe.c` for
+`dnv_tgt_probe_bdev`; `dataplane/lab/README.md` for the lab's cases and
 what each shows; `dataplane/docs/DECISIONS.md` for the data plane's
 decisions with their reasons; and `dataplane/open_questions.md` for what is
 still open.
@@ -113,7 +114,13 @@ overlap. It stops the process with SIGTERM and kills it once the unit's
 stop timeout has passed; it starts again a process that failed, and its
 start limit leaves an instance that keeps failing in the failed state,
 rather than restarting it, and the node preparation each start pulls in,
-forever. The agents of the role reach the process through its socket, as
+forever. The unit wants the node preparation and network-online.target and
+starts after both, and requires neither: the process starts once the
+network is online, and at a stop of the machine, where systemd stops the
+units in the reverse of their start order, it stops before the network
+does, so that the IO it finishes as it stops still has the network, a
+controller node's IO to its legs and a disk node's from its hosts. The
+agents of the role reach the process through its socket, as
 root, and their units want the instance of their role and start after it
 (`architecture.md`, Components: invocation reference). The process runs as
 root, which holds CAP_IPC_LOCK, so no bound of locked memory limits the
@@ -142,8 +149,10 @@ reason:
 - zero-on-allocate (`bdev_lvol_set_options`, `zero_on_allocate`): on for a
   controller node, so that a thin volume never reads what an earlier volume
   left in a cluster; off for a disk node, which never zeroes a side, since
-  the mirror's create wipes its superblock area, the slice store zeroes its
-  metadata region and the controller node zeroes each new cluster;
+  the mirror's create wipes its superblock area and zeroes the start of its
+  data area (where the slice store's super block goes, so that a new
+  slice's first load finds no store), the slice store zeroes its metadata
+  region and the controller node zeroes each new cluster;
 - on a controller node, the leg controllers' options
   (`bdev_nvme_set_options`: no command timeout, no action on one, no retry):
   the mirror's leg deadline replaces the initiator's timeout, and an IO that
@@ -155,14 +164,17 @@ reason:
   silent to new connections held its syncup past the worker's 60 s bound
   on every pass, where with the bound the attach fails within it, only that
   disk node's legs wait, and a lost controller's reconnects end at its
-  `ctrlr_loss_timeout_sec`;
+  `ctrlr_loss_timeout_sec`. The process-wide options carry no Fabrics
+  Connect bound: each leg and clone-source attach carries its own
+  (`cnagent.md` CN10, CN18);
 - the duplicate-host policy `restrict_per_listener` (`nvmf_set_config`,
   `dup_host_policy`): a target refuses a new controller whose Host ID
   matches a controller still listed on the same listener, so a host's
   reconnect waits until its old connection's IO has ended, which the fence
   rests on;
 - on a disk node, a raised subsystem limit (`nvmf_set_max_subsystems`),
-  since each leg is a subsystem of its own;
+  since each leg is a subsystem of its own: at least the shipped one, which
+  an operator may raise and never lower;
 - the NVMe/TCP transport (`nvmf_create_transport`) with its queue depth, its
   in-capsule data size and its cap of IO queue pairs per controller: a disk
   node's cap at least the number of a controller node's threads that do IO
@@ -210,24 +222,39 @@ passthru, ftl, gpt or zone block) and no `dnvtest` RPC; an audit of its symbols 
 plane's build when it holds more or less. The test build is the product
 build plus the `dnvtest` RPCs and SPDK's other bdev modules, among them the
 error, delay, split, passthru, null and raid bdevs that fault injection, the
-stand-in targets and the stock stacks use. Both carry `dnv_tgt_get_info` and
-`dnv_mirror_read_superblock`. The product build is the one a node runs; the
-lane's suites run the test build, except the e2e suite's smoke case and the
-tutorial suite, which run the product build (the tutorial suite the one of
-the release archive); the conformance suite runs both. A method
-a process's build does not register is answered method-not-found
+stand-in targets and the stock stacks use. Both carry `dnv_tgt_get_info`,
+`dnv_tgt_probe_bdev` (DP28) and `dnv_mirror_read_superblock`, and each says
+in `dnv_tgt_get_info` which build it is (DP18), which it takes from whether
+the `dnvtest` RPCs are linked, since both builds compile the same objects.
+The product build is the one a node runs; the
+lane's suites run the test build, except the e2e suite's smoke case, the
+node check's lane test and the tutorial suite, which run the product build
+(the node check's lane test the one of the release variant, the tutorial
+suite the one of the release archive); the conformance suite runs both. A
+method a process's build does not register is answered method-not-found
 (`IsMethodMissing`), so a call that needs the test build fails plainly on a
 product process. `dataplane/` builds each in two variants, each against an
 SPDK tree of its own, of the pinned SPDK release, which its bootstrap
 makes: a debug one with the sanitizers, which the lane harness stages
-(DP26), and a release one. The release ships the product build of
+unless a suite asks for the release one (DP26), and a release one. The
+fault suites run the debug variant; the lab's core fault cases also run on
+the release variant's test build once before a change set ends (the part
+"The core fault cases on the release variant" of
+`dataplane/lab/README.md`). A constant SPDK
+compiles by variant is the same for both only where the agents pass it:
+every attach carries the Fabrics Connect timeout (`cnagent.md` CN10,
+CN18). The release ships the product build of
 the release variant, linked once and taken as the same file by every
 release build of a commit, so that two release builds of one commit give
 one checksum; the release refuses a file that is not that build, or
 whose version, the one `dnv_tgt_get_info` answers, is not the release
-tree's (`layout.md`, Directory tree). SPDK and DPDK are linked into it, and it
-takes its runtime libraries from the node (`architecture.md`, Components:
-invocation reference).
+tree's (`layout.md`, Directory tree). SPDK, DPDK and ISA-L are linked into
+it statically, and the archive carries their license notices, their
+license files with the copyright notices of the linked libraries' sources,
+in a tracked file of `dataplane/` that the data plane's static checks hold to
+its SPDK tree and to the static archives of the link, since a release
+build has no SPDK tree to make it from; it takes its runtime libraries
+from the node (`architecture.md`, Components: invocation reference).
 
 ## The client
 
@@ -237,7 +264,9 @@ answer through it, so that all of them read each the same way. It imports
 `common` and the standard library only (`layout.md`, Dependency rules). It
 names every RPC the agents, their test hooks and the conformance scripts
 call by a constant (`MethodDnvTgtGetInfo`, `MethodBdevGetBdevs`, ...) and
-gives each a typed method on `Client`, named after it. What each RPC does
+gives each a typed method on `Client`, named after it; a mode of one RPC
+that answers another shape has a method of its own (`DnvMirrorStartDryRun`,
+`dnv_mirror_start` with `dry_run`, which `DnvMirrorStart` refuses unsent). What each RPC does
 and answers is its owner's, stock SPDK's, the fork's or a module's (Scope
 and placement); which answers of a method an agent acts on, and how, is its
 role document's.
@@ -258,7 +287,16 @@ is closed and never used again, so that a late answer is never read as
 another request's; an idle connection that `dnv_tgt` closed, as its
 restart closes them all, is dropped before reuse, so that the first call
 after a restart is not lost on it. A call waits for its place in the pool
-only as long as its context allows.
+only as long as its context allows. A call whose context is marked bulk
+(`WithBulk`, `IsBulk`) first takes a place among the client's bulk calls
+(`Options.Bulk`: half of the pool when unset, never fewer than one), and
+only then its place in the pool, so that the bulk calls together never
+hold more than that share and, with a share smaller than the pool, a call
+not marked is never kept waiting by bulk calls alone. No call holds a
+connection while it waits for its bulk place, so the two waits cannot
+deadlock; the bulk wait too lasts only as long as the call's context
+allows, and its error names the share. The call's timeout counts from the
+moment it has its connection.
 
 DP11. **The connections of one process are a budget.** SPDK serves a fixed
 number of JSON-RPC connections per process and accepts no more until one
@@ -268,7 +306,11 @@ agent of its role on the machine, each keep no more connections between
 calls than `Options.Idle`, and what they hold at once, those kept ones and
 one for every call in flight, together with the one-off readers, such as
 the node check and the gather, and the calls abandoned at their timeout
-whose requests still run, stays below that number (Known limits).
+whose requests still run, stays below that number (Known limits). A
+controller node's `dnv_tgt` serves one cn agent, whose client has
+`TgtConns` connections, half of them its converges' bulk share
+(`cnagent.md` CN64); the dn agents of a disk node machine share its
+`dnv_tgt` and keep the default pool, marking nothing.
 
 DP12. **What a request may hold.** SPDK reads a request into a buffer of a
 fixed size and parses at most a fixed number of JSON values in it; it
@@ -293,8 +335,11 @@ names (`CallTimeout`):
   wait it asks of `dnv_tgt` (`timeout_ms`; SPDK's own, `DefaultRemoveHostMs`,
   when unset) and `RemoveHostMargin` beyond it, so that `dnv_tgt`'s own
   answer, its timeout included, always comes first;
+- a probe of a bdev (`DnvTgtProbeBdev`) takes `ProbeTimeout`: the time it
+  gives `dnv_tgt`'s read (`timeout_ms`; `DefaultProbeMs` when unset) and
+  `ProbeMargin` beyond it, for the same reason;
 - a hydrate (`BdevLvolHydrate`) takes its caller's timeout, past which the
-  clone's source counts as silent.
+  hydrator judges the source by its read counters (`cnagent.md` CN53).
 
 ### Error classes
 
@@ -338,7 +383,7 @@ DP15. **The classes of an answer.** An error answer is read through:
   the process's start, such as a start-up-only method's once the framework
   runs.
 
-Five of the mirror's messages are read beyond their class, by the cn
+Seven of the mirror's messages are read beyond their class, by the cn
 agent, and the conformance scripts hold `dnv_tgt` and the fake to each
 text (DP25):
 
@@ -347,7 +392,22 @@ text (DP25):
   (`cnagent.md` CN12);
 - a start refused for one leg, its verdict followed by "leg" and the leg's
   bdev, with ENOENT, EIO or EINVAL: the agent starts the mirror again
-  without that leg when the leg is joining or leaving (`cnagent.md` CN12);
+  without that leg whatever its role for an unreadable leg or one with a
+  superblock slot not read (EIO), one removed from the array ("leg was
+  removed from the array", ENOENT) and one of another array ("leg belongs
+  to another array", EINVAL), and for the other EINVAL verdicts when the
+  leg is joining or leaving; a forced start and its dry run leave a leg
+  out for the two verdicts it names alone (`cnagent.md` CN12, CN42);
+- every error answer of a start that wrote nothing begins with
+  `tgt.MirrorNothingWritten`, but for the RPC's refusal of its params,
+  which comes before any leg is opened (`StartRefusal` cuts it from the
+  message, and rows never show it): a forced start so refused is tried
+  again at the next converge of its term, and one refused without it
+  never again (`cnagent.md` CN42);
+- a start refused with ERANGE ("below the group's forced-start term"): the
+  newest superblock among the given legs is older than the group's last
+  forced start, and the group waits for a leg that start kept
+  (`cnagent.md` CN12);
 - a leg removal's EBUSY that says the leg is the last healthy one ("last
   healthy"): a refusal, an error row, where any other EBUSY is a busy
   mirror, tried again by the next pass (`cnagent.md` CN43);
@@ -374,28 +434,36 @@ encode, which never leaves the program: one record when the call ends, as
 `log.md` R9 has each logging point do, with the method, the parameters and
 how long the call took, the result when the process logs at Debug, and the
 error when it failed. A mutating call logs at Info. A read — a method one
-of whose words is `get`, or one of the two reads named otherwise,
-`dnv_mirror_read_superblock` and `dnvtest_read_raw` (`IsRead`) — logs at
-Debug when it got an answer, or the answer that the object is not there,
-which its caller decides by, and at Info when it failed otherwise, the
-levels `log.md` R6 gives a read. Data buffers, bitmaps and secret keys show
+of whose words is `get`, or one of the three reads named otherwise,
+`dnv_tgt_probe_bdev`, `dnv_mirror_read_superblock` and `dnvtest_read_raw`
+(`IsRead`) — logs at Debug when it got an answer, or the answer that the
+object is not there, which its caller decides by, and at Info when it
+failed otherwise, the levels `log.md` R6 gives a read. Data buffers, bitmaps and secret keys show
 only their size. The same line splits a test's calls: the fake's
-`Mutations` are the calls `IsRead` refuses, so that a test can assert that
-a pass sent reads only.
+`Mutations` are the calls `IsRead` refuses, but for a `dnv_mirror_start`
+with `dry_run`, which decides only, so that a test can assert that a pass
+sent reads only. Such a dry run is a mutating call by its method's name to
+the client's records and to the lane suites' count of the calls a restarted
+agent makes; the agent makes it only for an `InspectGrp` that names a leg.
 
 ## Checks at connect
 
 DP18. **The process says what it is.** `dnv_tgt_get_info` (`DnvTgtGetInfo`,
 `TgtInfo`), which takes no params, answers the build's version, the API
 version of its RPCs, the SPDK version it links, its instance — a random UUID
-made at each start of the process — its pid and its start time. The API
+made at each start of the process — its pid, its start time and its build,
+product or test (DP9). The API
 version counts the changes of the RPC surface the agents call: a client
 accepts the versions `APIVersionSupported` accepts, exactly the one it is
 built for (`APIVersion`), and no other.
 
 DP19. **An agent checks the process before it trusts it.** When an agent
 connects, before its first converge, it reads `dnv_tgt_get_info` and
-refuses a process whose API version its client does not accept, then reads
+refuses a process whose API version its client does not accept, and one of
+a build it does not run on (DP18): the product agent refuses the test
+build, whose fault-injection RPCs no node may carry, and the agent of the
+test build, which the lane's suites run, takes either build; both refuse
+an answer that names no build. It then reads
 `framework_get_config` for `bdev` and `nvmf` and refuses a process that
 does not carry the role's settings those two reads show, a process of the
 other role included; `dnagent.md` SH36 owns the list. An agent whose
@@ -413,6 +481,36 @@ agent reads the instance again at the start of every converge and every
 background read, and takes a change while it runs the same way. It saves a
 new instance only after its first complete converge under it, so that an
 agent that ends before then sees the same restart again at its next start.
+
+## The probe RPC
+
+DP28. **The probe of a bdev.** `dnv_tgt_probe_bdev` (`DnvTgtProbeBdev`,
+`BdevProbe`), a product RPC of the app itself
+(`dataplane/app/dnv_tgt/dnv_tgt_probe.c`), reads one block of a bdev named
+by its name or an alias: the block `offset_blocks` names, the first when
+unset, within the time `timeout_ms` gives, the app's default when unset and
+refused outside its range. It opens the bdev read-only with no claim, so
+that a store's base or a block-size adapter's base reads as well, and closes
+it when the read ends. Its result says that the read succeeded and carries
+the bdev's write-cache flag as SPDK reports it (`write_cache`): a namespace
+bdev of an NVMe controller takes it from the controller's volatile write
+cache bit, and an aio bdev always reports one, so the flag tells something
+of a `pcie` drive alone. An error answer carries a negative errno: ENODEV,
+no bdev of that name; EINVAL, a block beyond the bdev's end or a timeout
+outside its range; EIO, a read that failed, its message naming the read's
+NVMe status and aio result; ETIMEDOUT, a read that did not end within the
+timeout; ESHUTDOWN, a call at the process's stop; ENOMEM, a process with no
+memory for the read; any other negative errno that the open of the bdev or
+the submit of the read answered, its message naming which; and params that
+do not decode get SPDK's invalid-params answer. One bdev has at most one
+probe read in flight: a call that finds one reads nothing and answers at
+once, EBUSY while that read is younger than the call's own timeout and
+ETIMEDOUT once it is as old, so a disk that never answers holds one read
+and one descriptor in the process however many calls come. The read is
+never aborted or reset,
+since the bdev may be a store's base whose IO a reset would fail: a timeout
+answers the call and leaves the read to end by itself. The call is a read
+(`IsRead`, DP17); the dn agent's probe of its disk is `dnagent.md` DN50.
 
 ## Names of SPDK objects
 
@@ -485,15 +583,19 @@ created; no call changes them:
   namespace gates fail the IO bound for the stack below them with a path
   error, whatever the process does (`dataplane/mirror/design/DESIGN.md`);
 - the leg deadline (D): how long a leg IO may go unanswered before the
-  mirror fails the leg;
+  mirror fails the leg, and the bound of each Fabrics Connect of a leg or
+  clone-source controller, which every attach carries (`cnagent.md` CN10);
 - the margin (M): how long a new primary waits beyond one lease before it
   serves the pool, timed on its own monotonic clock; from when the wait
   counts, and when it is skipped, is `architecture.md`'s (Failover,
   new_primary step 5);
 - the gate hold (H): how long a namespace gate holds an IO that failed
-  below it, and the IO that follows, waiting for a resume, before it fails
-  them with a path error so that the hosts retry on another path
-  (`dataplane/gate/design/DESIGN.md`).
+  below it, and the IO that follows, waiting for a resume — the cn agent's
+  gate watch within a second, or a converge (`cnagent.md` CN65) — before it
+  fails them with a path error so that the hosts retry on another path
+  (`dataplane/gate/design/DESIGN.md`); it also bounds a wait for space, a
+  write that needs a new cluster of a full store while the pool can grow,
+  which it then fails with Capacity Exceeded (`cnagent.md` CN66).
 
 The timers keep one rule:
 
@@ -511,8 +613,35 @@ The timers keep one rule:
   gate's age cap do, so that a host never times out an IO the system still
   holds.
 
+Each timer also has ends of its own, part of the same rule:
+
+- L lies from `MinLeaseMs` to `MaxLeaseMs`. The floor: with D at its floor
+  the relations above already need nearly as long a lease, and from it up
+  a sixteenth of the lease is the mirror's own lease poll, which has a
+  floor of its own. The ceiling: twice the mirror module's default lease,
+  at which the least margin the rule admits still keeps a new primary's
+  wait, L and M, below the hosts' IO timeout, and the rule between L and H
+  still leaves a hold above its floor.
+- D is at least `MinDeadlineMs`: five periods of the mirror's deadline
+  poller (`LegDeadlinePollMs`), so that the poller's step is at most a
+  fifth of the deadline, and the bound SPDK's own build gives a Fabrics
+  Connect, which D replaces on every attach. D has no ceiling of its own
+  beside the relations.
+- M is at most `MaxMarginMs`, twice the hosts' IO timeout: the margin is
+  slack for clock rate and delay over one lease poll, no step of a failover
+  needs more, and every unplanned failover of the pool waits L and M, so a
+  larger value is a unit typed wrongly. Its floor is the relations'.
+- H lies from `MinGateHoldMs` to `MaxGateHoldMs`. The floor: two periods
+  of the cn agent's gate watch (`cnagent.md` CN65), which resumes a held
+  gate, while the gate itself takes any hold from a millisecond; a shorter
+  hold can reach its deadline between two passes of the watch, and then
+  holds nothing.
+
 The pool create gives each timer its default and refuses timers that break
-this rule (`architecture.md`, Storage pools). How long a crash takeover
+this rule, ends included (`architecture.md`, Storage pools; Common
+validation); the rule is judged on the create's request and the conf it
+stores, and nothing judges a stored pool's timers again, so a pool stored
+with other values keeps working. How long a crash takeover
 pauses the hosts' IO follows from the timers and the worker's detection
 (Known limits).
 
@@ -524,7 +653,10 @@ DP24. **The agents' unit tests run on a fake.** The Go unit tests of the
 agents run against `integtest/tgtfake`, a stateful, in-memory model of one
 `dnv_tgt` of one role and one build, served over a Unix socket in the
 test's folder with SPDK's framing, so that the agents' own client runs
-against it unchanged. A fake applies its role's start-up config in the
+against it unchanged. A fake whose test names no build plays the one the
+agent of the test binary's own build accepts (DP19): the product build in
+a plain test binary, the test build in one built with the agents' test
+tag. A fake applies its role's start-up config in the
 two rounds of SPDK's loader (DP7) and refuses a start-up-only method once
 its framework runs. Each start of a fake is a new instance, with a new
 instance UUID and every object made anew; only the node's media, its disks and what stores and
@@ -540,19 +672,55 @@ with levers (`ConnectHost`, `SetControllerState`, `LoseLease`,
 `CorruptSuperblock`, ...). The fake has no data path, and is test code
 only (`layout.md`, Dependency rules).
 
+DP29. **What the fake plays alone is listed.** A test plays each of these
+behaviours of `dnv_tgt` on the fake with a lever; the fake's play of them
+follows the sources alone, and no run compares it with `dnv_tgt`: the
+missed regions of an out leg, a count the test sets (`SetMirrorMissed`),
+and a bdev's IO counters, counts the test adds (`AddIO`); the progress of
+a fill, a resync or a scrub between its start and its end
+(`HoldMirrorProgress`, `FinishMirrorWork`), and a fill that stops because
+no healthy leg reads a region (`StopMirrorFill`); a mirror listed in a
+transition such as stopping (`SetMirrorListedState`) and a stripe listed
+deleting while its delete waits for its destruct (`SetStripeDeleting`),
+which need a race; a scrub's mismatches (`SetMirrorScrubMismatches`), as
+the fake holds no data to compare; a controller's states during a
+reconnect and its end at the controller-loss timeout
+(`SetControllerState`, `LoseController`, `Reconnect`), as the fake runs no
+timer for a lost path; a damaged superblock (`CorruptSuperblock`) and a
+store whose create was cut short, whose load answers EILSEQ
+(`PlantCutShortStore`), which need a raw write; a gate's IO in flight and
+its failed IO (`SetGateInFlight`, `FailGateIO`) and a volume's used
+clusters (`WriteClusters`), which need IO: where a script holds `dnv_tgt`
+to them on the lane, the fake cannot run that script yet (DP25); a host's
+controllers (`ConnectHost`, `SetHostSticky`, `DrainHosts`); and the
+refusals no script brings about on demand (Known limits, Refusals no
+script brings about). A leg failed by its deadline needs an IO that waits
+past it, and the fake has none that lasts, so it never plays one.
+
 ### Conformance suite
 
 DP25. **One set of scripts holds the fake and `dnv_tgt` to the same
 answers.** `integtest/tgtconform` holds scripts, each a sequence of calls
 with the answers expected, compared after the generated UUIDs, times and
 counters are normalized, and the driver that runs them through the agents'
-own client. `go test` runs every script against the fake on the build host;
+own client. A step can also end a process, by a kill or by SIGTERM, and
+start it again with the same role config, socket, mask and memory, the
+steps after it going to the new instance: the fake plays it as the end of
+an instance and a boot (DP24), the lane as a signal to the real process and
+a start as the harness starts it (`integtest/tgtconform/restart_lane.sh`).
+So the suite holds the fake's restart and the mirror's own state changes (a
+leg out by a probe or by a write error, the lease lost with the last
+healthy leg, a filling leg out when its fill fails a write, a replace's
+new leg dropped at its deadline) to a real `dnv_tgt`; the package's tests
+fail when those scripts lose their restarts, their clean and unclean
+starts, their legs out by a probe and by a write error, or their lost
+lease.
+`go test` runs every script against the fake on the build host;
 `integtest/tgtconform/run_lane.sh` runs them on the lane against a real
 DN-role and CN-role `dnv_tgt`, first of the product build and then of the
 test build, each started as its unit starts it, and a CN script that
-attaches legs talks to the DN-role process of the same run; a person runs
-it by hand, since no run of the runner holds it (`layout.md`, Directory
-tree, The runner). Every method the agents and their test hooks call, and every refusal the agents tell
+attaches legs talks to the DN-role process of the same run; the runner's
+first run holds it (`layout.md`, Directory tree, The runner). Every method the agents and their test hooks call, and every refusal the agents tell
 apart that a script can bring about on demand, has a script, and the
 package's tests fail when one has none. A difference fails the suite: the
 fix goes into the fake, or, where `dnv_tgt` is wrong, into the known
@@ -565,14 +733,15 @@ that it never outlives the gap.
 DP26. **SPDK runs only on the lane.** No SPDK program runs on the build
 host, not even to print its help. A Go-driven suite that starts `dnv_tgt`
 runs it on the lane through `integtest/lanelib.sh`, which stands on the
-data plane's own scripts: it stages both builds, deploys the stage and
-checks the lane, the test-machine marker among the rest; it takes the
-lane's lock, the one the data plane's suites take, so that one suite uses
-the lane at a time; it reserves the hugepage pool and gives it back at the
-end, interrupted or not; it starts each `dnv_tgt` as root with its own
-socket, a core mask disjoint from every other's and its own memory size;
-it stops each, failing the run when one hangs, exits with a failure or
-reports a sanitizer finding; and it checks that no SPDK process and no
+data plane's own scripts: it stages both builds, of the debug variant
+unless the suite asks for the release one (`LANE_STAGE_VARIANT`), deploys
+the stage and checks the lane, the test-machine marker among the rest; it
+takes the lane's lock, the one the data plane's suites take, so that one
+suite uses the lane at a time; it reserves the hugepage pool and gives it
+back at the end, interrupted or not; it starts each `dnv_tgt` as root with
+its own socket, a core mask disjoint from every other's and its own memory
+size; it stops each, failing the run when one hangs, exits with a failure
+or reports a sanitizer finding; and it checks that no SPDK process and no
 hugepage is left. No tracked file names a machine: the lane comes from the
 suite's argument or from the data plane's ignored settings file.
 
@@ -603,7 +772,11 @@ scenarios by one oracle; with the fork's, the modules' and the performance
 kit's suites they make the data plane's regression (`dataplane/README.md`).
 A case that shows an agent wrong is fixed in the agent, with a unit test on
 the fake that fails without the fix; a pause a case measures is logged,
-never judged.
+never judged. The lab's core fault cases and the campaign also run once on
+the release variant's test build (DP9): the lab's document names the
+cases, gives the command and says what a case that passes on one variant
+and fails on the other means (the part "The core fault cases on the
+release variant" of `dataplane/lab/README.md`).
 
 ## Known limits
 
@@ -615,7 +788,18 @@ never judged.
   connections of the clients of one process: agents, calls in flight,
   one-off readers and abandoned calls beyond the budget of DP11 leave a
   caller waiting for a connection until another ends, and a call whose
-  wait outlasts its timeout ends without an answer.
+  wait outlasts its timeout ends without an answer. Within one cn agent the
+  converges hold at most their share (DP10, `cnagent.md` CN64), so a call
+  that is not a converge's waits for a connection only behind calls of its
+  own kind; those are not bounded among themselves, and many clones
+  hydrating at once, each hydrator's call lasting up to seconds, can hold
+  the rest of the pool, a read then waiting behind them. A request already
+  written to a connection the server has not yet accepted is run once a
+  place frees, whether or not its caller gave it up: a fence's host call
+  that a dn agent abandons at its timeout while every place is taken can
+  run in `dnv_tgt` after a later pass listed the subsystem, admitting
+  an older fence's host or removing the current one, until the next read
+  names the export and a converge mends it (`dnagent.md` DN41).
 - **A controller node's cores.** A leg controller does IO on the
   poll-group thread of each core of the controller node's mask, on the app
   thread, which loads the slice stores, and on the mirror's two owner
@@ -641,9 +825,14 @@ never judged.
   `deploy/dnv/dnv-tgt-cn.env` give the formulas).
 - **Subsystems per disk node machine.** Each leg is a subsystem of its own,
   and the disk node's raised subsystem limit is the process's, shared by
-  every disk of the machine: it is sized for a fixed count of disks, each at
-  the most legs one disk may hold (`deploy/dnv/dnv-tgt-dn.json`), and a leg
-  export beyond it is refused.
+  every disk of the machine. The shipped limit
+  (`deploy/dnv/dnv-tgt-dn.json`) is sized for a fixed count of disks, each
+  at the most legs one disk may hold, and one id of it is the discovery
+  subsystem's, so it holds one leg fewer; a leg export beyond the limit is
+  refused. The agents accept a larger limit (`dnagent.md` SH36), which
+  costs the process memory, and nothing counts a machine's legs. A unit
+  test of the dn agent meets the cap on the fake `dnv_tgt` (`dnagent.md`,
+  Integration test plan).
 - **Start-up settings no check holds.** The agents' check (DP19) and the
   node check, which runs the same check, hold a process only to the
   settings `dnagent.md` SH36 lists. Two settings of DP7 are not among them:
@@ -672,11 +861,14 @@ never judged.
   mask and memory (DP26), and the tutorial suite runs the node preparation
   script by hand for the hugepages alone. So no run shows the unit's restart of a failed
   process, its start limit, its runtime directory or its order after the
-  node preparation, nor the agents' units' wants and order (DP6); and none
-  binds a `pcie` drive to vfio-pci or meets the IOMMU checks and the
-  refusals of a drive in use (DP8), since the lane has no NVMe drive and no
-  IOMMU. Unit tests read the shipped unit files and run the script over a
-  fake system tree (`common/deploytgt_test.go`). Not run.
+  node preparation and the network, which at a stop of the machine stops
+  the process before the network, nor the agents' units' wants and order
+  (DP6); and none
+  binds a `pcie` drive to vfio-pci, probes it or reads its volatile write
+  cache (DP28; `dnagent.md` DN50, DN51, CM5), or meets the IOMMU checks and
+  the refusals of a drive in use (DP8), since the lane has no NVMe drive
+  and no IOMMU. Unit tests read the shipped unit files and run the script
+  over a fake system tree (`common/deploytgt_test.go`). Not run.
 - **An upgrade that changes the API version.** A client accepts exactly
   the API version it is built for (DP18). After a release that changes it,
   each upgraded agent refuses the process still running on its machine,
@@ -700,6 +892,17 @@ never judged.
   Failover; DP23). The pause is always longer than one lease plus the
   margin; the suites measure and report it, and no suite fails on its
   length.
+- **A stop of a controller node's process is a crash for its primaries.**
+  The unit stops the process with SIGTERM and has no stop step of its own
+  (DP6), at a reboot of the machine too: the process answers its modules'
+  waiting calls, releases its gates and ends, and its mirrors are torn
+  down without their orderly stop: they write neither their saved maps nor
+  the orderly-stop superblock, though the stores above still unload
+  through them, so the next start of each of their groups is unclean and
+  compares every region that holds data. Each pool whose primary was on
+  the node pays a crash takeover, unless that primary was handed over
+  first, by hand, one cntlr at a time: no command drains every primary of
+  a node. Not built.
 - **A cut shorter than the lease can fail the primary over.** The lease
   runs from the send of the mirrors' newest successful leg IO (DP23), and
   while every leg of a group is cut, the TCP retransmissions of its leg
@@ -707,21 +910,56 @@ never judged.
   for the next retransmission, which can come past the lease. A cut of
   every leg of a group that ends inside the lease can so end the lease all
   the same: the primary is deposed and the pool fails over, as after a
-  longer cut. The end-to-end case `react` meets it at four slices, where
-  it is measured and not asserted (`e2e_integtest.md`, The cases).
+  longer cut. The end-to-end case `react` asserts, for a cut of three
+  seconds, one failover at most and no failed write, and where none comes,
+  that no gate stays held.
+- **A stall of a mirror's owner thread can cost the lease.** A mirror's
+  lease poll, which also probes an idle leg (DP23), runs on the mirror's
+  owner thread and ages each healthy leg's contact from the send of its
+  newest IO that succeeded: a leg with IO keeps its contact from the
+  threads its IO completes on, an idle leg only from the probes. When the
+  owner thread, or the whole process, stalls for about three quarters of a
+  lease, an idle leg's contact is a lease old at the next poll though the
+  leg answers: the poll fails each such leg while another healthy leg is
+  left, and the last healthy leg, which it never fails, loses the lease,
+  so the primary is deposed (`cnagent.md` CN34). A mirror with no IO meets
+  it whatever its leg count, its legs' contacts ageing together. The same
+  loss follows a superblock write in flight for a lease and the deadline,
+  and writes held over the durable generation for a whole lease, which no
+  leg's contact shows; nothing bounds the poller's own lateness
+  (`dataplane/mirror/docs/DESIGN_ISSUES.md` issues 17 and 21). Read from
+  the code; not run.
+- **A paused machine resumes its leases where they stopped.** A mirror's
+  lease, and the expiry the gates read, count on the tick counter of
+  SPDK's environment (`dataplane/mirror/design/DESIGN.md`). A hypervisor
+  that pauses a controller node's virtual machine and resumes it, for a
+  snapshot or a move of the machine, can restore that counter as it stood,
+  so an old primary paused past a takeover still counts the lease it had
+  left once it runs again: its gates pass host IO until that expiry, and a
+  read of a cluster its store never allocated completes with no leg IO,
+  though the new primary may have written that cluster since. Its leg IO
+  fails, as the disk nodes fenced it (`architecture.md`, Failover). Read
+  from the code; not run.
 - **Refusals no script brings about.** Some refusals the agents tell apart
   need a race, a corrupt superblock or a source that stops answering, which
   no conformance script makes happen on demand (the conformance package's
   tests list them): the fake answers them after the sources of SPDK and the
   modules alone (DP24), and no run compares those answers with
-  `dnv_tgt`'s (DP25).
+  `dnv_tgt`'s (DP25). DP29 lists them with the rest of what the fake plays
+  alone.
 - **Defects of SPDK that `dnv_tgt` keeps.** The fork fixes the defects of
   SPDK's lvol stack that dnv's steps meet and a test shows
   (`dataplane/blobstore/README.md`, the change table), and keeps the
   others: the failure paths of a snapshot, a clone and a snapshot's delete
   after a failed write of the store's metadata, and a crash inside the
   merge of a snapshot, which can leave a volume and its snapshot sharing a
-  cluster or a store that no longer loads; a store's create that fails late
+  cluster or a store that no longer loads; a clean load that takes the
+  store's three masks as read, with no checksum, and a discard of a whole
+  cluster that frees it without waiting for a write to it in flight, either
+  able to give one cluster to two volumes of the pool, and the masks of a
+  disk node's store, which holds the thick sides of every pool with a leg
+  on its disk, a cluster or a metadata page to two sides of different pools
+  (`dataplane/open_questions.md` B35, B36); a store's create that fails late
   and keeps its base open; a store's load that fails before it reads the
   base, for want of memory or on options no agent gives, and an offline
   grow that fails for want of memory, which keep the base open too; an
@@ -734,11 +972,47 @@ never judged.
   agent's store reaches, as the agents make every store with the default
   page; the shutdown paths of the lvol bdev, which use a
   freed lvol when a stop of `dnv_tgt` meets a delete in flight; defects of
-  operations no agent calls, such as an inflate, a decouple, a change of a
-  parent, a rename or the growth of a thick lvol; the state "enabled" that
+  operations no agent calls, such as an inflate, a decouple, a rename or
+  the growth of a thick lvol; the defects of the set of an lvol's external
+  parent, which the step of `cnagent.md` CN14 that makes a created, empty
+  lvol a clone of its source reaches: an unmap or Write Zeroes across a
+  cluster's edge that lands while the back device is swapped, which the
+  gates' suspend for that step keeps out while it holds, and a failed write
+  of the metadata right after the swap, which frees the device the blob
+  then reads through, each able to end the process; the state "enabled" that
   SPDK's NVMe initiator reports for a moment during a reconnect, which can
-  make the leg step re-add a leg too early (`cnagent.md` CN43); and the
-  error bdev of the test build, which writes its corrupted copy at the
-  start of the bdev. Each is written up with its reach and its report for
-  SPDK in `dataplane/open_questions.md` and `dataplane/docs/upstream/`. A
-  known issue.
+  make the leg step re-add a leg too early (`cnagent.md` CN43); the error
+  bdev of the test build, which writes its corrupted copy at the start of
+  the bdev; and a walk over a device's channels whose iterator SPDK's
+  thread library cannot allocate, which logs, asserts and never calls its
+  completion, so that in the release variant a gate's suspend, resume or
+  release that meets it never ends, the gate refuses every later step, and
+  a delete of the gate or a stop of `dnv_tgt` waits on it. No allocation of
+  the gate's own keeps it in a transition, but in the race in which a
+  drain or a release finds its walk busy and the walk it allocates instead
+  cannot be had (`dataplane/gate/design/DESIGN.md` section 3). Each is
+  written up with its reach in `dataplane/open_questions.md`, and each but
+  three with its report for SPDK in `dataplane/docs/upstream/`: the failed
+  write of the metadata after an external parent's swap, the clean load's
+  masks and the whole-cluster discard have none. A known issue.
+- **Host reservations, in each process on its own.** A controller node's
+  start-up config makes its NVMe/TCP transport (DP7) with SPDK's default
+  set of optional commands, every one of them on, so each controller of a
+  host-facing subsystem reports NVMe reservations supported, and the
+  target runs the reservation commands itself, for each subsystem, in its
+  own process: they never reach a gate (`dataplane/gate/design/DESIGN.md`).
+  A standby's process knows nothing of a reservation taken through the
+  primary, and a failover, a planned handover or a restart of `dnv_tgt`
+  drops it: the namespace then has no registrant, and a host that a
+  reservation kept out can write again. Hosts must not use reservations
+  on a dnv volume (`scope.md`). A known issue.
+- **Held IO and the shared buffer pools.** A held IO keeps its data
+  buffer, a read's too, since the target takes it from the process's IO
+  buffer pools before it submits the IO. Each namespace's gate holds up to
+  `gateQueueLimit` IOs (`cnagent.md`), as many as SPDK's default pool has
+  large buffers, so one held busy namespace can stall the IO of every
+  other namespace of its controller node that needs a large buffer, until
+  its hold ends. A wait for space keeps them for the gate hold at most on
+  each try, and each namespace of a volume holds through a gate of its
+  own. Larger pools (DP7) ease it; nothing bounds the holds of a node's
+  gates together. Read from the code; not measured.

@@ -25,9 +25,10 @@ type DataPlaneRole struct {
 	// no command timeout, no action on one, no retry (bdev_nvme_set_options
 	// timeout_us 0, action_on_timeout none, bdev_retry_count 0).
 	NvmeNoRetry bool
-	// MaxSubsystems is the nvmf_set_max_subsystems the role's process runs
-	// with, 0 for SPDK's default, which the check does not read.
-	MaxSubsystems uint64
+	// MinSubsystems is the least nvmf_set_max_subsystems the role's process
+	// runs with, 0 for no rule: a raised limit is accepted, a lower one is
+	// refused.
+	MinSubsystems uint64
 	// MaxIoQpairs is the TCP transport's max_io_qpairs_per_ctrlr: on a disk
 	// node at least the IO queue pairs a controller node opens to a leg,
 	// one per SPDK thread that does leg IO, since a pair the disk node
@@ -36,12 +37,13 @@ type DataPlaneRole struct {
 	MaxIoQpairs uint64
 }
 
-// The roles' settings of their start-up configs (deploy/dnv): the subsystem
-// ceiling of a disk node's process (four disks of 1,024 legs each), the
-// TCP transport's queue pairs per controller of each role, and its queue
-// depth and in-capsule data size, the same for both.
+// The roles' settings of their start-up configs (deploy/dnv): the least
+// subsystem limit of a disk node's process, the shipped one, which holds
+// 4,095 leg subsystems beside the discovery subsystem, the TCP transport's
+// queue pairs per controller of each role, and its queue depth and
+// in-capsule data size, the same for both.
 const (
-	DataPlaneDnMaxSubsystems   = 4096
+	DataPlaneDnMinSubsystems   = 4096
 	DataPlaneDnMaxIoQpairs     = 32
 	DataPlaneCnMaxIoQpairs     = 8
 	DataPlaneMaxQueueDepth     = 128
@@ -51,7 +53,7 @@ const (
 // The two roles' requirements.
 var (
 	DataPlaneDn = DataPlaneRole{Name: "dn", ZeroOnAllocate: false,
-		MaxSubsystems: DataPlaneDnMaxSubsystems,
+		MinSubsystems: DataPlaneDnMinSubsystems,
 		MaxIoQpairs:   DataPlaneDnMaxIoQpairs}
 	DataPlaneCn = DataPlaneRole{Name: "cn", ZeroOnAllocate: true,
 		NvmeNoRetry: true, MaxIoQpairs: DataPlaneCnMaxIoQpairs}
@@ -60,15 +62,36 @@ var (
 // DataPlaneTransport is the NVMe-oF transport every role's process runs.
 const DataPlaneTransport = "TCP"
 
+// BuildRefusal judges the build a process answers (dnv_tgt_get_info's
+// build) for this agent: empty for the product build, and for the test
+// build when the agent runs on it too (TakesTestBuild); otherwise the
+// refusal, which names the build answered, "" for a dnv_tgt that does not
+// say. It is exported so that the node check tells this refusal from one
+// of the settings.
+func BuildRefusal(info *tgt.TgtInfo) string {
+	if info.Build == tgt.BuildProduct ||
+		TakesTestBuild && info.Build == tgt.BuildTest {
+		return ""
+	}
+	runsOn := "the product build alone"
+	if TakesTestBuild {
+		runsOn = "the product build and the test build"
+	}
+	return fmt.Sprintf("dnv_tgt %s (instance %s) answers build %q; this "+
+		"agent runs on %s", info.Version, info.Instance, info.Build, runsOn)
+}
+
 // CheckDataPlane reads what the process behind c says of itself
 // (dnv_tgt_get_info) and the settings of its bdev and nvmf subsystems
 // (framework_get_config), and judges them for role: bdev_auto_examine off, the
 // role's zero_on_allocate and initiator options, dup_host_policy, the role's
-// subsystem ceiling, and a TCP transport with the role's queue pairs per
+// least subsystem limit, and a TCP transport with the role's queue pairs per
 // controller, queue depth and in-capsule data size. It answers the process's
-// info and refusal, empty when the process is accepted: an API version the
-// client is not built for (tgt.APIVersionSupported), an instance it does not
-// name, or a setting other than the role's. err is a read that failed or that
+// info and refusal, empty when the process is accepted. The refusals come in
+// this order: an API version the client is not built for
+// (tgt.APIVersionSupported), an instance it does not name, a build this
+// agent does not run on (BuildRefusal), each of which ends the check, then
+// every setting other than the role's. err is a read that failed or that
 // dnv_tgt did not answer: the process can be judged neither way, and info is
 // nil unless dnv_tgt_get_info answered.
 func CheckDataPlane(
@@ -88,6 +111,9 @@ func CheckDataPlane(
 	if info.Instance == "" {
 		return info, "dnv_tgt answers no instance", nil
 	}
+	if refusal := BuildRefusal(info); refusal != "" {
+		return info, refusal, nil
+	}
 	bdev, err := configOf(ctx, c, "bdev")
 	if err != nil {
 		return info, "", err
@@ -105,11 +131,15 @@ func CheckDataPlane(
 		problems = append(problems, "dup_host_policy is not "+
 			tgt.DupHostPolicyRestrictPerListener)
 	}
-	if role.MaxSubsystems != 0 {
-		if v, ok := nvmf.number(tgt.MethodNvmfSetMaxSubsystems,
-			"max_subsystems"); !ok || v != float64(role.MaxSubsystems) {
+	if role.MinSubsystems != 0 {
+		v, ok := nvmf.number(tgt.MethodNvmfSetMaxSubsystems,
+			"max_subsystems")
+		switch {
+		case !ok:
+			problems = append(problems, "max_subsystems is not shown")
+		case v < float64(role.MinSubsystems):
 			problems = append(problems, fmt.Sprintf(
-				"max_subsystems is not %d", role.MaxSubsystems))
+				"max_subsystems is %.0f, below %d", v, role.MinSubsystems))
 		}
 	}
 	tr := nvmf.transport(DataPlaneTransport)
@@ -174,6 +204,7 @@ func DataPlaneInfoOf(info *tgt.TgtInfo) *pb.DataPlaneInfo {
 		Version:    info.Version,
 		ApiVersion: uint32(max(info.APIVersion, 0)),
 		Instance:   info.Instance,
+		Build:      info.Build,
 	}
 }
 

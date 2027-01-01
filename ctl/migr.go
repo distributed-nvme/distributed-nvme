@@ -109,6 +109,12 @@ func migrFinishCmd() *cobra.Command {
 // migration then ends whole, for `migr finish`. On an aborted migration it
 // deletes the record and frees the new leg's side. A whole migration is
 // refused (architecture.md, Migrations). `migr get` shows the state.
+//
+// --force sends force: a migration that copies while its group's mirror
+// does not run on the primary is ended at once, its new leg's side freed
+// with no word from the mirror, and the reply's loss states the risk the
+// gateway let through. The gateway decides from the primary's report; the
+// tool checks nothing itself (CT8).
 func migrCancelCmd() *cobra.Command {
 	cmd := leaf(
 		"cancel",
@@ -124,6 +130,7 @@ func migrCancelCmd() *cobra.Command {
 				SpName:      spOf(),
 				SpRev:       rev,
 				MigrName:    strOf("name"),
+				Force:       boolOf("force"),
 			}
 			return func(
 				ctx context.Context, client pb.GatewayClient,
@@ -131,7 +138,12 @@ func migrCancelCmd() *cobra.Command {
 				return client.CancelMigration(ctx, req)
 			}, nil
 		})
-	cmd.Flags().String("name", "", "migr_name")
+	flags := cmd.Flags()
+	flags.String("name", "", "migr_name")
+	flags.Bool("force", false,
+		"force — end a migration that copies while its group's mirror "+
+			"does not run: its new leg's side is freed, and the new leg "+
+			"may hold the only whole copy of the group")
 	return cmd
 }
 

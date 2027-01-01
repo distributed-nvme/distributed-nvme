@@ -32,7 +32,8 @@ const hostRemovalPeriod = 200 * time.Millisecond
 // the cntlr's slot), one gate per namespace (no base; hold on error with
 // the request's hold; on a primary the lease group and term), the
 // namespaces (nsid and anagrpid = the namespace's index, its uuid and
-// nguid), the listener at the agent's address with every group
+// nguid; an index a dropped namespace's gate holds freed first,
+// freeReusedIndexes), the listener at the agent's address with every group
 // inaccessible, the hosts (added; removed only once every gate of the
 // subsystem is idle, a removal's poll 30 s in the call, then a waiter per
 // subsystem and host). A shared NQN is built by its owner alone
@@ -60,6 +61,7 @@ func (p *pass) hostSide(primary bool) []nsRef {
 			continue
 		}
 		if p.layers.has(layerNamespaces) {
+			p.freeReusedIndexes(nqn, byNqn[nqn])
 			for _, r := range byNqn[nqn] {
 				if p.namespace(r, primary) {
 					ready = append(ready, r)
@@ -70,6 +72,60 @@ func (p *pass) hostSide(primary bool) []nsRef {
 		p.ensureHosts(row, nqn, ss.GetAllowedHosts(), &p.removalBegin)
 	}
 	return ready
+}
+
+// freeReusedIndexes (cnagent.md CN16, CN21) frees, before step 4 builds the
+// namespaces refs of subsystem nqn, each NSID the request gives to another
+// namespace than the one whose gate holds it, when that gate is one the
+// sweep removes by its rules: a dropped gate (droppedGate) past its grace
+// or in the prompt set (CnAgentServer.pastGrace). It makes the sweep's step
+// for it, deleteGate (released, its namespaces removed once it is idle,
+// deleted), so that the new namespace is built in this pass; a gate that
+// does not go is left to step 15, and ensureNamespace writes the new
+// namespace's row. It judges the probe's listings as they stand when step 4
+// reaches nqn: it removes nothing when one read so far did not answer. A
+// listing read after the removal that does not answer (nqn's listeners,
+// which ensureListener reads afresh in this step right after the
+// namespaces, or a store's lvols, which a later step reads) makes step 15
+// remove nothing but does not undo this removal.
+func (p *pass) freeReusedIndexes(nqn string, refs []nsRef) {
+	sub, known := p.probe.Subsystem(nqn)
+	if !known || sub == nil || len(p.probe.Failures()) > 0 {
+		return
+	}
+	tried := false
+	for _, r := range refs {
+		gate := p.gateOf(r)
+		for _, cur := range sub.Namespaces {
+			if cur.Nsid != r.ns.GetNsIdx() || cur.BdevName == gate {
+				continue
+			}
+			if p.droppedGate(cur.BdevName) && p.s.pastGrace(cur.BdevName) {
+				p.deleteGate(cur.BdevName)
+				tried = true
+			}
+		}
+	}
+	if tried {
+		p.probe.RefreshSubsystem(nqn)
+	}
+}
+
+// droppedGate reports whether gate name is one the sweep of this pass may
+// remove (sweepCntlr): a namespace's gate of this cluster, this controller
+// node and this pool by its name (common.ParseObjName) that no held request
+// of the node wants (CnAgentServer.wantedByAll).
+func (p *pass) droppedGate(name string) bool {
+	n, ok := common.ParseObjName(name)
+	if !ok || n.Kind != common.ObjKindCnGate || n.ClusterId != p.ids.c ||
+		n.NodeId != p.ids.cn {
+		return false
+	}
+	if sp, _ := n.SpId(); sp != p.ids.sp {
+		return false
+	}
+	_, wanted := p.s.wantedByAll(p.ids.c, p.ids.cn)[name]
+	return !wanted
 }
 
 // subsystemSerial is the serial of a host-facing subsystem: the request's,
@@ -152,6 +208,7 @@ func (p *pass) ensureSubsystem(row rowRef, nqn, serial,
 				noteRow(row, nqn, pb.ResStatus_RES_STATUS_PENDING, fmt.Sprintf(
 					"to be made again (%s): gates %s hold IO",
 					strings.Join(diff, "; "), strings.Join(busy, ", ")))
+				p.waitIdleGates("remake/"+nqn, nqn)
 				return nil, false
 			}
 			err := p.tgt.NvmfDeleteSubsystem(p.ctx, nqn)
@@ -220,8 +277,15 @@ func nsResName(nqn string, nsid uint32) string {
 }
 
 // ensureNamespace makes namespace nsid of subsystem nqn stand over gate,
-// with its uuid, nguid and ANA group nsid. A namespace of that nsid over
-// another bdev, or with another identity, is an error on row, not touched.
+// with its uuid, nguid and ANA group nsid; the add waits while a controller
+// of this process reads the subsystem (nsChange): a pending row whose wait
+// a read finds cleared once no such controller holds it (selfPathsHeld),
+// or, when a call of that look or detach did not answer or did not end, a
+// pending row the verdict names (rowRef.FailedPending). A namespace of that
+// nsid over another bdev, or with another identity, is an error on row, not
+// touched; over a gate the request dropped (droppedGate), which the sweep
+// removes, it is a pending row whose wait a read finds cleared once the
+// index is free.
 func (p *pass) ensureNamespace(row rowRef, nqn, gate string, nsid uint32,
 	uuid, nguid string) bool {
 	resName := nsResName(nqn, nsid)
@@ -236,11 +300,31 @@ func (p *pass) ensureNamespace(row rowRef, nqn, gate string, nsid uint32,
 		}
 	}
 	if cur == nil {
-		_, err := p.tgt.NvmfSubsystemAddNs(p.ctx, tgt.NvmfSubsystemAddNsParams{
-			NQN: nqn,
-			Namespace: tgt.NvmfNamespaceParams{BdevName: gate, Nsid: nsid,
-				UUID: uuid, Nguid: nguid, Anagrpid: nsid},
-		})
+		var err error
+		if hold := p.nsChange(nqn, func() {
+			_, err = p.tgt.NvmfSubsystemAddNs(p.ctx, tgt.NvmfSubsystemAddNsParams{
+				NQN: nqn,
+				Namespace: tgt.NvmfNamespaceParams{BdevName: gate, Nsid: nsid,
+					UUID: uuid, Nguid: nguid, Anagrpid: nsid},
+			})
+		}); hold.why != "" {
+			details := fmt.Sprintf("add over %s waits: %s", gate, hold.why)
+			if hold.failed {
+				row.FailedPending(resName, details)
+				return false
+			}
+			// A controller holds the add: a read names the row once its
+			// probe shows none (cnagent.md CN63), since nothing need bring
+			// this pool a request when it goes, as when another pool's
+			// pass detaches its clone source.
+			row.Pending(resName, details)
+			p.wait(fmt.Sprintf("selfpath/%s/%d", nqn, nsid), resName,
+				"no controller of this node holds a namespace change of the "+
+					"subsystem", func(rp *pass) bool {
+					return !rp.selfPathsHeld(nqn)
+				})
+			return false
+		}
 		if err != nil {
 			row.Failed(resName, fmt.Sprintf("add over %s: %v", gate, err))
 			return false
@@ -251,6 +335,21 @@ func (p *pass) ensureNamespace(row rowRef, nqn, gate string, nsid uint32,
 			return false
 		}
 		return true
+	}
+	if cur.BdevName != gate && p.droppedGate(cur.BdevName) {
+		// A gate the request dropped still holds the index: the sweep
+		// removes it (freeReusedIndexes could not in this pass), and a read
+		// names this row once the index is free (cnagent.md CN63).
+		old := cur.BdevName
+		row.Pending(resName, fmt.Sprintf("nsid %d of %s is still %s, a "+
+			"namespace the request dropped: its removal waits", nsid, nqn,
+			old))
+		p.wait(fmt.Sprintf("nsid/%s/%d", nqn, nsid), resName,
+			"its index is free", func(rp *pass) bool {
+				sub, known := rp.probe.Subsystem(nqn)
+				return known && sub != nil && !hasNamespace(sub, nsid, old)
+			})
+		return false
 	}
 	if cur.BdevName != gate {
 		row.Err(resName, fmt.Sprintf("nsid %d of %s is %s, want %s: not "+
@@ -351,6 +450,7 @@ func (p *pass) ensureHosts(row rowRef, nqn string, want []string,
 			noteRow(row, nqn, pb.ResStatus_RES_STATUS_PENDING, fmt.Sprintf(
 				"removal of hosts %s waits: gates %s hold IO",
 				strings.Join(extra, ", "), strings.Join(busy, ", ")))
+			p.waitIdleGates("hosts/"+nqn, nqn)
 		} else {
 			if begin.IsZero() {
 				*begin = p.s.now()
@@ -512,6 +612,19 @@ func (p *pass) removalsWaiting(nqn string) []string {
 	return out
 }
 
+// waitIdleGates records the wait of subsystem nqn's row on its gates
+// (cnagent.md CN63): a removal of its hosts, or its remake, waits while a
+// gate of it holds IO. A read finds it cleared once its listing of the
+// subsystems answers and the subsystem is not listed, or none of its gates
+// holds IO by the read's listing of the gates (busyGatesOf).
+func (p *pass) waitIdleGates(key, nqn string) {
+	p.wait(key, nqn, "no gate of the subsystem holds IO",
+		func(rp *pass) bool {
+			sub, known := rp.probe.Subsystem(nqn)
+			return known && (sub == nil || len(rp.busyGatesOf(sub)) == 0)
+		})
+}
+
 // busyGatesOf are the gates of a subsystem's namespaces that hold IO
 // (gateIdle), sorted.
 func (p *pass) busyGatesOf(sub *tgt.NvmfSubsystem) []string {
@@ -654,6 +767,7 @@ func (p *pass) parkGates() {
 		default:
 			row.Pending(gname, fmt.Sprintf("parked, mode fail_all; the drain "+
 				"waits: state %s", g.State))
+			p.waitGate("park/"+gname, gname, g.State)
 			continue
 		}
 		p.st.drained[nsId] = rev
@@ -663,11 +777,8 @@ func (p *pass) parkGates() {
 // parkedMode reports whether a gate fails every IO by the agent's own
 // mode, not by a hold's deadline, which a resume ends.
 func parkedMode(g *tgt.GateStatus) bool {
-	return g.Mode.Mode == tgt.GateModeFailAll && g.Mode.By != gateModeByDeadline
+	return g.Mode.Mode == tgt.GateModeFailAll && g.Mode.By != tgt.GateModeByDeadline
 }
-
-// gateModeByDeadline is GateMode.By of a mode a hold's deadline set.
-const gateModeByDeadline = "hold_deadline"
 
 // optimize is step 14 (cnagent.md CN51): the listener optimized for every
 // namespace whose gate has its base (pass.attached) and that is not parked.
@@ -685,7 +796,7 @@ func (p *pass) optimize() {
 	}
 	var want []nsRef
 	for _, r := range refs {
-		if !nsParked(p.req, r.ns) {
+		if !p.parkedNs(r.ns) {
 			want = append(want, r)
 		}
 	}
@@ -723,7 +834,10 @@ func (p *pass) attachedOnNode() []nsRef {
 
 // deleteSubsystem deletes a host-facing or transfer subsystem once every
 // gate of it is idle; it reports whether the subsystem is gone. A listing
-// that did not answer deletes nothing.
+// that did not answer deletes nothing. The delete raises no namespace-change
+// notice: SPDK disconnects every controller of the subsystem before it drops
+// its namespaces (SPDK v26.09 lib/nvmf/subsystem.c:564-577), so a controller
+// of this process that reads it only loses that path (cnagent.md CN16).
 func (p *pass) deleteSubsystem(nqn string) bool {
 	sub, known := p.probe.Subsystem(nqn)
 	if !known {
@@ -756,7 +870,13 @@ func (p *pass) deleteSubsystem(nqn string) bool {
 
 // removeNamespacesOf removes the namespaces over a gate from their
 // subsystems once the gate holds no IO; it reports whether none is left.
-// A listing that did not answer removes nothing.
+// A listing that did not answer removes nothing. A transfer subsystem of
+// this cluster is never left without its namespace: one that no held
+// request wants is deleted whole instead, past its own grace
+// (deleteSubsystem, which raises no namespace-change notice), and one still
+// wanted keeps the gate. Any other namespace is removed only once no
+// controller of this process reads its subsystem (nsChange; cnagent.md
+// CN16).
 func (p *pass) removeNamespacesOf(gate string) bool {
 	nqns, err := p.probe.SubsystemNqns()
 	if err != nil {
@@ -777,7 +897,27 @@ func (p *pass) removeNamespacesOf(gate string) bool {
 					"namespace %d of %s kept: the gate holds IO", ns.Nsid, nqn))
 				return false
 			}
-			err := p.tgt.NvmfSubsystemRemoveNs(p.ctx, nqn, ns.Nsid)
+			if p.xferSubsystem(nqn) {
+				if why := p.xferSubsystemGoes(nqn); why != "" {
+					p.gateNote(gate, pb.ResStatus_RES_STATUS_PENDING, fmt.Sprintf(
+						"namespace %d of %s kept: %s", ns.Nsid, nqn, why))
+					return false
+				}
+				if !p.deleteSubsystem(nqn) {
+					return false
+				}
+				break
+			}
+			var err error
+			if hold := p.nsChange(nqn, func() {
+				err = p.tgt.NvmfSubsystemRemoveNs(p.ctx, nqn, ns.Nsid)
+			}); hold.why != "" {
+				// The gate stays a leftover of the verdict, which names it
+				// in every pass, whatever holds the removal.
+				p.gateNote(gate, pb.ResStatus_RES_STATUS_PENDING, fmt.Sprintf(
+					"namespace %d of %s kept: %s", ns.Nsid, nqn, hold.why))
+				return false
+			}
 			fresh, rerr := p.probe.RefreshSubsystem(nqn)
 			if err != nil && (rerr != nil || fresh != nil &&
 				hasNamespace(fresh, ns.Nsid, gate)) {
@@ -788,6 +928,355 @@ func (p *pass) removeNamespacesOf(gate string) bool {
 		}
 	}
 	return true
+}
+
+// xferSubsystem reports whether nqn is a transfer subsystem of this
+// cluster (common.ParseNqn, kind common.NqnKindXfer).
+func (p *pass) xferSubsystem(nqn string) bool {
+	parts, ok := common.ParseNqn(nqn)
+	return ok && parts.Kind == common.NqnKindXfer && len(parts.Ids) > 0 &&
+		parts.Ids[0] == p.ids.c
+}
+
+// xferSubsystemGoes is why transfer subsystem nqn is not deleted whole now,
+// "" when it is: a held request of the node wants it, or its own grace has
+// not passed and no syncup dropped it (CnAgentServer.pastGrace, which
+// records a first sighting).
+func (p *pass) xferSubsystemGoes(nqn string) string {
+	if _, wanted := p.s.wantedByAll(p.ids.c, p.ids.cn)[nqn]; wanted {
+		return "a held request wants the transfer subsystem, whose namespace " +
+			"never goes alone"
+	}
+	if !p.s.pastGrace(nqn) {
+		return "the transfer subsystem goes whole, once its grace has passed"
+	}
+	return ""
+}
+
+// nsChange runs change, an add or a removal of a namespace of subsystem
+// nqn, once no controller of this process can read nqn through this node's
+// own listener, and answers the zero nsHold once it ran, else why the change
+// waits (cnagent.md CN16). A namespace change makes the target send each
+// controller of the subsystem a namespace-change notice, and SPDK's host
+// answers that notice with a Get Log Page it waits for by polling its admin
+// queue on the reactor, up to the admin timeout of 30 s (SPDK v26.09
+// lib/nvme/nvme_ctrlr.c:3638, lib/nvme/nvme_internal.h:190): a host of this
+// process waits there for its own target, which runs on that reactor and
+// never answers, so the node stops for 30 s and the lease of every term it
+// serves is lost. Such a controller's paths into nqn that can be connected
+// are detached first, and the change waits until both sides list them gone
+// (dropSelfPaths). The node's selfPathMu, which an attach of a path to this
+// node's own listener takes too (cloneAttach), is held from the look to the
+// change, so that no such path comes back in between.
+func (p *pass) nsChange(nqn string, change func()) nsHold {
+	p.s.selfPathMu.Lock()
+	defer p.s.selfPathMu.Unlock()
+	if hold := p.dropSelfPaths(nqn); hold.why != "" {
+		return hold
+	}
+	change()
+	return nsHold{}
+}
+
+// nsHold is why a namespace change waits (nsChange, dropSelfPaths), the
+// zero value when nothing holds it. failed says that a call of the look or
+// of the detach did not answer or did not end — a listing, a path's detach,
+// the wait for the paths to go stopped at its bound — whose outcome only a
+// later converge's call learns; else a controller holds the change: one
+// selfPathHolder keeps, a clone source of the pass's pool whose namespace
+// bdev a member view or an lvol of the node reads, or one whose detach
+// found the node's cloneSrcMu held and sent nothing (cloneSrcBusy). A read
+// tests these on its probe (selfPathsHeld).
+type nsHold struct {
+	why    string
+	failed bool
+}
+
+// nsFailed is the nsHold of a call that did not answer or did not end.
+func nsFailed(format string, args ...any) nsHold {
+	return nsHold{why: fmt.Sprintf(format, args...), failed: true}
+}
+
+// selfPath is a controller of this process whose paths read a subsystem
+// through this node's own listener: the controller's name, those paths,
+// their host NQNs, and whole: every path of the controller is one of them,
+// so that their detach is the controller's.
+type selfPath struct {
+	name  string
+	trids []tgt.NvmeTrid
+	hosts []string
+	whole bool
+}
+
+// selfPathsInto are the controllers of ctrls with a path, active or
+// alternate, into subsystem nqn at this node's own listener (isOwnTrid)
+// whose host open admits (selfPathsOpen).
+func (p *pass) selfPathsInto(ctrls []tgt.NvmeController, nqn string,
+	open func(host string) bool) []selfPath {
+	var out []selfPath
+	for _, c := range ctrls {
+		sp := selfPath{name: c.Name}
+		all := 0
+		for _, x := range c.Ctrlrs {
+			for _, trid := range append([]tgt.NvmeTrid{x.Trid}, x.AlternateTrids...) {
+				all++
+				if trid.Subnqn != nqn || !p.isOwnTrid(trid) || !open(x.Host.NQN) {
+					continue
+				}
+				sp.trids = append(sp.trids, trid)
+				if !slices.Contains(sp.hosts, x.Host.NQN) {
+					sp.hosts = append(sp.hosts, x.Host.NQN)
+				}
+			}
+		}
+		if len(sp.trids) > 0 {
+			sp.whole = len(sp.trids) == all
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
+// isOwnTrid reports whether a controller's path goes to this agent's
+// listener: its transport, address and port.
+func (p *pass) isOwnTrid(trid tgt.NvmeTrid) bool {
+	return p.isOwnListener(tgt.ListenAddress{Trtype: trid.Trtype,
+		Traddr: trid.Traddr, Trsvcid: trid.Trsvcid})
+}
+
+// selfPathsOpen reads subsystem nqn afresh and answers which hosts' paths
+// at this node's own listener can be connected to it (selfPathsOpenOf),
+// else why that is not known (a listing that did not answer). The listener
+// and the hosts of a subsystem are added by the pass of its cntlr alone,
+// after its namespaces, so what the answer leaves out stays so until the
+// change is made.
+func (p *pass) selfPathsOpen(nqn string) (func(host string) bool, string) {
+	sub, err := p.tgt.GetSubsystem(p.ctx, nqn)
+	if err != nil {
+		return nil, fmt.Sprintf("the subsystem's listing did not answer: %v", err)
+	}
+	if sub == nil || !slices.ContainsFunc(sub.ListenAddresses, p.isOwnListener) {
+		return p.selfPathsOpenOf(sub, nil), ""
+	}
+	ctrls, err := p.tgt.NvmfSubsystemGetControllers(p.ctx, nqn)
+	if err != nil {
+		return nil, fmt.Sprintf("the subsystem's controllers did not list: %v",
+			err)
+	}
+	return p.selfPathsOpenOf(sub, ctrls), ""
+}
+
+// selfPathsOpenOf answers which hosts' paths at this node's own listener
+// can be connected to subsystem sub, as listed with its controllers ctrls.
+// None can while sub is not listed or has no listener at this agent's
+// address: the target refuses a connect there, and a transfer gets that
+// listener only once its namespace stands (CN17), so that a path that
+// reconnects to a transfer subsystem made again is no reader of its
+// namespace's add. Else a host can that sub admits (any host, or one of its
+// list) or that ctrls lists a controller of (a host taken off the list
+// whose controllers remain).
+func (p *pass) selfPathsOpenOf(sub *tgt.NvmfSubsystem,
+	ctrls []tgt.NvmfController) func(host string) bool {
+	if sub == nil || !slices.ContainsFunc(sub.ListenAddresses, p.isOwnListener) {
+		return func(string) bool { return false }
+	}
+	return func(host string) bool {
+		return sub.AllowAnyHost ||
+			slices.ContainsFunc(sub.Hosts, func(h tgt.NvmfHost) bool {
+				return h.NQN == host
+			}) ||
+			slices.ContainsFunc(ctrls, func(c tgt.NvmfController) bool {
+				return c.Hostnqn == host
+			})
+	}
+}
+
+// ownCloneSrc reports whether controller name is a clone source of the
+// pass's own pool on this node, by its name (common.ParseObjName).
+func (p *pass) ownCloneSrc(name string) bool {
+	n, ok := common.ParseObjName(name)
+	if !ok || n.Kind != common.ObjKindCnCloneSrc || n.ClusterId != p.ids.c ||
+		n.NodeId != p.ids.cn {
+		return false
+	}
+	sp, _ := n.SpId()
+	return sp == p.ids.sp
+}
+
+// dropSelfPaths detaches every path of a controller of this process into
+// subsystem nqn at this node's own listener that can be connected
+// (selfPathsInto, selfPathsOpen), and waits (pollGone) until the
+// controllers' listing shows none and the subsystem lists no controller of
+// their hosts; it answers the zero nsHold then, else why a namespace change
+// of nqn waits. A controller whose every path is such a path is detached
+// whole, and only a clone source's (kind c7) of the pass's own pool, once
+// nothing of the node reads its namespace bdev (cloneSrcDetach): a reader
+// keeps the change waiting, as does a controller of another pool or of any
+// other kind (selfPathHolder), which is looked for before any detach and
+// never touched. Its caller holds selfPathMu.
+func (p *pass) dropSelfPaths(nqn string) nsHold {
+	ctrls, err := p.tgt.BdevNvmeGetControllers(p.ctx, "")
+	if err != nil {
+		return nsFailed("the controllers' listing did not answer: %v", err)
+	}
+	all := func(string) bool { return true }
+	if len(p.selfPathsInto(ctrls, nqn, all)) == 0 {
+		return nsHold{}
+	}
+	open, why := p.selfPathsOpen(nqn)
+	if why != "" {
+		return nsHold{why: why, failed: true}
+	}
+	selfs := p.selfPathsInto(ctrls, nqn, open)
+	if len(selfs) == 0 {
+		return nsHold{}
+	}
+	for _, sp := range selfs {
+		if why := p.selfPathHolder(sp); why != "" {
+			return nsHold{why: why}
+		}
+	}
+	var hosts []string
+	for _, sp := range selfs {
+		hosts = append(hosts, sp.hosts...)
+		if sp.whole {
+			const whole = "controller %s of this node, which reads the " +
+				"subsystem through this node's own listener alone, is not " +
+				"detached"
+			switch reader, gone := p.cloneSrcDetach(sp.name, false); {
+			case gone:
+			case reader == ListingBdevs || reader == ListingViews:
+				return nsFailed(whole+": %s did not answer", sp.name, reader)
+			case reader == cloneSrcBusy:
+				return nsHold{why: fmt.Sprintf(whole+" yet: %s", sp.name, reader)}
+			case reader != "":
+				return nsHold{why: fmt.Sprintf("controller %s of this node reads "+
+					"the subsystem through this node's own listener alone, and "+
+					"%s reads that controller", sp.name, reader)}
+			default:
+				return nsFailed(whole+" yet", sp.name)
+			}
+			continue
+		}
+		for _, trid := range sp.trids {
+			err := p.tgt.BdevNvmeDetachController(p.ctx,
+				tgt.BdevNvmeDetachControllerParams{Name: sp.name,
+					Trtype: trid.Trtype, Adrfam: trid.Adrfam,
+					Traddr: trid.Traddr, Trsvcid: trid.Trsvcid,
+					Subnqn: trid.Subnqn})
+			if err != nil && !tgt.IsNotFound(err) &&
+				!tgt.IsErrno(err, syscall.ENXIO) {
+				return nsFailed("the path of controller %s to this node's own "+
+					"listener is not detached: %v", sp.name, err)
+			}
+		}
+	}
+	slices.Sort(hosts)
+	hosts = slices.Compact(hosts)
+	gone := p.pollGone(func() (bool, error) {
+		ctrls, err := p.tgt.BdevNvmeGetControllers(p.ctx, "")
+		if err != nil {
+			return false, err
+		}
+		return len(p.selfPathsInto(ctrls, nqn, open)) == 0 &&
+			len(hostsWithCtrlrs(p.ctx, p.tgt, nqn, hosts)) == 0, nil
+	})
+	for _, sp := range selfs {
+		p.probe.RefreshCtrlr(sp.name)
+	}
+	if !gone {
+		return nsFailed("the paths of this node's controllers into the " +
+			"subsystem are not gone yet")
+	}
+	slog.InfoContext(p.ctx, msgSelfPathsDropped, slog.String("nqn", nqn),
+		slog.Any("ctrlrs", selfPathNames(selfs)))
+	return nsHold{}
+}
+
+// selfPathHolder is why controller sp, a controller of this process with a
+// path into a subsystem at this node's own listener (selfPathsInto), holds
+// a namespace change of that subsystem with no call that could end it, ""
+// when the change may detach what of it reads the subsystem: a controller
+// whose every path is such a path is kept unless it is a clone source (kind
+// c7) of the pass's own pool, since another pool's pass may open an esnap
+// clone over its bdev between a look and a detach (volCloneLvol,
+// volCloneParent), and a controller of any other kind is never touched.
+func (p *pass) selfPathHolder(sp selfPath) string {
+	switch {
+	case !sp.whole:
+		return ""
+	case !isCloneSrcCtrlr(sp.name):
+		return fmt.Sprintf("controller %s of this node reads the subsystem "+
+			"through this node's own listener alone: not touched", sp.name)
+	case !p.ownCloneSrc(sp.name):
+		return fmt.Sprintf("controller %s of another pool of this node reads "+
+			"the subsystem through this node's own listener alone: not "+
+			"detached outside that pool's pass", sp.name)
+	}
+	return ""
+}
+
+// selfPathsHeld is a read's test of the wait of a namespace add that a
+// controller held (ensureNamespace, cnagent.md CN63), on the read's probe
+// alone: whether a controller with a path into subsystem nqn at this node's
+// own listener that can be connected still holds the change, by the rules
+// dropSelfPaths decides by: a controller selfPathHolder keeps, or a clone
+// source of the pass's pool that reads the subsystem through those paths
+// alone and whose namespace bdev a member view or an lvol of the node reads
+// (cloneSourceReaderIn). A listing that did not answer holds it. The probe
+// lists no subsystem's controllers, so a host taken off the subsystem's
+// list whose controllers remain counts for the converge alone: the read
+// then names the wait, and the converge waits again until the removal of
+// those controllers ends (CN33). A store load that holds a clone source's
+// detach (cloneSrcBusy) shows in no listing: the read names the wait, and
+// the next converge tries the detach again.
+func (p *pass) selfPathsHeld(nqn string) bool {
+	names, err := p.probe.CtrlrNames()
+	if err != nil {
+		return true
+	}
+	ctrls := make([]tgt.NvmeController, 0, len(names))
+	for _, name := range names {
+		c, known := p.probe.Ctrlr(name)
+		if !known {
+			return true
+		}
+		if c != nil {
+			ctrls = append(ctrls, *c)
+		}
+	}
+	sub, known := p.probe.Subsystem(nqn)
+	if !known {
+		return true
+	}
+	for _, sp := range p.selfPathsInto(ctrls, nqn, p.selfPathsOpenOf(sub, nil)) {
+		if p.selfPathHolder(sp) != "" {
+			return true
+		}
+		if !sp.whole {
+			continue
+		}
+		bdevs, err := p.probeBdevs()
+		if err != nil || p.cloneSourceReaderIn(sp.name, false, bdevs,
+			false) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// msgSelfPathsDropped is the record of the paths of this node's own
+// controllers into a subsystem of this process, detached before a namespace
+// change of it.
+const msgSelfPathsDropped = "cn self paths detached before a namespace change"
+
+// selfPathNames are the controllers' names, in order.
+func selfPathNames(selfs []selfPath) []string {
+	out := make([]string, 0, len(selfs))
+	for _, sp := range selfs {
+		out = append(out, sp.name)
+	}
+	return out
 }
 
 // subsystemNote writes a condition of subsystem nqn on its row, a
@@ -812,14 +1301,60 @@ func (p *pass) subsystemNote(nqn string, status pb.ResStatus, details string) {
 // does not name, which has no row.
 const msgHostSideWaits = "cn host side object waits"
 
-// nsParked is whether the request keeps a namespace parked, the effective
-// park the gateway's restore check and bitmap read take too: its suspended
-// flag, or a transfer with auto_suspend naming it (the transfer reads a
-// volume no host writes), unless a clone with auto_resume fills its volume
-// (the destination serves while its clone hydrates).
+// nsParked is the park of a namespace by the request's records alone, the
+// rule GetCnStore's summary, the agent fake and the gateway's restore check
+// take: its suspended flag, or a transfer with auto_suspend
+// naming it (the transfer reads a volume no host writes), unless a clone
+// with auto_resume fills its volume (the destination serves while its clone
+// hydrates). A clone latched for deletion, which the request keeps until its
+// record goes (CN52), fills nothing: it unparks nothing. Every other clone
+// with auto_resume fills its volume here, parented or not: a start the node
+// shows before the record carries it, and a refusal, are the destination's
+// listings, which no record carries. A pass parks by parkedNs, which parks
+// more: only a clone whose copy started and that the pass does not refuse
+// unparks (cnagent.md CN41).
 func nsParked(req *pb.SyncupCntlrRequest, ns *pb.Namespace) bool {
+	return nsParkedBy(req, ns, nil)
+}
+
+// parkedNs is whether the pass keeps a namespace parked (cnagent.md CN41):
+// nsParked, where a clone with auto_resume unparks its destination only
+// once it fills it (cloneUnparks).
+func (p *pass) parkedNs(ns *pb.Namespace) bool {
+	return nsParkedBy(p.req, ns, p.cloneUnparks)
+}
+
+// cloneUnparks reports whether clone c's auto_resume takes its destination
+// out of the park in this pass: its copy started, by its record (parented)
+// or on the node (every slice's lvol an esnap clone of the source,
+// cloneLvolsParented, as CloneInfo.parented reports it), and the pass does
+// not refuse it (pass.cloneRefused, cloneRefusal). A clone not started keeps
+// the park: the primary may yet refuse it, and until its lvols read the
+// source the volume serves only what it holds; a refused clone fills nothing
+// (cnagent.md CN14). The pass decides on its listings as they stand when
+// asked: a converge parks a refused clone's destination in the pass that
+// finds the refusal, and unparks a clone's in the pass whose volumes step
+// gives its lvols their source.
+func (p *pass) cloneUnparks(c *pb.Clone) bool {
+	if c.GetParented() {
+		return true
+	}
+	if p.cloneRefused[c.GetCloneId()] != "" {
+		return false
+	}
+	td := tdOf(p.req, c.GetDstTdId())
+	return td != nil && p.cloneLvolsParented(td.GetTdId()) &&
+		p.cloneRefusal(c, td) == ""
+}
+
+// nsParkedBy is nsParked where a clone with auto_resume, not latched for
+// deletion, unparks its destination only when unparks says so; nil unparks
+// every such clone.
+func nsParkedBy(req *pb.SyncupCntlrRequest, ns *pb.Namespace,
+	unparks func(*pb.Clone) bool) bool {
 	for _, c := range req.GetCloneList() {
-		if c.GetAutoResume() && c.GetDstTdId() == ns.GetTdId() {
+		if c.GetAutoResume() && !c.GetDeleting() &&
+			c.GetDstTdId() == ns.GetTdId() && (unparks == nil || unparks(c)) {
 			return false
 		}
 	}

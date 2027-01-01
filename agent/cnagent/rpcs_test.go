@@ -623,6 +623,15 @@ func (r *rpcsRig) detach(leg uint64) {
 	r.invoke(tgt.MethodBdevAioDelete, map[string]string{"name": r.legBdev(leg)})
 }
 
+// failReads fails the next n reads of a leg's bdev: a superblock read
+// reads slot 0, then slot 1.
+func (r *rpcsRig) failReads(leg uint64, n int) {
+	r.t.Helper()
+	if err := r.h.fake.FailBdevReads(r.legBdev(leg), n); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
 // inspect asks InspectGrp of the data group, with a dry run from the legs
 // given (none: no leg named) passing overrides.
 func (r *rpcsRig) inspect(ctx context.Context, overrides []pb.ForcedStartOverride,
@@ -845,11 +854,19 @@ type rpcsRefusal struct {
 }
 
 // The forced start's dry run: its refusal (a mirror that runs, a given leg
-// no member, not read, with no superblock or another array's), its
-// refusal list (COPY_TARGET for a given new leg; OLDER_LEG for a left-out
-// leg newer than every given one, or not read and healthy while a given
-// one was out, by a given leg's superblock or the last report), each
-// overridden when the request names its kind, and the legs left out.
+// no member or not attached, and the mirror's own: a leg with no
+// superblock or another array's, a fork, a given leg with a slot not read
+// beside other legs, one with neither slot read; a given leg the agent
+// could not read is the mirror's to judge), the legs the mirror refuses by
+// name and leaves out (removed from the array, another array's), the legs
+// it would keep healthy, the mirror's dry runs (given the given legs,
+// force, the group's array UUID, the pool's leg deadline, the term above
+// the held request's revision; none when the agent's own checks refuse),
+// its refusal list (COPY_TARGET for a given new leg; OLDER_LEG for a
+// left-out leg newer than every given one, or not read (a slot of it too)
+// and healthy while a given one was out, by a given leg's superblock or the
+// last report), each overridden when the request names its kind, and the
+// legs left out.
 func TestRpcsInspectDryRun(t *testing.T) {
 	older := pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG
 	copyTarget := pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET
@@ -863,11 +880,62 @@ func TestRpcsInspectDryRun(t *testing.T) {
 		refusal   string
 		list      []rpcsRefusal
 		leftOut   []uint64
+		// refused and kept, when not nil: refused_leg_list's legs and
+		// kept_leg_id_list; verdict, the refused legs' verdict ("": removed
+		// from the array).
+		refused, kept []uint64
+		verdict       string
+		// members, when not nil, checks the reply's members.
+		members func(t *testing.T, ms []*pb.InspectedMember)
 	}{
 		{name: "equal superblocks", prep: func(r *rpcsRig) {
 			r.attach(rpcsLegA, rpcsLegB)
 			r.endMirror(r.mirror("", rpcsLegA, rpcsLegB))
-		}, given: []uint64{rpcsLegA}, leftOut: []uint64{rpcsLegB}},
+		}, given: []uint64{rpcsLegA}, leftOut: []uint64{rpcsLegB},
+			kept: []uint64{rpcsLegA}},
+		{name: "a given leg the array removed", legs: []uint64{rpcsLegA,
+			rpcsLegB, rpcsLegC}, prep: func(r *rpcsRig) {
+			r.attach(rpcsLegA, rpcsLegB, rpcsLegC)
+			name := r.mirror("", rpcsLegA, rpcsLegB, rpcsLegC)
+			r.invoke(tgt.MethodDnvMirrorRemoveLeg, map[string]string{
+				"name": name, "leg": r.legBdev(rpcsLegC)})
+			r.endMirror(name)
+		}, given: []uint64{rpcsLegC, rpcsLegA}, refused: []uint64{rpcsLegC},
+			kept: []uint64{rpcsLegA}, leftOut: []uint64{rpcsLegB, rpcsLegC}},
+		{name: "a given leg the array removed, alone", legs: []uint64{rpcsLegA,
+			rpcsLegB, rpcsLegC}, prep: func(r *rpcsRig) {
+			r.attach(rpcsLegA, rpcsLegB, rpcsLegC)
+			name := r.mirror("", rpcsLegA, rpcsLegB, rpcsLegC)
+			r.invoke(tgt.MethodDnvMirrorRemoveLeg, map[string]string{
+				"name": name, "leg": r.legBdev(rpcsLegC)})
+			r.endMirror(name)
+		}, given: []uint64{rpcsLegC}, refusal: "the mirror refuses the " +
+			"start: start refused: leg was removed from the array: leg",
+			refused: []uint64{}, leftOut: []uint64{rpcsLegA, rpcsLegB}},
+		{name: "a given leg of another array beside one of the group's",
+			legs: []uint64{rpcsLegA, rpcsLegB, rpcsLegC}, prep: func(r *rpcsRig) {
+				r.attach(rpcsLegA, rpcsLegB, rpcsLegC)
+				r.endMirror(r.mirror(common.GrpUuid(testCluster, testSp, 0x77),
+					rpcsLegC))
+				r.endMirror(r.mirror("", rpcsLegA, rpcsLegB))
+			}, given: []uint64{rpcsLegC, rpcsLegA}, refused: []uint64{rpcsLegC},
+			verdict: verdictForeign, kept: []uint64{rpcsLegA},
+			leftOut: []uint64{rpcsLegB, rpcsLegC}},
+		{name: "a fork", req: func(req *pb.SyncupCntlrRequest) {
+			req.Revision = 9
+		}, prep: func(r *rpcsRig) {
+			r.attach(rpcsLegA, rpcsLegB)
+			name := r.mirror("", rpcsLegA, rpcsLegB)
+			r.endMirror(name)
+			for _, l := range []uint64{rpcsLegA, rpcsLegB} {
+				r.invoke(tgt.MethodDnvMirrorStart, tgt.DnvMirrorStartParams{
+					Name: name, Legs: []string{r.legBdev(l)}, Term: 6,
+					LeaseGroup: r.nf.LeaseGroupName(testCluster, testSp),
+					Force:      true})
+				r.endMirror(name)
+			}
+		}, given: []uint64{rpcsLegA, rpcsLegB}, refusal: "the mirror " +
+			"refuses the start: start refused: fork"},
 		{name: "a mirror that runs", prep: func(r *rpcsRig) {
 			r.attach(rpcsLegA, rpcsLegB)
 			r.mirror("", rpcsLegA, rpcsLegB)
@@ -885,7 +953,72 @@ func TestRpcsInspectDryRun(t *testing.T) {
 				older}, list: []rpcsRefusal{{older, "leg 35", true}},
 			leftOut: []uint64{rpcsLegA}},
 		{name: "every leg given", prep: rpcsOutB,
-			given: []uint64{rpcsLegB, rpcsLegA}},
+			given: []uint64{rpcsLegB, rpcsLegA}, kept: []uint64{rpcsLegA}},
+		{name: "a newer leg left out, a slot of it not read", legs: []uint64{
+			rpcsLegA, rpcsLegB, rpcsLegC}, prep: func(r *rpcsRig) {
+			r.attach(rpcsLegA, rpcsLegB, rpcsLegC)
+			name := r.mirror("", rpcsLegA, rpcsLegB, rpcsLegC)
+			r.failLeg(name, rpcsLegC)
+			r.failLeg(name, rpcsLegB)
+			r.endMirror(name)
+			// A's slot 0 holds generation 2, which B's newest equals; its
+			// slot 1 holds generation 3, which alone is read.
+			r.failReads(rpcsLegA, 1)
+		}, given: []uint64{rpcsLegB}, list: []rpcsRefusal{{older,
+			"leg 35, which the start leaves out, holds a newer superblock " +
+				"(term 5, generation 3)", false}},
+			leftOut: []uint64{rpcsLegA, rpcsLegC}, kept: []uint64{rpcsLegB}},
+		{name: "a left-out leg with a slot not read, the slot read older",
+			legs: []uint64{rpcsLegA, rpcsLegB, rpcsLegC}, prep: func(r *rpcsRig) {
+				r.attach(rpcsLegA, rpcsLegB, rpcsLegC)
+				name := r.mirror("", rpcsLegA, rpcsLegB, rpcsLegC)
+				r.failLeg(name, rpcsLegC)
+				r.endMirror(name)
+				// B's slot 0 holds generation 2 and is not read; its slot 1
+				// holds generation 1, older than A's generation 2, which
+				// calls B healthy and C out.
+				r.failReads(rpcsLegB, 1)
+			}, given: []uint64{rpcsLegC, rpcsLegA}, list: []rpcsRefusal{{older,
+				"leg 36, which the start leaves out, is not read and was " +
+					"healthy while leg 37 was out", false}},
+			leftOut: []uint64{rpcsLegB}, kept: []uint64{rpcsLegA},
+			members: func(t *testing.T, ms []*pb.InspectedMember) {
+				b := ms[1]
+				if b.GetLegId() != rpcsLegB || b.GetReadError() !=
+					"superblock slot 0 could not be read" ||
+					!b.GetHasSuperblock() || b.GetSuperblock().GetGeneration() != 1 {
+					t.Errorf("leg B %v, want slot 0 not read, generation 1", b)
+				}
+			}},
+		// The agent's read of A fails on both slots, the mirror's on slot 0
+		// alone: the mirror decides, and a forced start from A alone may use
+		// it.
+		{name: "a given leg not read, a slot of it read by the mirror",
+			prep: func(r *rpcsRig) {
+				r.attach(rpcsLegA, rpcsLegB)
+				r.endMirror(r.mirror("", rpcsLegA, rpcsLegB))
+				r.failReads(rpcsLegA, 3)
+			}, given: []uint64{rpcsLegA}, list: []rpcsRefusal{{older,
+				"leg 36, which the start leaves out, holds a newer superblock",
+				false}}, leftOut: []uint64{rpcsLegB}, kept: []uint64{rpcsLegA}},
+		{name: "a given leg with a slot not read, not alone",
+			prep: func(r *rpcsRig) {
+				r.attach(rpcsLegA, rpcsLegB)
+				r.endMirror(r.mirror("", rpcsLegA, rpcsLegB))
+				r.failReads(rpcsLegA, 3)
+			}, given: []uint64{rpcsLegA, rpcsLegB}, refusal: "the mirror " +
+				"refuses the start: start refused: leg has a superblock slot " +
+				"that could not be read; only a forced start"},
+		{name: "a given leg with neither slot read", prep: func(r *rpcsRig) {
+			r.attach(rpcsLegA, rpcsLegB)
+			r.endMirror(r.mirror("", rpcsLegA, rpcsLegB))
+			r.failReads(rpcsLegA, 4)
+		}, given: []uint64{rpcsLegA}, refusal: "the mirror refuses the " +
+			"start: start refused: leg unreadable (read error, no valid " +
+			"superblock, or newer major version): leg",
+			list: []rpcsRefusal{{older, "leg 36, which the start leaves out, " +
+				"holds a newer superblock", false}},
+			leftOut: []uint64{rpcsLegB}},
 		{name: "a leg of no member", prep: func(r *rpcsRig) {
 			r.attach(rpcsLegA, rpcsLegB)
 			r.endMirror(r.mirror("", rpcsLegA, rpcsLegB))
@@ -897,18 +1030,21 @@ func TestRpcsInspectDryRun(t *testing.T) {
 			r.attach(rpcsLegA, rpcsLegB)
 			r.endMirror(r.mirror("", rpcsLegA, rpcsLegB))
 			r.detach(rpcsLegB)
-		}, given: []uint64{rpcsLegB}, refusal: "the superblock of leg 36 " +
-			"is not read", list: []rpcsRefusal{{older, "leg 35", false}},
+		}, given: []uint64{rpcsLegB}, refusal: "leg 36 is not read: the " +
+			"leg is not attached", list: []rpcsRefusal{{older, "leg 35", false}},
 			leftOut: []uint64{rpcsLegA}},
 		{name: "a given leg with no superblock", prep: func(r *rpcsRig) {
 			r.attach(rpcsLegA, rpcsLegB)
-		}, given: []uint64{rpcsLegA}, refusal: "carries no valid superblock",
+		}, given: []uint64{rpcsLegA}, refusal: "the mirror refuses the " +
+			"start: start refused: leg unreadable (read error, no valid " +
+			"superblock, or newer major version): leg",
 			leftOut: []uint64{rpcsLegB}},
 		{name: "a given leg of another array", prep: func(r *rpcsRig) {
 			r.attach(rpcsLegA, rpcsLegB)
 			r.endMirror(r.mirror(common.GrpUuid(testCluster, testSp, 0x77),
 				rpcsLegA, rpcsLegB))
-		}, given: []uint64{rpcsLegA}, refusal: "superblock of array",
+		}, given: []uint64{rpcsLegA}, refusal: "the mirror refuses the " +
+			"start: start refused: leg belongs to another array: leg",
 			leftOut: []uint64{rpcsLegB}},
 		{name: "a left-out leg of another array", prep: func(r *rpcsRig) {
 			r.attach(rpcsLegA, rpcsLegB)
@@ -984,16 +1120,56 @@ func TestRpcsInspectDryRun(t *testing.T) {
 				legs = []uint64{rpcsLegA, rpcsLegB}
 			}
 			req := rpcsGrpReq(legs...)
+			// The pool's leg deadline, which the mirror's dry run is given:
+			// none of the mirror's own default.
+			const deadlineMs = 1234
+			req.BdevConf.LeaseConf.DeadlineMs = deadlineMs
 			if tc.req != nil {
 				tc.req(req)
 			}
 			r := newRpcsRig(t, req)
 			tc.prep(r)
+			r.h.fake.ResetCalls()
 			reply, err := r.inspect(r.h.ctx, tc.overrides, tc.given...)
 			if err != nil {
 				t.Fatal(err)
 			}
 			dry := reply.GetDryRun()
+			// The mirror is asked, with what the forced start gives, unless
+			// the agent's own checks refuse first.
+			asked := tc.refusal == "" || strings.HasPrefix(tc.refusal, "the mirror")
+			var starts []map[string]any
+			for _, c := range r.h.fake.Calls() {
+				if c.Method == tgt.MethodDnvMirrorStart {
+					starts = append(starts, legsParams(t, c))
+				}
+			}
+			if asked != (len(starts) > 0) {
+				t.Fatalf("the mirror's dry runs %v, want some: %v", starts, asked)
+			}
+			for i, s := range starts {
+				uuid, _ := s["uuid"].(string)
+				if s["dry_run"] != true || s["force"] != true ||
+					s["deadline_ms"] != float64(deadlineMs) ||
+					!strings.EqualFold(uuid, common.GrpUuid(testCluster, testSp,
+						testDataGrp)) ||
+					s["name"] != r.nf.MirrorName(testCluster, testCn, testSp,
+						testDataGrp) ||
+					s["lease_group"] != r.nf.LeaseGroupName(testCluster, testSp) ||
+					s["term"] != float64(max(req.GetRevision(), req.GetTerm())+1) {
+					t.Fatalf("dry run %d: %v", i, s)
+				}
+			}
+			if len(starts) > 0 {
+				var want []any
+				for _, id := range tc.given {
+					want = append(want, r.legBdev(id))
+				}
+				if fmt.Sprint(starts[0]["legs"]) != fmt.Sprint(want) {
+					t.Fatalf("the first dry run's legs %v, want %v",
+						starts[0]["legs"], want)
+				}
+			}
 			if (tc.refusal == "") != (dry.GetRefusal() == "") ||
 				!strings.Contains(dry.GetRefusal(), tc.refusal) {
 				t.Errorf("refusal %q, want %q", dry.GetRefusal(), tc.refusal)
@@ -1012,6 +1188,30 @@ func TestRpcsInspectDryRun(t *testing.T) {
 			if !slices.Equal(dry.GetLeftOutLegIdList(), tc.leftOut) {
 				t.Errorf("left out %v, want %v", dry.GetLeftOutLegIdList(),
 					tc.leftOut)
+			}
+			var refused []uint64
+			verdict := tc.verdict
+			if verdict == "" {
+				verdict = verdictRemoved
+			}
+			for _, x := range dry.GetRefusedLegList() {
+				refused = append(refused, x.GetLegId())
+				if !strings.Contains(x.GetText(), verdict+": leg") {
+					t.Errorf("refused %v, want %q", x, verdict)
+				}
+			}
+			if tc.refused != nil && !slices.Equal(refused, tc.refused) &&
+				len(refused)+len(tc.refused) > 0 {
+				t.Errorf("refused %v, want %v", refused, tc.refused)
+			}
+			if tc.kept != nil && !slices.Equal(dry.GetKeptLegIdList(), tc.kept) {
+				t.Errorf("kept %v, want %v", dry.GetKeptLegIdList(), tc.kept)
+			}
+			if tc.members != nil {
+				tc.members(t, reply.GetMemberList())
+			}
+			if m := r.h.fake.Mutations(); len(m) != 0 {
+				t.Errorf("mutations %v", tgtfake.Methods(m))
 			}
 		})
 	}
@@ -1382,12 +1582,15 @@ func TestRpcsCntlrIoStat(t *testing.T) {
 			r.attach(0x21, 0x23)
 			if err := r.h.fake.AddIO(r.legBdev(0x23), tgtfake.IoStat{
 				BytesRead: 4096, NumReadOps: 1, BytesWritten: 8192,
-				NumWriteOps: 2}); err != nil {
+				NumWriteOps: 2, ReadLatencyTicks: 500,
+				MaxReadLatencyTicks: 500, MinReadLatencyTicks: 500,
+				IoError: map[string]uint32{"failed": 1}}); err != nil {
 				t.Fatal(err)
 			}
 			gate := r.gate(testNs, "", "")
 			if err := r.h.fake.AddIO(gate, tgtfake.IoStat{BytesUnmapped: 1 << 20,
-				NumUnmapOps: 1}); err != nil {
+				NumUnmapOps: 1, NumCopyOps: 2, BytesCopied: 8192,
+				MaxCopyLatencyTicks: 40}); err != nil {
 				t.Fatal(err)
 			}
 			r.h.fake.ResetCalls()
@@ -1405,7 +1608,10 @@ func TestRpcsCntlrIoStat(t *testing.T) {
 				case 0x23:
 					if st.GetReadError() != "" || st.GetBytesWritten() != 8192 ||
 						st.GetNumReadOps() != 1 || st.GetTickRate() == 0 ||
-						st.GetBdevName() != r.legBdev(id) {
+						st.GetBdevName() != r.legBdev(id) ||
+						st.GetReadLatencyTicks() != 500 ||
+						st.GetMinReadLatencyTicks() != 500 ||
+						st.GetIoError()["failed"] != 1 {
 						t.Errorf("leg %x: %v", id, st)
 					}
 				case 0x21:
@@ -1423,7 +1629,8 @@ func TestRpcsCntlrIoStat(t *testing.T) {
 				t.Fatalf("gates %v, want %t", got.GetNsIdToIoStat(), tc.gates)
 			}
 			if ok && (g.GetReadError() != "" || g.GetNumUnmapOps() != 1 ||
-				g.GetBdevName() != gate) {
+				g.GetBdevName() != gate || g.GetNumCopyOps() != 2 ||
+				g.GetMaxCopyLatencyTicks() != 40 || len(g.GetIoError()) != 0) {
 				t.Errorf("gate %v", g)
 			}
 			if m := r.h.fake.Mutations(); len(m) != 0 {
@@ -1450,8 +1657,16 @@ func TestRpcsGetCntlrInfoIoStat(t *testing.T) {
 	if s := ask(false).GetIoStat(); s != nil {
 		t.Errorf("counters with no read asked: %v", s)
 	}
+	if err := r.h.fake.AddIO(r.legBdev(0x21), tgtfake.IoStat{
+		NumWriteOps: 1, WriteLatencyTicks: 70, MaxWriteLatencyTicks: 70,
+		MinWriteLatencyTicks: 70, NumCopyOps: 3,
+		IoError: map[string]uint32{"aborted": 4}}); err != nil {
+		t.Fatal(err)
+	}
 	s := ask(true).GetIoStat()
-	if st := s.GetLegIdToIoStat()[0x21]; st == nil || st.GetReadError() != "" {
+	if st := s.GetLegIdToIoStat()[0x21]; st == nil || st.GetReadError() != "" ||
+		st.GetMaxWriteLatencyTicks() != 70 || st.GetNumCopyOps() != 3 ||
+		st.GetIoError()["aborted"] != 4 {
 		t.Errorf("counters %v", s)
 	}
 }
@@ -1473,7 +1688,7 @@ func TestRpcsNoteInfoBehind(t *testing.T) {
 		pb.MirrorSlotState_MIRROR_SLOT_STATE_OUT
 	f := pb.MirrorSlotState_MIRROR_SLOT_STATE_FILLING
 	st.noteInfo(info(5, 7, slot(rpcsLegA, h), slot(rpcsLegB, o),
-		slot(rpcsLegC, f)), nil)
+		slot(rpcsLegC, f)), nil, nil)
 	want := map[behindKey]mirrorKey{
 		{testDataGrp, rpcsLegB, rpcsLegA}: {5, 7},
 		{testDataGrp, rpcsLegC, rpcsLegA}: {5, 7},
@@ -1481,13 +1696,13 @@ func TestRpcsNoteInfoBehind(t *testing.T) {
 	if !maps.Equal(st.behind, want) {
 		t.Fatalf("behind %v, want %v", st.behind, want)
 	}
-	st.noteInfo(&pb.CntlrInfo{}, nil)
-	st.noteInfo(info(6, 1, slot(rpcsLegB, o)), nil)
+	st.noteInfo(&pb.CntlrInfo{}, nil, nil)
+	st.noteInfo(info(6, 1, slot(rpcsLegB, o)), nil, nil)
 	if !maps.Equal(st.behind, want) || st.lastInfo.GetGrpIdToMirrorInfo()[testDataGrp].
 		GetTerm() != 6 {
 		t.Fatalf("behind %v after the mirror went", st.behind)
 	}
-	st.noteInfo(info(6, 9, slot(rpcsLegA, o), slot(rpcsLegC, h)), nil)
+	st.noteInfo(info(6, 9, slot(rpcsLegA, o), slot(rpcsLegC, h)), nil, nil)
 	want = map[behindKey]mirrorKey{
 		{testDataGrp, rpcsLegB, rpcsLegA}: {5, 7},
 		{testDataGrp, rpcsLegA, rpcsLegC}: {6, 9},

@@ -36,10 +36,19 @@
 #   chain     --img F --name NAME     the blob's md page chain (and its extent pages)
 #   corrupt   --img F --page N --offset K --yes
 #                                     XOR one byte of md page N (rewrites the whole page)
+#   craft     --img F | --out F [--cluster-size N] [--size N] [--md-start N] [--md-len N]
+#             [--used-page-mask-start N] [--used-page-mask-len N] [--used-cluster-mask-start N]
+#             [--used-cluster-mask-len N] [--used-blobid-mask-start N] [--used-blobid-mask-len N]
+#             [--md-page-size N] [--io-unit-size N]
+#                                     a version 3 LVOLSTORE super block with these fields (the
+#                                     defaults: a consistent layout of a clean 64 MiB store) and a
+#                                     valid CRC: written over page 0 of image F (--img), or alone
+#                                     into a new 4096-byte file F (--out); numbers may be hex
 # Extra subcommands (diagnostics): page --img F --page N; selftest [--dir D].
 # root-free and chain also take --blobid ID instead of --name.
 #
-# Every subcommand checks the super block's signature and CRC. find, root-free and chain check
+# Every subcommand that reads an image checks the super block's signature and CRC (craft reads
+# none: it writes a super block over page 0). find, root-free and chain check
 # the CRC of every md page they use and fail with exit 3 on a mismatch; --no-crc turns these
 # CRC failures into warnings.
 #
@@ -862,6 +871,69 @@ def cmd_corrupt(img_path, args):
         img.close()
 
 
+# craft: the fields an option sets, with their defaults. The defaults are the layout
+# spdk_bs_init() writes for a clean 64 MiB store of 1 MiB clusters and 64 md pages: the super
+# block, then one page each for the used-page, used-cluster and used-blobid masks, then md pages.
+CRAFT_FIELDS = (
+    ("cluster_size", 1 << 20), ("size", 64 << 20), ("md_start", 4), ("md_len", 64),
+    ("used_page_mask_start", 1), ("used_page_mask_len", 1),
+    ("used_cluster_mask_start", 2), ("used_cluster_mask_len", 1),
+    ("used_blobid_mask_start", 3), ("used_blobid_mask_len", 1),
+    ("md_page_size", PAGE), ("io_unit_size", PAGE))
+CRAFT_BSTYPE = b"LVOLSTORE"
+
+
+def craft_super(**fields):
+    """A super block page of version 3, bstype LVOLSTORE, clean, super blob at md page 0, with
+    the given fields over CRAFT_FIELDS' defaults and a valid CRC. Raises BsError (refused) for a
+    value that does not fit its field."""
+    f = dict(CRAFT_FIELDS)
+    for k, v in fields.items():
+        if k not in f:
+            raise BsError("craft: unknown field %s" % k, EXIT_REFUSED)
+        if v is not None:
+            f[k] = v
+    raw = bytearray(PAGE)
+    try:
+        struct.pack_into(SUPER_FMT, raw, 0, SIG, 3, PAGE, 1, BLOBID_HIGH_BIT | 0,
+                         f["cluster_size"], f["used_page_mask_start"], f["used_page_mask_len"],
+                         f["used_cluster_mask_start"], f["used_cluster_mask_len"],
+                         f["md_start"], f["md_len"], CRAFT_BSTYPE.ljust(16, b"\0"),
+                         f["used_blobid_mask_start"], f["used_blobid_mask_len"],
+                         f["size"], f["io_unit_size"], f["md_page_size"])
+    except struct.error as e:
+        raise BsError("craft: a value does not fit its field: %s" % e, EXIT_REFUSED)
+    struct.pack_into("<I", raw, CRC_OFF, md_page_crc(raw))
+    return bytes(raw)
+
+
+def cmd_craft(args):
+    raw = craft_super(**{k: getattr(args, k) for k, _ in CRAFT_FIELDS})
+    if args.out is not None:
+        try:
+            with open(args.out, "wb") as f:
+                f.write(raw)
+        except OSError as e:
+            raise BsError("cannot write %s: %s" % (args.out, e.strerror))
+        out("written", args.out)
+    else:
+        if not os.path.exists(args.img):
+            raise BsError("%s does not exist" % args.img, EXIT_REFUSED)
+        img = Image(args.img, write=True)
+        try:
+            if img.size < PAGE:
+                raise BsError("%s is smaller than a page" % args.img, EXIT_REFUSED)
+            img.write(0, raw)
+        finally:
+            img.close()
+        out("written", args.img)
+    sb = parse_super(raw)
+    for k, _ in CRAFT_FIELDS:
+        out(k, getattr(sb, k))
+    out("crc", "0x%08x" % sb.crc)
+    return EXIT_OK
+
+
 # ---------------------------------------------------------------------------
 # offline self test (no SPDK): CRC vectors and a synthetic image with md_page_size 0
 
@@ -1096,6 +1168,30 @@ def cmd_selftest(args):
         check(rc == EXIT_BAD, "super with a bad crc: exit 3")
         rc, kv = _run(["super", "--img", cp, "--no-crc"])
         check(rc == 0 and kv.get("crc_ok") == "0", "super --no-crc: crc_ok=0")
+        # craft: a block alone and over page 0 of an image parses back with its fields and CRC
+        blk = os.path.join(d, "crafted.blk")
+        rc, kv = _run(["craft", "--out", blk, "--cluster-size", "0", "--md-start", "0xfffffff0",
+                       "--md-len", "0x20"])
+        check(rc == 0 and os.path.getsize(blk) == PAGE, "craft --out: one page")
+        with open(blk, "rb") as f:
+            sb = parse_super(f.read())
+        check(sb.signature == SIG and sb.version == 3 and sb.clean == 1 and sb.crc_ok
+              and bstype_str(sb.bstype) == "LVOLSTORE", "craft: version 3, LVOLSTORE, clean, crc ok")
+        check(sb.cluster_size == 0 and sb.md_start == 0xfffffff0 and sb.md_len == 0x20
+              and sb.size == 64 << 20 and sb.used_cluster_mask_start == 2, "craft: fields as given")
+        shutil.copyfile(img, cp)
+        rc, kv = _run(["craft", "--img", cp, "--used-page-mask-len", "0x100001"])
+        check(rc == 0, "craft --img")
+        rc, kv = _run(["super", "--img", cp])
+        check(rc == 0 and kv.get("crc_ok") == "1" and kv.get("used_page_mask_len") == str(0x100001)
+              and kv.get("used_cluster_mask_start") == "2" and kv.get("cluster_size") == str(1 << 20),
+              "craft --img: super reads the fields back, crc ok")
+        rc, kv = _run(["find", "--img", cp, "--name", "lvX"])
+        check(rc == 0 and kv.get("page") == "1", "craft --img: only page 0 written")
+        rc, kv = _run(["craft", "--out", blk, "--md-len", str(1 << 32)])
+        check(rc == EXIT_REFUSED, "craft: a value past 32 bits refused")
+        rc, kv = _run(["craft", "--img", os.path.join(d, "nope.img")])
+        check(rc == EXIT_REFUSED, "craft --img of a missing file: refused")
     finally:
         shutil.rmtree(d, ignore_errors=True)
     out("selftest_failures", len(failures))
@@ -1147,6 +1243,13 @@ def build_parser():
                    help="end in bytes of the filled area (with --fill)")
     p = add("selftest", "offline checks: CRC vectors, synthetic image", need_img=False)
     p.add_argument("--dir", default=None, help="directory for the synthetic image")
+    p = add("craft", "write a super block with chosen fields and a valid CRC", need_img=False)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--img", help="image file whose page 0 the block replaces")
+    g.add_argument("--out", help="new file that receives the block alone")
+    for k, v in CRAFT_FIELDS:
+        p.add_argument("--" + k.replace("_", "-"), dest=k, type=lambda s: int(s, 0), default=None,
+                       help="default %d" % v)
     return ap
 
 
@@ -1165,6 +1268,8 @@ def main(argv=None):
             return cmd_selftest(args)
         if args.cmd == "corrupt":
             return cmd_corrupt(args.img, args)
+        if args.cmd == "craft":
+            return cmd_craft(args)
         img = Image(args.img)
         try:
             return COMMANDS[args.cmd](img, args)

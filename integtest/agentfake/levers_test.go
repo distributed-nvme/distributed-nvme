@@ -625,7 +625,7 @@ func TestParseBehaviorNewLevers(t *testing.T) {
 	    "stores": {"1": {"used_clusters": 7, "used_md_pages": 8,
 	                     "total_md_pages": 9}},
 	    "clones": {"41": {"hydrated": 3, "total": 4, "detached": true,
-	                      "degraded": true}},
+	                      "degraded": true, "parented": true}},
 	    "held_legs": [{"leg_id": 104, "grp_id": 12, "forced_term": 3,
 	                   "forced_generation": 7}],
 	    "term_served": 0, "released": 6, "stack_left": true,
@@ -706,7 +706,7 @@ func TestParseBehaviorNewLevers(t *testing.T) {
 	}
 	if clone := cntlr.Clones[41]; clone.Hydrated == nil ||
 		*clone.Hydrated != 3 || clone.Total == nil || *clone.Total != 4 ||
-		!clone.Detached || !clone.Degraded {
+		!clone.Detached || !clone.Degraded || !clone.Parented {
 		t.Errorf("clones = %+v", cntlr.Clones)
 	}
 	if !slices.Equal(cntlr.HeldLegs, []HeldLeg{{LegId: 104, GrpId: 12,

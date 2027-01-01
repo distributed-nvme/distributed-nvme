@@ -1915,9 +1915,22 @@ fill_region_done(struct dnv_loop *l)
 		barrier_drop(l);
 		if (r->abort == ROP_ABORT_NOSRC && !l->failed) {
 			/* The last healthy leg cannot read this region: the fill cannot
-			 * finish. Stop it; the agent may try again later. */
+			 * finish. Stop it; the agent may try again later. DESIGN 9.3,
+			 * 13: the status says which leg, from which source and where
+			 * (fill_stop), before the leg goes down. */
+			struct dnv_fill_stop *fsp = &m->fill_stop;
+
+			fsp->set = true;
+			snprintf(fsp->target, sizeof(fsp->target), "%s",
+				 leg->bdev_name != NULL ? leg->bdev_name : "");
+			fsp->source_slot = lowest_slot((uint8_t)(r->bad & healthy_mask(m)));
+			fsp->region = l->region;
+			fsp->wall_ms = fill_wall_ms();
+			fsp->count++;
 			SPDK_ERRLOG("mirror %s: no healthy leg could be read for region %" PRIu64
-				    ": stopping the fill of slot %u\n", m->name, l->region, l->slot);
+				    " (source slot %d): stopping the fill of slot %u (%s), stop %" PRIu64
+				    "\n", m->name, l->region, fsp->source_slot, l->slot, fsp->target,
+				    fsp->count);
 			fill_leg_down(l->fs, l->slot, DNV_FAIL_FILL_IO, 0, 0, true);
 		}
 		q = loop_quit_state(l);
@@ -3225,6 +3238,14 @@ mop_probed(struct dnv_fill_mop *mop, struct dnv_leg_probe *p, int rc)
 		rc = -EIO;
 		snprintf(msg, sizeof(msg), "cannot read the superblock area of %s: %s", mop->bdev,
 			 spdk_strerror(-p->read_rc));
+		goto discard;
+	}
+	if (p->slot_unread) {
+		/* DESIGN 9.3, 9.4, 9.6, DESIGN_ISSUES.md 25: the slot that was not
+		 * read may hold the leg's newest superblock. */
+		rc = -EIO;
+		snprintf(msg, sizeof(msg), "cannot read the superblock area of %s: a superblock "
+			 "slot could not be read", mop->bdev);
 		goto discard;
 	}
 	if (p->block_size != m->block_size) {

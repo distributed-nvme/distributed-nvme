@@ -104,8 +104,9 @@
 #     ls_spdk_detach ROLE NAME
 #   faults by packet, in the suite's own nftables table (inet dnvlane_<suite>):
 #     ls_nft_cut_listener TAG ADDR PORT, ls_nft_cut_pair TAG SRC DST PORT,
-#     ls_nft_cut_node TAG ADDR, ls_nft_rule TAG RULE..., ls_nft_undo TAG,
-#     ls_nft_restore, ls_nft_list
+#     ls_nft_cut_node TAG ADDR, ls_nft_cut_from TAG SRC ADDR:PORT...,
+#     ls_nft_rule TAG RULE..., ls_nft_undo TAG, ls_nft_restore, ls_nft_list
+#     ls_nft_hits TAG     the packets each counting rule of TAG dropped
 #   checks:
 #     ls_tgt_listing ROLE, ls_tgt_residue ROLE [ALLOW_RE]
 #     ls_proc_list, ls_proc_residue [ALLOW_RE]
@@ -701,21 +702,49 @@ for line in left:
 sys.exit(1 if left else 0)
 PY
 	;;
-nft) # TABLE add TAG RULE... | del TAG | drop | list: the suite's own table, inet TABLE,
-	# one chain on the input hook (on the loopback every packet passes it once)
+nft) # TABLE add TAG RULE... | cut TAG SRC ADDR:PORT... | del TAG | hits TAG | drop | list:
+	# the suite's own table, inet TABLE, one chain on the input hook (on the loopback every
+	# packet passes it once)
 	command -v nft > /dev/null || { echo "no nft on the lane" >&2; exit 1; }
 	table=$1 op=$2
 	shift 2
+	# table_up: the table and its chain, unless they are there.
+	table_up() {
+		nft list table inet "$table" > /dev/null 2>&1 && return 0
+		nft add table inet "$table" &&
+			nft add chain inet "$table" input '{ type filter hook input priority -10 ; policy accept ; }'
+	}
 	case $op in
 	add)
 		tag=$1
 		shift
-		if ! nft list table inet "$table" > /dev/null 2>&1; then
-			nft add table inet "$table" &&
-				nft add chain inet "$table" input '{ type filter hook input priority -10 ; policy accept ; }' ||
-				exit 1
-		fi
+		table_up || exit 1
 		nft add rule inet "$table" input "$@" comment "\"$tag\""
+		;;
+	cut) # TAG SRC ADDR:PORT...: two counting rules in one transaction, SRC cut from each
+		# listener at one instant (to it, and back from it) and from nothing else
+		tag=$1 src=$2
+		shift 2
+		set1="" sep=""
+		for tr in "$@"; do
+			set1="$set1$sep${tr%:*} . ${tr##*:}"
+			sep=", "
+		done
+		[[ -n $set1 ]] || { echo "nft cut: no listener" >&2; exit 2; }
+		table_up || exit 1
+		{
+			printf 'add rule inet %s input ip saddr %s ip daddr . tcp dport { %s } counter drop comment "%s"\n' \
+				"$table" "$src" "$set1" "$tag"
+			printf 'add rule inet %s input ip daddr %s ip saddr . tcp sport { %s } counter drop comment "%s"\n' \
+				"$table" "$src" "$set1" "$tag"
+		} | nft -f -
+		;;
+	hits) # TAG: the packets of each counting rule of TAG, one number a line, in the
+		# chain's order; nothing when the table or the tag's rules are not there
+		nft list table inet "$table" > /dev/null 2>&1 || exit 0
+		re=${1//./\\.}
+		nft list chain inet "$table" input |
+			sed -n "s/.* counter packets \\([0-9]*\\) bytes [0-9]* .*comment \"$re\"\$/\\1/p"
 		;;
 	del)
 		nft list table inet "$table" > /dev/null 2>&1 || exit 0
@@ -1241,7 +1270,10 @@ ls_dn_agent_start() {
 
 # ls_cn_agent_start ROLE --grpc-port P --tr-port Q [--bin B] [--capacity
 # BYTES] [-- ARG...]: the controller node agent (process agent) of the role,
-# beside its dnv_tgt, as ls_dn_agent_start, with --capacity BYTES (0).
+# beside its dnv_tgt, as ls_dn_agent_start, with --capacity BYTES (0) and the
+# role's address as its leg source address (--leg-src-addr), so that its leg
+# and clone-source connections leave from that address and a drop by the
+# address reaches them; an ARG --leg-src-addr, given after it, wins.
 ls_cn_agent_start() {
 	local role=$1 gport="" tport="" bin=$LS_AGENT_BIN cap=0 dir addr extra=()
 	shift
@@ -1264,7 +1296,7 @@ ls_cn_agent_start() {
 	ls_start "$role" agent --restart -- "$LS_BIN/$bin" cn --capacity "$cap" \
 		--tgt-socket "$dir/tgt.sock" --grpc-network tcp --grpc-address "$addr:$gport" \
 		--tr-type tcp --adr-fam ipv4 --tr-addr "$addr" --tr-svc-id "$tport" \
-		--local-store "$dir/store-agent" "${extra[@]}"
+		--local-store "$dir/store-agent" --leg-src-addr "$addr" "${extra[@]}"
 }
 
 # ls_dn_machine_start ROLE N --grpc-port P0 --tr-port Q0 [--build B]
@@ -1312,16 +1344,22 @@ ls_cn_machine_start() {
 # dn or cn, LS_BIN/LS_AGENT_BIN, as root) against its dnv_tgt, with a
 # settings folder ls_dir/etc that holds the mask, the size and the start-up
 # config the dnv_tgt runs with, and the pool's count as it is; of a disk
-# node, with agent I's (0) image file. Prints the report (JSON); the
-# check's exit status.
+# node, with agent I's (0) image file; of a controller node, with the role's
+# address as its leg source address, as ls_cn_agent_start starts its agent.
+# Prints the report (JSON); the check's exit status.
 ls_node_check() {
-	local role=$1 i=${2:-0} kind dir bin args=()
+	local role=$1 i=${2:-0} kind dir bin addr args=()
 	kind=$(ls_kind "$role") || return 1
 	[[ $kind == dn || $kind == cn ]] || { ls_err "ls_node_check $role: no node check of a $kind"; return 1; }
 	dir=$(ls_dir "$role")
 	bin=$(ls_tgt_info "$role" bin) || { ls_err "ls_node_check $role: no dnv_tgt"; return 1; }
 	ls_helper node_etc "$dir" "$kind" || return 1
-	[[ $kind == dn ]] && args=(--disk "$dir/disk$i.img" --disk-kind aio)
+	if [[ $kind == dn ]]; then
+		args=(--disk "$dir/disk$i.img" --disk-kind aio)
+	else
+		addr=$(ls_addr "$role") || return 1
+		args=(--leg-src-addr "$addr")
+	fi
 	lane_sudo "$LS_BIN/$LS_AGENT_BIN" check "$kind" --tgt-socket "$dir/tgt.sock" \
 		--tgt-binary "$bin" --etc-dir "$dir/etc" --output json "${args[@]}"
 }
@@ -1532,9 +1570,11 @@ ls_nft_cut_listener() {
 
 # ls_nft_cut_pair TAG SRC DST PORT: the packets between the address SRC and
 # the listener at DST:PORT dropped, both ways: SRC cut from that listener
-# alone. Only a connection made from SRC is cut: the kernel host's
-# (--host-traddr) and an SPDK host's (hostaddr) are; a controller node's
-# legs, the agents' and the control plane's dials come from 127.0.0.1.
+# alone. Only a connection made from SRC is cut: a controller node's leg and
+# clone-source connections leave from its role's address (ls_cn_agent_start),
+# as the kernel host's (--host-traddr) and an SPDK host's attached ones
+# (hostaddr) do; the control plane's dials and an SPDK host's discovery come
+# from 127.0.0.1.
 ls_nft_cut_pair() {
 	ls_ipv4 "$2"
 	ls_ipv4 "$3"
@@ -1550,6 +1590,34 @@ ls_nft_cut_node() {
 	ls_ipv4 "$2"
 	ls_nft_rule "$1" ip saddr "$2" ip daddr != "$2" drop &&
 		ls_nft_rule "$1" ip daddr "$2" ip saddr != "$2" drop
+}
+
+# ls_nft_cut_from TAG SRC ADDR:PORT...: every packet from the address SRC to
+# each listener ADDR:PORT, and every packet from each such listener to SRC,
+# dropped by two rules that go in in one nftables transaction: SRC is cut
+# from those listeners at one instant and from nothing else (ls_nft_cut_pair
+# says which connections leave from SRC). Both rules count (ls_nft_hits).
+ls_nft_cut_from() {
+	local tag=$1 src=$2 tr
+	shift 2
+	ls_tag "$tag"
+	ls_ipv4 "$src"
+	(($#)) || lane_die "ls_nft_cut_from $tag $src: no listener"
+	for tr in "$@"; do
+		[[ $tr == *:* ]] || lane_die "'$tr' is no ADDR:PORT"
+		ls_ipv4 "${tr%:*}"
+		ls_portnum "${tr##*:}"
+	done
+	lane_say "nft $LS_TABLE: $src cut from $* ($tag)"
+	ls_helper nft "$LS_TABLE" cut "$tag" "$src" "$@"
+}
+
+# ls_nft_hits TAG: the packets each counting rule of TAG dropped, one number
+# a line, in the rules' order (ls_nft_cut_from's two: from SRC, then to it);
+# nothing when the tag has no such rule or the table is not there.
+ls_nft_hits() {
+	ls_tag "$1"
+	ls_helper nft "$LS_TABLE" hits "$1"
 }
 
 # ls_nft_undo TAG: the rules of TAG taken out.

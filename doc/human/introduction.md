@@ -27,8 +27,9 @@ authenticates its users and decides which storage pools, subsystems and
 hosts serve each of them. dnv promises that layer that a host never reads,
 through the volumes of one storage pool, the data of another storage pool,
 unless that layer exports the data there itself, for example with a
-transfer. Steps that a caller gets wrong and steps that an operator forces
-can break the promise, and [dnv's scope and known
+transfer. Steps that a caller gets wrong, steps that an operator forces
+and a known defect of a disk node's store can break the promise, and
+[dnv's scope and known
 limits](scope.md#3-the-promise-one-pool-never-reads-another-pools-bytes)
 lists them. The promise is about what a host reads through its volumes, not
 about the network or the nodes: it needs a trusted network under dnv and a
@@ -57,10 +58,10 @@ nodes, and one for its controller node. The unit starts it with its role's
 start-up config, which sets what holds for the whole process, such as
 zero-on-allocate, the zeroing of each new cluster of a volume, on for a
 controller node and off for a disk node. The agents of the role drive it through a local socket
-that only root reaches, and each checks its version and its settings
-before it trusts it. The release ships the product build of `dnv_tgt`,
-which carries none of the test calls and test modules of the build the
-suites run.
+that only root reaches, and each checks its version, its build and its
+settings before it trusts it. The release ships the product build of
+`dnv_tgt`, which carries none of the test calls and test modules of the
+build the suites run, and the release's agents take no other build.
 
 Three Go programs make the control plane, with etcd beside them.
 `dnv-gateway` is the API server: it checks every request of an operator,
@@ -236,8 +237,11 @@ A volume takes space in its slices' stores only where it has been written,
 one store cluster, 1 MiB by default, at a time. The worker adds a data group
 to a slice once its store is half full by default, up to the pool's most
 data groups a slice may hold, four by default. A write that needs a new
-cluster of a full store fails at once with Capacity Exceeded; nothing queues
-it ([operations](operations.md#a-pools-space)). A slice's store keeps its
+cluster of a full store waits in its namespace's gate, with every IO of that
+namespace, for the pool's gate hold at most, while the pool can still grow,
+and goes on once the grow lands; when the hold ends first, or the slice
+cannot grow any more, it fails with Capacity Exceeded
+([operations](operations.md#a-pools-space)). A slice's store keeps its
 records in its metadata group, whose size is fixed when the pool is
 created, so a slice holds a bounded number of volumes and snapshots; the
 worker warns once 80 % of that room is in use.
@@ -307,7 +311,9 @@ write only once it is on stable media ([Requirements](#requirements)).
 
 Nothing on a disk node is zeroed, and a disk node's freed extents keep their
 old bytes. No host reads them: the mirror's create writes its superblocks
-over the start of each leg, the store's create zeroes its records' room,
+over the start of each leg and zeros over the first megabyte of each leg's
+data area, where a new slice's store record goes, the store's create zeroes
+its records' room,
 and the store's zero-on-allocate zeroes each new cluster of a volume whole
 before the write that takes it completes, while a volume reads a cluster it
 has not written as zeros.
@@ -317,8 +323,11 @@ not answer within the leg deadline, two seconds by default, and serves on
 the others; it takes a leg that comes back by copying only the regions,
 its units of 8 MiB by default, that the leg missed, and it copies onto a new
 leg only the regions that hold data.
-Any read or write error fails the whole leg. The primary reports each
-mirror's legs, and the worker reads them as the legs' health.
+Any read or write error fails the whole leg while another leg of the group
+is healthy; the group's last healthy leg is never failed, and an error on
+it holds the host's IO instead ([scope](scope.md#8-waits-a-host-can-see)).
+The primary reports each mirror's legs, and the worker reads them as the
+legs' health.
 
 ## Failover
 
@@ -408,12 +417,16 @@ paths:
    in order: it unloads the stores cleanly, stops the mirrors in order,
    which marks their superblocks clean, and lets go of the legs. Then it
    reports its stack released.
-3. The worker waits for that report three seconds at most, then runs the
-   fence round as for a takeover, and the new primary builds its stack.
+3. The worker waits for that report fifteen seconds at most, then runs
+   the fence round as for a takeover, and the new primary builds its
+   stack. The fifteen seconds end before the gates' twenty, and the rest
+   is for the fence round and the promotion; a slow fence round lets the
+   gates fail the held IO with a path error, which the hosts send again on
+   the new path.
    When the old primary reported its release in time and every disk node
    confirmed the fence, the new primary's mirrors start clean and every
    leg is confirmed, so it skips the wait of one lease and the margin, and
-   serves at once. A release slower than three seconds is cut off by the
+   serves at once. A release slower than fifteen seconds is cut off by the
    fence partway: the mirrors were not stopped in order, so the new primary
    waits the lease and the margin, and its mirrors compare every region
    that holds data before their first read there. A disk node that does
@@ -448,7 +461,7 @@ sequenceDiagram
     W->>S: the new fence, to every side at once
     S-->>W: fence confirmed
     W->>N: syncup: you are the primary
-    Note over N: released within 3 s, every leg confirmed:<br/>clean starts, no lease wait
+    Note over N: released within 15 s, every leg confirmed:<br/>clean starts, no lease wait
     N->>H: namespaces ANA optimized
     W->>O: syncup: standby, release in flip
     O->>H: paths inaccessible, queued IO failed with a path error
@@ -607,7 +620,11 @@ The disk node role's memory bounds the legs it serves: about 200 MiB, and for
 each leg served to a controller node of C cores, C + 4 connection queues of
 about 0.8 MiB each, so the default serves about 400 legs to controller nodes
 of one core, fewer than one disk may hold. These are estimates from SPDK's
-structure sizes, not measurements.
+structure sizes, not measurements. A controller node's `dnv_tgt` also takes
+ordinary memory, outside the hugepages, for the pools it is the primary of:
+8 bytes for each store cluster of a volume's size, and 16 for each of a
+snapshot volume's, which adds two lvols, its own and the hidden snapshot of
+its take; 8 MiB for each TiB of volume at the default 1 MiB cluster.
 
 **Cores.** Each `dnv_tgt` polls the cores of its core mask all the time,
 idle or not, so give it cores no other busy program uses; each role takes
@@ -624,21 +641,31 @@ or a block device, which `dnv_tgt` reads through Linux's asynchronous IO. No
 test drives an NVMe drive through SPDK's own driver: that kind runs in unit
 tests only. The disk's logical blocks are 4096 bytes, or 512 bytes with the
 dn agent's `blk4k` setting, which puts the 4 KiB adapter between the disk
-and the store; the agent refuses any other disk and writes nothing to it.
+and the store; on such a disk a whole 4 KiB write rests on the drive
+([scope](scope.md#51-hosts-flushes-and-snapshots)); the agent refuses any
+other disk and writes nothing to it.
 The disk node's store takes the whole disk: whatever it held is lost at the
 disk node's first converge, unless it carries a logical volume store
 already, which the agent never formats over: it takes its own disk node's
 store back and refuses any other. An image file is for tests.
 
-**What dnv does not check, known issues.** A volume tells its hosts that it
-keeps no volatile write cache, so a write it completes must already be on
-the disks' stable media. That rests on the disk nodes' drives, and no
-program of dnv checks any of it:
+**The drives' write cache.** A volume tells its hosts that it keeps no
+volatile write cache, so a write it completes must already be on the
+disks' stable media. The drives must keep no volatile write cache, or keep
+it safe across a power loss and report none, as drives with power-loss
+protection do: a drive that holds a completed write in a volatile cache
+loses it at a power cut, on every leg at once when the legs' machines lose
+power together. The node check reads what each drive reports and fails one
+that reports a volatile write cache: a block device by what the kernel
+reports in its `queue/write_cache`, an NVMe drive that `dnv_tgt` drives
+itself by its controller's volatile write cache bit, and a file not at
+all. Read an NVMe drive's bit before the node preparation binds it
+([operations](operations.md#prepare-a-node)): until its disk node is
+created, the check cannot read it there.
 
-- the drives keep no volatile write cache, or keep it safe across a power
-  loss, as drives with power-loss protection do: a drive that holds a
-  completed write in a volatile cache loses it at a power cut, on every leg
-  at once when the legs' machines lose power together;
+**What dnv does not check, known issues.** The rest of what a write rests
+on is the disk nodes' drives too, and no program of dnv checks it:
+
 - the drives write each 4 KiB block whole at a power cut: the mirror's
   superblocks and the stores' records are written in 4 KiB blocks, and a
   torn one can damage them;
@@ -646,8 +673,9 @@ program of dnv checks any of it:
   cluster of a volume uses it, and without it each first write to a cluster
   sends a whole cluster of zeros to each leg, up to ten times slower in a
   measurement on cloud drives without it;
-- a disk given as a file or as a block device carries no check of the device
-  under it.
+- a disk given as a file carries no check of the device under its file
+  system, its write cache included; nor does a drive that reports no
+  write cache while it keeps one.
 
 A drive outside these requirements is taken with no warning, and so is a
 host outside the requirements on hosts below ([the scope
@@ -660,9 +688,11 @@ settings, before the node joins
 hugepage pool against the roles' memory, the core masks, the `dnv_tgt`
 program and the version and settings of the running process, the queue caps
 against the controller node's cores, for an NVMe drive the IOMMU and its
-binding to vfio-pci, and the disk's block size. It fails a node whose
-`dnv_tgt` or agent cannot work, and warns for a setting the next boot would
-not keep. It reads none of the known issues above. The end-to-end suite runs
+binding to vfio-pci, the disk's block size and its write cache. It fails a
+node whose `dnv_tgt` or agent cannot work, or whose drive reports a
+volatile write cache, unless `--ignore-write-cache` passes that drive with
+a warning, and warns for a setting the next boot would not keep. It reads
+the drives' write cache, and none of the known issues above. The end-to-end suite runs
 it on every node it builds.
 
 **Host names and locations.** Every machine has a host name of its own,
@@ -737,7 +767,7 @@ host beyond its host NQN, a name that any machine can claim. gRPC and
 NVMe/TCP carry plain text, and nothing is encrypted, on the wire or on the
 disks. The table below says who can read what, and [the scope
 page](scope.md#3-the-promise-one-pool-never-reads-another-pools-bytes) says
-what the promise covers and which steps can break it.
+what the promise covers and what can break it.
 
 A host needs to reach only the NVMe/TCP ports of the controller nodes and
 the cdc, which sit on the host network, the one the hosts are on. The rest
@@ -750,7 +780,7 @@ whom, and a firewall example. Deploy dnv on an isolated network you trust.
 
 | Who | What they can read |
 |---|---|
-| A tenant inside a volume, whose programs read and write only through the volume's namespace | Only what was written to that volume, and what the layer above put in it with a snapshot or a clone: a snapshot starts with what its origin held, and a clone with what its source holds. Every other block reads as zeros, whatever the disk holds there. This is the promise, and the scope page lists the steps that can break it. |
+| A tenant inside a volume, whose programs read and write only through the volume's namespace | Only what was written to that volume, and what the layer above put in it with a snapshot or a clone: a snapshot starts with what its origin held, and a clone with what its source holds. Every other block reads as zeros, whatever the disk holds there. This is the promise, and the scope page lists what can break it. |
 | Root on a host, or any machine or Kubernetes pod that reaches an NVMe/TCP port | Every volume whose subsystem lets in a host NQN that it claims, since a host gets in by its NQN alone, with no key: it can read and write those volumes, and the cdc tells it where they are. At a disk node's port, it can read and write the whole leg, old bytes included, when it claims the host NQN the pool's fence names, the one the pool's primary connects with under its current term. At a controller node's port, it can read the origin of a transfer when it claims the host NQN that a cntlr of the destination pool reads it with. These NQNs that dnv makes hold the cluster's id, a hash of the cluster's name and of the moment the cluster was created, and the ids of the pool and the cntlr, so they cannot be worked out from a name alone. But they can be built from the ids, which the gateway shows and etcd holds, and they cross the network in plain text, so whoever reads them can claim them. A machine on the traffic's path also reads the IO itself. |
 | A machine that reaches the gateway, an agent's port or etcd | Every volume, since none of them asks for a login. Through the gateway it can put a host NQN of its own on any subsystem's list, and then read as the row above says. Through a disk node's agent port it can fence the node's legs to a host of its choosing, and read them as the row above says, or remove the node's sides. Through a controller node's agent port it can make the node build, export or remove what it asks. Through etcd it can write any desired state, which the worker then carries out. Through the gateway or etcd it can also delete every volume and every pool, and through the agents' ports the objects of their nodes. |
 | Root on a node | Everything on the node: the raw disk with every side on it, the old bytes of freed extents, the agents' local files, and the node's `dnv_tgt` through its socket, so on a controller node the volumes of every pool whose primary runs there. Nothing on a disk node is zeroed when an extent is freed. Root on a node also reaches the NVMe/TCP ports, and the back network, where the gateway, etcd and the other agents' ports are, so it can do what the second and the third rows say. |
@@ -798,9 +828,11 @@ reading the volume all the while:
   primary serving, its wait of one lease and the margin included.
 - A restart of the cn agent: the host's IO went on, its longest IO 0.01 s.
 
-The smoke test of the dn agent (`integtest/dn_smoke.sh`) ran two disk nodes
+The smoke test of the dn agent (`integtest/dn_smoke.sh`) runs two disk nodes
 in one `dnv_tgt`, with the kernel's NVMe/TCP host connected to a leg of each
-in the place of a primary:
+in the place of a primary, and a third disk node with no leg, whose disk it
+makes fail its reads, so that its disk row reads in error and then OK
+again. The figures are of the first two:
 
 - A restart of a dn agent: the IO to its leg went on, its longest pass of an
   8 MiB write, a flush and a read 0.05 s.
@@ -839,8 +871,13 @@ pool.
 
 **Sizes.** The limits dnv enforces. The Go unit tests hold each limit
 against fakes of the programs around the one they test, its value
-accepted and the next refused; the suites on the test machine stay far
-below most of them, and no run measures dnv at scale.
+accepted and the next refused. The agents' unit tests bring a disk node to
+one side more than a disk node holds and a controller node to one cntlr
+more than it holds, and build a pool of the most slices with the default
+count of data groups, every group a mirror of three legs, on a stand-in
+for `dnv_tgt`; the agents themselves refuse no count, the gateway does.
+The suites on the test machine stay far below most limits, and no run
+measures dnv at scale.
 
 | Limit | Value | Default |
 |---|---|---|
@@ -853,17 +890,19 @@ below most of them, and no run measures dnv at scale.
 | Data groups per slice, the pool's ceiling; one metadata group per slice | 1 to 255 | 4 |
 | Cntlrs per controller node | 256 | — |
 | Sides per disk node | 1024 | — |
-| Leg subsystems per disk node machine, shared by all its disks | 4096 | — |
+| Leg subsystems per disk node machine, shared by all its disks | 4095 at the shipped subsystem limit | — |
 | Thin devices per pool | 1024 | — |
+| A volume's size | at most the pool's slices x the data groups a slice may hold x one data group's data size | — |
 | Subsystems per pool; namespaces per subsystem; hosts per subsystem | 4; 4; 8 | — |
 | Clones; transfers; migrations per pool | 64; 4; 4 | — |
 | Pieces of a clone's list of the source's written clusters, per source slice | 16 | — |
 | Extent size, a power of two | 64 MiB to 1 GiB | 1 GiB |
-| Store cluster, a power of two below the mirror's region | 1 MiB to 64 MiB | 1 MiB |
+| Store cluster, a power of two below the mirror's region | 1 MiB to 32 MiB | 1 MiB |
 | Mirror region, the unit of its copies and compares, a power of two above the cluster | up to 64 MiB | 8 MiB |
 | Stripe unit, a power of two, times the slice count at most 4 MiB | 4 KiB to 1 MiB | 1 MiB, halved until it fits |
 | Metadata room of a slice's store, in pages per hundred clusters of the slice's largest size | 1 to 100 | 10 |
-| Failover timers: lease, leg deadline, margin, gate hold, fixed at the pool's create | held to the rule the pool's create checks, among it: the deadline below the lease, the margin at least the deadline, the hold at most 19 s, and the lease and the hold together below 30 s | 4 s, 2 s, 3 s, 10 s |
+| Clusters a slice's store can grow to, its metadata region and its pool's ceiling of data groups together | 4294967295 | — |
+| Failover timers: lease, leg deadline, margin, gate hold, fixed at the pool's create | lease 1 to 20 s; leg deadline at least 0.5 s and, with 0.1 s more, below 11/16 of the lease; margin at least the leg deadline and a sixteenth of the lease plus 0.5 s, at most 60 s; gate hold 2 to 19 s, the lease and the hold together below 30 s | 4 s, 2 s, 3 s, 10 s |
 | Controller node budget | one extent to 64 TiB, set once per node: a larger `--capacity` is cut to 64 TiB, one smaller than an extent is refused | 64 TiB |
 | Cores of a controller node's `dnv_tgt` | 7 | 1 |
 
@@ -894,11 +933,13 @@ tar xzf dnv-<version>-linux-amd64.tar.gz
 No test runs these two steps on a published release.
 
 The archive unpacks to one folder, `dnv-<version>-linux-amd64`, with
-`dnv_tgt`, the six Go programs, the `LICENSE` file and the `deploy/`
+`dnv_tgt`, the six Go programs, the `LICENSE` file, the
+`THIRD_PARTY_NOTICES` file, with the licenses and copyright notices of
+SPDK, DPDK and ISA-L, which are built into `dnv_tgt`, and the `deploy/`
 directory: the systemd units of the programs, the examples of their
 settings, `dnv_tgt`'s start-up configs and the node preparation script, the
-firewall example, the host's module list, and the CSI driver's image recipe
-and manifests.
+firewall example, the host's
+module list, and the CSI driver's image recipe and manifests.
 
 To build from the repository, clone it where it will stay. The six Go
 programs need Go 1.26.5 or newer and land in `bin/`:
@@ -916,10 +957,10 @@ clones SPDK v26.09 into `dataplane/` and builds it, which takes a while; the
 third links the product build of `dnv_tgt`, the one a release ships, to
 `dataplane/build-rel/product/bin/dnv_tgt`. A built SPDK tree cannot be
 moved, and the build runs no SPDK program. In a clone at a tagged commit,
-`make release` then puts that `dnv_tgt`, the six Go programs, `LICENSE` and
-`deploy/` into the release archive under `_out/`. The hosted CI's release
-job runs these steps in a fresh clone, and builds the archive twice to check
-that both builds give one checksum.
+`make release` then puts that `dnv_tgt`, the six Go programs, `LICENSE`,
+`THIRD_PARTY_NOTICES` and `deploy/` into the release archive under
+`_out/`. The hosted CI's release job runs these steps in a fresh clone, and
+builds the archive twice to check that both builds give one checksum.
 
 ```
 dataplane/scripts/install-deps.sh --yes
@@ -936,9 +977,11 @@ Each Go program prints its version with `--version`, such as `dnv-agent
 too. Go stamps it from the nearest folder, at or above the build's, whose
 `.git` is a directory, so a build in a git worktree carries the commit of the
 clone whose folder holds the worktree, when one does. `dnv_tgt` answers its
-version, the version of its calls and SPDK's version to its agents, which
-refuse a version of the calls they are not built for, and the node check
-prints the version of the running `dnv_tgt`.
+version, the version of its calls, SPDK's version and its build to its
+agents, which refuse a version of the calls they are not built for;
+`dnv-agent` also refuses a `dnv_tgt` that is not the product build, such as
+the test build the suites run. The node check prints the version and the
+build of the running `dnv_tgt`.
 
 etcd is not in the archive. Fetch etcd v3.6.14 for linux-amd64 from
 https://github.com/etcd-io/etcd/releases/tag/v3.6.14, the file

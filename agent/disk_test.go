@@ -219,3 +219,109 @@ func TestDiskSizesReadsSysfsInProcess(t *testing.T) {
 		})
 	}
 }
+
+// TestWriteCacheReadsSysfsInProcess pins the read of a block device's
+// volatile write cache: the number the path names, then queue/write_cache
+// under that number, a whole disk's in its own queue/ and a partition's
+// through "..", read in the agent's own process on a ctx carrying the soft
+// timeout, with no command run. It answers one of the kernel's two texts;
+// a missing file, a text that is neither and a read that fails are errors
+// that name the path, never a value.
+func TestWriteCacheReadsSysfsInProcess(t *testing.T) {
+	const dev = "/dev/disk/by-id/nvme-fake"
+	const dir = "/sys/dev/block/259:3"
+	const partPath = dir + "/partition"
+	const diskWc = dir + "/queue/write_cache"
+	const partWc = dir + "/../queue/write_cache"
+	enoent := func(path string) error {
+		return &fs.PathError{Op: "open", Path: path, Err: syscall.ENOENT}
+	}
+	eio := func(path string) error {
+		return &fs.PathError{Op: "read", Path: path, Err: syscall.EIO}
+	}
+	type file struct {
+		text string
+		err  error
+	}
+	disk := func(wc file) map[string]file {
+		return map[string]file{partPath: {err: enoent(partPath)}, diskWc: wc}
+	}
+	part := func(wc file) map[string]file {
+		return map[string]file{partPath: {text: "1\n"}, partWc: wc}
+	}
+	for _, tc := range []struct {
+		name     string
+		devNoErr error
+		files    map[string]file
+		want     string
+		// wantReads are the reads after the number's.
+		wantReads []string
+		wantErr   string
+	}{
+		{name: "a disk that writes back", files: disk(file{text: "write back\n"}),
+			want: WriteCacheBack, wantReads: []string{partPath, diskWc}},
+		{name: "a disk that writes through", files: disk(file{text: "write through\n"}),
+			want: WriteCacheThrough, wantReads: []string{partPath, diskWc}},
+		{name: "a partition, through its disk", files: part(file{text: "write back\n"}),
+			want: WriteCacheBack, wantReads: []string{partPath, partWc}},
+		{name: "a partition of a disk that writes through", files: part(file{text: "write through"}),
+			want: WriteCacheThrough, wantReads: []string{partPath, partWc}},
+		{name: "no device there", devNoErr: &fs.PathError{Op: "stat", Path: dev, Err: syscall.ENOENT},
+			wantErr: "device number of " + dev},
+		{name: "no write_cache file", files: disk(file{err: enoent(diskWc)}),
+			wantReads: []string{partPath, diskWc}, wantErr: dev + " (259:3) has no " + diskWc},
+		{name: "a text that is neither", files: part(file{text: "write around\n"}),
+			wantReads: []string{partPath, partWc},
+			wantErr:   partWc + ` reads "write around", neither "write back" nor "write through"`},
+		{name: "the read failed", files: disk(file{err: eio(diskWc)}),
+			wantReads: []string{partPath, diskWc}, wantErr: "read " + diskWc},
+		{name: "the partition read failed", files: map[string]file{partPath: {err: eio(partPath)}},
+			wantReads: []string{partPath}, wantErr: "read " + partPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads []string
+			bounded := func(ctx context.Context, what string) {
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) > common.CmdSoftTimeout*time.Second {
+					t.Errorf("%s reached the OsClient without the soft timeout", what)
+				}
+			}
+			oc := &common.FakeOsClient{
+				RunCommandFn: func(_ context.Context, name string, args []string, _ string) (string, string, int, error) {
+					t.Errorf("the write cache read ran %s %q", name, args)
+					return "", "", 0, nil
+				},
+				ReadDevNoFn: func(ctx context.Context, path string) (string, error) {
+					bounded(ctx, "the device-number read")
+					if tc.devNoErr != nil {
+						return "", tc.devNoErr
+					}
+					return "259:3", nil
+				},
+				ReadFileFn: func(ctx context.Context, path string) (string, error) {
+					reads = append(reads, path)
+					bounded(ctx, "the read of "+path)
+					f, ok := tc.files[path]
+					if !ok {
+						t.Errorf("read %s, a path no kernel lays out", path)
+						return "", enoent(path)
+					}
+					return f.text, f.err
+				},
+			}
+			got, err := NewCmd(oc).WriteCache(context.Background(), dev)
+			if strings.Join(reads, "; ") != strings.Join(tc.wantReads, "; ") {
+				t.Errorf("reads = %q, want %q", reads, tc.wantReads)
+			}
+			if tc.wantErr == "" {
+				if err != nil || got != tc.want {
+					t.Fatalf("WriteCache = %q, %v; want %q", got, err, tc.want)
+				}
+				return
+			}
+			if err == nil || got != "" || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("WriteCache = %q, %v; want an error with %q", got, err, tc.wantErr)
+			}
+		})
+	}
+}

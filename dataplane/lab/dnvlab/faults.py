@@ -26,10 +26,15 @@ on the loopback every packet passes it once.
   Firewall.drop_listener(a, p)   ip daddr a tcp dport p drop; ip saddr a tcp sport p drop: the
                                  listener at a:p cut from every peer, and nothing else on the
                                  VM that uses port p (takeover d, whose world has --addrs)
-  Firewall.drop_pair(a, p)       ip saddr a tcp dport p drop; ip daddr a tcp sport p drop: the
-                                 node at address a cut from the listener at port p only; needs
-                                 --addrs (one loopback address per process), else every
-                                 process shares 127.0.0.1 and the rule cuts them all
+  Firewall.drop_pair(a, p)       ip saddr a tcp dport p counter drop; ip daddr a tcp sport p
+                                 counter drop: the node at address a cut from the listener at
+                                 port p only, both ways; needs --addrs (one loopback address
+                                 per process: a CN agent's legs then leave from its own
+                                 address, World.agent_command), else every process shares
+                                 127.0.0.1 and the rule cuts them all
+  Firewall.hits()                {rule: packets} of every counting rule (drop_pair's), from
+                                 one listing of the table (rule_hits): a rule that matched
+                                 nothing shows 0
   Firewall.restore()             delete the table (also at World.close); a table it made that
                                  is still listed after the delete is a problem it returns
 
@@ -275,11 +280,36 @@ def listener_rules(addr, port):
 
 def pair_rules(addr, port):
     """The rules that drop the TCP packets between address addr and the listener at port, in
-    both directions (a node cut from one listener only)."""
+    both directions (a node cut from one listener only). Both count what they drop
+    (Firewall.hits), so that a case tells a rule that matched from one that matched nothing."""
     _check_addr(addr)
     port = int(port)
-    return ['ip saddr %s tcp dport %d drop' % (addr, port),
-            'ip daddr %s tcp sport %d drop' % (addr, port)]
+    return ['ip saddr %s tcp dport %d counter drop' % (addr, port),
+            'ip daddr %s tcp sport %d counter drop' % (addr, port)]
+
+
+_HANDLE = re.compile(r'\s+# handle \d+$')
+
+
+def rule_hits(listing, rule):
+    """The packets the counting rule dropped, read from listing, the text of `nft list table`
+    (or of `nft -a list table`), which lists the rule's word "counter" as "counter packets N
+    bytes M" and nothing else of it changed: N, summed over every line that lists the rule.
+    None when the rule has no counter or the listing does not hold it. Pure."""
+    words = str(rule).split()
+    if words.count('counter') != 1:
+        return None
+    i = words.index('counter')
+    head, tail = ' '.join(words[:i]), ' '.join(words[i + 1:])
+    pat = re.compile('^%scounter packets (\\d+) bytes \\d+%s$'
+                     % (re.escape(head + ' ') if head else '',
+                        re.escape(' ' + tail) if tail else ''))
+    total = None
+    for ln in (listing or '').splitlines():
+        m = pat.match(_HANDLE.sub('', ' '.join(ln.split())))
+        if m:
+            total = (total or 0) + int(m.group(1))
+    return total
 
 
 def _check_addr(addr):
@@ -357,6 +387,17 @@ class Firewall:
     def drop_pair(self, addr, port):
         self._add(pair_rules(addr, port), 'dropping the packets between %s and port %d'
                   % (addr, int(port)))
+
+    def hits(self):
+        """{rule: packets} for every rule of this Firewall that counts, from one listing of the
+        table (rule_hits); packets None for a rule the listing does not hold (the table gone,
+        or a listing that failed). {} and no listing when no rule counts."""
+        counting = [r for r in self.rules if 'counter' in r.split()]
+        if not counting:
+            return {}
+        r = self._run(list_cmd(), check_rc=False)
+        listing = (getattr(r, 'stdout', '') or '') if getattr(r, 'returncode', 1) == 0 else ''
+        return {rule: rule_hits(listing, rule) for rule in counting}
 
     def restore(self):
         """Delete the table (nothing if it is not there: the first call of for_world, after a

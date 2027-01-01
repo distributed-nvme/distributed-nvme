@@ -55,17 +55,18 @@ func TestFailoverEndsAHandoverOfTheNewPrimary(t *testing.T) {
 	}
 }
 
-// TestHandOver: the role moves to the election's candidate with no
-// threshold, the new primary takes the transaction's revision as its term
-// and settles, and the old one becomes a standby whose release_phase is
-// HOLD_SENT and whose demoted_revision is the new term (the term its
-// released report names); SpRev moves once and the discovery records drop
-// nothing.
+// TestHandOver: the role of a primary an operator disabled moves to the
+// election's candidate with no threshold, the new primary takes the
+// transaction's revision as its term and settles, and the old one becomes a
+// standby whose release_phase is HOLD_SENT and whose demoted_revision is the
+// new term (the term its released report names); SpRev moves once and the
+// discovery records drop nothing.
 func TestHandOver(t *testing.T) {
 	env := newOpsEnv(t)
+	env.setCntlrDisabled(opsCntlrA, true)
 	revBefore := env.spRev()
 	if err := HandOver(env.ctx, env.cli, env.cid, opsShard, opsSpId,
-		opsSpName, opsCntlrA, opsCntlrB, nil); err != nil {
+		opsSpName, opsCntlrA, opsCntlrB, opsPrimaryEpoch, nil); err != nil {
 		t.Fatalf("HandOver: %v", err)
 	}
 	term := revBefore + 1
@@ -92,7 +93,9 @@ func TestHandOver(t *testing.T) {
 	}
 }
 
-// TestHandOverPreconditions: every refusal writes nothing.
+// TestHandOverPreconditions: every refusal writes nothing. The rows past
+// the old cntlr's own disable disable it first, so that each reaches its own
+// refusal.
 func TestHandOverPreconditions(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -105,16 +108,24 @@ func TestHandOverPreconditions(t *testing.T) {
 			"old and new cntlr are the same"},
 		{"old not primary", func(*opsEnv) {}, opsCntlrB, opsCntlrA, nil,
 			"old cntlr is not primary"},
+		// The trigger is checked again: a primary an operator enabled again
+		// since the worker's pass keeps the role.
+		{"old enabled", func(*opsEnv) {}, opsCntlrA, opsCntlrB, nil,
+			"old cntlr is not disabled"},
 		// An unhealthy primary is taken over, never handed over: its
 		// release could not be counted on.
 		{"old unhealthy", func(env *opsEnv) {
+			env.setCntlrDisabled(opsCntlrA, true)
 			env.setCntlrErr(opsCntlrA, 1000)
 		}, opsCntlrA, opsCntlrB, nil, "old cntlr is unhealthy"},
 		{"new unhealthy", func(env *opsEnv) {
+			env.setCntlrDisabled(opsCntlrA, true)
 			env.setCntlrErr(opsCntlrB, 1000)
 		}, opsCntlrA, opsCntlrB, nil, "new cntlr is unhealthy"},
-		{"new passed over", func(*opsEnv) {}, opsCntlrA, opsCntlrB,
-			[]uint64{opsCntlrB}, "new cntlr is not the smallest candidate"},
+		{"new passed over", func(env *opsEnv) {
+			env.setCntlrDisabled(opsCntlrA, true)
+		}, opsCntlrA, opsCntlrB, []uint64{opsCntlrB},
+			"new cntlr is not the smallest candidate"},
 		{"sp level suppresses reactions", func(env *opsEnv) {
 			env.setLevel(pb.SpLevel_SP_LEVEL_NO_STORE)
 		}, opsCntlrA, opsCntlrB, nil, "sp level suppresses reactions"},
@@ -124,7 +135,7 @@ func TestHandOverPreconditions(t *testing.T) {
 			tc.setup(env)
 			before := env.storeRev()
 			err := HandOver(env.ctx, env.cli, env.cid, opsShard, opsSpId,
-				opsSpName, tc.oldId, tc.newId, tc.passed)
+				opsSpName, tc.oldId, tc.newId, opsPrimaryEpoch, tc.passed)
 			env.wantNoWrite(err, opHandOver, tc.reason, before)
 		})
 	}
@@ -214,8 +225,9 @@ func TestRepromotePrimaryPreconditions(t *testing.T) {
 // and a primary moved only to NONE.
 func TestSetReleasePhase(t *testing.T) {
 	env := newOpsEnv(t)
+	env.setCntlrDisabled(opsCntlrA, true)
 	if err := HandOver(env.ctx, env.cli, env.cid, opsShard, opsSpId,
-		opsSpName, opsCntlrA, opsCntlrB, nil); err != nil {
+		opsSpName, opsCntlrA, opsCntlrB, opsPrimaryEpoch, nil); err != nil {
 		t.Fatalf("HandOver: %v", err)
 	}
 	set := func(from, to pb.ReleasePhase) (bool, uint64, error) {

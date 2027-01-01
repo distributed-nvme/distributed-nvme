@@ -5,6 +5,7 @@ make -C dataplane pb generates into build/pb), the relay's fences and releases, 
 changes as repairs and migrations, transfers and clones, and the clone bitmaps through the
 stripes."""
 
+import dataclasses
 import os
 import sys
 import unittest
@@ -190,6 +191,16 @@ class CntlrRequests(unittest.TestCase):
         self.assertEqual(q.release, 0)
         self.assertEqual(len(q.leg_id_to_fence), 0)
 
+    def test_a_pools_own_mark_and_hold(self):
+        # a pool of its own growth mark and gate hold carries them; the record keeps them
+        p2 = self.r.create_pool('p2', ['cn_a'], legs=2, data_size=128 * MiB,
+                                low_water_mark_pct=101, hold_ms=3000)
+        q = pbconv.syncup_cntlr(self.r, p2, self.r.cntlr(p2, 'cn_a'), self.relay)
+        self.assertEqual((q.bdev_conf.store_conf.low_water_mark_pct,
+                          q.bdev_conf.lease_conf.hold_ms), (101, 3000))
+        self.assertEqual(self.req().bdev_conf.store_conf.low_water_mark_pct, 50)
+        self.assertEqual(model.Pool(**dataclasses.asdict(p2)).low_water_mark_pct, 101)
+
     def test_every_zero_the_agent_refuses_is_set(self):
         # agent.ValidateBdevConf refuses a zero in any of these
         bc = self.req().bdev_conf
@@ -301,6 +312,15 @@ class CntlrRequests(unittest.TestCase):
         # a mark of another term is not handed on
         self.r.promote(self.p, self.a)
         self.assertFalse(self.group(self.req(), g.id).HasField('forced_start'))
+
+    def test_forced_term(self):
+        """Group.forced_term carries the record's forced term of the group, mark or not."""
+        g = self.p.slices[0].data_groups[0]
+        self.assertEqual(self.group(self.req(), g.id).forced_term, 0)
+        self.r.report(self.p, 'forced_term', g.id, term=4)
+        self.assertEqual(self.group(self.req(), g.id).forced_term, 4)
+        md = self.p.slices[0].md_group
+        self.assertEqual(self.group(self.req(), md.id).forced_term, 0)
 
     def test_lineage_ok(self):
         g = self.p.slices[0].data_groups[0]
@@ -479,7 +499,7 @@ class HostSide(unittest.TestCase):
         q = self.req(self.dst)
         cl = q.clone_list[0]
         self.assertEqual((cl.clone_id, cl.dst_td_id, cl.src_nqn, cl.src_ns_idx),
-                         (c.id, c.id, x.nqn, self.ns.idx))
+                         (c.id, c.id, x.nqn, 1))
         self.assertEqual((cl.src_slice_cnt, cl.src_stripe_unit, cl.src_cluster_size),
                          (1, self.src.stripe_unit, self.src.cluster_size))
         self.assertFalse(cl.HasField('hydrate_conf'))
@@ -495,6 +515,49 @@ class HostSide(unittest.TestCase):
         # a detached clone is gone from both pools' requests
         r.set_clone_detached(self.dst, c.id)
         self.assertEqual(len(self.req(self.dst).clone_list), 0)
+        self.assertEqual(len(self.req(self.src).xfer_id_to_clone_hosts), 0)
+
+    def test_clone_of_an_origin_at_a_second_index(self):
+        """The transfer names its origin's index; a clone of the transfer reads the transfer's
+        one namespace, nsid 1, whatever that index is."""
+        r = self.r
+        w = r.add_volume(self.src, 'v2', 64 * MiB)
+        r.set_volume_created(self.src, w.id, self.src.slices[0].id)
+        n2 = r.add_namespace(self.src, self.ss.id, w.id)
+        self.assertEqual(n2.idx, 2)
+        x = r.add_transfer(self.src, w.id, hosts=[])
+        t = [y for y in self.req(self.src).xfer_list if y.xfer_id == x.id][0]
+        self.assertEqual((t.ori_nqn, t.ori_ns_idx), (self.ss.nqn, 2))
+        c = r.add_clone(self.dst, 'c2', self.src, x.id, {'0': [[0, 4]]})
+        cl = self.req(self.dst).clone_list[0]
+        self.assertEqual((cl.clone_id, cl.src_nqn, cl.src_ns_idx), (c.id, x.nqn, 1))
+
+    def test_clone_parented_and_deleting(self):
+        """The Clone carries the record's parented (the copy started) and deleting (latched for
+        deletion); a deleting clone stays in the destination's request with its source's paths,
+        and its hosts in the source's, until its detach; a clone dropped from the record leaves
+        both, its volume a plain one."""
+        r = self.r
+        x = r.add_transfer(self.src, self.v.id, hosts=[])
+        c = r.add_clone(self.dst, 'c1', self.src, x.id, {'0': [[0, 4]]})
+        cl = self.req(self.dst).clone_list[0]
+        self.assertEqual((cl.parented, cl.deleting), (False, False))
+        r.set_clone_parented(self.dst, c.id)
+        self.assertTrue(self.req(self.dst).clone_list[0].parented)
+        r.latch_clone(self.dst, c.id)
+        q = self.req(self.dst)
+        self.assertEqual([(y.clone_id, y.parented, y.deleting) for y in q.clone_list],
+                         [(c.id, True, True)])
+        self.assertEqual(len(q.clone_id_to_src_paths[c.id].nvme_tr_conf_list), 2)
+        self.assertEqual(len(self.req(self.src).xfer_id_to_clone_hosts[x.id].host_nqn_list),
+                         len(self.dst.cntlrs))
+        r.set_clone_detached(self.dst, c.id)
+        self.assertEqual(len(self.req(self.dst).clone_list), 0)
+        d = r.add_clone(self.dst, 'c2', self.src, x.id, {'0': [[0, 4]]})
+        r.forget_clone(self.dst, d.id)
+        q = self.req(self.dst)
+        self.assertEqual((len(q.clone_list), len(q.clone_id_to_src_paths)), (0, 0))
+        self.assertIn(d.id, [t.td_id for t in q.td_list])
         self.assertEqual(len(self.req(self.src).xfer_id_to_clone_hosts), 0)
 
     def test_transfer_of_a_volume_with_no_namespace(self):

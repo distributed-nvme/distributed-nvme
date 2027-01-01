@@ -141,9 +141,9 @@ func TestPutRepairReadBack(t *testing.T) {
 	mustGet(t, ctx, c.cli, model.RepairKey(cid, ref.Id, "rep0"), &pb.Repair{})
 }
 
-// TestDrainGivesBackRepairs plants a repair on a slice's group, drains the
-// pool through DrainSp, and checks that every DN got back every extent and
-// pointer the records took.
+// TestDrainGivesBackRepairs plants a repair on one of a slice's groups and
+// a migration of a leg of the other, drains the pool through DrainSp, and
+// checks that every DN got back every extent and pointer the records took.
 func TestDrainGivesBackRepairs(t *testing.T) {
 	ctx := testCtx(t)
 	c := plantSmallCluster(t, ctx, true)
@@ -153,15 +153,25 @@ func TestDrainGivesBackRepairs(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("PutRepair: %v", err)
 	}
+	if _, err := PutMigr(ctx, c.cli, c.cl, ref, MigrSpec{
+		Name: "m0", SrcSide: 10, DstDn: 4,
+		State: pb.MigrState_MIGR_STATE_WHOLE,
+	}); err != nil {
+		t.Fatalf("PutMigr: %v", err)
+	}
 	if _, err := SetDeleting(ctx, c.cli, c.cl, ref); err != nil {
 		t.Fatalf("SetDeleting: %v", err)
 	}
 	drain, err := DrainSp(ctx, c.cli, c.cl, ref, 4096)
-	if err != nil || !drain.Deleted || drain.RepairCnt != 1 {
-		t.Fatalf("DrainSp = %+v, %v, want one repair", drain, err)
+	if err != nil || !drain.Deleted || drain.RepairCnt != 1 ||
+		drain.MigrCnt != 1 {
+		t.Fatalf("DrainSp = %+v, %v, want one repair and one migration",
+			drain, err)
 	}
 	mustAbsent(t, ctx, c.cli, model.RepairKey(cid, ref.Id, "rep0"),
 		&pb.Repair{})
+	mustAbsent(t, ctx, c.cli, model.MigrationKey(cid, ref.Id, "m0"),
+		&pb.Migration{})
 	for dnId := uint64(1); dnId <= 5; dnId++ {
 		dn := c.dnConf(t, ctx, dnId)
 		if dn.GetFreeExtCnt() != nodeFree || len(dn.GetSidePtrList()) != 0 {

@@ -173,7 +173,13 @@ R8. The following events MUST be logged, at the level R9 gives, with the
        process (full path) — implemented once inside `LimitedOsClient`;
     9. every call an agent sends to its `dnv_tgt`, or refuses unsent (the
        method, the parameters, how long it took) — implemented once inside
-       the client `agent/tgt` (`dataplane.md` DP17).
+       the client `agent/tgt` (`dataplane.md` DP17);
+    10. every TCP dial made in the caller's own process to test whether an
+        address answers (the address, the source address, the timeout, how
+        long it took) — implemented once inside `LimitedOsClient`;
+    11. every TCP bind made in the caller's own process to test whether the
+        machine holds an address (the address) — implemented once inside
+        `LimitedOsClient`.
 
 R9. Each logging point emits exactly **one** record per operation, on
     completion, so the record can carry the outcome (exit code, error); a
@@ -183,14 +189,12 @@ R9. Each logging point emits exactly **one** record per operation, on
     record additionally carries an `error` attribute holding the error's
     text. The level follows R6. At Debug: a read that succeeded — a file,
     block, proto, modification-time or device-number read, a directory
-    listing, an exclusive open that was granted, an
-    etcd get, range or watch event, a
-    command of the read list, which is `commandReadsOnly`
-    (`common/osclient.go`), a check round's stream message — and a file, proto,
-    modification-time or device-number read, a directory listing or an
-    exclusive open that found its path absent, and a
-    device-number read
-    that found no block
+    listing, an exclusive open that was granted, a dial that connected,
+    a bind that was granted, an etcd get, range or watch event, a command
+    of the read list, which is `commandReadsOnly` (`common/osclient.go`),
+    a check round's stream message — and a file, proto, modification-time
+    or device-number read, a directory listing or an exclusive open that
+    found its path absent, and a device-number read that found no block
     device at its path, since its caller decides by that answer, the CSI
     node plugin's stats call by the second. At Info: a read that failed
     otherwise, every write, every command not on the read list, every
@@ -278,6 +282,13 @@ returned a non-nil error (R9).
   direct` with `path`, `offset`, `length` and "error?" — **never** `data`;
 * an exclusive open made in the caller's own process (`OpenExclusive`)
   logs `os open exclusive` with `path` and "error?";
+* a TCP dial made in the caller's own process (`DialTcp`) logs `os dial`
+  with `address` (the "host:port" dialled), `source` (the local address
+  the dial was bound to, empty when none), `timeout_ms` (the caller's
+  timeout), `duration_ms` (how long the dial took) and "error?";
+* a TCP bind made in the caller's own process to test whether the machine
+  holds an address (`BindTcp`) logs `os bind` with `address` (the IP
+  literal bound) and "error?";
 * a proto read logs `os read proto` and a proto write `os write proto`, each
   with `path`, `size` (the serialized bytes), `data` (the message as
   `PbToLogValue` renders it) and "error?".
@@ -290,7 +301,9 @@ are large, opaque, and may hold arbitrary user data.
 ### The data plane
 
 An agent's records of its work on its `dnv_tgt` are these; the lab reads
-them by name to judge its failover cases (`dataplane/lab/README.md`):
+the call, timeline and fence records by name to judge its failover cases
+(`dataplane/lab/README.md`), and the disk-node smoke reads the probe's
+(`dnagent.md`, Integration test plan):
 
 * every call to `dnv_tgt` logs `tgt rpc` (`tgt.MsgRpc`), whose attributes
   and levels `dataplane.md` DP17 owns;
@@ -309,7 +322,12 @@ them by name to judge its failover cases (`dataplane/lab/README.md`):
   poll to a waiter, `dn fence wait ended` with `outcome` (`confirmed`,
   `superseded`, `ended` or `bound reached`) when that waiter ends, at Warn
   with `error` for an attempt that failed, and `dn fence dropped` when the
-  record is deleted with the last of its pool on the node.
+  record is deleted with the last of its pool on the node;
+* a dn agent's disk probe (`dnagent.md` DN50) logs a change of its verdict
+  alone, each with `cluster_id`, `dn_id` and `bdev` (the disk bdev probed):
+  `dn disk probe failed` at Warn, with `error`, when a failure follows no
+  verdict or a success, and `dn disk probe recovered` at Info when a success
+  follows a failure.
 
 ### Agent start
 
@@ -327,6 +345,13 @@ role's `dnv_tgt` differs from the one its local store saved, and
 answered no instance. A save of the new instance that fails logs `agent
 data plane instance save failed` (`agent.MsgInstanceSaveFailed`) at Warn
 with `error` (`dnagent.md` SH33).
+
+A dn agent whose disk reports a volatile write cache logs `dn disk reports
+a volatile write cache` at Warn, with `disk` and `disk_kind`, once in its
+process: at its start for an `aio` block device, at its first successful
+probe for a `pcie` drive; an `aio` block device whose write cache does not
+read logs `dn disk write cache not read` at Warn with `disk` and `error`
+at its start (`dnagent.md` DN51). The start goes on either way.
 
 ### The store test
 

@@ -84,34 +84,37 @@ func (h *reactHarness) wantMarkRecord(
 }
 
 // TestForcedStartClearedFromTheReport pins AR13's clear: a mark the current
-// primary's latest report shows done — the group's mirror running, started
-// with force at a term at or past the mark's revision, in a report of an
-// observation at the mark's revision or later — is cleared through the op,
-// handed the group's slice and id and the mark's leg and revision, and logged
-// with the revision the op's own STM committed. A report older than the
-// mark, a mirror that does not run, one started with no force or at an older
-// term, no report and a standby's report clear nothing and log nothing; an
-// op that refuses or fails is logged as kept, and a mark the op skips,
-// changed since the snapshot, logs nothing.
+// primary's latest report shows done — the primary reports that its node
+// force-started the group at the mark's revision (grp_id_to_forced_term),
+// in a report of an observation at the mark's revision or later — is
+// cleared through the op, handed the group's slice and id, the mark's leg
+// and revision and the reported term, and logged with the revision the
+// op's own STM committed, whatever the mirror's reading says: running with
+// no force, or no mirror at all. A report older than the mark, a report
+// that names no forced term of the group or another term than the mark's,
+// no report and a standby's report clear nothing and log nothing; an op
+// that refuses or fails is logged as kept, and a mark the op skips, changed
+// since the snapshot, logs nothing.
 func TestForcedStartClearedFromTheReport(t *testing.T) {
 	// due is the data group's mark on leg B in a report at the mark's
 	// revision, which inSyncAll reads with the mirror running, forced, at
-	// the mark's term.
+	// the mark's term, and the group force-started at that term.
 	due := func(t *testing.T) *reactHarness {
 		h := newReactHarness(t, reactFixture(t))
 		withMark(h.dataGrp(), reactDataLegB)
 		h.reportAt(reactMarkRevision)
 		return h
 	}
+	want := model.ForcedStartRef{
+		SliceId: reactSliceId, GrpId: reactDataGrp,
+		LegId: reactDataLegB, Revision: reactMarkRevision,
+		ActedTerm: reactMarkRevision,
+	}
 
 	t.Run("cleared", func(t *testing.T) {
 		h := due(t)
 		h.pass()
 		calls := h.wantOps("clear_forced_start")
-		want := model.ForcedStartRef{
-			SliceId: reactSliceId, GrpId: reactDataGrp,
-			LegId: reactDataLegB, Revision: reactMarkRevision,
-		}
 		if calls[0].mark != want {
 			t.Fatalf("clear = %+v, want %+v", calls[0].mark, want)
 		}
@@ -124,6 +127,37 @@ func TestForcedStartClearedFromTheReport(t *testing.T) {
 		h.wantNoRecord(msgForcedStartKept)
 		h.wantNoSkip()
 	})
+
+	// The reported term is what the clear reads, not the mirror: a mirror
+	// restarted with no force since, or gone, still clears the mark.
+	for _, tc := range []struct {
+		name string
+		arm  func(h *reactHarness)
+	}{
+		{"the mirror running with no force", func(h *reactHarness) {
+			h.setGrpInfo(reactDataGrp, true, reactDataLegA, reactDataLegB)
+			h.setActed(reactDataGrp, 0)
+			h.setForcedTerm(reactDataGrp, reactMarkRevision)
+		}},
+		{"no mirror", func(h *reactHarness) {
+			h.setGrpInfo(reactDataGrp, true, reactDataLegA, reactDataLegB)
+			delete(h.w.cntlrs[reactCntlrA].driver.lastInfo.GrpIdToMirrorInfo,
+				reactDataGrp)
+			h.inSyncAll = false
+			h.setForcedTerm(reactDataGrp, reactMarkRevision)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := due(t)
+			tc.arm(h)
+			h.pass()
+			calls := h.wantOps("clear_forced_start")
+			if calls[0].mark != want {
+				t.Fatalf("clear = %+v, want %+v", calls[0].mark, want)
+			}
+			h.wantMarkRecord(msgForcedStartCleared, reactDataLegB, "")
+		})
+	}
 
 	// A report of an observation at a revision after the mark's clears it
 	// as well, whatever bumps the pool has seen since, and the op is still
@@ -145,22 +179,21 @@ func TestForcedStartClearedFromTheReport(t *testing.T) {
 		name string
 		arm  func(h *reactHarness)
 	}{
+		// The group's forced_term already holds the mark's term, so that
+		// nothing is to be recorded either.
 		{"a report older than the mark", func(h *reactHarness) {
 			h.w.cntlrs[reactCntlrA].driver.infoRev = reactMarkRevision - 1
+			h.dataGrp().ForcedTerm = reactMarkRevision
 		}},
-		{"the mirror not running", func(h *reactHarness) {
+		{"the mirror running forced, no forced term", func(h *reactHarness) {
 			h.setGrpInfo(reactDataGrp, true, reactDataLegA, reactDataLegB)
-			h.w.cntlrs[reactCntlrA].driver.lastInfo.
-				GrpIdToMirrorInfo[reactDataGrp].State =
-				pb.MirrorState_MIRROR_STATE_STARTING
 		}},
-		{"the mirror started with no force", func(h *reactHarness) {
-			h.setGrpInfo(reactDataGrp, true, reactDataLegA, reactDataLegB)
-			h.setActed(reactDataGrp, 0)
-		}},
-		{"the mirror at an older term", func(h *reactHarness) {
+		// Another term than the mark's, one the group's forced_term already
+		// holds, so that nothing is to be recorded either.
+		{"another term", func(h *reactHarness) {
 			h.setGrpInfo(reactDataGrp, true, reactDataLegA, reactDataLegB)
 			h.setActed(reactDataGrp, reactMarkRevision-3)
+			h.dataGrp().ForcedTerm = reactMarkRevision - 3
 		}},
 		{"no report", func(h *reactHarness) {
 			h.inSyncAll = false
@@ -185,6 +218,9 @@ func TestForcedStartClearedFromTheReport(t *testing.T) {
 						GrpIdToMirrorInfo: map[uint64]*pb.MirrorInfo{
 							reactDataGrp: mirror,
 						},
+						GrpIdToForcedTerm: map[uint64]uint64{
+							reactDataGrp: reactMarkRevision,
+						},
 					},
 				},
 			}
@@ -196,6 +232,7 @@ func TestForcedStartClearedFromTheReport(t *testing.T) {
 			h.pass()
 			h.wantOps()
 			h.wantNoRecord(msgForcedStartCleared)
+			h.wantNoRecord(msgForcedTermRecorded)
 			h.wantNoRecord(msgForcedStartKept)
 		})
 	}
@@ -216,12 +253,88 @@ func TestForcedStartClearedFromTheReport(t *testing.T) {
 
 	t.Run("the op skips a changed mark", func(t *testing.T) {
 		h := due(t)
+		h.dataGrp().ForcedTerm = reactMarkRevision
 		h.rops.markSkip = true
 		h.pass()
 		h.wantOps("clear_forced_start")
 		h.wantNoRecord(msgForcedStartCleared)
+		h.wantNoRecord(msgForcedTermRecorded)
 		h.wantNoRecord(msgForcedStartKept)
 	})
+}
+
+// TestForcedTermRecordedFromTheReport pins AR13's record of a group's forced
+// term: a term the current primary's latest report says its node
+// force-started the group at, above the group's forced_term and not above
+// the snapshot's revision, is written through the op, with the mark when
+// the report shows it done, and with no mark when it is withdrawn, handed a
+// zero revision, and logged `forced term recorded` with the op's revision;
+// a reported term at or below the group's forced_term, or above the
+// snapshot's revision, writes nothing.
+func TestForcedTermRecordedFromTheReport(t *testing.T) {
+	t.Run("with the mark", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		withMark(h.dataGrp(), reactDataLegB)
+		h.reportAt(reactMarkRevision)
+		h.pass()
+		calls := h.wantOps("clear_forced_start")
+		if got := calls[0].mark; got.Revision != reactMarkRevision ||
+			got.ActedTerm != reactMarkRevision {
+			t.Fatalf("op = %+v, want the mark and its term", got)
+		}
+		h.wantMarkRecord(msgForcedStartCleared, reactDataLegB, "")
+		rec := h.wantMarkRecord(msgForcedTermRecorded, reactDataLegB, "")
+		if rec["forced_term"] != float64(reactMarkRevision) {
+			t.Fatalf("record %v, want the term %d", rec, reactMarkRevision)
+		}
+	})
+
+	t.Run("the mark withdrawn", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		h.reportAt(reactMarkRevision)
+		h.setForcedTerm(reactDataGrp, reactMarkRevision)
+		h.pass()
+		calls := h.wantOps("clear_forced_start")
+		want := model.ForcedStartRef{
+			SliceId: reactSliceId, GrpId: reactDataGrp,
+			ActedTerm: reactMarkRevision,
+		}
+		if calls[0].mark != want {
+			t.Fatalf("op = %+v, want %+v", calls[0].mark, want)
+		}
+		recs := h.logs.withMsg(msgForcedTermRecorded)
+		if len(recs) != 1 || recs[0]["grp_id"] != float64(reactDataGrp) ||
+			recs[0]["forced_term"] != float64(reactMarkRevision) {
+			t.Fatalf("records = %v, want one naming the group and the term",
+				recs)
+		}
+		h.wantNoRecord(msgForcedStartCleared)
+	})
+
+	for _, tc := range []struct {
+		name string
+		arm  func(h *reactHarness)
+	}{
+		{"the term recorded", func(h *reactHarness) {
+			h.dataGrp().ForcedTerm = reactMarkRevision
+		}},
+		{"a term below the recorded one", func(h *reactHarness) {
+			h.dataGrp().ForcedTerm = reactMarkRevision + 1
+		}},
+		{"a term above the pool's revision", func(h *reactHarness) {
+			h.setForcedTerm(reactDataGrp, reactMarkRevision+1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newReactHarness(t, reactFixture(t))
+			h.reportAt(reactMarkRevision)
+			h.setForcedTerm(reactDataGrp, reactMarkRevision)
+			tc.arm(h)
+			h.pass()
+			h.wantOps()
+			h.wantNoRecord(msgForcedTermRecorded)
+		})
+	}
 }
 
 // TestForcedStartClearWalksEveryGroup pins AR13's walk: every due mark of the
@@ -236,9 +349,9 @@ func TestForcedStartClearWalksEveryGroup(t *testing.T) {
 	calls := h.wantOps("clear_forced_start", "clear_forced_start")
 	for idx, want := range []model.ForcedStartRef{
 		{SliceId: reactSliceId, GrpId: reactMetaGrp, LegId: reactMetaLegB,
-			Revision: reactMarkRevision},
+			Revision: reactMarkRevision, ActedTerm: reactMarkRevision},
 		{SliceId: reactSliceId, GrpId: reactDataGrp, LegId: reactDataLegA,
-			Revision: reactMarkRevision},
+			Revision: reactMarkRevision, ActedTerm: reactMarkRevision},
 	} {
 		if calls[idx].mark != want {
 			t.Fatalf("clear %d = %+v, want %+v", idx, calls[idx].mark, want)
@@ -338,9 +451,11 @@ func TestLegRepairCreateHoldsWhileAForcedStartStands(t *testing.T) {
 		h.wantNoRecord(msgForcedStartCleared)
 
 		// The primary's mirror runs started with force at the mark's term,
-		// leg B HEALTHY: the clear runs, and this pass's snapshot still
-		// holds the mark.
+		// leg B HEALTHY, and the primary reports the group force-started at
+		// that term: the clear runs, and this pass's snapshot still holds
+		// the mark.
 		h.setGrpInfo(reactDataGrp, true, reactDataLegA, reactDataLegB)
+		h.setForcedTerm(reactDataGrp, reactMarkRevision)
 		h.setLegRow(reactDataLegB, pb.ResStatus_RES_STATUS_OK)
 		h.pass()
 		h.wantOps("clear_forced_start")
@@ -349,9 +464,10 @@ func TestLegRepairCreateHoldsWhileAForcedStartStands(t *testing.T) {
 			t.Fatalf("skips = %v, want the hold again", recs)
 		}
 
-		// The clear commits; the primary reports an observation at its
-		// revision, and the create runs.
+		// The clear commits, with the group's forced term; the primary
+		// reports an observation at its revision, and the create runs.
 		h.dataGrp().ForcedStart = nil
+		h.dataGrp().ForcedTerm = reactMarkRevision
 		h.reportAt(reactMarkRevision + 1)
 		h.pass()
 		calls := h.wantOps("clear_forced_start", "create_repair")

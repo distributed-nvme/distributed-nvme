@@ -12,13 +12,15 @@ import (
 	"syscall"
 
 	"github.com/distributed-nvme/distributed-nvme/agent"
+	"github.com/distributed-nvme/distributed-nvme/agent/tgt"
 	"github.com/distributed-nvme/distributed-nvme/common"
 )
 
 // The rows of a disk node's disk: for a pcie disk the IOMMU and the drive's
 // binding to vfio-pci, which dnv-node-prep.sh makes (dataplane.md DP8), and
 // for every disk the block size rule the disk node agent holds the disk to
-// (dnagent.md DN28): 4096-byte blocks, or 512-byte ones under --blk4k.
+// (dnagent.md DN28): 4096-byte blocks, or 512-byte ones under --blk4k; and
+// the disk's volatile write cache (wcache.go).
 
 // pcieAddr is the --disk of a pcie disk in its full form; ok is false when
 // it is no PCI address.
@@ -192,24 +194,33 @@ func (c *checker) driverOf(ctx context.Context, bdf string) string {
 // from dnv_tgt when a controller of the drive is attached there, else from
 // the kernel's namespace while the nvme driver drives it.
 func (c *checker) blockRow(ctx context.Context) Result {
-	res := Result{Name: blockName}
-	disk := c.opts.Disk
-	if disk == "" {
-		res.Level, res.Detail = LevelFail, "no disk named"
-		res.Fix = "pass the disk node agent's --disk, or its --config"
+	if res, bad := c.diskOptsRow(blockName); bad {
 		return res
 	}
-	switch c.opts.DiskKind {
-	case DiskKindAio:
-		return c.aioBlockRow(ctx)
-	case DiskKindPcie:
+	if c.opts.DiskKind == DiskKindPcie {
 		return c.pcieBlockRow(ctx)
 	}
-	res.Level = LevelFail
-	res.Detail = fmt.Sprintf("--disk-kind %q: the kinds are %s and %s",
-		c.opts.DiskKind, DiskKindAio, DiskKindPcie)
-	res.Fix = "pass the disk node agent's --disk-kind"
-	return res
+	return c.aioBlockRow(ctx)
+}
+
+// diskOptsRow is the failure of the disk row name when the options name no
+// disk, or a kind that is neither aio nor pcie; bad is false when they name
+// both.
+func (c *checker) diskOptsRow(name string) (Result, bool) {
+	res := Result{Name: name}
+	switch {
+	case c.opts.Disk == "":
+		res.Level, res.Detail = LevelFail, "no disk named"
+		res.Fix = "pass the disk node agent's --disk, or its --config"
+	case c.opts.DiskKind != DiskKindAio && c.opts.DiskKind != DiskKindPcie:
+		res.Level = LevelFail
+		res.Detail = fmt.Sprintf("--disk-kind %q: the kinds are %s and %s",
+			c.opts.DiskKind, DiskKindAio, DiskKindPcie)
+		res.Fix = "pass the disk node agent's --disk-kind"
+	default:
+		return res, false
+	}
+	return res, true
 }
 
 // wantBlock is the block size the disk must have: 512 bytes under --blk4k,
@@ -324,26 +335,16 @@ func (c *checker) pcieBlockRow(ctx context.Context) Result {
 		return res
 	}
 	if c.info != nil {
-		bdevs, err := c.client.BdevGetBdevs(ctx, "")
+		b, err := c.pcieBdev(ctx, bdf)
 		if err != nil {
 			res.Level = LevelWarn
 			res.Detail = "not read: bdev_get_bdevs: " + err.Error()
 			res.Fix = "read the drive's namespace with bdev_get_bdevs by hand"
 			return res
 		}
-		for _, b := range bdevs {
-			var info nvmeNsInfo
-			if len(b.DriverSpecific) == 0 ||
-				json.Unmarshal(b.DriverSpecific, &info) != nil {
-				continue
-			}
-			for _, p := range info.Nvme {
-				if canon, ok := common.CanonPciAddr(p.PciAddress); ok &&
-					canon == bdf {
-					return c.judgeBlock(fmt.Sprintf("%s (bdev %s)", bdf,
-						b.Name), uint64(b.BlockSize))
-				}
-			}
+		if b != nil {
+			return c.judgeBlock(fmt.Sprintf("%s (bdev %s)", bdf, b.Name),
+				uint64(b.BlockSize))
 		}
 	}
 	if block, ns, ok := c.kernelNsBlock(ctx, bdf); ok {
@@ -358,16 +359,64 @@ func (c *checker) pcieBlockRow(ctx context.Context) Result {
 	return res
 }
 
+// pcieBdev is the namespace bdev of the drive at bdf in the role's dnv_tgt:
+// the bdev one of whose NVMe paths has that PCI address, nil when none has;
+// an error when dnv_tgt's listing failed.
+func (c *checker) pcieBdev(ctx context.Context, bdf string) (*tgt.Bdev,
+	error) {
+	bdevs, err := c.client.BdevGetBdevs(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	for i := range bdevs {
+		b := &bdevs[i]
+		var info nvmeNsInfo
+		if len(b.DriverSpecific) == 0 ||
+			json.Unmarshal(b.DriverSpecific, &info) != nil {
+			continue
+		}
+		for _, p := range info.Nvme {
+			if canon, ok := common.CanonPciAddr(p.PciAddress); ok &&
+				canon == bdf {
+				return b, nil
+			}
+		}
+	}
+	return nil, nil
+}
+
 // kernelNsBlock reads the logical block size of namespace 1 of the drive at
-// bdf while the nvme driver drives it: the first namespace 1 among the
-// drive's controllers in sysfs, the visible block device (nvme0n1) or its
-// path device under native multipath (nvme0c0n1).
+// bdf while the nvme driver drives it (kernelNsQueue).
 func (c *checker) kernelNsBlock(ctx context.Context, bdf string) (uint64,
 	string, bool) {
+	text, ns, ok := c.kernelNsQueue(ctx, bdf, "logical_block_size",
+		func(text string) bool {
+			block, err := strconv.ParseUint(text, 10, 64)
+			return err == nil && block != 0
+		})
+	if !ok {
+		return 0, "", false
+	}
+	block, _ := strconv.ParseUint(text, 10, 64)
+	return block, ns, true
+}
+
+// kernelNsQueue reads the file name of the queue/ directory of namespace 1
+// of the drive at bdf while the nvme driver drives it: of the first
+// namespace 1 among the drive's controllers in sysfs, the visible block
+// device (nvme0n1) or its path device under native multipath (nvme0c0n1),
+// whose file reads a text, whitespace-stripped, that accept takes. It
+// answers the text and the namespace; ok is false when none does.
+func (c *checker) kernelNsQueue(
+	ctx context.Context,
+	bdf string,
+	name string,
+	accept func(text string) bool,
+) (string, string, bool) {
 	ctrlDir := devDir(bdf) + "/nvme"
 	ctrls, _, err := c.readDir(ctx, ctrlDir)
 	if err != nil {
-		return 0, "", false
+		return "", "", false
 	}
 	for _, ctrl := range ctrls {
 		entries, _, err := c.readDir(ctx, ctrlDir+"/"+ctrl)
@@ -379,17 +428,16 @@ func (c *checker) kernelNsBlock(ctx context.Context, bdf string) (uint64,
 				continue
 			}
 			text, there, err := c.readFile(ctx,
-				ctrlDir+"/"+ctrl+"/"+e+"/queue/logical_block_size")
+				ctrlDir+"/"+ctrl+"/"+e+"/queue/"+name)
 			if err != nil || !there {
 				continue
 			}
-			block, err := strconv.ParseUint(strings.TrimSpace(text), 10, 64)
-			if err == nil && block != 0 {
-				return block, e, true
+			if text = strings.TrimSpace(text); accept(text) {
+				return text, e, true
 			}
 		}
 	}
-	return 0, "", false
+	return "", "", false
 }
 
 func errText(err error) string {

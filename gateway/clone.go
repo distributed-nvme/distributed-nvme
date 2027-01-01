@@ -161,12 +161,13 @@ func cloneCreateChecks(
 // it: a pool created again under the same name starts its SpRev at one, so
 // its revision alone could match the plan's.
 //
-// One of the section's rules is deliberately NOT enforced here. The
-// destination td MUST be empty, freshly created and never written ([D3]): a
-// cluster the source does not hold is not copied, so it reads the
-// destination's own data, which is zeros only in a volume that was never
-// written. The CP cannot see whether a td was written, so that stays a
-// documented-unverifiable contract.
+// Two of the section's preconditions are deliberately NOT checked here. The
+// destination td MUST be empty, freshly created and never written ([D3]), and
+// the source's size MUST be the destination's. The CP can see neither
+// whether a td was written nor the size of a source of another cluster, so
+// the primary checks both: it refuses such a clone with an ERROR row on the
+// clone's source (RES_REASON_CLONE_REFUSED), copies nothing, and builds the
+// volume as one with no clone, until the clone is deleted with force.
 //
 // A source that is a transfer of a pool of this cluster has its pool's
 // SpRev bumped beside this pool's (cloneSrcPool): the source pool's primary
@@ -412,16 +413,21 @@ type clonePhase1 struct {
 // cluster copied (checkCloneHydrated). An unreachable agent is
 // FAILED_PRECONDITION for exactly the same reason (architecture.md,
 // Clones): silence is not proof. force = true skips the whole check and is
-// how an operator abandons a clone whose source is gone.
+// how an operator abandons a copy: the latched clone stays in the cntlrs'
+// requests, the primary detaches the volume from its source without the
+// final check, so the volume keeps the clusters copied and reads zeros in
+// the others, and the clone's record goes once the primary has reported
+// that detach, or once the volume itself is deleted (dnv-worker.md CLD14).
 //
 // The deciding STM also resumes the destination's namespaces: architecture.md,
 // Transfer + clone = cross-SP live migration, has them
 // suspended (created that way, or flipped) before the clone is made, and the
 // clone record is the only thing that remembers why. The resume rides the
 // LATCH (CLD4), not the final STM that removes the clone: clearing `suspended`
-// in the same transaction that sets `deleting` makes it and CLD5's fan-out
-// exclusion arrive in one SpRev bump, hence one syncup. Deferred to the end of
-// the drain, the namespace would sit ANA-inaccessible for the whole teardown.
+// in the same transaction that sets `deleting` makes it and the deleting flag
+// of CLD5's requests arrive in one SpRev bump, hence one syncup. Deferred to
+// the end of the drain, the namespace would sit ANA-inaccessible for the
+// whole teardown.
 func (s *Server) DeleteClone(
 	ctx context.Context,
 	req *pb.DeleteCloneRequest,
@@ -463,12 +469,14 @@ func (s *Server) DeleteClone(
 		if clone.GetDeleting() {
 			// CLD3: already latched ⇒ OK here, BEFORE the primary is resolved
 			// and before any agent call. Two reasons, and the first is not an
-			// optimization: after the latch the CN has torn the clone down,
-			// so `GetCntlrInfo` no longer reports it and a hydration check
-			// would wedge every repeat delete in FAILED_PRECONDITION for
-			// ever. The second is SPD3's: a second bump would only force a
-			// pointless re-resolve. The token check above has already run, so
-			// a client that lost the race sees ABORTED rather than OK.
+			// optimization: a clone latched with force reports no detach
+			// until the primary has detached its volume, which may wait long
+			// on the source or the primary, and once it has, the drain takes
+			// its record, so a hydration check would answer a repeat delete
+			// FAILED_PRECONDITION all that time. The second is SPD3's: a
+			// second bump would only force a pointless re-resolve. The token
+			// check above has already run, so a client that lost the race
+			// sees ABORTED rather than OK.
 			phase1.Latched = true
 			return nil
 		}

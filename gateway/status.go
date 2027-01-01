@@ -430,15 +430,40 @@ func (r *statusRead) readPool(ctx context.Context, name string) statusPool {
 		state:    state,
 		cc:       r.cc,
 		readTime: r.readTime,
+		standbys: map[uint64]*statusReport{},
 		dnRoom: func(extCnt uint64, legs int) (bool, error) {
 			return r.dnRoom(ctx, extCnt, legs)
 		},
 		ended: func() bool { return ctx.Err() != nil },
 	}
 	in.primaryId, in.primary, _ = primaryCntlrOf(state)
+	// The primary's report, and each enabled standby's with no health
+	// epoch, the candidates of the failover (standbyRows), read at once.
+	var wg sync.WaitGroup
 	if in.primary != nil {
-		in.report = r.callPrimary(ctx, state, in.primaryId, in.primary)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			in.report = r.callPrimary(ctx, state, in.primaryId, in.primary)
+		}()
 	}
+	var standbyMu sync.Mutex
+	for _, cntlrId := range state.Conf.GetCntlrIdList() {
+		cntlr, ok := state.Cntlrs[cntlrId]
+		if !ok || cntlr.GetPrimary() || cntlr.GetDisabled() ||
+			cntlr.GetErrEpoch() != 0 {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got := r.callPrimary(ctx, state, cntlrId, cntlr)
+			standbyMu.Lock()
+			in.standbys[cntlrId] = got
+			standbyMu.Unlock()
+		}()
+	}
+	wg.Wait()
 	if err := ctx.Err(); err != nil {
 		// The pool's time ran out in its calls: the name read is not made,
 		// and its row says so, as a kept first pool's rows must (GW20).
@@ -632,7 +657,10 @@ type statusInput struct {
 	primaryId uint64
 	primary   *pb.Cntlr
 	report    *statusReport
-	dnRoom    func(extCnt uint64, legs int) (bool, error)
+	// standbys are the reports of the enabled standbys with no health
+	// epoch, by cntlr id (standbyRows).
+	standbys map[uint64]*statusReport
+	dnRoom   func(extCnt uint64, legs int) (bool, error)
 	// ended says whether the read's own deadline has ended the pool's
 	// work (readPools), for a read whose error then is the read's, not
 	// the store's or an agent's.
@@ -659,6 +687,7 @@ const (
 	rankSliceRow
 	rankGrow
 	rankCntlr
+	rankStandby
 	rankLeg
 	rankGroupRow
 	rankGroup
@@ -681,6 +710,7 @@ func statusPoolRows(in *statusInput) []statusRow {
 	b.poolRows()
 	info := b.reportRows()
 	b.healthAndLegRows(info)
+	b.standbyRows()
 	if info != nil {
 		b.groupRows(info)
 		b.spaceAndGrowRows(info)
@@ -1043,6 +1073,89 @@ func (b *statusBuilder) healthAndLegRows(info *pb.CntlrInfo) {
 	}
 }
 
+// standbyRows are the candidate standbys whose latest report lists every leg
+// of a group unreached (model.UnreachedGroups), one row per such group: the
+// failover passes over them while another candidate stands, once two of
+// their reports in a row read so (dnv-worker.md AR5), so a row after one
+// such report can name a standby the failover would still choose. Of the
+// others, or of all where every one reaches no leg of some group, each whose
+// report lists more unreached legs (model.UnreachedLegs) than another's gives
+// one row too: the failover passes over it, by the legs two of its reports
+// in a row list. The read compares the standbys AR5 would, but for three of
+// its tests: a standby whose agent refuses its syncups, which only the
+// worker knows, is compared, one report stands for two, and the controller
+// nodes' health epochs, by which AR5 passes over a standby on a node that
+// has one while a candidate on a well node stands, are not read, so a row
+// can name a standby the failover would still choose. A standby whose call
+// failed, whose reply carries no report, answers unknown object or starting,
+// or whose report says its sweep left a stack gives no row: AR5 passes over
+// the last two before it compares, and the others carry nothing to compare.
+func (b *statusBuilder) standbyRows() {
+	state := b.in.state
+	var poolSlices []*pb.Slice
+	for _, sliceId := range state.Conf.GetSliceIdList() {
+		if slice, ok := state.Slices[sliceId]; ok {
+			poolSlices = append(poolSlices, slice)
+		}
+	}
+	groups := model.PoolGroups(poolSlices)
+	unreached := map[uint64]int{}
+	var reach, all []uint64
+	for _, cntlrId := range sortedIds(b.in.standbys) {
+		rep := b.in.standbys[cntlrId]
+		if rep == nil || rep.err != nil || rep.reply == nil {
+			continue
+		}
+		info := rep.reply.GetCntlrInfo()
+		code := rep.reply.GetAgentReply().GetCode()
+		if info == nil || info.GetStackLeft() ||
+			code == common.ReplyCodeUnknownObject ||
+			code == common.ReplyCodeStarting {
+			continue
+		}
+		unreached[cntlrId] = len(model.UnreachedLegs(info, groups))
+		all = append(all, cntlrId)
+		grpIds := model.UnreachedGroups(info, groups)
+		if len(grpIds) == 0 {
+			reach = append(reach, cntlrId)
+		}
+		for _, grpId := range grpIds {
+			b.add(rankStandby, &pb.StatusRow{
+				Kind:   pb.StatusKind_STATUS_KIND_STANDBY,
+				Object: cntlrObject(cntlrId, state.Cntlrs[cntlrId]),
+				Text: fmt.Sprintf("reaches no leg of group %d: the "+
+					"failover passes over it while another candidate "+
+					"stands", grpId),
+				CntlrId: cntlrId,
+				GrpId:   grpId,
+			})
+		}
+	}
+	cands := reach
+	if len(cands) == 0 {
+		cands = all
+	}
+	if len(cands) < 2 {
+		return
+	}
+	fewest := unreached[cands[0]]
+	for _, cntlrId := range cands[1:] {
+		fewest = min(fewest, unreached[cntlrId])
+	}
+	for _, cntlrId := range cands {
+		if n := unreached[cntlrId]; n > fewest {
+			b.add(rankStandby, &pb.StatusRow{
+				Kind:   pb.StatusKind_STATUS_KIND_STANDBY,
+				Object: cntlrObject(cntlrId, state.Cntlrs[cntlrId]),
+				Text: fmt.Sprintf("reaches fewer legs than another "+
+					"candidate, %d unreached to %d: the failover passes "+
+					"over it", n, fewest),
+				CntlrId: cntlrId,
+			})
+		}
+	}
+}
+
 // stateGrpOfSide is the slice and the group of the pool's slices whose leg
 // holds sideId, zeros when none does.
 func stateGrpOfSide(state *model.SpState, sideId uint64) (uint64, uint64) {
@@ -1125,7 +1238,18 @@ func (b *statusBuilder) legRow(
 		if kind == pb.StatusKind_STATUS_KIND_NONE {
 			kind = pb.StatusKind_STATUS_KIND_HEALTH
 		}
-		parts = append(parts, "health epoch set on the leg")
+		text := "health epoch set on the leg"
+		if migrName := b.wholeMigrationOf(leg); migrName != "" {
+			// The mirror took the leg out when the migration's replace
+			// made the new leg whole, so the worker stamps its epoch
+			// (dnv-worker.md HL2); the finish, the operator's or the
+			// worker's ahead of the leg's repair (AR8), ends it.
+			text = fmt.Sprintf("health epoch set on the leg: it left the "+
+				"mirror when migration %q became whole; migr finish ends "+
+				"it, or the worker does once the leg is due for repair",
+				migrName)
+		}
+		parts = append(parts, text)
 		older(epochAge(b.in.readTime, leg.GetErrEpoch()))
 	}
 	var sideIds []string
@@ -1172,6 +1296,20 @@ func (b *statusBuilder) legRow(
 		out.AddrPort = sides[0].GetAddrPort()
 	}
 	b.add(rankLeg, out)
+}
+
+// wholeMigrationOf is the name of the WHOLE migration of the snapshot whose
+// source side is a side of leg, "" when none is.
+func (b *statusBuilder) wholeMigrationOf(leg *pb.Leg) string {
+	state := b.in.state
+	for _, name := range state.Conf.GetMigrNameList() {
+		migr, ok := state.Migrs[name]
+		if ok && migr.GetState() == pb.MigrState_MIGR_STATE_WHOLE &&
+			legHoldsSide(leg, migr.GetSrcSideId()) {
+			return name
+		}
+	}
+	return ""
 }
 
 // legRowListed says whether a leg's report row is listed: it reads ERROR,
@@ -1222,16 +1360,40 @@ func legRowText(info *pb.CntlrInfo, row *pb.ResInfo, legId uint64) string {
 }
 
 // groupRows are the groups' rows: a group's mirror row of the report that
-// reads ERROR, its typed reading (a running mirror not whole, unless every
-// leg of its list the mirror does not hold healthy has a row of its own,
-// which says more; a scrub that found mismatching regions) and its marks in
-// etcd.
+// reads ERROR, or that waits for a leg of the group's last forced start
+// (RES_REASON_BELOW_FORCED_TERM); its typed reading (a running mirror not
+// whole, unless every leg of its list the mirror does not hold healthy has a
+// row of its own, which says more; a fill that stopped for want of a
+// readable source while its leg, one the group still fills
+// (fillsForGroup), waits on that stop (fillStopWaits); a scrub that found
+// mismatching regions) and its marks in etcd.
 func (b *statusBuilder) groupRows(info *pb.CntlrInfo) {
 	b.eachGroup(func(grp *pb.Group, sliceId uint64, where string) {
 		grpId := grp.GetGrpId()
 		object := fmt.Sprintf("group %d (%s)", grpId, where)
 		row, haveRow := info.GetGrpIdToMirror()[grpId]
-		if haveRow && row.GetStatus() == pb.ResStatus_RES_STATUS_ERROR {
+		if haveRow &&
+			row.GetReason() == pb.ResReason_RES_REASON_BELOW_FORCED_TERM {
+			// The agent passes the start the larger of the group's forced
+			// term and its own made file's, so the row names that.
+			term := max(grp.GetForcedTerm(),
+				info.GetGrpIdToForcedTerm()[grpId])
+			b.used[statusRowKey{"grp", grpId}] = true
+			b.add(rankGroup, &pb.StatusRow{
+				Kind:   pb.StatusKind_STATUS_KIND_GROUP,
+				Object: object,
+				Status: statusOf(row.GetStatus()),
+				Reason: row.GetReason(),
+				Text: fmt.Sprintf("the attached legs are older than the "+
+					"group's last forced start (term %d): it waits for a "+
+					"leg that start kept; bring such a leg back, or force a "+
+					"start from the legs that are there", term),
+				Age:     b.rowAge(row),
+				SliceId: sliceId,
+				GrpId:   grpId,
+			})
+		} else if haveRow &&
+			row.GetStatus() == pb.ResStatus_RES_STATUS_ERROR {
 			b.used[statusRowKey{"grp", grpId}] = true
 			b.add(rankGroupRow, &pb.StatusRow{
 				Kind:    pb.StatusKind_STATUS_KIND_ROW,
@@ -1258,6 +1420,27 @@ func (b *statusBuilder) groupRows(info *pb.CntlrInfo) {
 					GrpId:   grpId,
 				})
 			}
+			if stop := mirror.GetFillStop(); stop != nil &&
+				b.fillsForGroup(grp, stop.GetTargetLegId()) &&
+				fillStopWaits(grp, mirror, stop.GetTargetLegId()) {
+				source := "the group's last healthy leg"
+				if id := stop.GetSourceLegId(); id != 0 {
+					source = fmt.Sprintf("leg %d, %s,", id, source)
+				}
+				b.add(rankGroup, &pb.StatusRow{
+					Kind:   pb.StatusKind_STATUS_KIND_GROUP,
+					Object: object,
+					Text: fmt.Sprintf("the fill of leg %d stopped at "+
+						"region %d: %s could not be read there; the group "+
+						"gets no second copy while that region is "+
+						"unreadable, and the primary tries again with a "+
+						"growing wait", stop.GetTargetLegId(),
+						stop.GetRegion(), source),
+					SliceId: sliceId,
+					GrpId:   grpId,
+					LegId:   stop.GetTargetLegId(),
+				})
+			}
 			if n := mirror.GetScrub().GetMismatches(); n != 0 {
 				b.add(rankGroup, &pb.StatusRow{
 					Kind:   pb.StatusKind_STATUS_KIND_GROUP,
@@ -1272,6 +1455,83 @@ func (b *statusBuilder) groupRows(info *pb.CntlrInfo) {
 		}
 		b.markRows(grp, sliceId, object)
 	})
+}
+
+// fillsForGroup says whether legId, the leg a mirror's fill_stop names as
+// the one it filled, is still one the group fills: a leg of its leg_list,
+// or the new leg of its repair or migration that is not ABORTED. The
+// mirror keeps the record for its whole instance, and the agent names a
+// leg its request no longer holds by 0, so a stop whose leg was dropped
+// with its repair or migration says nothing any more.
+func (b *statusBuilder) fillsForGroup(grp *pb.Group, legId uint64) bool {
+	if legId == 0 {
+		return false
+	}
+	for _, leg := range grp.GetLegList() {
+		if leg.GetLegId() == legId {
+			return true
+		}
+	}
+	state := b.in.state
+	for _, name := range state.Conf.GetRepairNameList() {
+		rep, ok := state.Repairs[name]
+		if !ok || rep.GetGrpId() != grp.GetGrpId() ||
+			rep.GetRepStage() == pb.RepStage_REP_STAGE_ABORTED {
+			continue
+		}
+		for _, leg := range rep.GetNewLegList() {
+			if leg.GetLegId() == legId {
+				return true
+			}
+		}
+	}
+	for _, name := range state.Conf.GetMigrNameList() {
+		migr, ok := state.Migrs[name]
+		if !ok || migr.GetNewLeg().GetLegId() != legId ||
+			migr.GetState() == pb.MigrState_MIGR_STATE_ABORTED {
+			continue
+		}
+		if _, grpId := stateGrpOfSide(state, migr.GetSrcSideId()); grpId ==
+			grp.GetGrpId() {
+			return true
+		}
+	}
+	return false
+}
+
+// fillStopWaits says whether legId, the leg a running mirror's fill_stop
+// names as the one it filled, still waits on that stop. Its slot shows it:
+// out or failing with the failure fill_io, the one the stop gives it, or
+// filling again with that failure or none (a new slot). A leg no slot holds
+// but a removed one waits when it is no leg of the group's list: the new
+// leg a replace drops at the stop. The mirror keeps the record for its
+// whole instance, so a leg healthy since and out, failing or filling again
+// after another failure says nothing of the stop.
+func fillStopWaits(grp *pb.Group, mirror *pb.MirrorInfo, legId uint64) bool {
+	fillIO := pb.LegFailReason_LEG_FAIL_REASON_FILL_IO
+	for _, slot := range mirror.GetSlotList() {
+		if slot.GetLegId() != legId {
+			continue
+		}
+		reason := slot.GetFailure().GetReason()
+		switch slot.GetState() {
+		case pb.MirrorSlotState_MIRROR_SLOT_STATE_FILLING:
+			return reason == pb.LegFailReason_LEG_FAIL_REASON_NONE ||
+				reason == fillIO
+		case pb.MirrorSlotState_MIRROR_SLOT_STATE_OUT,
+			pb.MirrorSlotState_MIRROR_SLOT_STATE_FAILING:
+			return reason == fillIO
+		case pb.MirrorSlotState_MIRROR_SLOT_STATE_REMOVED:
+			continue
+		}
+		return false
+	}
+	for _, leg := range grp.GetLegList() {
+		if leg.GetLegId() == legId {
+			return false
+		}
+	}
+	return true
 }
 
 // healthyLegs is the legs a mirror's slots hold HEALTHY.
@@ -1310,7 +1570,9 @@ func (b *statusBuilder) etcdGroupRows() {
 }
 
 // markRows are a group's marks in etcd: the operator in charge of its
-// repairs, and a forced start that stands.
+// repairs, and a forced start that stands, which acts only at the pool's
+// term, its primary's primary_revision: a mark behind it acts at no term
+// until the next forced start of a group of the pool carries it.
 func (b *statusBuilder) markRows(
 	grp *pb.Group, sliceId uint64, object string,
 ) {
@@ -1324,19 +1586,32 @@ func (b *statusBuilder) markRows(
 		})
 	}
 	if mark := grp.GetForcedStart(); mark != nil {
-		// The clear is a step of the worker's pass (dnv-worker.md AR13).
-		when := "once"
-		if b.noPass {
-			when = "once it drives the pool again and"
-		}
 		legs := append([]uint64{mark.GetLegId()},
 			mark.GetExtraLegIdList()...)
+		var text string
+		if term := b.in.primary.GetPrimaryRevision(); mark.GetRevision() <
+			term {
+			text = fmt.Sprintf("a forced start from legs %v stands at term "+
+				"%d, behind the pool's term %d: it does not act; the next "+
+				"forced start of a group of this pool carries it to its "+
+				"term; withdraw it if it is not wanted", legs,
+				mark.GetRevision(), term)
+		} else {
+			// The clear is a step of the worker's pass (dnv-worker.md
+			// AR13).
+			when := "once"
+			if b.noPass {
+				when = "once it drives the pool again and"
+			}
+			text = fmt.Sprintf("a forced start from legs %v stands at term "+
+				"%d: the primary acts on it once its legs are attached, "+
+				"and the worker clears it %s the primary reports the start",
+				legs, mark.GetRevision(), when)
+		}
 		b.add(rankGroup, &pb.StatusRow{
-			Kind:   pb.StatusKind_STATUS_KIND_GROUP,
-			Object: object,
-			Text: fmt.Sprintf("a forced start from legs %v stands at term "+
-				"%d: the worker clears it %s the primary reports the mirror "+
-				"running at that term", legs, mark.GetRevision(), when),
+			Kind:    pb.StatusKind_STATUS_KIND_GROUP,
+			Object:  object,
+			Text:    text,
 			SliceId: sliceId,
 			GrpId:   grp.GetGrpId(),
 			LegId:   mark.GetLegId(),
@@ -1408,8 +1683,9 @@ func (b *statusBuilder) spaceAndGrowRows(info *pb.CntlrInfo) {
 				Kind:   pb.StatusKind_STATUS_KIND_SPACE,
 				Object: object,
 				Text: fmt.Sprintf("no free cluster of %d: a write that "+
-					"needs a new cluster fails at once with Capacity "+
-					"Exceeded", store.GetTotalDataClusters()),
+					"needs a new cluster waits for a grow for the pool's "+
+					"gate hold, then fails with Capacity Exceeded",
+					store.GetTotalDataClusters()),
 				SliceId: sliceId,
 			})
 		}
@@ -1695,10 +1971,14 @@ func (b *statusBuilder) migrationRows(info *pb.CntlrInfo) {
 	}
 }
 
-// cloneRows are the clones that wait: one being deleted, whose drain runs,
-// and one whose source the primary reads a fault of (its clone_id_to_source
-// row's RES_REASON_SOURCE_FAULT); a clone whose copy serves while its source
-// has a fault (CloneInfo.degraded) gets a row of its own words.
+// cloneRows are the clones that wait: one being deleted, whose drain runs
+// once the primary reports its volume detached from the source (or waits
+// for that detach, naming the source row's fault when there is one,
+// dnv-worker.md CLD14); one the primary does not start (its
+// clone_id_to_source row ERROR with RES_REASON_CLONE_REFUSED); and one whose
+// source the primary reads a fault of (its clone_id_to_source row's
+// RES_REASON_SOURCE_FAULT); a clone whose copy serves while its source has a
+// fault (CloneInfo.degraded) gets a row of its own words.
 func (b *statusBuilder) cloneRows(info *pb.CntlrInfo) {
 	state := b.in.state
 	for _, name := range state.Conf.GetCloneNameList() {
@@ -1713,6 +1993,19 @@ func (b *statusBuilder) cloneRows(info *pb.CntlrInfo) {
 			if b.noWorker {
 				text += " once a worker drives the pool again"
 			}
+			if !info.GetCloneIdToCloneInfo()[cloneId].GetDetached() &&
+				statusHoldsTd(state, clone.GetDstTdId()) {
+				text = "being deleted: it waits for the primary to detach " +
+					"its volume from the source"
+				if row, ok := info.GetCloneIdToSource()[cloneId]; ok &&
+					row.GetStatus() != pb.ResStatus_RES_STATUS_OK {
+					text += ": " + row.GetDetails()
+				}
+				if b.noWorker {
+					text += "; its drain runs once a worker drives the " +
+						"pool again"
+				}
+			}
 			b.add(rankClone, &pb.StatusRow{
 				Kind:    pb.StatusKind_STATUS_KIND_CLONE,
 				Object:  object,
@@ -1722,6 +2015,20 @@ func (b *statusBuilder) cloneRows(info *pb.CntlrInfo) {
 			continue
 		}
 		row, ok := info.GetCloneIdToSource()[cloneId]
+		if ok && row.GetStatus() == pb.ResStatus_RES_STATUS_ERROR &&
+			row.GetReason() == pb.ResReason_RES_REASON_CLONE_REFUSED {
+			b.used[statusRowKey{"clone source", cloneId}] = true
+			b.add(rankClone, &pb.StatusRow{
+				Kind:    pb.StatusKind_STATUS_KIND_CLONE,
+				Object:  object,
+				Status:  statusOf(row.GetStatus()),
+				Reason:  row.GetReason(),
+				Text:    "not started: " + row.GetDetails(),
+				Age:     b.rowAge(row),
+				ObjName: name,
+			})
+			continue
+		}
 		if !ok || row.GetReason() != pb.ResReason_RES_REASON_SOURCE_FAULT {
 			continue
 		}
@@ -1741,6 +2048,22 @@ func (b *statusBuilder) cloneRows(info *pb.CntlrInfo) {
 			ObjName: name,
 		})
 	}
+}
+
+// statusHoldsTd is the worker's test of whether a deleting clone stays in
+// the pool's requests (dnv-worker.md CLD14): the pool holds the thin device
+// tdId, or the read lacks a thin device td_name_list names, which proves
+// nothing of it.
+func statusHoldsTd(state *model.SpState, tdId uint64) bool {
+	if len(state.Tds) != len(state.Conf.GetTdNameList()) {
+		return true
+	}
+	for _, td := range state.Tds {
+		if td.GetTdId() == tdId {
+			return true
+		}
+	}
+	return false
 }
 
 // errorRows are the rows of the primary's report that read ERROR, a leg's

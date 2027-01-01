@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -225,6 +226,36 @@ func TestOsOpenExclusive(t *testing.T) {
 	}
 }
 
+// R9: a dial that connected is an answer at DEBUG; a refused one is INFO,
+// with its error.
+func TestOsDialLevels(t *testing.T) {
+	addr, _ := listenOnce(t)
+	client := NewLimitedOsClient(0)
+	capture := captureLogs(t)
+	if err := client.DialTcp(context.Background(), addr, time.Second); err != nil {
+		t.Fatalf("DialTcp: %v", err)
+	}
+	if got := levelOf(t, capture, "os dial"); got != "DEBUG" {
+		t.Errorf("a dial that connected logs at %s, want DEBUG", got)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	closed := lis.Addr().String()
+	lis.Close()
+	capture = captureLogs(t)
+	if err := client.DialTcp(context.Background(), closed, time.Second); err == nil {
+		t.Fatal("a dial to a closed port connected")
+	}
+	if got := levelOf(t, capture, "os dial"); got != "INFO" {
+		t.Errorf("a refused dial logs at %s, want INFO", got)
+	}
+	if rec := capture.onlyMsg(t, "os dial"); rec["error"] == nil {
+		t.Errorf("a refused dial's record has no error: %v", rec)
+	}
+}
+
 // R9: a command of the read list that succeeds logs at DEBUG; one that fails,
 // and any command not on the list, at INFO.
 func TestRunCommandLevel(t *testing.T) {
@@ -349,5 +380,50 @@ func TestDroppedReadRecordIsNotBuilt(t *testing.T) {
 	if atInfo > bare {
 		t.Errorf("a proto read allocates %v times at Info, and the bare read "+
 			"and decode %v: the dropped record was built", atInfo, bare)
+	}
+
+	// A dial that connected allocates at Info no more than the bare dial
+	// and close does. The process-wide count also holds the peer's accepts,
+	// which vary by one between runs, so each side takes its least of three
+	// counts and the dial may exceed the bare one by one: a record built
+	// costs one allocation per attribute and more.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lis.Close()
+	go func() {
+		for {
+			conn, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	addr := lis.Addr().String()
+	least := func(dial func() error) float64 {
+		n := -1.0
+		for range 3 {
+			got := testing.AllocsPerRun(50, func() {
+				if err := dial(); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if n < 0 || got < n {
+				n = got
+			}
+		}
+		return n
+	}
+	bareDial := least(func() error {
+		return dialTcp(ctx, addr, time.Second, nil)
+	})
+	dialAtInfo := least(func() error {
+		return client.DialTcp(ctx, addr, time.Second)
+	})
+	if dialAtInfo > bareDial+1 {
+		t.Errorf("a dial allocates %v times at Info, and the bare dial %v: "+
+			"the dropped record was built", dialAtInfo, bareDial)
 	}
 }

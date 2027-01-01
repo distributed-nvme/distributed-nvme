@@ -1212,7 +1212,7 @@ func TestSettersReadBack(t *testing.T) {
 // drain of one step leaves the object, and a drain to the end removes it and
 // gives back exactly what the plants charged — a clone charges no node, so
 // its drain gives back nothing but its keys; the pool's extents and
-// pointers on every node.
+// pointers on every node, a planted migration's new side on dn 3 included.
 func TestDrainsGiveBackWhatPlantCharged(t *testing.T) {
 	ctx := testCtx(t)
 	c := plantSmallCluster(t, ctx, true)
@@ -1269,6 +1269,11 @@ func TestDrainsGiveBackWhatPlantCharged(t *testing.T) {
 		t.Fatalf("a drain of a clone that is gone succeeded")
 	}
 
+	if _, err := PutMigr(ctx, c.cli, c.cl, ref, MigrSpec{
+		Name: "m0", SrcSide: 10, DstDn: 3,
+	}); err != nil {
+		t.Fatalf("PutMigr: %v", err)
+	}
 	spLatch, err := SetDeleting(ctx, c.cli, c.cl, ref)
 	if err != nil || !spLatch.Latched || spLatch.Id != ref.Id {
 		t.Fatalf("SetDeleting = %+v, %v", spLatch, err)
@@ -1283,9 +1288,12 @@ func TestDrainsGiveBackWhatPlantCharged(t *testing.T) {
 		t.Fatalf("DrainSp for one step = %+v, %v", first, err)
 	}
 	rest, err := DrainSp(ctx, c.cli, c.cl, ref, 4096)
-	if err != nil || !rest.Deleted || rest.SliceCnt != 1 || rest.GrpCnt != 2 {
+	if err != nil || !rest.Deleted || rest.SliceCnt != 1 ||
+		rest.GrpCnt != 2 || rest.MigrCnt != 1 {
 		t.Fatalf("DrainSp to the end = %+v, %v", rest, err)
 	}
+	mustAbsent(t, ctx, c.cli, model.MigrationKey(cid, ref.Id, "m0"),
+		&pb.Migration{})
 	mustAbsent(t, ctx, c.cli, model.SpConfKey(cid, ref.Name), &pb.SpConf{})
 	mustAbsent(t, ctx, c.cli, model.SpNameKey(cid, ref.Id), &pb.SpName{})
 	mustAbsent(t, ctx, c.cli, model.SpRevKey(ref.Shard, cid, ref.Id),

@@ -37,7 +37,8 @@ const (
 
 // MirrorStatus is the status object of a mirror: an entry of dnv_mirror_get,
 // and the answer of dnv_mirror_create and dnv_mirror_start. Warning is set on
-// the answer of a forced start alone.
+// the answer of a forced start alone. FillStop is nil while no fill of the
+// instance stopped for want of a readable source.
 type MirrorStatus struct {
 	Name              string           `json:"name"`
 	UUID              string           `json:"uuid"`
@@ -59,6 +60,7 @@ type MirrorStatus struct {
 	Resync            MirrorResync     `json:"resync"`
 	DataBitmap        MirrorDataBitmap `json:"data_bitmap"`
 	Scrub             MirrorScrub      `json:"scrub"`
+	FillStop          *MirrorFillStop  `json:"fill_stop"`
 	Lease             MirrorLease      `json:"lease"`
 	Counters          MirrorCounters   `json:"counters"`
 	DeadlineMs        uint32           `json:"deadline_ms"`
@@ -163,6 +165,19 @@ type MirrorScrub struct {
 	Regions    []uint64 `json:"regions"`
 }
 
+// MirrorFillStop is the last fill of a mirror's instance that stopped because
+// no healthy leg could be read in a region: Target the bdev of the leg that
+// was being filled, SourceSlot the slot of the healthy leg whose read failed
+// (-1 for none), the region, the time in milliseconds since the epoch, and
+// the stops of the instance so far.
+type MirrorFillStop struct {
+	Target     string `json:"target"`
+	SourceSlot int    `json:"source_slot"`
+	Region     uint64 `json:"region"`
+	Time       uint64 `json:"time"`
+	Count      uint64 `json:"count"`
+}
+
 // MirrorLease is a mirror's lease of its group and term: Held while the
 // healthy legs were in contact within the lease, Serving while a mirror of
 // the group and term runs; Legs are the healthy legs' times since contact.
@@ -226,7 +241,11 @@ func (c *Client) DnvMirrorCreate(ctx context.Context, p DnvMirrorCreateParams) (
 }
 
 // DnvMirrorStartParams are dnv_mirror_start's params. A forced start needs a
-// term larger than every term on its legs.
+// term larger than every term on its legs. UUID is the array the start
+// expects: a given leg of another array is refused by name. MinTerm is the
+// floor of an ordinary start: one whose newest superblock is of an older term
+// is refused (ERANGE); a forced start ignores it. DryRun decides only
+// (DnvMirrorStartDryRun).
 type DnvMirrorStartParams struct {
 	Name       string   `json:"name"`
 	Legs       []string `json:"legs"`
@@ -236,13 +255,97 @@ type DnvMirrorStartParams struct {
 	LeaseMs    uint32   `json:"lease_ms,omitempty"`
 	DeadlineMs uint32   `json:"deadline_ms,omitempty"`
 	RateMibS   uint64   `json:"rate_mib_s,omitempty"`
+	UUID       string   `json:"uuid,omitempty"`
+	MinTerm    uint64   `json:"min_term,omitempty"`
+	DryRun     bool     `json:"dry_run,omitempty"`
 }
 
 // DnvMirrorStart starts a mirror from the superblocks on its legs; it answers
 // the mirror's status. A refused start names its reason: EAGAIN or a message
-// holding "missing" when a healthy leg is not given.
+// holding "missing" when a healthy leg is not given; a refusal that wrote
+// nothing begins with MirrorNothingWritten (StartRefusal). A p with DryRun is
+// refused unsent: DnvMirrorStartDryRun makes that call.
 func (c *Client) DnvMirrorStart(ctx context.Context, p DnvMirrorStartParams) (*MirrorStatus, error) {
+	if p.DryRun {
+		return nil, fmt.Errorf("%s: a dry run is DnvMirrorStartDryRun's call", MethodDnvMirrorStart)
+	}
 	var out MirrorStatus
+	if err := c.Call(ctx, MethodDnvMirrorStart, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// MirrorStartDryRun is dnv_mirror_start's answer to a dry run: what the same
+// call without dry_run would decide, with nothing opened for write, nothing
+// registered and nothing written. Refusal is nil when WouldStart; ArrayUUID
+// and Newest name S, the newest superblock among the given legs ("" and nil
+// when none was found); Legs are the given legs in the order given; LeftOut
+// the UUIDs of S's healthy slots that are not given (a forced start makes
+// them out).
+type MirrorStartDryRun struct {
+	DryRun     bool                `json:"dry_run"`
+	Name       string              `json:"name"`
+	Force      bool                `json:"force"`
+	Term       uint64              `json:"term"`
+	WouldStart bool                `json:"would_start"`
+	Refusal    *MirrorStartRefusal `json:"refusal"`
+	ArrayUUID  string              `json:"array_uuid"`
+	Newest     *MirrorStartNewest  `json:"newest"`
+	Clean      bool                `json:"clean"`
+	Legs       []MirrorStartLeg    `json:"legs"`
+	LeftOut    []string            `json:"left_out"`
+}
+
+// MirrorStartRefusal is the refusal a dry run found: the negative errno and
+// the message the real start would answer (without MirrorNothingWritten),
+// the start rule's verdict ("" for a refusal that is none) and the leg it
+// names ("" for none).
+type MirrorStartRefusal struct {
+	Errno   int    `json:"errno"`
+	Verdict string `json:"verdict"`
+	Bdev    string `json:"bdev"`
+	Message string `json:"message"`
+}
+
+// MirrorStartNewest is the given leg that holds S, with S's key.
+type MirrorStartNewest struct {
+	Bdev       string `json:"bdev"`
+	Term       uint64 `json:"term"`
+	Generation uint64 `json:"generation"`
+}
+
+// MirrorStartLeg is one given leg of a dry run: how its slots read ("ok",
+// "slot_unread", "unread", "none", "unsupported", "fork" or "open_failed"),
+// its superblock's leg UUID and key when one was read, and, when the start
+// would run, its slot and its state in the start superblock ("healthy" or
+// "out").
+type MirrorStartLeg struct {
+	Bdev       string `json:"bdev"`
+	Read       string `json:"read"`
+	LegUUID    string `json:"leg_uuid"`
+	Term       uint64 `json:"term"`
+	Generation uint64 `json:"generation"`
+	Slot       *int   `json:"slot"`
+	State      string `json:"state"`
+}
+
+// RefusalError is the dry run's refusal as the error the real start would
+// answer (an *Error of dnv_mirror_start whose code is the errno), nil when
+// the start would run, so that one reading of a refusal serves both.
+func (r *MirrorStartDryRun) RefusalError() error {
+	if r.WouldStart || r.Refusal == nil {
+		return nil
+	}
+	return &Error{Method: MethodDnvMirrorStart, Code: r.Refusal.Errno, Message: r.Refusal.Message}
+}
+
+// DnvMirrorStartDryRun asks dnv_mirror_start what p would decide (p.DryRun
+// set), with no lease object made and nothing written; a refusal is in the
+// result, never an error, but for the RPC's refusal of the params.
+func (c *Client) DnvMirrorStartDryRun(ctx context.Context, p DnvMirrorStartParams) (*MirrorStartDryRun, error) {
+	p.DryRun = true
+	var out MirrorStartDryRun
 	if err := c.Call(ctx, MethodDnvMirrorStart, p, &out); err != nil {
 		return nil, err
 	}
@@ -460,8 +563,9 @@ type MirrorSbSaved struct {
 }
 
 // MirrorSbSlot is one superblock slot of a leg (0 or 1). A slot that is not
-// Valid has Reason, and Unsupported when its major version is newer than
-// the mirror reads. A valid slot has its decoded fields: the array's and the
+// Valid has Reason, Unsupported when its major version is newer than the
+// mirror reads, and Unread when its read failed: such a slot may hold the
+// leg's newest superblock, so it never reads as "no superblock". A valid slot has its decoded fields: the array's and the
 // leg's UUIDs, OwnSlot and OwnState (the leg's own entry in the member table:
 // nil and "" when it has none), the term, instance and generation, the flags
 // and the marks they hold (Forced: a forced start is in the lineage), the
@@ -473,6 +577,7 @@ type MirrorSbSlot struct {
 	Valid            bool                `json:"valid"`
 	Reason           string              `json:"reason,omitempty"`
 	Unsupported      bool                `json:"unsupported"`
+	Unread           bool                `json:"unread"`
 	Major            uint32              `json:"major"`
 	Minor            uint32              `json:"minor"`
 	ArrayUUID        string              `json:"array_uuid"`
@@ -511,7 +616,8 @@ func (s *MirrorSbSlot) UnmarshalJSON(b []byte) error {
 }
 
 // DnvMirrorReadSuperblock reads both superblock slots of a bdev, which it
-// opens read-only without a claim, so a leg of a running mirror reads too.
+// opens read-only without a claim, so a leg of a running mirror reads too;
+// each slot with a read of its own, EIO only when both fail.
 func (c *Client) DnvMirrorReadSuperblock(ctx context.Context, bdev string) (*MirrorSuperblocks, error) {
 	p := struct {
 		Bdev string `json:"bdev"`

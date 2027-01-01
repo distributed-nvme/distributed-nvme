@@ -26,7 +26,7 @@ the blobstore must provide, not how to change it.
 | Q6 | During the resync after a crash, a region is made equal before a read of it completes, and a change of the resync source is recorded with a superblock. | DESIGN 8 |
 | Q7 | A leg that may differ but holds every acknowledged write is compared; an empty leg is copied. | DESIGN 8, 9 |
 | Q8 | The missed map is a write-intent bitmap per out leg, in memory. Only an orderly stop saves the maps and the position of a running resync or copy, and a start uses them only if every healthy leg shows that same orderly stop, so that a resync or copy cut short by an orderly stop resumes instead of starting over. | DESIGN 3.4, 10 |
-| Q9 | Any leg IO error fails the leg at once: no retry on that leg and no repair in place. A failed read is served from another leg and its region is marked in the leg's missed map. The agent reads the mirror's status, tests the failed leg however it likes and re-adds it when it judges it healthy; the mirror provides the calls: status, re-add, remove and replace. | DESIGN 5.3, 9, 13 |
+| Q9 | Any leg IO error fails the leg at once while another leg of the mirror is healthy: no retry on that leg and no repair in place. The last healthy leg is never failed: its error goes up (DESIGN 5.2 step 8, 5.3 step 4). A failed read is served from another healthy leg and its region is marked in the leg's missed map. The agent reads the mirror's status, tests the failed leg however it likes and re-adds it when it judges it healthy; the mirror provides the calls: status, re-add, remove and replace. | DESIGN 5.2, 5.3, 9, 13 |
 | Q10 | The mirror is specified in full; the parts around it only as contracts. | `CONTRACTS.md` |
 | Q11 | An executable model of the superblock and start rules is part of the design. | `model/` |
 | Q12 | The mirror has a scrub. | DESIGN 12 |
@@ -104,9 +104,10 @@ The design also states, where it could be read more than one way:
 - A refused leg refuses the whole start, so a start stays all or nothing;
   so does a leg whose UUID is not in the newest superblock's member table
   (DESIGN 7.2).
-- Legs must have 4096-byte blocks (DESIGN 3.1). A create with `wipe` zeroes
-  slot A first (DESIGN 7.1); an add with `wipe` zeroes both slots before
-  the leg gets any write (DESIGN 9.4).
+- Legs must have 4096-byte blocks (DESIGN 3.1). A create zeroes the first
+  1 MiB of every leg's data area first, then slot A, before generation 1
+  (DESIGN 7.1); an add with `wipe` zeroes both slots before the leg gets
+  any write (DESIGN 9.4).
 - Separate write and read counts per bucket, so reads cannot starve a copy
   barrier; a separate failed-write bitmap, so narrowing the resync cannot
   clear a mark a failing write has set (DESIGN 4, 14).

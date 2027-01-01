@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -746,6 +747,36 @@ func fsRefusals() []fsRefusal {
 				volNextId+1, "migr-z", volDataGrpId),
 		},
 		{
+			name: "the bad leg of a started repair",
+			setup: func(env *volEnv, req *pb.ForceStartGroupRequest) {
+				repCreate(env, "rep-s", volDataLegA, volDnC)
+				repMoveStage(env, "rep-s", pb.RepStage_REP_STAGE_STARTED)
+				req.SpRev = env.token()
+				noPrimary(env)
+			},
+			code: codes.FailedPrecondition,
+			msg: fmt.Sprintf("leg %d is the bad leg of the repair %q, which "+
+				"is REP_STAGE_STARTED: the finish frees it, so the forced "+
+				"start of group %d may not name it", volDataLegA, "rep-s",
+				volDataGrpId),
+		},
+		{
+			name: "the leg a whole migration moved",
+			setup: func(env *volEnv, req *pb.ForceStartGroupRequest) {
+				volCreateMigration(env, "migr-w")
+				migrSetState(env, "migr-w", pb.MigrState_MIGR_STATE_WHOLE)
+				req.SpRev = env.token()
+				req.LegId = volDataLegB
+				req.ExtraLegIdList = []uint64{volDataLegA}
+				noPrimary(env)
+			},
+			code: codes.FailedPrecondition,
+			msg: fmt.Sprintf("leg %d is the leg the migration %q moved, "+
+				"which is MIGR_STATE_WHOLE: it left the mirror and the "+
+				"finish frees it, so the forced start of group %d may not "+
+				"name it", volDataLegA, "migr-w", volDataGrpId),
+		},
+		{
 			name: "no primary",
 			setup: func(env *volEnv, _ *pb.ForceStartGroupRequest) {
 				noPrimary(env)
@@ -783,7 +814,9 @@ func fsRefusals() []fsRefusal {
 // (architecture.md, Repairs), its code and its words, each against a fresh
 // fixture whose primary's dry run refuses, that it writes nothing anywhere in
 // the cluster, and that only the last one, which the dry run answers,
-// reaches the agent.
+// reaches the agent. The legs a finish frees, the bad leg of a STARTED
+// repair and the leg a WHOLE migration moved, are refused by InspectGroup's
+// dry run in the same words.
 func TestForceStartGroupRefusals(t *testing.T) {
 	for _, tc := range fsRefusals() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -803,6 +836,249 @@ func TestForceStartGroupRefusals(t *testing.T) {
 			}
 		})
 	}
+	for _, tc := range fsRefusals() {
+		if !strings.HasPrefix(tc.name, "the bad leg") &&
+			!strings.HasPrefix(tc.name, "the leg a whole") {
+			continue
+		}
+		t.Run("InspectGroup: "+tc.name, func(t *testing.T) {
+			env, _, _ := fsEnv(t)
+			req := fsRequest(env, volDataLegA)
+			tc.setup(env, req)
+			env.patchCntlr(volCntlrA, func(cntlr *pb.Cntlr) {
+				cntlr.Primary = true
+			})
+			reply, err := env.srv.InspectGroup(env.ctx,
+				&pb.InspectGroupRequest{
+					ClusterName: env.cluster, SpName: volSpName,
+					GrpId: volDataGrpId, LegId: req.GetLegId(),
+					ExtraLegIdList: req.GetExtraLegIdList(),
+				})
+			if err != nil {
+				t.Fatalf("InspectGroup: %v", err)
+			}
+			if got := reply.GetDryRun().GetRefusal(); got != tc.msg {
+				t.Errorf("refusal:\n got %q\nwant %q", got, tc.msg)
+			}
+		})
+	}
+}
+
+// fsThirdCntlr adds a third cntlr to the fixture pool, on a fake agent of
+// its own whose report holds no mirror, and returns the agent.
+func fsThirdCntlr(env *volEnv) *fakeAgent {
+	env.t.Helper()
+	const cntlrId, cnId = uint64(203), uint64(804)
+	addr := fakeAddrPort(env.t, "cn")
+	agent := startFakeAgent(env.t, addr, 1<<40)
+	agent.setInfo(nil, nil, nil, &pb.CntlrInfo{})
+	env.putCn(addr, cnId, 2)
+	mustPut(env.t, env.cli, model.CntlrKey(env.cid, volSpId, cntlrId),
+		&pb.Cntlr{AddrPort: addr, NvmeTrConf: volTrConf(addr), CntlidSlot: 2})
+	conf := env.spConf()
+	conf.CntlrIdList = append(conf.CntlrIdList, cntlrId)
+	env.putSpConf(conf)
+	return agent
+}
+
+// TestForceStartGroupReadsTheOtherCntlrsAtOnce pins the loss guard's read of
+// the pool's other cntlrs (architecture.md, Repairs, ForceStartGroup): every
+// one is read at once under one deadline of
+// common.DefaultGatewayAgentTimeout seconds, so two controller nodes that do
+// not answer cost the call one budget, not two; each is passed over as a
+// node cut off, and the write goes through. The order of the refusals stays
+// that of the others' list (TestForceStartGroupGuardsAgainstAnotherCntlrsMirror).
+func TestForceStartGroupReadsTheOtherCntlrsAtOnce(t *testing.T) {
+	env, _, other := fsEnv(t)
+	third := fsThirdCntlr(env)
+	defer other.setBlockOn("GetCntlrInfo")()
+	defer third.setBlockOn("GetCntlrInfo")()
+	budget := common.DefaultGatewayAgentTimeout * time.Second
+	start := time.Now()
+	_, err := env.srv.ForceStartGroup(env.ctx, fsRequest(env, volDataLegA))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ForceStartGroup: %v", err)
+	}
+	if elapsed < budget-time.Second {
+		t.Errorf("returned after %v, before the %v budget could expire",
+			elapsed, budget)
+	}
+	if elapsed > budget+4*time.Second {
+		t.Errorf("returned after %v, past one budget of %v: the other "+
+			"cntlrs were read one after another", elapsed, budget)
+	}
+	if other.callCount("GetCntlrInfo") != 1 ||
+		third.callCount("GetCntlrInfo") != 1 {
+		t.Errorf("reads: %d and %d, want one each",
+			other.callCount("GetCntlrInfo"), third.callCount("GetCntlrInfo"))
+	}
+}
+
+// TestForceStartGroupCarriesOtherMarks pins the carry of architecture.md,
+// Repairs, ForceStartGroup: the call runs the dry run of every other
+// standing mark of the pool, asked with that mark's own group, legs and
+// overrides, and the write carries each to its term, which the reply lists;
+// a carried mark whose dry run refuses, whose group another cntlr reports a
+// mirror of, or whose leg the mark may no longer name refuses the whole call,
+// naming the group and the way out, with nothing written; InspectGroup's dry
+// run lists the carried groups and gives the same refusal.
+func TestForceStartGroupCarriesOtherMarks(t *testing.T) {
+	older := pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG
+	plantMeta := func(env *volEnv, legId uint64) *pb.ForcedStart {
+		env.t.Helper()
+		slice := env.slice()
+		mark := &pb.ForcedStart{
+			LegId: legId, Revision: env.spRev(),
+			ExtraLegIdList: []uint64{volMetaLegB},
+			OverrideList:   []pb.ForcedStartOverride{older},
+		}
+		volGrpOf(env.t, slice, volMetaGrpId).ForcedStart = mark
+		env.putSlice(slice)
+		return mark
+	}
+	carriedWords := func(env *volEnv, mark *pb.ForcedStart,
+		why string) string {
+		return fmt.Sprintf("group %d carries a forced-start mark (legs %v, "+
+			"term %d) that this call would carry to its term, and the mark "+
+			"is refused now: %s; withdraw it (group force-start --grp %d "+
+			"--cancel), or wait until the worker has cleared it",
+			volMetaGrpId, append([]uint64{mark.GetLegId()},
+				mark.GetExtraLegIdList()...), mark.GetRevision(), why,
+			volMetaGrpId)
+	}
+
+	t.Run("carried", func(t *testing.T) {
+		env, agent, _ := fsEnv(t)
+		mark := plantMeta(env, volMetaLegA)
+		reply, err := env.srv.ForceStartGroup(env.ctx,
+			fsRequest(env, volDataLegA))
+		if err != nil {
+			t.Fatalf("ForceStartGroup: %v", err)
+		}
+		if !slices.Equal(reply.GetCarriedGrpIdList(),
+			[]uint64{volMetaGrpId}) {
+			t.Errorf("carried %v, want the meta group",
+				reply.GetCarriedGrpIdList())
+		}
+		mark.Revision = reply.GetRevision()
+		if got := fsMark(env, volMetaGrpId); !proto.Equal(got, mark) {
+			t.Errorf("the carried mark %v, want %v", got, mark)
+		}
+		var metaReq *pb.InspectGrpRequest
+		for _, req := range fsInspectReqs(agent) {
+			if req.GetGrpId() == volMetaGrpId {
+				metaReq = req
+			}
+		}
+		if metaReq.GetLegId() != volMetaLegA ||
+			!slices.Equal(metaReq.GetExtraLegIdList(),
+				[]uint64{volMetaLegB}) ||
+			!slices.Equal(metaReq.GetOverrideList(),
+				[]pb.ForcedStartOverride{older}) {
+			t.Errorf("the carried mark's dry run asked %v, want its own "+
+				"legs and overrides", metaReq)
+		}
+	})
+
+	t.Run("a carried mark's dry run refuses", func(t *testing.T) {
+		env, agent, _ := fsEnv(t)
+		mark := plantMeta(env, volMetaLegA)
+		agent.mu.Lock()
+		agent.inspectGrpBy = map[uint64]*pb.InspectGrpReply{
+			volMetaGrpId: {DryRun: &pb.ForcedStartDryRun{
+				Refusal: "the group's mirror runs"}},
+		}
+		agent.mu.Unlock()
+		before := env.dump()
+		_, err := env.srv.ForceStartGroup(env.ctx,
+			fsRequest(env, volDataLegA))
+		msg := volWantCode(t, err, codes.FailedPrecondition)
+		want := carriedWords(env, mark, fmt.Sprintf("group %d: the forced "+
+			"start is refused: the group's mirror runs", volMetaGrpId))
+		if msg != want {
+			t.Errorf("message:\n got %q\nwant %q", msg, want)
+		}
+		env.wantNoWrite("the refused ForceStartGroup", before)
+		dry := fsInspectDry(t, env, volDataLegA)
+		if dry.GetRefusal() != want || !slices.Equal(
+			dry.GetCarriedGrpIdList(), []uint64{volMetaGrpId}) {
+			t.Errorf("InspectGroup's dry run %v, want the call's refusal "+
+				"and the carried group", dry)
+		}
+	})
+
+	t.Run("another cntlr runs the carried group", func(t *testing.T) {
+		env, _, other := fsEnv(t)
+		mark := plantMeta(env, volMetaLegA)
+		other.setInfo(nil, nil, nil, &pb.CntlrInfo{
+			GrpIdToMirrorInfo: map[uint64]*pb.MirrorInfo{volMetaGrpId: {
+				State: pb.MirrorState_MIRROR_STATE_RUNNING}},
+		})
+		before := env.dump()
+		_, err := env.srv.ForceStartGroup(env.ctx,
+			fsRequest(env, volDataLegA))
+		msg := volWantCode(t, err, codes.FailedPrecondition)
+		want := carriedWords(env, mark, fmt.Sprintf("group %d: cntlr %d on "+
+			"controller node %q reports a mirror of the group; it must be "+
+			"gone before a forced start", volMetaGrpId, volCntlrB,
+			other.AddrPort))
+		if msg != want {
+			t.Errorf("message:\n got %q\nwant %q", msg, want)
+		}
+		env.wantNoWrite("the refused ForceStartGroup", before)
+	})
+
+	t.Run("a carried mark names a leg no more namable", func(t *testing.T) {
+		env, agent, _ := fsEnv(t)
+		mark := plantMeta(env, 9999)
+		before := env.dump()
+		_, err := env.srv.ForceStartGroup(env.ctx,
+			fsRequest(env, volDataLegA))
+		msg := volWantCode(t, err, codes.FailedPrecondition)
+		want := carriedWords(env, mark, fmt.Sprintf("leg %d is neither in "+
+			"the leg_list of group %d nor the new leg of its repair or "+
+			"migration", 9999, volMetaGrpId))
+		if msg != want {
+			t.Errorf("message:\n got %q\nwant %q", msg, want)
+		}
+		env.wantNoWrite("the refused ForceStartGroup", before)
+		if got := agent.callCount("InspectGrp"); got != 0 {
+			t.Errorf("InspectGrp calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("a cancel carries nothing", func(t *testing.T) {
+		env, _, _ := fsEnv(t)
+		mark := plantMeta(env, volMetaLegA)
+		fsPutMark(env, volDataGrpId, volDataLegA)
+		reply, err := env.srv.ForceStartGroup(env.ctx, fsCancel(env))
+		if err != nil {
+			t.Fatalf("the cancel: %v", err)
+		}
+		if len(reply.GetCarriedGrpIdList()) != 0 {
+			t.Errorf("the cancel carried %v", reply.GetCarriedGrpIdList())
+		}
+		if got := fsMark(env, volMetaGrpId); !proto.Equal(got, mark) {
+			t.Errorf("the cancel moved the meta group's mark: %v", got)
+		}
+	})
+}
+
+// fsInspectDry is InspectGroup's dry run of a forced start of the data
+// group from legId.
+func fsInspectDry(
+	t *testing.T, env *volEnv, legId uint64,
+) *pb.ForcedStartDryRun {
+	t.Helper()
+	reply, err := env.srv.InspectGroup(env.ctx, &pb.InspectGroupRequest{
+		ClusterName: env.cluster, SpName: volSpName, GrpId: volDataGrpId,
+		LegId: legId,
+	})
+	if err != nil {
+		t.Fatalf("InspectGroup: %v", err)
+	}
+	return reply.GetDryRun()
 }
 
 // TestForceStartGroupRefusesASilentAgent pins the refusal of a primary
@@ -1520,6 +1796,47 @@ func TestInspectGroupDryRunGivesTheCallsRefusal(t *testing.T) {
 		}
 		if n := other.callCount("GetCntlrInfo"); n != 0 {
 			t.Errorf("the other cntlr was read %d times, want 0", n)
+		}
+	})
+	// A gateway refusal replaces the agent's: the agent's findings, the
+	// legs the start would keep, those the mirror refuses by name and those
+	// it leaves out, stand beside it.
+	t.Run("the agent's findings beside a gateway refusal", func(t *testing.T) {
+		env, primary, other := fsEnv(t)
+		agentDry := &pb.ForcedStartDryRun{
+			RefusalList: []*pb.ForcedStartRefusal{{
+				Override: pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG,
+				Text:     "leg 422 holds a newer superblock",
+			}},
+			KeptLegIdList: []uint64{volDataLegA},
+			RefusedLegList: []*pb.ForcedStartDryRun_RefusedLeg{{
+				LegId: volDataLegB, Text: "leg was removed from the array"}},
+			LeftOutLegIdList: []uint64{volDataLegB},
+		}
+		fsDryRun(primary, agentDry)
+		other.setInfo(nil, nil, nil, &pb.CntlrInfo{
+			GrpIdToMirrorInfo: map[uint64]*pb.MirrorInfo{volDataGrpId: {
+				State: pb.MirrorState_MIRROR_STATE_RUNNING}},
+		})
+		reply, err := env.srv.InspectGroup(env.ctx, &pb.InspectGroupRequest{
+			ClusterName: env.cluster, SpName: volSpName,
+			GrpId: volDataGrpId, LegId: volDataLegA,
+			OverrideList: []pb.ForcedStartOverride{
+				pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG},
+		})
+		if err != nil {
+			t.Fatalf("InspectGroup: %v", err)
+		}
+		got := reply.GetDryRun()
+		if !strings.Contains(got.GetRefusal(), "reports a mirror of the "+
+			"group") {
+			t.Errorf("refusal %q, want the other cntlr's", got.GetRefusal())
+		}
+		want := proto.Clone(agentDry).(*pb.ForcedStartDryRun)
+		want.Refusal = got.GetRefusal()
+		if !proto.Equal(got, want) {
+			t.Errorf("dry run %v, want the agent's findings beside the "+
+				"refusal: %v", got, want)
 		}
 	})
 }

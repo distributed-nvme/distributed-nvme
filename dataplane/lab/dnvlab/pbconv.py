@@ -531,7 +531,8 @@ def bdev_conf(r, pool, relay=None):
     p = r.pool(pool)
     margin = getattr(p, 'margin_ms', None) or (relay.margin_ms if relay is not None
                                                 else MARGIN_MS)
-    mark = relay.low_water_mark_pct if relay is not None else LOW_WATER_MARK_PCT
+    mark = getattr(p, 'low_water_mark_pct', 0) or (relay.low_water_mark_pct if relay is not None
+                                                   else LOW_WATER_MARK_PCT)
     return S.BdevConf(
         redund_conf=S.RedundConf(redund_mirror=S.RedundMirror(leg_cnt=p.legs,
                                                               region_size=p.region_size)),
@@ -606,7 +607,8 @@ def _group_msg(r, relay, p, s, g, repairs, migrations):
     out = S.Group(grp_id=g.id, ext_cnt=ext_cnt(size, _extent(relay)),
                   leg_list=[_leg_msg(r, lg, i) for i, lg in enumerate(g.legs)
                             if lg.id in in_list],
-                  created=bool(g.created), data_size=g.data_size)
+                  created=bool(g.created), data_size=g.data_size,
+                  forced_term=int(g.forced_term))
     migr = relay.migrations if relay is not None else set()
     # a change whose replaced leg is no member of leg_list only a repair carries; the group's
     # one repair goes to it, else to the first change not marked a migration
@@ -679,7 +681,8 @@ def transfer_origin(r, pool, ss):
 
 
 def clones_of(r, pool):
-    """The pool's clone destination volumes not detached (the clones its requests carry)."""
+    """The pool's clone destination volumes not detached (the clones its requests carry, a clone
+    latched for deletion among them until its detach)."""
     return [v for v in r.pool(pool).volumes
             if v.clone is not None and not v.clone.get('detached')]
 
@@ -695,18 +698,17 @@ def source_pool(r, v):
 
 def clone_msg(r, relay, pool, v):
     """The Clone of destination volume v of pool: clone_id the volume's id, src_ns_idx the
-    transfer's origin namespace index, the source pool's geometry."""
+    record's nsid (1, the transfer's one namespace, whatever its origin's index: architecture.md,
+    Transfers), the source pool's geometry, the record's parented (the copy started: the agent
+    detaches only such a clone) and deleting (latched for deletion: the agent detaches it with no
+    final check)."""
     S = schema()
     p = r.pool(pool)
     q = source_pool(r, v)
     c = S.Clone(clone_id=v.id, src_nqn=v.clone['nqn'], src_ns_idx=int(v.clone.get('nsid', 1)),
-                dst_td_id=v.id)
+                dst_td_id=v.id, parented=bool(v.clone.get('parented')),
+                deleting=bool(v.clone.get('deleting')))
     if q is not None:
-        xid = names.parse_hex16(v.clone.get('xfer') or '')
-        try:
-            c.src_ns_idx = transfer_origin(r, q, xid)[1]
-        except (ConvError, model.RecordError):
-            pass
         c.src_slice_cnt = len(q.slices)
         c.src_stripe_unit = q.stripe_unit
         c.src_cluster_size = q.cluster_size

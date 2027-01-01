@@ -30,9 +30,16 @@ import (
 // never completed is made again: the group not created, every leg attached
 // and read, every superblock of the array found at generation 1 without
 // the orderly-stop mark, and a leg that carries none or another array's.
-// The made file records the creation before anything is built on the
-// mirror; a forced start's attempt is recorded for its (group, term) before
-// the call, so that no second attempt is made.
+// The mirror's create zeroes the start of its data area on every leg before
+// its first superblock, so a new slice's first store load reads zeros there
+// whatever the legs held; a create made again loses nothing by it, since the
+// mirror registers its bdev only once every leg carries its first
+// superblock. The made file records the creation before anything is built
+// on the mirror; a forced start's attempt is recorded for its (group, term) before
+// the call and dropped only when the mirror refuses it with nothing
+// written, so that no second attempt is made once one may have written, and
+// its success is recorded too, for the report and for the floor of a later
+// ordinary start.
 //
 // The leg step (planLegs, then issueLeg) reads each leg's role from the
 // records: a member of the group's leg_list; a joining leg, the new leg of
@@ -55,10 +62,9 @@ import (
 // leftover of a leg the array dropped (staleSuperblock).
 
 // The bounds of the leg step: a mirror's legs (its fourth slot is a
-// replace's), the starts a pass makes without a refused joining or leaving
-// leg, and the deadline of a replace's copy, 0: none (the mirror's DESIGN
-// 9.6). A deadline is no rule of the mirror's safety, which drops a new leg
-// at it as one that failed; it only bounds the copy. A copy that outlasts
+// replace's) and the deadline of a replace's copy, 0: none (the mirror's
+// DESIGN 9.6). A deadline is no rule of the mirror's safety, which drops a
+// new leg at it as one that failed; it only bounds the copy. A copy that outlasts
 // it (more data than the pool's fill rate copies in that time, or a copy
 // slowed by the hosts' writes) would be dropped, and the next pass would
 // start it again from its beginning, for ever. A copy that stops ends
@@ -67,13 +73,43 @@ import (
 // repair is failed.
 const (
 	maxMirrorLegs    = 3
-	startRetries     = 3
 	replaceDeadlineS = 0
+)
+
+// The verdicts of the mirror's start rule the agent reads by their text
+// (dnv_start_verdict_str; dataplane.md DP15).
+const (
+	verdictRemoved = "leg was removed from the array"
+	verdictForeign = "leg belongs to another array"
 )
 
 // scrubWatchEvery is the period of the watch that sees a requested scrub
 // end.
 var scrubWatchEvery = time.Second
+
+// The bounds of the wait after a fill the mirror stopped because no healthy
+// leg could be read (cnagent.md CN43): the wait after the first stop,
+// doubled after each further one, up to the cap.
+var (
+	fillBackoffBase = time.Minute
+	fillBackoffCap  = time.Hour
+)
+
+// fillBackoff is one leg's memory of the fills its group's mirror stopped
+// for want of a readable source (cntlrState.fillBackoff): the mirror's
+// instance and fill_stop count of the last stop seen (none yet: "" and 0),
+// the stops seen since the leg was last healthy, the time before which no
+// fill of the leg starts, where the last one stopped and the source leg it
+// could not read (0: not named), and the leg's group.
+type fillBackoff struct {
+	instance string
+	count    uint64
+	attempts int
+	next     time.Time
+	region   uint64
+	source   uint64
+	grpId    uint64
+}
 
 // mirrors is step 7 for one slice (7a forced start, 7b leg step, 7c fill
 // rate), the metadata group's mirror first: a mirror is started when the
@@ -129,12 +165,30 @@ func (p *pass) mirrorOf(b *sliceBuild, g *pb.Group,
 		case st.State != tgt.MirrorRunning || st.Term != p.req.GetTerm():
 			ref.Pending(name, fmt.Sprintf("state %s, term %d", st.State,
 				st.Term))
+			term := p.req.GetTerm()
+			p.wait("mirror/"+idKey(grpId), name, "the mirror is gone or runs "+
+				"at the term", func(rp *pass) bool {
+				m, known := rp.probe.Mirror(name)
+				return known && (m == nil ||
+					m.State == tgt.MirrorRunning && m.Term == term)
+			})
 			return false, false
 		}
 		if !g.GetCreated() && !p.made.HasGroup(grpId) {
 			// Made by this node before a report reached the record.
 			if err := p.made.AddGroup(p.ctx, grpId); err != nil {
 				ref.Failed(name, err.Error())
+				return false, false
+			}
+		}
+		// A forced start that ran before its success was saved (the agent
+		// restarted between the answer and the save).
+		if term := p.req.GetTerm(); st.Forced &&
+			g.GetForcedStart().GetRevision() == term &&
+			p.made.ForcedTried(grpId, term) &&
+			!p.made.ForcedActed(grpId, term) {
+			if err := p.made.MarkForcedActed(p.ctx, grpId, term); err != nil {
+				ref.Failed(name, "the forced start ran, but "+err.Error())
 				return false, false
 			}
 		}
@@ -232,7 +286,7 @@ func (p *pass) bringUp(g *pb.Group, name string, legs []legRef,
 		return p.forcedStart(g, name, ref)
 	}
 	if g.GetCreated() || p.made.HasGroup(grpId) {
-		return p.startMirror(name, legs, ref)
+		return p.startMirror(g, name, legs, ref)
 	}
 	sbs := p.readSuperblocks(g, legs)
 	switch {
@@ -240,7 +294,7 @@ func (p *pass) bringUp(g *pb.Group, name string, legs []legRef,
 		return p.createMirror(g, name, ref, "a create that never "+
 			"completed, made again")
 	case sbs.this > 0:
-		return p.startMirror(name, legs, ref)
+		return p.startMirror(g, name, legs, ref)
 	case sbs.unread != "":
 		// Counted as one of the array: never created over, and no leg
 		// to start from is known yet.
@@ -264,16 +318,19 @@ const (
 	sbThis
 	// sbOther: a superblock of another array.
 	sbOther
-	// sbUnread: the read failed, did not answer, or found a superblock of
-	// a version this agent does not read: counted as one of the array.
+	// sbUnread: the read failed, did not answer, found a superblock of a
+	// version this agent does not read, or left a slot unread while the
+	// other holds no superblock of the array: counted as one of the array.
 	sbUnread
 )
 
-// legSb is one attached leg's superblock, as bringUp reads it.
+// legSb is one attached leg's superblock, as bringUp reads it; slotUnread
+// says a slot of it was not read.
 type legSb struct {
-	leg   legRef
-	class sbClass
-	sb    *pb.LegSuperblock
+	leg        legRef
+	class      sbClass
+	sb         *pb.LegSuperblock
+	slotUnread bool
 }
 
 // groupSbs are the superblocks of a group's attached legs.
@@ -288,7 +345,10 @@ type groupSbs struct {
 }
 
 // readSuperblocks reads the superblock of every attached leg of the group
-// (dnv_mirror_read_superblock, the valid slot with the larger key).
+// (dnv_mirror_read_superblock, the valid slot with the larger key). A slot
+// that could not be read may hold the leg's newest superblock: the leg is
+// one of the array when its other slot holds one of the array, and unread
+// otherwise, never "none".
 func (p *pass) readSuperblocks(g *pb.Group, legs []legRef) groupSbs {
 	uuid := common.GrpUuid(p.ids.c, p.ids.sp, g.GetGrpId())
 	var out groupSbs
@@ -314,6 +374,15 @@ func (p *pass) readSuperblocks(g *pb.Group, legs []legRef) groupSbs {
 			if out.unread == "" {
 				out.unread = fmt.Sprintf("leg %s carries a superblock of a "+
 					"newer version", idKey(l.leg.GetLegId()))
+			}
+		case hasUnreadSlot(ans):
+			r.class, r.slotUnread = sbUnread, true
+			if r.sb = legSuperblockOf(ans); r.sb != nil &&
+				strings.EqualFold(r.sb.GetArrayUuid(), uuid) {
+				r.class = sbThis
+			} else if n, _ := unreadSlot(ans); out.unread == "" {
+				out.unread = fmt.Sprintf("superblock slot %d of leg %s could "+
+					"not be read", n, idKey(l.leg.GetLegId()))
 			}
 		default:
 			r.sb = legSuperblockOf(ans)
@@ -345,17 +414,40 @@ func unsupportedSb(ans *tgt.MirrorSuperblocks) bool {
 	return false
 }
 
+// unreadSlot is the first superblock slot of the answer whose read failed:
+// it may hold the leg's newest superblock, so a leg with one is never taken
+// for a leg with no superblock.
+func unreadSlot(ans *tgt.MirrorSuperblocks) (int, bool) {
+	for _, s := range ans.Slots {
+		if s.Unread {
+			return s.Slot, true
+		}
+	}
+	return 0, false
+}
+
+// hasUnreadSlot reports whether a superblock slot of the answer was not
+// read (unreadSlot).
+func hasUnreadSlot(ans *tgt.MirrorSuperblocks) bool {
+	_, ok := unreadSlot(ans)
+	return ok
+}
+
 // incompleteCreate reports whether the superblocks show a create of the
 // group that never completed: every member attached and read, every
 // superblock of the array at generation 1 without the orderly-stop mark,
-// and a member that carries none or another array's. The caller has seen
-// that the group is not created.
+// and a member that carries none or another array's. A leg with a slot
+// not read may hold a newer one: never. The caller has seen that the group
+// is not created.
 func (s groupSbs) incompleteCreate(g *pb.Group) bool {
 	if s.attachedMembers < len(g.GetLegList()) {
 		return false
 	}
 	bare := false
 	for _, r := range s.legs {
+		if r.slotUnread {
+			return false
+		}
 		switch r.class {
 		case sbUnread:
 			return false
@@ -463,16 +555,69 @@ func tgtMessage(err error) string {
 	return err.Error()
 }
 
-// startMirror starts the group's mirror from every attached leg of the
-// group, its joining and leaving legs too, so that the superblocks judge
-// each: a refusal that names a joining or leaving leg starts again without
-// it (startRetries a pass), and a member refused while joining legs were
-// given starts once more without every joining leg (a joining leg holding
-// another array's superblock can be the start's reference). A start
-// missing a healthy leg waits (PENDING); a start refused for the lease of
-// the term lost ends the build (noteLeaseLost); another refusal is an error
-// row.
-func (p *pass) startMirror(name string, legs []legRef,
+// startRefusedText is a start's refusal for a row: the mirror's message,
+// which says "start refused:" itself for a refusal of the start rule, with
+// that word given once.
+func startRefusedText(text string) string {
+	if strings.HasPrefix(text, "start refused: ") {
+		return text
+	}
+	return "start refused: " + text
+}
+
+// leftOutBy (cnagent.md CN12) reports whether an ordinary start the mirror
+// refused with err, naming a given leg of role with verdict, is made again
+// without that leg: for a member, a leg unreadable or with a superblock
+// slot not read (EIO), one the array removed (ENOENT) and one of another
+// array (EINVAL with verdictForeign); for a joining or leaving leg, any
+// EIO, ENOENT or EINVAL. A member named for two legs of one leg UUID or an
+// inconsistent geometry stays the start's refusal: the mirror never writes
+// such a state, and of two legs of one UUID it cannot tell the true one.
+func leftOutBy(role pb.LegRole, err error, verdict string) bool {
+	switch {
+	case tgt.IsErrno(err, syscall.EIO, syscall.ENOENT):
+		return true
+	case !tgt.IsErrno(err, syscall.EINVAL):
+		return false
+	}
+	return role != pb.LegRole_LEG_ROLE_MEMBER || verdict == verdictForeign
+}
+
+// startMirror (cnagent.md CN12) starts the group's mirror from every
+// attached leg of the group, its joining and leaving legs too, so that the
+// superblocks judge each, with the group's array UUID and its forced-start
+// term as the floor: the larger of the request's Group.forced_term and the
+// term the made file holds as acted. A refusal that names a given leg the
+// start may leave out (leftOutBy) starts again without it, at most once per
+// leg given; no other leg is ever left out, and a pass keeps no memory of
+// the legs it left out. A start missing a healthy leg waits (PENDING), or is
+// an error row when every leg of the group is attached and legs were left
+// out (nothing can still arrive); a start below the floor waits (PENDING,
+// RES_REASON_BELOW_FORCED_TERM); a start refused for the lease of the term
+// lost ends the build (noteLeaseLost); another refusal is an error row. A
+// row names the legs left out: as the start refused them when healthy legs
+// are missing, before it otherwise.
+//
+// Why leaving a refused leg out is safe: to the mirror, a leg the agent
+// leaves out is a leg that is not attached, and its start rule is safe for
+// every set of legs given. A start passes only when every leg that S, the
+// newest superblock among the given legs, calls healthy is given, and the
+// agent gives only legs fenced at the term. Every durable superblock is on
+// all the legs it names healthy, and each next one shares a healthy leg
+// with the one before (the anchor rule). So when a left-out leg X holds a
+// durable superblock newer than S, the first durable superblock after S on
+// the way to X's is on a leg of S's healthy set; were all of that set
+// given, S would not be the newest among the given legs; so one of them is
+// not given, and the start answers "healthy legs missing". When the rest do
+// start, no durable superblock is newer than S and X is not healthy in S:
+// every acknowledged write is on the given legs S calls healthy, and what
+// the leg step then does to X (a re-add, a wipe and a copy) loses nothing
+// acknowledged. The one lineage the anchor rule does not join is a forced
+// start's: the legs it kept can be refused or absent while a leg it left
+// out, alone, satisfies its own older superblock; the floor refuses that
+// start. The lease wait counts from the confirmations of the legs given to
+// the start that answered (noteGiven).
+func (p *pass) startMirror(g *pb.Group, name string, legs []legRef,
 	ref rowRef) (*tgt.MirrorStatus, []uint64, bool) {
 	type given struct {
 		l    legRef
@@ -488,10 +633,32 @@ func (p *pass) startMirror(name string, legs []legRef,
 		ref.Pending(name, "no leg attached")
 		return nil, nil, false
 	}
+	grpId := g.GetGrpId()
 	o := p.mirrorOpts()
-	var leftOut []uint64
-	joinsDropped := false
-	for range startRetries + 1 {
+	uuid := common.GrpUuid(p.ids.c, p.ids.sp, grpId)
+	minTerm := max(g.GetForcedTerm(), p.made.ForcedActedTerm(grpId))
+	type leftOut struct {
+		id      uint64
+		verdict string
+	}
+	var out []leftOut
+	outList := func() string {
+		parts := make([]string, len(out))
+		for i, x := range out {
+			parts[i] = fmt.Sprintf("leg %s (%s)", idKey(x.id), x.verdict)
+		}
+		return strings.Join(parts, ", ")
+	}
+	logOut := func(outcome string) {
+		if len(out) == 0 {
+			return
+		}
+		p.event("start_left_out", slog.String("mirror", name),
+			slog.String("legs", outList()), slog.String("outcome", outcome))
+	}
+	// allAttached: nothing of the group can still arrive for this start.
+	allAttached := func() bool { return len(in)+len(out) == len(legs) }
+	for len(in) > 0 {
 		bdevs := make([]string, len(in))
 		for i, x := range in {
 			bdevs[i] = x.bdev
@@ -500,6 +667,7 @@ func (p *pass) startMirror(name string, legs []legRef,
 			Name: name, Legs: bdevs, Term: p.req.GetTerm(),
 			LeaseGroup: o.leaseGroup, LeaseMs: o.leaseMs,
 			DeadlineMs: o.deadlineMs, RateMibS: o.rateMibS,
+			UUID: uuid, MinTerm: minTerm,
 		})
 		if err != nil {
 			st = p.appliedAnyway(name, err)
@@ -509,73 +677,127 @@ func (p *pass) startMirror(name string, legs []legRef,
 			for i, x := range in {
 				ids[i] = x.l.leg.GetLegId()
 			}
+			logOut("started")
 			return st, ids, true
 		}
-		msg := tgtMessage(err)
 		if tgt.IsNoAnswer(err) {
+			logOut(err.Error())
 			ref.FailedPending(name, "start: "+err.Error())
 			return nil, nil, false
 		}
-		if leaseLostRefusal(err) {
+		text, _ := tgt.StartRefusal(err)
+		refused := startRefusedText(text)
+		missing := tgt.IsErrno(err, syscall.EAGAIN) ||
+			strings.Contains(text, "healthy legs missing:")
+		switch {
+		case len(out) > 0 && missing:
+			refused += "; left out, as the start refused them: " + outList()
+		case len(out) > 0:
+			refused += "; left out before it: " + outList()
+		}
+		switch {
+		case leaseLostRefusal(err):
+			logOut(text)
 			p.noteLeaseLost(name)
-			ref.Err(name, "start refused: "+msg)
+			ref.Err(name, refused)
+			return nil, nil, false
+		case tgt.IsErrno(err, syscall.ERANGE):
+			logOut(text)
+			ref.PendingReason(name, refused,
+				pb.ResReason_RES_REASON_BELOW_FORCED_TERM)
+			return nil, nil, false
+		case missing:
+			logOut(text)
+			if len(out) > 0 && allAttached() {
+				ref.Failed(name, refused)
+			} else {
+				ref.Pending(name, refused)
+			}
 			return nil, nil, false
 		}
-		if tgt.IsErrno(err, syscall.EAGAIN) ||
-			strings.Contains(msg, "healthy legs missing:") {
-			ref.Pending(name, "start refused: "+msg)
-			return nil, nil, false
-		}
-		verdict, bad, named := parseRefusedLeg(msg)
+		verdict, bad, named := parseRefusedLeg(text)
 		at := slices.IndexFunc(in, func(x given) bool { return x.bdev == bad })
-		legErr := named && at >= 0 &&
-			tgt.IsErrno(err, syscall.EIO, syscall.ENOENT, syscall.EINVAL)
-		if legErr && in[at].l.role != pb.LegRole_LEG_ROLE_MEMBER &&
-			len(leftOut) < startRetries {
-			l := in[at].l
-			leftOut = append(leftOut, l.leg.GetLegId())
-			in = slices.Delete(in, at, at+1)
-			p.rows.Leg(l.leg.GetLegId()).Ok(p.legCtrl(l.leg.GetLegId()),
-				fmt.Sprintf("the start refused it (%s): started again "+
-					"without it", verdict))
-			continue
+		if !named || at < 0 || !leftOutBy(in[at].l.role, err, verdict) {
+			logOut(text)
+			ref.Failed(name, refused)
+			return nil, nil, false
 		}
-		hasJoin := slices.ContainsFunc(in, func(x given) bool {
-			return x.l.role == pb.LegRole_LEG_ROLE_JOINING
-		})
-		if legErr && hasJoin && !joinsDropped {
-			joinsDropped = true
-			in = slices.DeleteFunc(in, func(x given) bool {
-				if x.l.role != pb.LegRole_LEG_ROLE_JOINING {
-					return false
-				}
-				leftOut = append(leftOut, x.l.leg.GetLegId())
-				p.rows.Leg(x.l.leg.GetLegId()).Ok(
-					p.legCtrl(x.l.leg.GetLegId()), fmt.Sprintf("the start "+
-						"refused member leg %s (%s) with joining legs "+
-						"given: started again without them", bad, verdict))
-				return true
-			})
-			continue
+		l := in[at].l
+		id := l.leg.GetLegId()
+		out = append(out, leftOut{id, verdict})
+		in = slices.Delete(in, at, at+1)
+		why := fmt.Sprintf("the start refused it (%s): started again "+
+			"without it", verdict)
+		if l.role == pb.LegRole_LEG_ROLE_MEMBER {
+			p.rows.Leg(id).Pending(p.legCtrl(id), why)
+		} else {
+			p.rows.Leg(id).Ok(p.legCtrl(id), why)
 		}
-		ref.Failed(name, "start refused: "+msg)
-		return nil, nil, false
 	}
-	ref.Failed(name, fmt.Sprintf("start refused after legs %s were left out",
-		idList(leftOut)))
+	logOut("every attached leg was refused")
+	text := "start refused: every attached leg was refused: " + outList()
+	if allAttached() {
+		ref.Failed(name, text)
+	} else {
+		ref.Pending(name, text)
+	}
 	return nil, nil, false
+}
+
+// forcedOut is a given leg a forced start, or its dry run, leaves out
+// because the mirror refused it by name: its bdev, the verdict and the
+// mirror's words.
+type forcedOut struct {
+	bdev, verdict, text string
+}
+
+// forcedLegs (cnagent.md CN42) runs the calls of a forced start, or of its
+// dry run, the one loop both use so that they cannot differ: call with the
+// mark's legs; on a refusal that names a given leg as removed from the
+// array (ENOENT) or of another array (EINVAL), while more than one leg is
+// given, that leg is left out and call is made again with the rest; any
+// other refusal, a call that did not answer, and a start end it. A forced
+// start has no start rule behind it: a leg refused for what its
+// superblocks say is left out, never one the start could not read, which
+// may hold the newest data. It answers the legs the last call was given,
+// the legs left out, and the last call's error.
+func forcedLegs(bdevs []string,
+	call func(bdevs []string) error) ([]string, []forcedOut, error) {
+	in := slices.Clone(bdevs)
+	var out []forcedOut
+	for {
+		err := call(in)
+		if err == nil || len(in) < 2 {
+			return in, out, err
+		}
+		text, _ := tgt.StartRefusal(err)
+		verdict, bad, named := parseRefusedLeg(text)
+		at := slices.Index(in, bad)
+		bySb := tgt.IsErrno(err, syscall.ENOENT) && verdict == verdictRemoved ||
+			tgt.IsErrno(err, syscall.EINVAL) && verdict == verdictForeign
+		if !named || at < 0 || !bySb {
+			return in, out, err
+		}
+		out = append(out, forcedOut{bdev: bad, verdict: verdict, text: text})
+		in = slices.Delete(in, at, at+1)
+	}
 }
 
 // forcedStart (cnagent.md CN42) is the forced start the request asks for at
 // its term: the mirror started with force from the named leg and the further
-// legs the record gives, every one attached; the attempt is recorded for the
-// (group, term) before the call, so that a refusal, a crash or a restart never
-// makes a second one. A refusal for the lease of the term lost ends the build
-// (noteLeaseLost).
+// legs the record gives, every one attached, with the group's array UUID; a
+// leg the mirror refuses as removed or of another array is left out
+// (forcedLegs), a pending row that says whether the start without it ran.
+// The attempt is recorded for the (group, term) before the first call, so
+// that a refusal after a write, a crash or a restart never makes a second
+// one; a refusal that says nothing was written drops it, and the next
+// converge at the term tries again. A start that ran is recorded
+// as acted before it is reported. A refusal for the lease of the term lost
+// ends the build (noteLeaseLost).
 func (p *pass) forcedStart(g *pb.Group, name string,
 	ref rowRef) (*tgt.MirrorStatus, []uint64, bool) {
 	fs := g.GetForcedStart()
-	term := p.req.GetTerm()
+	grpId, term := g.GetGrpId(), p.req.GetTerm()
 	ids := []uint64{fs.GetLegId()}
 	for _, id := range fs.GetExtraLegIdList() {
 		if !slices.Contains(ids, id) {
@@ -584,9 +806,11 @@ func (p *pass) forcedStart(g *pb.Group, name string,
 	}
 	var bdevs []string
 	var missing []uint64
+	idOf := map[string]uint64{}
 	for _, id := range ids {
 		if bdev, ok := p.legBdevs[id]; ok {
 			bdevs = append(bdevs, bdev)
+			idOf[bdev] = id
 		} else {
 			missing = append(missing, id)
 		}
@@ -596,34 +820,79 @@ func (p *pass) forcedStart(g *pb.Group, name string,
 			"for legs %s to be attached", term, idList(missing)))
 		return nil, nil, false
 	}
-	if err := p.made.AddForcedAttempt(p.ctx, g.GetGrpId(), term); err != nil {
+	if err := p.made.AddForcedAttempt(p.ctx, grpId, term); err != nil {
 		ref.Failed(name, "the forced start is not made: "+err.Error())
 		return nil, nil, false
 	}
 	o := p.mirrorOpts()
-	st, err := p.tgt.DnvMirrorStart(p.ctx, tgt.DnvMirrorStartParams{
-		Name: name, Legs: bdevs, Term: term, LeaseGroup: o.leaseGroup,
-		Force: true, LeaseMs: o.leaseMs, DeadlineMs: o.deadlineMs,
-		RateMibS: o.rateMibS,
+	var st *tgt.MirrorStatus
+	given, out, err := forcedLegs(bdevs, func(b []string) error {
+		var err error
+		st, err = p.tgt.DnvMirrorStart(p.ctx, tgt.DnvMirrorStartParams{
+			Name: name, Legs: b, Term: term, LeaseGroup: o.leaseGroup,
+			Force: true, LeaseMs: o.leaseMs, DeadlineMs: o.deadlineMs,
+			RateMibS: o.rateMibS,
+			UUID:     common.GrpUuid(p.ids.c, p.ids.sp, grpId),
+		})
+		return err
 	})
+	givenIds := make([]uint64, len(given))
+	for i, b := range given {
+		givenIds[i] = idOf[b]
+	}
 	if err != nil {
-		if st = p.appliedAnyway(name, err); st == nil {
-			if leaseLostRefusal(err) {
-				p.noteLeaseLost(name)
+		st = p.appliedAnyway(name, err)
+	}
+	// Each leg left out is a pending row: started without it when the start
+	// without it ran, else refused with it left out.
+	var outText []string
+	for _, x := range out {
+		id := idOf[x.bdev]
+		outText = append(outText, fmt.Sprintf("leg %s (%s)", idKey(id),
+			x.verdict))
+		what := "started without it"
+		if st == nil {
+			what = "the start without it did not run either"
+		}
+		p.rows.Leg(id).Pending(p.legCtrl(id), fmt.Sprintf("the forced "+
+			"start (term %d) refused it (%s): %s", term, x.verdict, what))
+	}
+	attrs := []any{slog.String("mirror", name),
+		slog.Uint64("forced_term", term), slog.String("legs", idList(givenIds))}
+	if len(out) > 0 {
+		attrs = append(attrs, slog.String("left_out",
+			strings.Join(outText, ", ")))
+	}
+	if st == nil {
+		if leaseLostRefusal(err) {
+			p.noteLeaseLost(name)
+		}
+		p.event("forced_start", append(attrs,
+			slog.String("refused", err.Error()))...)
+		text, unwritten := tgt.StartRefusal(err)
+		if unwritten {
+			if derr := p.made.DropForcedAttempt(p.ctx, grpId, term); derr != nil {
+				ref.Err(name, fmt.Sprintf("the forced start (term %d, legs "+
+					"%s) refused, nothing written: %s; the attempt is kept: %v",
+					term, idList(givenIds), text, derr))
+				return nil, nil, false
 			}
-			p.event("forced_start", slog.String("mirror", name),
-				slog.Uint64("forced_term", term),
-				slog.String("legs", idList(ids)),
-				slog.String("refused", err.Error()))
 			ref.Err(name, fmt.Sprintf("the forced start (term %d, legs %s) "+
-				"refused: %s", term, idList(ids), tgtMessage(err)))
+				"refused, nothing written: %s: tried again at the next "+
+				"converge", term, idList(givenIds), text))
 			return nil, nil, false
 		}
+		ref.Err(name, fmt.Sprintf("the forced start (term %d, legs %s) "+
+			"refused: %s", term, idList(givenIds), text))
+		return nil, nil, false
 	}
-	p.event("forced_start", slog.String("mirror", name),
-		slog.Uint64("forced_term", term), slog.String("legs", idList(ids)),
-		slog.String("warning", st.Warning), slog.Bool("forced", st.Forced))
-	return st, ids, true
+	if err := p.made.MarkForcedActed(p.ctx, grpId, term); err != nil {
+		ref.Failed(name, "forced start made, but "+err.Error())
+		return nil, nil, false
+	}
+	p.event("forced_start", append(attrs, slog.String("warning", st.Warning),
+		slog.Bool("forced", st.Forced))...)
+	return st, givenIds, true
 }
 
 // idList is ids for a row, in the request's key form.
@@ -675,14 +944,16 @@ type legDecision struct {
 
 // legView is what the leg step knows of the legs, for planLegs: each
 // leg's bdev, which are attached, which are reachable (asked only for a leg
-// that needs it), which the test build holds, and the leg id of a bdev
-// name of this pool's legs.
+// that needs it), which the test build holds, the leg id of a bdev name of
+// this pool's legs, and whether a leg's fill waits after a stop for want
+// of a readable source (nil: none waits), with the row's text.
 type legView struct {
 	bdevOf    func(legId uint64) string
 	attached  func(legId uint64) bool
 	reachable func(legId uint64) bool
 	hold      func(l legRef) bool
 	legOfBdev func(bdev string) (uint64, bool)
+	backoff   func(legId uint64) (text string, wait bool)
 }
 
 // slotsOf are the slots of a mirror's status that hold a leg.
@@ -791,7 +1062,14 @@ func slotState(s *tgt.MirrorLeg) string {
 //	                                      completed, the record ends whole
 //	none     a leg of this pool out       dnv_mirror_remove_leg
 //	none     a leg of this pool filling   dnv_mirror_fail_leg
+//	none     out, a UUID and no bdev,     dnv_mirror_remove_leg by its
+//	         every member in a slot or    UUID
+//	         carrying its UUID
 //	none     anything else                none (logged)
+//
+// A re-add, an add or a replace of a leg whose fill waits after a stop for
+// want of a readable source (legView.backoff) is none, PENDING, until the
+// wait has passed.
 func planLegs(st *tgt.MirrorStatus, legs []legRef, v legView) []legDecision {
 	slots := slotsOf(st)
 	used := usedSlots(st)
@@ -827,7 +1105,18 @@ func planLegs(st *tgt.MirrorStatus, legs []legRef, v legView) []legDecision {
 	}
 	removes := map[uint64]bool{}
 	var out []legDecision
-	add := func(d legDecision) { out = append(out, d) }
+	add := func(d legDecision) {
+		switch d.op {
+		case legReadd, legAdd, legReplace:
+			if v.backoff == nil {
+				break
+			}
+			if text, wait := v.backoff(d.l.leg.GetLegId()); wait {
+				d.op, d.text = legPending, text
+			}
+		}
+		out = append(out, d)
+	}
 
 	// healthy is a joining (or aborted) leg the copy made healthy: its old
 	// leg's remove ends the replace while the old leg holds a slot.
@@ -987,6 +1276,25 @@ func planLegs(st *tgt.MirrorStatus, legs []legRef, v legView) []legDecision {
 			known[s] = true
 		}
 	}
+	// unknownMember: a member that holds no slot and carries no UUID yet
+	// (the record gets it one pass after the first report) may be the very
+	// leg an out slot with no bdev holds, which then cannot be told from a
+	// stray. Only members count: a joining leg with no slot must not hold
+	// the removal back, since in a group of three legs the stray slot is
+	// what keeps that leg from getting one. Two legs can still lose their
+	// out slot to the rule, each at the cost of one more copy and no data:
+	// a joining leg with no UUID yet, whose add then starts again with
+	// wipe; and a leg, member or joining, that the agent itself removed and
+	// added again with wipe (removeAndAdd), whose slot the mirror gave a new
+	// UUID that the record and the request carry only a worker pass later,
+	// when its bdev goes inside that window.
+	unknownMember := false
+	for _, l := range legs {
+		if l.role == pb.LegRole_LEG_ROLE_MEMBER &&
+			by[l.leg.GetLegId()] == nil && l.leg.GetUuid() == "" {
+			unknownMember = true
+		}
+	}
 	for _, s := range slots {
 		if known[s] {
 			continue
@@ -999,6 +1307,17 @@ func planLegs(st *tgt.MirrorStatus, legs []legRef, v legView) []legDecision {
 			d.op = legRemove
 			d.text = fmt.Sprintf("slot %d holds leg %s, which the request "+
 				"names nowhere: removed", s.Slot, idKey(id))
+		case !ours && s.Bdev == "" && s.UUID != "" &&
+			s.State == tgt.LegOut && !unknownMember:
+			// The slot of a leg that left the request with its bdev gone,
+			// as after a forced cancel of a migration whose new leg the
+			// mirror's last superblock holds out: removed by its UUID,
+			// which the mirror resolves first.
+			d.op = legRemove
+			d.target = 0
+			d.ref = slotRef(s, "")
+			d.text = fmt.Sprintf("slot %d (%s) is out and holds no leg of "+
+				"the request: removed", s.Slot, s.UUID)
 		case ours && s.State == tgt.LegFilling:
 			d.op = legFail
 			d.text = fmt.Sprintf("slot %d holds leg %s, which the request "+
@@ -1023,6 +1342,8 @@ func (p *pass) legStep(g *pb.Group, name string, st *tgt.MirrorStatus,
 		_, ok := p.legBdevs[id]
 		return ok
 	})
+	p.noteFillStop(g.GetGrpId(), st, legs)
+	v.backoff = p.backoffOf(st)
 	refusals := map[string]string{}
 	for _, d := range planLegs(st, legs, v) {
 		why := p.issueLeg(g, name, d)
@@ -1051,6 +1372,9 @@ func legDue(d legDecision) error {
 		return fmt.Errorf("in no slot: the next converge starts the replace "+
 			"of leg %s", idKey(d.target))
 	case legRemove:
+		if d.target == 0 {
+			return errors.New("the next converge removes its slot")
+		}
 		return fmt.Errorf("the next converge removes leg %s from its slot",
 			idKey(d.target))
 	}
@@ -1059,12 +1383,16 @@ func legDue(d legDecision) error {
 
 // legVerdict records in a read's verdict each decision of the leg step
 // that calls dnv_tgt (planLegs: a re-add, an add, a replace, a remove, a
-// fail) in a running mirror of a primary at the request's term: a mirror
+// fail) in a running mirror of a primary at the request's term, with the
+// converge's view of a fill that waits after a stop (noteFillStop): a
+// waiting leg is named once its wait has passed: a mirror
 // changes its slots on its own between converges (it holds a leg out on an
 // IO error, past the leg deadline or at a fail; a fill ends or fails), and
 // the converge that acts on it comes from a verdict that is not clean
 // (dnv-worker.md RW4 step 5). A converge's leg step acts itself, or names
-// the call that failed (nameFailedSteps).
+// the call that failed (nameFailedSteps). The re-add of a leg the lineage
+// rule holds with a forced-start record the request does not confirm is not
+// named (heldForAPerson).
 func (p *pass) legVerdict() {
 	if !p.reading || !p.primary || p.lost || p.deposed ||
 		!p.layers.has(layerMirrors) {
@@ -1083,10 +1411,17 @@ func (p *pass) legVerdict() {
 			st.Term != p.req.GetTerm() {
 			continue
 		}
-		for _, d := range planLegs(st, p.groupLegs(grpId), v) {
+		legs := p.groupLegs(grpId)
+		p.noteFillStop(grpId, st, legs)
+		v.backoff = p.backoffOf(st)
+		for _, d := range planLegs(st, legs, v) {
 			switch d.op {
 			case legReadd, legAdd, legReplace, legRemove, legFail:
 			default:
+				continue
+			}
+			if d.op == legReadd &&
+				p.heldForAPerson(gr.grp, d.l.leg.GetLegId()) {
 				continue
 			}
 			what := "leg " + idKey(d.l.leg.GetLegId())
@@ -1096,6 +1431,24 @@ func (p *pass) legVerdict() {
 			p.sweep.Fail(what, legDue(d))
 		}
 	}
+}
+
+// heldForAPerson reports whether the lineage rule holds the leg of group g
+// with a forced-start record (cntlrState.held) that the request does not
+// confirm: its wipe waits for a person's confirmation in the request, and a
+// new request brings its own converge, so a read does not name its re-add
+// (cnagent.md CN63). A hold whose record the request confirms is named: a
+// converge that carried the confirmation but did not wipe and add the leg
+// (its re-add answered busy or not at all, or its remove or add was refused)
+// left it standing, and the next converge does. A leg held because its
+// superblock could not be read stays named: only the converge's read of it
+// tells whether it is still held.
+func (p *pass) heldForAPerson(g *pb.Group, legId uint64) bool {
+	p.stMu.Lock()
+	h := p.st.held[legId]
+	p.stMu.Unlock()
+	return h.GetForcedTerm() != 0 &&
+		!lineageConfirmed(g, legId, h.GetForcedTerm(), h.GetForcedGeneration())
 }
 
 // legViewOf is the leg step's view of the node, attached saying whether a
@@ -1176,6 +1529,9 @@ func (p *pass) issueLeg(g *pb.Group, name string, d legDecision) string {
 			s.State == tgt.LegFilling) {
 			p.dropHeld(id)
 		}
+		if s := d.slot; s != nil && s.State == tgt.LegHealthy && !d.stray {
+			p.fillHealed(id)
+		}
 	case legPending, legHeld, legStray:
 		// A leg that is not attached keeps the row steps 5 and 6 wrote: its
 		// side not provisioned, its confirmation missing, its attach
@@ -1188,8 +1544,10 @@ func (p *pass) issueLeg(g *pb.Group, name string, d legDecision) string {
 		note(legError, d.text)
 		return d.text
 	case legReadd:
+		p.noteFillStart(g.GetGrpId(), id)
 		return p.readd(g, name, d)
 	case legAdd, legReplace:
+		p.noteFillStart(g.GetGrpId(), id)
 		uuid := common.GrpUuid(p.ids.c, p.ids.sp, g.GetGrpId())
 		st, _ := p.probe.Mirror(name)
 		if why := p.wipeGuard(uuid, d.bdev, d.l.leg.GetUuid(), st); why != "" {
@@ -1248,13 +1606,18 @@ func (p *pass) issueLeg(g *pb.Group, name string, d legDecision) string {
 // removeLeg removes the slot ref of a mirror (cnagent.md CN43): "" when it
 // is removed (or was already), "busy: ..." while the mirror cannot remove it
 // yet, another refusal's text otherwise, the last healthy leg's EBUSY among
-// them, which only its text tells (dataplane.md DP15).
+// them, which only its text tells (dataplane.md DP15). target is the leg the
+// slot holds, zero for a slot that holds no leg of the pool, removed by its
+// UUID, whose record then names the slot by ref alone.
 func (p *pass) removeLeg(name, ref string, target uint64) string {
 	err := p.tgt.DnvMirrorRemoveLeg(p.ctx, name, ref)
 	switch {
 	case err == nil:
-		p.event("leg_remove", slog.String("mirror", name),
-			slog.String("leg", idKey(target)), slog.String("ref", ref))
+		attrs := []any{slog.String("mirror", name)}
+		if target != 0 {
+			attrs = append(attrs, slog.String("leg", idKey(target)))
+		}
+		p.event("leg_remove", append(attrs, slog.String("ref", ref))...)
 		return ""
 	case tgt.IsErrno(err, syscall.EALREADY, syscall.ENOENT):
 		return ""
@@ -1281,6 +1644,9 @@ const (
 	readdNew
 	// readdForeign: another array or geometry: nothing written.
 	readdForeign
+	// readdUnread: a superblock of a newer version than the mirror reads
+	// (ENOTSUP): its leg may hold newer data, so nothing is written.
+	readdUnread
 	readdError
 )
 
@@ -1293,7 +1659,9 @@ func readdRefusal(err error) readdWhy {
 		return readdDone
 	case tgt.IsErrno(err, syscall.ESTALE):
 		return readdLineage
-	case tgt.IsErrno(err, syscall.ENOTSUP, syscall.EPERM, syscall.ENOENT),
+	case tgt.IsErrno(err, syscall.ENOTSUP):
+		return readdUnread
+	case tgt.IsErrno(err, syscall.EPERM, syscall.ENOENT),
 		tgt.IsErrno(err, syscall.EINVAL) &&
 			strings.Contains(msg, "no usable superblock"):
 		return readdNew
@@ -1332,6 +1700,10 @@ func (p *pass) readd(g *pb.Group, name string, d legDecision) string {
 			confirmed = ok
 		}
 		return p.removeAndAdd(name, d, err, why == readdLineage, confirmed)
+	case readdUnread:
+		row.Err(cname, "re-add refused: the leg carries a superblock of a "+
+			"newer version: not wiped")
+		return tgtMessage(err)
 	default:
 		row.Err(cname, "re-add refused, nothing written: "+tgtMessage(err))
 		return tgtMessage(err)
@@ -1341,9 +1713,9 @@ func (p *pass) readd(g *pb.Group, name string, d legDecision) string {
 
 // lineageHold (cnagent.md CN43) decides on a leg whose re-add the mirror
 // refused because another lineage wrote it: held (a PENDING row, the leg in
-// cntlrState.held) when its superblock carries a forced-start record no person
-// confirmed, or cannot be read; confirmed says a person's confirmation in the
-// group's lineage_ok_list names that record.
+// cntlrState.held) when its superblock carries a forced-start record no
+// person confirmed, or cannot be read (a slot not read too); confirmed says
+// a person's confirmation in the group's lineage_ok_list names that record.
 func (p *pass) lineageHold(g *pb.Group, l legRef, bdev string,
 	refusal error) (held, confirmed bool) {
 	id := l.leg.GetLegId()
@@ -1356,6 +1728,9 @@ func (p *pass) lineageHold(g *pb.Group, l legRef, bdev string,
 		unread = err.Error()
 	case unsupportedSb(ans):
 		unread = "a superblock of a newer version"
+	case hasUnreadSlot(ans):
+		n, _ := unreadSlot(ans)
+		unread = fmt.Sprintf("superblock slot %d could not be read", n)
 	default:
 		if sb = legSuperblockOf(ans); sb == nil {
 			unread = "no valid superblock slot"
@@ -1476,7 +1851,8 @@ func (p *pass) removeAndAdd(name string, d legDecision, refusal error,
 }
 
 // wipeGuard is why a joining leg is not added or replaced with wipe now,
-// "" when it may be: its superblock cannot be read, or it carries the
+// "" when it may be: its superblock cannot be read (a slot of it not read
+// too), or it carries the
 // array's superblock naming itself a healthy member (a copy an earlier
 // primary completed, which a wipe would lose) that is no leftover of a leg
 // the array dropped since (staleSuperblock). legUuid is the joining leg's
@@ -1491,6 +1867,10 @@ func (p *pass) wipeGuard(arrayUuid, bdev, legUuid string,
 			"): not wiped"
 	case unsupportedSb(ans):
 		return "it carries a superblock of a newer version: not wiped"
+	}
+	if n, ok := unreadSlot(ans); ok {
+		return fmt.Sprintf("superblock slot %d of it could not be read: not "+
+			"wiped", n)
 	}
 	sb := legSuperblockOf(ans)
 	if sb == nil || !strings.EqualFold(sb.GetArrayUuid(), arrayUuid) {
@@ -1534,25 +1914,158 @@ func staleSuperblock(sb *pb.LegSuperblock, legUuid string,
 	return true
 }
 
-// forgetHeld forgets each lineage hold of the group whose leg the request
-// does not name in the group.
+// forgetHeld forgets each lineage hold and each fill's wait of the group
+// whose leg the request does not name in the group.
 func (p *pass) forgetHeld(g *pb.Group, legs []legRef) {
+	named := func(id uint64) bool {
+		return slices.ContainsFunc(legs, func(l legRef) bool {
+			return l.leg.GetLegId() == id
+		})
+	}
 	p.stMu.Lock()
 	var gone []uint64
 	for id, h := range p.st.held {
-		if h.GetGrpId() != g.GetGrpId() {
-			continue
-		}
-		if !slices.ContainsFunc(legs, func(l legRef) bool {
-			return l.leg.GetLegId() == id
-		}) {
+		if h.GetGrpId() == g.GetGrpId() && !named(id) {
 			gone = append(gone, id)
+		}
+	}
+	for id, b := range p.st.fillBackoff {
+		if b.grpId == g.GetGrpId() && !named(id) {
+			delete(p.st.fillBackoff, id)
 		}
 	}
 	p.stMu.Unlock()
 	for _, id := range gone {
 		p.dropHeld(id)
 	}
+}
+
+// noteFillStop (cnagent.md CN43) records the fill the group's running
+// mirror st says it stopped last for want of a readable source
+// (MirrorStatus.FillStop), when it names a leg of the group. A stop is told
+// by the pair of the mirror's instance and the stop's count. A stop not
+// seen before adds one to the leg's stops and sets the time of its next
+// fill, fillBackoffBase after the first stop, doubled after each further
+// one, at most fillBackoffCap. A stop found for a leg the agent has no
+// memory of (it started no fill of the leg since it began: noteFillStart)
+// is taken as seen with no wait, so that a restarted agent tries once at
+// once, then backs off again.
+func (p *pass) noteFillStop(grpId uint64, st *tgt.MirrorStatus,
+	legs []legRef) {
+	fs := st.FillStop
+	if fs == nil || fs.Target == "" {
+		return
+	}
+	var target, source uint64
+	for _, l := range legs {
+		id := l.leg.GetLegId()
+		if p.nf.LegBdevName(p.ids.c, p.ids.cn, p.ids.sp, id) == fs.Target {
+			target = id
+		}
+	}
+	if target == 0 {
+		return
+	}
+	if fs.SourceSlot >= 0 && fs.SourceSlot < len(st.Legs) {
+		sl := st.Legs[fs.SourceSlot]
+		for _, l := range legs {
+			id := l.leg.GetLegId()
+			if sl.Bdev != "" && p.nf.LegBdevName(p.ids.c, p.ids.cn, p.ids.sp,
+				id) == sl.Bdev || sl.UUID != "" &&
+				strings.EqualFold(sl.UUID, l.leg.GetUuid()) {
+				source = id
+			}
+		}
+	}
+	now := p.s.now()
+	p.stMu.Lock()
+	defer p.stMu.Unlock()
+	b := p.st.fillBackoff[target]
+	if b != nil && b.instance == st.Instance && b.count == fs.Count {
+		return
+	}
+	first := b == nil
+	if first {
+		b = &fillBackoff{}
+		p.st.fillBackoff[target] = b
+	}
+	b.instance, b.count = st.Instance, fs.Count
+	b.region, b.source, b.grpId = fs.Region, source, grpId
+	attrs := []any{slog.String("mirror", st.Name),
+		slog.String("leg", idKey(target)), slog.String("source", idKey(source)),
+		slog.Uint64("region", fs.Region)}
+	if first {
+		slog.InfoContext(p.ctx, "mirror fill stop found: tried at once",
+			attrs...)
+		return
+	}
+	b.attempts++
+	wait := fillWait(b.attempts)
+	b.next = now.Add(wait)
+	slog.WarnContext(p.ctx, "mirror fill stopped: no readable source",
+		append(attrs, slog.Int("stops", b.attempts),
+			slog.Duration("wait", wait))...)
+}
+
+// fillWait is the wait after a leg's stops-th fill stop: fillBackoffBase,
+// doubled after each further stop, at most fillBackoffCap. It doubles only
+// while below the cap, so that no count of stops overflows it.
+func fillWait(stops int) time.Duration {
+	wait := fillBackoffBase
+	for i := 1; i < stops && wait < fillBackoffCap; i++ {
+		wait *= 2
+	}
+	return min(wait, fillBackoffCap)
+}
+
+// noteFillStart gives a leg of group grpId whose re-add, add or replace the
+// leg step makes a memory of its fill stops (noteFillStop), with no stop
+// seen yet, when it has none: a stop of the fill it starts is then a stop
+// not seen before.
+func (p *pass) noteFillStart(grpId, legId uint64) {
+	p.stMu.Lock()
+	defer p.stMu.Unlock()
+	if p.st.fillBackoff[legId] == nil {
+		p.st.fillBackoff[legId] = &fillBackoff{grpId: grpId}
+	}
+}
+
+// backoffOf is legView.backoff for the group's running mirror st: a leg
+// waits while it has stops since it was last healthy, its last stop is of
+// st's instance and its next fill's time has not come; a mirror started
+// again since tries at once.
+func (p *pass) backoffOf(st *tgt.MirrorStatus) func(uint64) (string, bool) {
+	now := p.s.now()
+	return func(legId uint64) (string, bool) {
+		p.stMu.Lock()
+		b := p.st.fillBackoff[legId]
+		var c fillBackoff
+		if b != nil {
+			c = *b
+		}
+		p.stMu.Unlock()
+		if b == nil || c.attempts == 0 || c.instance != st.Instance ||
+			!now.Before(c.next) {
+			return "", false
+		}
+		src := "the healthy leg it copies from"
+		if c.source != 0 {
+			src = "leg " + idKey(c.source)
+		}
+		return fmt.Sprintf("its last fill stopped at region %d: %s could not "+
+			"be read there; tried again after %s (attempt %d)", c.region, src,
+			c.next.UTC().Format("15:04:05 UTC"), c.attempts+1), true
+	}
+}
+
+// fillHealed forgets a leg's count of fill stops: its slot is healthy. The
+// last stop stays seen, as the mirror keeps naming it for its instance.
+func (p *pass) fillHealed(legId uint64) {
+	p.stMu.Lock()
+	if b := p.st.fillBackoff[legId]; b != nil {
+		b.attempts, b.next = 0, time.Time{}
+	}
+	p.stMu.Unlock()
 }
 
 // ---------------------------------------------------------------------------

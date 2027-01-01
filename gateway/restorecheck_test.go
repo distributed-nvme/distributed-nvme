@@ -930,7 +930,9 @@ func TestCheckControllerNodeRestoreReadsWhatTheSidesHide(t *testing.T) {
 				held(spPlain, true, 0x40, 3),
 				// The namespace was deleted since the backup.
 				plainHeld(spDeleted),
-				// The latched clone is sent to no cntlr, so the flag parks.
+				// A latched clone unparks nothing, though the worker
+				// still sends it to the cntlrs until the primary has
+				// detached its volume: the flag parks.
 				held(spLatched, true, 0x33, 2, 0x56),
 				// The transfer names another subsystem: nothing parks 0x57.
 				held(spOtherSs, true, 0x33, 2, 0x57),

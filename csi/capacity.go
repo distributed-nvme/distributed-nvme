@@ -15,6 +15,14 @@ import (
 // covers the volume, and the pool's max_data_groups lets it.
 const volumeSteps = 8
 
+// maxVolumeGroups is the most data groups volumeGroups gives any volume's
+// pool: a data group that holds data holds at least half its extents, so at
+// most twice volumeSteps of them cover the volume. The capacity read asks
+// for pools of that many (csi.md CSI11), so the metadata group of the pool
+// of every volume up to the largest it reports is no larger than the
+// answer assumed.
+const maxVolumeGroups = 2 * volumeSteps
+
 // initExtCnt is the extents of one part in volumeSteps of a volume of size
 // bytes, rounded up to whole extents, at least one.
 func initExtCnt(size uint64, extentSize uint64) uint64 {
@@ -36,14 +44,20 @@ func initExtCnt(size uint64, extentSize uint64) uint64 {
 // since every grown data group takes the first one's size and a data group
 // holds less than its extents. The bound on the number never moves the first
 // data group: a data group that holds data holds at least half its extents,
-// so at most twice volumeSteps of them cover the volume. An error is a
-// volume no data group of extents of extentSize covers within uint64.
+// so at most maxVolumeGroups of them cover the volume. An error is a
+// volume of more clusters than a slice's store counts
+// (common.CheckStoreClusters; the gateway judges the store's whole
+// max_growable_size), or one no data group of extents of extentSize covers
+// within uint64.
 func volumeGroups(
 	size uint64,
 	extentSize uint64,
 	regionSize uint64,
 	clusterSize uint64,
 ) (uint64, uint32, error) {
+	if err := common.CheckStoreClusters(size, clusterSize); err != nil {
+		return 0, 0, fmt.Errorf("a volume of %d bytes: %w", size, err)
+	}
 	groupsOf := func(ext uint64) (uint32, bool) {
 		dataSize, err := common.DataGroupSize(ext, extentSize, regionSize,
 			clusterSize)

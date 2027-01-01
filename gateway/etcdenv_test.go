@@ -499,10 +499,12 @@ type fakeAgent struct {
 	// from its latest observation (architecture.md, Live-state reporting),
 	// and every Inspect* reply passes the stamp on with its age.
 	stamp *pb.ObsStamp
-	// inspectGrp is the reply every InspectGrp call gets, and inspectReqs
-	// every InspectGrp request, in call order.
-	inspectGrp  *pb.InspectGrpReply
-	inspectReqs []*pb.InspectGrpRequest
+	// inspectGrp is the reply every InspectGrp call gets, but for a group
+	// inspectGrpBy holds a reply of its own for, and inspectReqs every
+	// InspectGrp request, in call order.
+	inspectGrp   *pb.InspectGrpReply
+	inspectGrpBy map[uint64]*pb.InspectGrpReply
+	inspectReqs  []*pb.InspectGrpRequest
 	// nodeReply and nodeRevision are the AgentReply and the revision the
 	// node's own info reads (GetDnInfo, GetCnInfo) carry: nil, which reads
 	// as code OK, and fakeAgentRevision until a test sets others
@@ -694,6 +696,14 @@ func (f *fakeAgent) callCount(method string) int {
 	return count
 }
 
+// callList is every method the fake was called by, in call order, so a test
+// can pin that a path makes no agent call of any method.
+func (f *fakeAgent) callList() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
 // cntlrInfoReqList is every GetCntlrInfo request the fake answered, in call
 // order.
 func (f *fakeAgent) cntlrInfoReqList() []*pb.GetCntlrInfoRequest {
@@ -846,6 +856,9 @@ func (f *fakeCnServer) InspectGrp(
 	f.agent.mu.Lock()
 	defer f.agent.mu.Unlock()
 	f.agent.inspectReqs = append(f.agent.inspectReqs, req)
+	if reply, ok := f.agent.inspectGrpBy[req.GetGrpId()]; ok {
+		return reply, nil
+	}
 	if f.agent.inspectGrp == nil {
 		return &pb.InspectGrpReply{}, nil
 	}

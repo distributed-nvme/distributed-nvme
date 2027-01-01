@@ -1785,6 +1785,31 @@ func TestCreateStoragePoolValidation(t *testing.T) {
 	}
 }
 
+// TestCreateStoragePoolRefusesMoreClustersThanAStoreCounts: a pool whose
+// slices' stores would grow to more clusters than a store counts
+// (common.CheckStoreClusters) is refused INVALID_ARGUMENT by its geometry,
+// ahead of the scans that would answer RESOURCE_EXHAUSTED for a group no
+// disk node holds, and writes nothing. 255 data groups of 2^18 extents of
+// 512 MiB are about 255 × 2^25 clusters of 4 MiB.
+func TestCreateStoragePoolRefusesMoreClustersThanAStoreCounts(t *testing.T) {
+	env := sptNewEnv(t, sptDnCnt, sptCnCnt, sptCnFree)
+	req := sptDefaultSpec(sptSpName).req(env.name)
+	req.InitExtCnt = 1 << 18
+	req.BdevConf.StoreConf = &pb.StoreConf{
+		MaxDataGroups: common.MaxMaxDataGroups,
+	}
+	before := env.dump()
+	_, err := env.srv.CreateStoragePool(env.ctx, req)
+	sptWantCode(t, err, codes.InvalidArgument)
+	if msg := status.Convert(err).Message(); !strings.Contains(msg,
+		"store's limit of 4294967295") {
+		t.Errorf("message %q does not name the store's limit", msg)
+	}
+	if changed := sptChangedKeys(before, env.dump()); len(changed) != 0 {
+		t.Errorf("a refusal wrote %v", changed)
+	}
+}
+
 // TestCreateStoragePoolDefaultsSliceCnt pins the other half of the
 // "substitute the default" rule of architecture.md, Common validation, for
 // slice_cnt: a zero is not a refusal — it is a
@@ -2216,9 +2241,9 @@ func (e *sptEnv) reserveCn(
 }
 
 // TestDeleteStoragePoolRefusals pins the preconditions of architecture.md,
-// Storage pools: the five name lists
-// are the whole gate — a thin device, subsystem, clone, transfer or migration
-// the user made must be removed first — and a token that was SENT and does not
+// Storage pools: the four name lists
+// are the whole gate — a thin device, subsystem, clone or transfer the user
+// made must be removed first — and a token that was SENT and does not
 // match the stored revision is refused before any of them is even looked at
 // (GW6). Every refusal writes nothing.
 //
@@ -2250,9 +2275,6 @@ func TestDeleteStoragePoolRefusals(t *testing.T) {
 		}, &pb.SpRev{Revision: 1}, codes.FailedPrecondition},
 		{"holds a transfer", func(c *pb.SpConf) {
 			c.XferNameList = []string{"x0"}
-		}, &pb.SpRev{Revision: 1}, codes.FailedPrecondition},
-		{"holds a migration", func(c *pb.SpConf) {
-			c.MigrNameList = []string{"m0"}
 		}, &pb.SpRev{Revision: 1}, codes.FailedPrecondition},
 		{"stale token", nil, &pb.SpRev{Revision: 2}, codes.Aborted},
 		// The two discriminators of GW6's presence rule: both of these
@@ -2302,12 +2324,83 @@ func TestDeleteStoragePoolRefusals(t *testing.T) {
 	}
 }
 
+// TestDeleteStoragePoolLatchesWithAMigration: a migration is no list of
+// the precondition (architecture.md, Storage pools). A pool with a COPYING
+// migration made through CreateMigration latches, and its drain deletes the
+// migration with the pool (dnv-worker.md SPD16): every disk node, the
+// migration's destination included, ends at the free count and the
+// pointers it had before the pool's create, and no migration key is left.
+func TestDeleteStoragePoolLatchesWithAMigration(t *testing.T) {
+	env := sptNewEnv(t, sptDnCnt, sptCnCnt, sptCnFree)
+	before := make(map[string]*pb.DnConf)
+	for _, addrPort := range env.dnAddrs {
+		before[addrPort] = env.dnConf(addrPort)
+	}
+	spId := env.createSp(sptDefaultSpec(sptSpName))
+	conf := env.spConf(sptSpName)
+	slice := env.slice(spId, conf.GetSliceIdList()[0])
+	srcSide := slice.GetDataGrpList()[0].GetLegList()[0].GetSideList()[0]
+	created, err := env.srv.CreateMigration(env.ctx,
+		&pb.CreateMigrationRequest{
+			ClusterName: env.name,
+			SpName:      sptSpName,
+			MigrName:    "migr-a",
+			SrcSideId:   srcSide.GetSideId(),
+		})
+	if err != nil {
+		t.Fatalf("CreateMigration: %v", err)
+	}
+	migrKey := model.MigrationKey(env.cid, spId, "migr-a")
+	migr := &pb.Migration{}
+	env.get(migrKey, migr)
+	dst := migr.GetNewLeg().GetSideList()[0].GetAddrPort()
+	if got := env.dnConf(dst); got.GetFreeExtCnt() >=
+		before[dst].GetFreeExtCnt() {
+		t.Fatalf("the migration's destination %q is not charged: free %d, "+
+			"%d before", dst, got.GetFreeExtCnt(),
+			before[dst].GetFreeExtCnt())
+	}
+	reply, err := env.srv.DeleteStoragePool(env.ctx,
+		&pb.DeleteStoragePoolRequest{
+			ClusterName: env.name,
+			SpName:      sptSpName,
+			SpRev: &pb.SpRev{
+				Revision: env.spRev(conf.GetShardCode(), spId),
+			},
+		})
+	if err != nil {
+		t.Fatalf("DeleteStoragePool over migration %d: %v",
+			created.GetMigrId(), err)
+	}
+	if reply.GetSpId() != spId {
+		t.Errorf("sp_id: got %d, want %d", reply.GetSpId(), spId)
+	}
+	if !env.spConf(sptSpName).GetDeleting() {
+		t.Fatalf("the pool is not latched")
+	}
+	sptDrain(env, sptSpName)
+	if env.exists(migrKey) {
+		t.Errorf("the migration's key survived the drain")
+	}
+	for _, addrPort := range env.dnAddrs {
+		got := env.dnConf(addrPort)
+		want := before[addrPort]
+		if got.GetFreeExtCnt() != want.GetFreeExtCnt() ||
+			len(got.GetSidePtrList()) != len(want.GetSidePtrList()) {
+			t.Errorf("dn %q after the drain: free %d with pointers %v, want "+
+				"%d and %v", addrPort, got.GetFreeExtCnt(),
+				got.GetSidePtrList(), want.GetFreeExtCnt(),
+				want.GetSidePtrList())
+		}
+	}
+}
+
 // TestDeleteStoragePoolWithoutAToken is the positive half of GW6's presence
 // rule for DeleteStoragePool (architecture.md, Storage pools): a request that
 // carries NO SpRev message skips the
 // revision comparison and is then judged by exactly the same preconditions as
 // any other request. Omitting the token opts out of optimistic concurrency; it
-// does not opt out of the five name lists, and it is not itself a refusal.
+// does not opt out of the four name lists, and it is not itself a refusal.
 //
 // Both halves are pinned, because either one alone would pass a broken check:
 // a gateway that refused the token-less request would fail the second subtest,

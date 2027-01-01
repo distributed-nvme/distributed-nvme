@@ -36,13 +36,25 @@ there with ANA Inaccessible though it succeeds below (a delay bdev between the
 gate and the mirror holds its completion). Test 31 is the mirror's call
 dnv_mirror_read_superblock (DESIGN 13): on fresh, running, stopped and
 force-started legs, each answer is what sbdecode.answer_of makes of the same
-two slots read with dnvtest_read_raw.
+two slots read with dnvtest_read_raw. Tests 32-36 cover the start's expected
+array UUID (a leg of another array is named whatever the others carry), a
+superblock slot that cannot be read (DESIGN_ISSUES 25), the dry run of a
+start against the real start (and a leg of it under a delay bdev whose read
+passes the call's deadline), the floor of the group's last forced start
+(min_term), and a fill whose last healthy leg cannot be read (the status's
+fill_stop). Every refusal of a start that wrote nothing begins with "nothing
+written: ", but the RPC's own refusal of its parameters (-32602). Test 37 is
+the create's zeroing of the first 1 MiB of each leg's data area (DESIGN 7.1
+step 3, DESIGN_ISSUES 27), read back from the legs and through the mirror; a
+failed zeroing is not tested here, since malloc has Write Zeroes and the error
+bdev fails none.
 
 Notes on the delay bdev of SPDK 26.09 (module/bdev/delay/vbdev_delay.c):
 latencies are in microseconds; each read or write pays the average latency,
-or the p99 latency for one IO in 100 (chosen at random), so tests 19, 28 and 30
-set both to the same value; Write Zeroes, Unmap and Flush pay none. The base bdev
-gets the IO at once; the latency is added before its completion goes up.
+or the p99 latency for one IO in 100 (chosen at random), so tests 19, 28, 30
+and 34 set both to the same value; Write Zeroes, Unmap and Flush pay none. The
+base bdev gets the IO at once; the latency is added before its completion goes
+up.
 
 Notes on the error bdev of SPDK 26.09 (module/bdev/error/vbdev_error.c):
   - it injects only into read, write, unmap and flush (not Write Zeroes);
@@ -2770,7 +2782,8 @@ def t31_read_superblock(x):
     res = checker.io(c, B, 'write', 0, 1, SEEDS.one())
     check(status_ok(res), 'setup: a write to block 0 of %s: %s' % (B, describe_io(res)))
     ans, sb = both(B, 'slot A overwritten')
-    check(ans['slots'][0] == {'slot': 0, 'valid': False, 'reason': 'bad magic', 'unsupported': False},
+    check(ans['slots'][0] == {'slot': 0, 'valid': False, 'reason': 'bad magic', 'unsupported': False,
+                              'unread': False},
           'slot A of %s after it was overwritten: %r' % (B, ans['slots'][0]))
 
     log('(g) a bdev of 512-byte blocks')
@@ -2795,6 +2808,507 @@ def t31_read_superblock(x):
         c.call(method, {'name': name})
         names = [bd.get('name') for bd in c.call('bdev_get_bdevs')]
         check(name not in names, '%s is still there after %s' % (name, method))
+
+
+# ---------------------------------------------------------------------------
+# The start's expected array, an unread slot, the dry run, the term floor,
+# a fill with no readable source (DESIGN 7.2, 7.4, 9.3, 13)
+# ---------------------------------------------------------------------------
+
+UNWRITTEN = 'nothing written: '
+M3 = 'm3'
+ARRAY_X = '1b4e28ba-2fa1-41d2-883f-0016d3cca427'
+ARRAY_Y = '6f1c3d2e-8a4b-4c5d-9e6f-7a8b9c0d1e2f'
+NULL_UUID = '00000000-0000-0000-0000-000000000000'
+
+
+def start_error(x, name, legs, term=1, group='g1', **opt):
+    """dnv_mirror_start that must be refused; returns (code, message)."""
+    RpcError = common.RpcError()
+    try:
+        st = x.c.dnv_mirror_start(name, legs, term, group, **opt)
+    except RpcError as e:
+        log('start of %s with %s (term %d, %r) refused: %s', name, legs, term, opt, common.err_text(e))
+        return e.code, e.message
+    raise TestFail('a start of %s with %s (term %d, %r) was expected to be refused, it answered %s'
+                   % (name, legs, term, opt, describe_status(st) if isinstance(st, dict) else st))
+
+
+def call_error(fn, what):
+    """fn() must fail with an RPC error; returns (code, message)."""
+    RpcError = common.RpcError()
+    try:
+        res = fn()
+    except RpcError as e:
+        log('%s refused: %s', what, common.err_text(e))
+        return e.code, e.message
+    raise TestFail('%s was expected to be refused, it answered %r' % (what, res))
+
+
+def slots_raw(x, bdevs):
+    """{bdev: its first 8 KiB}, read raw (dnvtest_read_raw)."""
+    return dict((b, sbdecode.read_leg_slots(x.c, b)) for b in bdevs)
+
+
+def check_unwritten(x, before, what):
+    """No superblock slot of the legs in `before` changed."""
+    now = slots_raw(x, list(before))
+    for b in sorted(before):
+        check(now[b] == before[b], '%s wrote to the superblock slots of %s' % (what, b))
+
+
+def t32_start_expected_uuid(x):
+    """The array the start expects (DESIGN 7.2 step 2): two mirrors' legs mixed; with the uuid of
+    the minority array the first given leg of the majority is named, without it the minority's
+    leg is; a null uuid is refused; nothing is written by any refusal; with the right uuid the
+    start passes."""
+    c = x.c
+    legs = x.make_legs(3)
+    A, B, C = legs
+    x.create(MIRROR, [A, B], uuid=ARRAY_X)
+    x.models[MIRROR].write_many(c, range(4))
+    x.stop()
+    x.create('m1', [C], uuid=ARRAY_Y)
+    x.stop('m1')
+    before = slots_raw(x, legs)
+
+    code, msg = start_error(x, MIRROR, [A, C, B], uuid=ARRAY_Y)
+    check(code == -errno.EINVAL and msg == UNWRITTEN + 'start refused: leg belongs to another array: leg %s'
+          % A, 'with the uuid of %s (array Y) the first leg of array X, %s, must be named: %d %r'
+          % (C, A, code, msg))
+    code, msg = start_error(x, MIRROR, [A, C, B])
+    check(code == -errno.EINVAL and msg.endswith('leg belongs to another array: leg %s' % C),
+          'without uuid the leg of the minority array, %s, must be named: %d %r' % (C, code, msg))
+    code, msg = start_error(x, MIRROR, [C], uuid=ARRAY_X)
+    check(code == -errno.EINVAL and msg.endswith('leg belongs to another array: leg %s' % C),
+          'every leg of array Y, uuid X: %s must be named: %d %r' % (C, code, msg))
+    code, msg = start_error(x, MIRROR, [A, B], uuid=NULL_UUID)
+    check(code == -errno.EINVAL and msg == UNWRITTEN + 'uuid must not be the null uuid',
+          'a null uuid must be refused before anything is opened: %d %r' % (code, msg))
+    code, msg = start_error(x, MIRROR, [A, B], uuid='not-a-uuid')
+    check(code == -32602 and 'is not a UUID' in msg and not msg.startswith(UNWRITTEN),
+          'a uuid that is not a UUID is a parameter error: %d %r' % (code, msg))
+    check_unwritten(x, before, 'a refused start')
+    check(not common.mirror_exists(c, MIRROR), 'a refused start must register nothing')
+
+    st = x.start(MIRROR, [A, B], uuid=ARRAY_X)
+    check(st['uuid'].lower() == ARRAY_X and sorted(healthy_bdevs(st)) == sorted([A, B]),
+          'the start with the right uuid: %s' % describe_status(st))
+    x.models[MIRROR].verify(c)
+
+
+def t33_slot_unread(x):
+    """A superblock slot that cannot be read (DESIGN 7.2 step 2, 7.4, 9.3, 13; DESIGN_ISSUES 25):
+    the call answers it unread and the other slot decoded; a start, forced or not, refuses a leg it
+    would keep healthy with such a slot, unless a forced start keeps that leg alone; a re-add of a
+    leg that is not attached and a create refuse it (-EIO); both slots unread is an unreadable leg.
+    Nothing is written by a refusal. A leg with such a slot that a clean start marks out gets no
+    saved map (DESIGN 3.4): its unread slot holds a forced start's superblock that wrote outside
+    that map, and its re-add, which probes nothing, compares every region."""
+    c = x.c
+    legs = x.make_legs(3)
+    L0, L1, L2 = legs
+    x.create(MIRROR, [L0, L1])
+    d = x.models[MIRROR]
+    d.write_many(c, range(4))
+    x.stop()
+    before = slots_raw(x, [L0, L1])
+
+    log('(a) one read error on %s: the call answers slot A unread, slot B decoded', L0)
+    x.inject(L0, 'read', 'failure', 1)
+    ans = c.dnv_mirror_read_superblock(L0)
+    check(ans['slots'][0] == {'slot': 0, 'valid': False, 'reason': 'read error', 'unsupported': False,
+                              'unread': True}, 'slot A of %s with a read error: %r' % (L0, ans['slots'][0]))
+    check(ans['slots'][1].get('unread') is False and ans['slots'][1].get('valid') is True,
+          'slot B of %s: %r' % (L0, ans['slots'][1]))
+
+    want = ('start refused: leg has a superblock slot that could not be read; only a forced start from '
+            'this leg alone may use it: leg %s' % L0)
+    log('(b) one read error on %s: an ordinary start of both legs is refused', L0)
+    x.inject(L0, 'read', 'failure', 1)
+    code, msg = start_error(x, MIRROR, [L0, L1])
+    check(code == -errno.EIO and msg == UNWRITTEN + want, 'the start of both legs: %d %r' % (code, msg))
+    log('(c) one read error on %s: a forced start of both legs is refused the same', L0)
+    x.inject(L0, 'read', 'failure', 1)
+    code, msg = start_error(x, MIRROR, [L0, L1], term=2, force=True)
+    check(code == -errno.EIO and msg == UNWRITTEN + want, 'the forced start of both legs: %d %r' % (code, msg))
+    check_unwritten(x, before, 'a refused start')
+
+    log('(d) one read error on %s: a forced start of %s alone runs', L0, L0)
+    x.inject(L0, 'read', 'failure', 1)
+    st = x.start(MIRROR, [L0], term=2, force=True)
+    check(st.get('forced') is True and healthy_bdevs(st) == [L0], 'the forced start of %s alone: %s'
+          % (L0, describe_status(st)))
+    wait_resync_done(c, MIRROR, 60)
+    log('(e) one read error on %s: its re-add is refused', L1)
+    x.inject(L1, 'read', 'failure', 1)
+    code, msg = call_error(lambda: c.dnv_mirror_readd_leg(MIRROR, L1), 'a re-add of %s with a slot it '
+                           'cannot read' % L1)
+    check(code == -errno.EIO and 'a superblock slot could not be read' in msg,
+          'the re-add refusal should be -EIO and say why: %d %r' % (code, msg))
+    st = x.st()
+    check(leg_state(st, L1) is None and healthy_bdevs(st) == [L0], 'after the refused re-add: %s'
+          % describe_status(st))
+    d.verify(c)
+    x.stop()
+
+    log('(f) two read errors on %s: both slots unread, the leg is unreadable', L0)
+    x.inject(L0, 'read', 'failure', 2)
+    code, msg = start_error(x, MIRROR, [L0], term=2)
+    check(code == -errno.EIO and msg.startswith(UNWRITTEN + 'start refused: leg unreadable') and
+          msg.endswith('leg %s' % L0), 'a start of %s with both slots unread: %d %r' % (L0, code, msg))
+    x.clear(L0)
+
+    log('(g) a create over %s with one read error is refused, wipe or not', L2)
+    fresh = slots_raw(x, [L2])
+    for wipe in (None, True):
+        x.inject(L2, 'read', 'failure', 1)
+        code, msg = call_error(lambda: c.dnv_mirror_create('m2', [L2], MiB, 1, 'g2', wipe=wipe),
+                               'a create over %s with a slot it cannot read (wipe %r)' % (L2, wipe))
+        check(code == -errno.EIO and 'a superblock slot could not be read' in msg,
+              'the create refusal should be -EIO and say why: %d %r' % (code, msg))
+        x.clear(L2)
+    check_unwritten(x, fresh, 'a refused create')
+    check(not common.mirror_exists(c, 'm2'), 'a refused create must register nothing')
+
+    # (h) DESIGN 3.4, 7.2 step 8, DESIGN_ISSUES 25: the unread slot of a leg the start marks out
+    # may hold another lineage's superblock, so that leg gets no saved map.
+    P, Q = x.make_legs(2, start=3)
+    log('(h) %s out with a saved map; a forced start of %s alone writes outside it and crashes; one '
+        'read error on %s hides that superblock from an ordinary start of both', Q, Q, Q)
+    x.create(M3, [P, Q], group='g3')
+    d3 = x.models[M3]
+    d3.write_many(c, range(10))
+    c.dnv_mirror_fail_leg(M3, Q)
+    wait_leg_state(c, M3, Q, 'out', 10)
+    missed = [2, 3]
+    for r in missed:
+        d3.write(c, r)
+    lg = leg_by_bdev(x.st(M3), Q)
+    check(lg.get('missed_regions') == len(missed), 'setup: the missed map of %s should hold %d regions: %r'
+          % (Q, len(missed), lg.get('missed_regions')))
+    x.stop(M3)   # saves the missed map of Q on P (DESIGN 10 step 3)
+    o = leg_sb(x, P)
+    check(o.has_flag(sbdecode.FLAG_ORDERLY_STOP) and o.has_flag(sbdecode.FLAG_SAVED_MAPS),
+          'setup: the orderly-stop superblock on %s should carry the saved maps: %s' % (P, o.describe()))
+    st = x.start(OTHER, [Q], term=2, group='g3', force=True)
+    check(st.get('forced') is True and healthy_bdevs(st) == [Q], 'setup: the forced start of %s from %s '
+          'alone: %s' % (OTHER, Q, describe_status(st)))
+    wait_resync_done(c, OTHER, 60)
+    lineage = [5, 6]   # with data, outside the saved map
+    geo = common.Geometry(st)
+    for r in lineage:
+        checker.write_region(c, OTHER, geo, r, SEEDS.one())
+    x.delete(OTHER)   # a crash: the forced start's superblock is the one it wrote
+    pk = sbdecode.leg_pick(c, Q)
+    slot_a, slot_b = pk.slots
+    check(slot_a.valid and slot_a.sb.term == 2 and slot_b.valid and slot_b.sb.key < o.key,
+          'setup: slot A of %s should hold the forced start (term 2) and slot B a superblock older than '
+          'the orderly stop (%s): %r' % (Q, o.describe(), pk.slots))
+    x.inject(Q, 'read', 'failure', 1)
+    st = x.start(M3, [P, Q], term=3, group='g3')
+    check(not st['resync'].get('active') and healthy_bdevs(st) == [P],
+          'the start of %s and %s from the orderly stop must be clean, %s out: %s'
+          % (P, Q, Q, describe_status(st)))
+    lg = leg_by_bdev(st, Q)
+    check(lg and lg['state'] == 'out' and lg.get('missed_regions') == 'unknown',
+          'a given leg with an unread slot must get no saved map (its history is unknown): %r' % (lg,))
+    for r in lineage:
+        checker.assert_legs_differ(c, st, r, [P, Q])
+    written = set(d3.regions())
+    resp = x.responder(M3, lambda _st: written)
+    st = x.agent.readd_leg(c, M3, Q, 60)
+    check(resp.requests, 'the re-add of %s asked for no data bitmap: it caught up a map, and the other '
+          "lineage's writes in regions %s stay on it" % (Q, lineage))
+    check(sorted(healthy_bdevs(st)) == sorted([P, Q]), 'healthy %s' % healthy_bdevs(st))
+    checker.assert_legs_equal(c, st, d3.regions(), [P, Q], 'after the re-add (the regions the other '
+                              'lineage wrote, %s, included)' % lineage)
+    d3.verify(c)
+
+
+def t34_start_dry_run(x):
+    """The dry run of a start (DESIGN 7.2, 13): it answers what the same call would decide, for a
+    start that runs, one with a healthy leg missing and one given a removed leg; it writes nothing,
+    registers nothing and leaves the legs free; it answers while another mirror holds the legs; a
+    leg whose read passes the call's deadline (delay bdev) is answered unread at the deadline, and
+    its descriptor closes once that read ends."""
+    c = x.c
+    legs = x.make_legs(3)
+    A, B, R = legs
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    d.write_many(c, range(6))
+    st = x.st()
+    uu = leg_uuids(st, legs)
+    c.dnv_mirror_remove_leg(MIRROR, R)
+    wait_until(lambda: leg_state(x.st(), R) is None, 30, 0.1, 'the remove of %s to end' % R)
+    x.stop()
+    before = slots_raw(x, legs)
+
+    def dry(given, **opt):
+        res = c.dnv_mirror_start(MIRROR, given, 1, 'g1', dry_run=True, **opt)
+        log('dry run of %s: %r', given, res)
+        check(isinstance(res, dict) and res.get('dry_run') is True and res.get('name') == MIRROR and
+              [lg['bdev'] for lg in res['legs']] == list(given), 'the dry run of %s: %r' % (given, res))
+        check(not common.mirror_exists(c, MIRROR), 'a dry run registered the mirror')
+        RpcError = common.RpcError()
+        try:
+            c.dnv_mirror_get(MIRROR)
+            raise TestFail('dnv_mirror_get of %s answered after a dry run' % MIRROR)
+        except RpcError as e:
+            check(e.code == -errno.ENODEV, 'dnv_mirror_get after a dry run: %s' % common.err_text(e))
+        check_unwritten(x, before, 'a dry run')
+        return res
+
+    log('(a) a start that runs: the dry run says so, then the start does it')
+    res = dry([A, B])
+    check(res['would_start'] is True and res['refusal'] is None and res['clean'] is True and
+          res['array_uuid'] == st['uuid'].lower() and res['left_out'] == [] and
+          [(lg['read'], lg['state']) for lg in res['legs']] == [('ok', 'healthy')] * 2,
+          'the dry run of a start that runs: %r' % res)
+    st1 = x.start(MIRROR, [A, B])
+    check(sorted(healthy_bdevs(st1)) == sorted([A, B]) and st1.get('clean_start') is True and
+          [slot_of(st1, b) for b in (A, B)] == [lg['slot'] for lg in res['legs']],
+          'the start after the dry run: %s; the dry run said %r' % (describe_status(st1), res))
+    d.verify(c)
+
+    log('(d) a dry run while the mirror holds %s and %s: it answers', A, B)
+    held = c.dnv_mirror_start('m0dry', [A, B], 1, 'g1', dry_run=True)
+    check(held.get('dry_run') is True and [lg['read'] for lg in held['legs']] == ['ok', 'ok'],
+          'a dry run of legs a running mirror holds: %r' % held)
+    check(x.st()['state'] == 'running', 'the running mirror changed: %s' % describe_status(x.st()))
+    x.stop()
+    before = slots_raw(x, legs)
+
+    log('(b) a healthy leg missing')
+    res = dry([A])
+    code, msg = start_error(x, MIRROR, [A])
+    check(res['would_start'] is False and res['refusal']['errno'] == -errno.EAGAIN and
+          res['refusal']['verdict'] == 'healthy legs missing' and res['refusal']['bdev'] is None and
+          msg == UNWRITTEN + res['refusal']['message'] and code == res['refusal']['errno'] and
+          res['left_out'] == [uu[B]], 'a healthy leg missing: the dry run %r, the start %d %r'
+          % (res, code, msg))
+
+    log('(c) a removed leg given')
+    res = dry([A, B, R])
+    code, msg = start_error(x, MIRROR, [A, B, R])
+    check(res['would_start'] is False and res['refusal']['errno'] == -errno.ENOENT and
+          res['refusal']['verdict'] == 'leg was removed from the array' and res['refusal']['bdev'] == R and
+          msg == UNWRITTEN + res['refusal']['message'] and code == res['refusal']['errno'],
+          'a removed leg: the dry run %r, the start %d %r' % (res, code, msg))
+    check_unwritten(x, before, 'the refused starts')
+
+    log('(e) the legs are free after the dry runs: the start takes them')
+    st2 = x.start(MIRROR, [A, B])
+    check(sorted(healthy_bdevs(st2)) == sorted([A, B]), 'the start after the dry runs: %s'
+          % describe_status(st2))
+    d.verify(c)
+    x.stop()
+
+    # (f) A leg under a delay bdev whose reads take lat_ms, given with a deadline of short_ms: the
+    # dry run answers at the deadline with that leg unread, and its read, never reset, ends lat_ms
+    # after it was sent. Its descriptor must close then: the delete of the delay bdev answers only
+    # once every descriptor of it is closed (spdk_bdev_unregister_by_name).
+    lat_ms, short_ms = 4000, 500
+    slow = make_delay_leg(x, 'D0', size_mb=16)
+    log('(f) a read of %s past the dry run\'s deadline of %d ms (its reads take %d ms)', slow, short_ms,
+        lat_ms)
+    before = slots_raw(x, [A, B])
+    set_read_latency(x, slow, lat_ms * 1000)
+    t0 = time.monotonic()
+    res = c.dnv_mirror_start(MIRROR, [A, B, slow], 1, 'g1', dry_run=True, deadline_ms=short_ms)
+    took = time.monotonic() - t0
+    log('the dry run with %s answered after %.2f s: %r', slow, took, res)
+    check(short_ms / 1000.0 - 0.1 <= took < lat_ms / 1000.0 - 1.5,
+          'the dry run answered after %.2f s; a read past its %d ms deadline must be answered at the '
+          'deadline, not when the read ends (%d ms)' % (took, short_ms, lat_ms))
+    ref = res.get('refusal') or {}
+    check(res.get('dry_run') is True and res['would_start'] is False and
+          [lg['read'] for lg in res['legs']] == ['ok', 'ok', 'unread'] and
+          ref.get('errno') == -errno.EIO and ref.get('bdev') == slow and
+          (ref.get('verdict') or '').startswith('leg unreadable') and
+          (ref.get('message') or '').endswith('leg %s' % slow),
+          'the dry run with %s past its deadline should name it unread and unreadable: %r' % (slow, res))
+    check(not common.mirror_exists(c, MIRROR), 'a dry run registered the mirror')
+    check_unwritten(x, before, 'a dry run with a leg past its deadline')
+    time.sleep(max(0.0, lat_ms / 1000.0 + 1.0 - (time.monotonic() - t0)))
+    set_read_latency(x, slow, 0)
+    th, box = rpc_in_thread(x, 'delete of %s' % slow, 'call', 'bdev_delay_delete', {'name': slow})
+    text = thread_answer(th, box, 'bdev_delay_delete of %s once its read ended' % slow, timeout=10.0)
+    check(box.get('res') is True, 'bdev_delay_delete of %s %s: the dry run left its descriptor open; it '
+          'must close once the read that passed the deadline ends' % (slow, text))
+    names = [bd.get('name') for bd in c.call('bdev_get_bdevs')]
+    check(slow not in names, '%s is still there after its delete' % slow)
+
+
+def t35_start_min_term(x):
+    """The floor of the group's last forced start (DESIGN 7.2 step 3a, 7.4): leg A excluded, B goes
+    on alone, then B's bdev goes away and a forced start from A at term 9 keeps A. With B back, a
+    start of B alone at term 10 with min_term 9 is refused (-ERANGE, nothing written); a start that
+    is given A passes the floor; without the floor B alone starts its own older lineage, the case
+    the floor is for."""
+    c = x.c
+    legs = x.make_legs(2)
+    A, B = legs
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    d.write_many(c, range(4))
+    c.dnv_mirror_fail_leg(MIRROR, A)
+    wait_leg_state(c, MIRROR, A, 'out', 10)
+    x.delete()
+    c.call('bdev_error_delete', {'name': B})
+    st = x.start(MIRROR, [A], term=9, force=True)
+    check(st.get('forced') is True and healthy_bdevs(st) == [A], 'the forced start from %s: %s'
+          % (A, describe_status(st)))
+    wait_resync_done(c, MIRROR, 60)
+    x.stop()
+    c.call('bdev_error_create', {'base_name': B[len('EE_'):]})
+    sbB = leg_sb(x, B)
+    check(sbB.term == 1 and sbB.healthy_slots() == {sbB.slot_of(sbB.leg_uuid)},
+          'setup: %s should hold its own lineage of term 1, healthy alone: %s' % (B, sbB.describe()))
+    before = slots_raw(x, legs)
+
+    code, msg = start_error(x, MIRROR, [B], term=10, min_term=9)
+    check(code == -errno.ERANGE and msg == UNWRITTEN + "start refused: the newest superblock among the "
+          "given legs is of term 1, below the group's forced-start term 9",
+          'a start of %s alone below the floor: %d %r' % (B, code, msg))
+    dryres = c.dnv_mirror_start(MIRROR, [B], 10, 'g1', min_term=9, dry_run=True)
+    check(dryres['refusal'] and dryres['refusal']['errno'] == -errno.ERANGE,
+          'the dry run below the floor: %r' % dryres)
+    check_unwritten(x, before, 'the refused start below the floor')
+
+    st = x.start(MIRROR, [A, B], term=10, min_term=9)
+    check(healthy_bdevs(st) == [A] and leg_state(st, B) == 'out', 'a start given %s passes the floor and '
+          'follows its lineage: %s' % (A, describe_status(st)))
+    x.stop()
+    st = x.start(MIRROR, [B], term=11, min_term=0)
+    check(healthy_bdevs(st) == [B], 'without the floor %s alone starts from its own older lineage: %s'
+          % (B, describe_status(st)))
+    x.delete()
+
+
+def t36_fill_no_source(x):
+    """A fill with no readable source (DESIGN 9.3, 13): two legs, B out, every read of the healthy leg
+    A fails while B is re-added: the fill stops at the first region it copies, B goes out, A stays
+    healthy, and the status's fill_stop names B, A's slot and the region; a second try counts 2."""
+    c = x.c
+    legs = x.make_legs(2)
+    A, B = legs
+    x.create(MIRROR, legs)
+    d = x.models[MIRROR]
+    d.write_many(c, range(8))
+    check(x.st().get('fill_stop', 'absent') is None, 'a new mirror\'s fill_stop must be null: %r'
+          % x.st().get('fill_stop', 'absent'))
+    c.dnv_mirror_fail_leg(MIRROR, B)
+    wait_leg_state(c, MIRROR, B, 'out', 10)
+    d.write(c, 3)
+    d.write(c, 4)
+    sA = slot_of(x.st(), A)
+
+    RpcError = common.RpcError()
+
+    def readd():
+        """The re-add of B, again while the last fill still winds down (-EBUSY)."""
+        try:
+            c.dnv_mirror_readd_leg(MIRROR, B)
+        except RpcError as e:
+            if e.code == -errno.EBUSY:
+                return None
+            log('the re-add of %s answered %s', B, common.err_text(e))
+        return True
+
+    def stopped_at(count):
+        x.inject(A, 'read', 'failure', 1000000)
+        try:
+            wait_until(readd, 10, 0.1, 'the re-add of %s to be taken' % B)
+            st = wait_until(lambda: (lambda s: s if (s.get('fill_stop') or {}).get('count') == count
+                                     else None)(x.st()), 10, 0.02, 'the fill of %s to stop' % B)
+        finally:
+            x.clear(A)
+        return st
+
+    st = stopped_at(1)
+    fs = st['fill_stop']
+    log('fill_stop: %r; %s', fs, describe_status(st))
+    check(fs['target'] == B and fs['source_slot'] == sA and fs['region'] == 3 and fs['count'] == 1 and
+          fs['time'] > 0, 'fill_stop should name %s, slot %d and region 3: %r' % (B, sA, fs))
+    st = wait_leg_state(c, MIRROR, B, 'out', 10)
+    check(healthy_bdevs(st) == [A] and st['state'] == 'running', 'A stays healthy: %s' % describe_status(st))
+    st = stopped_at(2)
+    check(st['fill_stop']['count'] == 2 and st['fill_stop']['region'] == 3, 'the second stop: %r'
+          % st['fill_stop'])
+    wait_leg_state(c, MIRROR, B, 'out', 10)
+    x.agent.readd_leg(c, MIRROR, B, 60)
+    st = x.st()
+    check(sorted(healthy_bdevs(st)) == sorted(legs) and st['fill_stop']['count'] == 2,
+          'once A reads again the re-add fills %s; fill_stop stays: %s %r' % (B, describe_status(st),
+                                                                          st['fill_stop']))
+    d.verify(c)
+    checker.assert_legs_equal(c, st, d.regions())
+
+
+# The data offset of a 64 MiB leg with 1 MiB regions (DESIGN 3.1: the end of
+# the saved-map area rounded up to 1 MiB), and what a create zeroes there
+# (DESIGN 7.1 step 3: 1 MiB).
+ZERO_HEAD_OFFSET = MiB // common.LEG_BLOCK_SIZE
+ZERO_HEAD_BLOCKS = MiB // common.LEG_BLOCK_SIZE
+ZERO_HEAD_TAIL = 16
+
+
+def leg_head_seeds(c, bdev, off, num):
+    """The seeds of leg blocks [off, off + num), read from the leg itself (0 = zeros)."""
+    try:
+        return checker.seeds_of(checker.read_blocks(c, bdev, off, num))
+    finally:
+        c.call('dnvtest_close', {'bdev': bdev})
+
+
+def t37_create_zeroes_data_head(x):
+    """The create's zeroing (DESIGN 7.1 step 3; DESIGN_ISSUES 27): three legs hold a pattern over
+    the first 272 blocks of the data area; after a create every leg reads zeros in the first 256 of
+    them and the pattern in the last 16, and the mirror reads zeros in its blocks 0 to 255. A create
+    refused before its writes (another array over legs that hold a superblock, without wipe) leaves
+    the pattern a second time written there."""
+    c = x.c
+    legs = x.make_legs(3)
+    off, n = ZERO_HEAD_OFFSET, ZERO_HEAD_BLOCKS + ZERO_HEAD_TAIL
+    seed = SEEDS.one()
+    for b in legs:
+        checker.write_leg_blocks(c, b, off, n, seed)
+        got = leg_head_seeds(c, b, off, n)
+        check(all(s == seed for s in got), 'setup: %s should hold seed %d over leg blocks [%d, %d): %s'
+              % (b, seed, off, off + n, checker.summarize_seeds(got)))
+    st = x.create(MIRROR, legs)
+    geo = common.Geometry(st)
+    check(geo.data_off == off, 'setup: the data offset of 64 MiB legs with 1 MiB regions should be leg '
+          'block %d: %r' % (off, geo))
+    for b in legs:
+        got = leg_head_seeds(c, b, off, n)
+        head, tail = got[:ZERO_HEAD_BLOCKS], got[ZERO_HEAD_BLOCKS:]
+        check(all(s == 0 for s in head), 'the create must zero the first %d blocks of the data area of %s '
+              '(DESIGN 7.1 step 3): %s' % (ZERO_HEAD_BLOCKS, b, checker.summarize_seeds(head)))
+        check(all(s == seed for s in tail), 'the create must zero no more than %d blocks of %s: the %d '
+              'after them should keep seed %d: %s' % (ZERO_HEAD_BLOCKS, b, ZERO_HEAD_TAIL, seed,
+                                                      checker.summarize_seeds(tail)))
+    got = checker.seeds_of(checker.read_blocks(c, MIRROR, 0, ZERO_HEAD_BLOCKS))
+    check(all(s == 0 for s in got), 'the mirror must read zeros in its blocks 0 to %d after the create: %s'
+          % (ZERO_HEAD_BLOCKS - 1, checker.summarize_seeds(got)))
+    log('every leg and the mirror read zeros in the first %d blocks of the data area', ZERO_HEAD_BLOCKS)
+
+    x.stop()
+    seed2 = SEEDS.one()
+    for b in legs:
+        checker.write_leg_blocks(c, b, off, n, seed2)
+    before = slots_raw(x, legs)
+    msg = assert_refused(lambda: x.create('m1', legs), 'a create of another array without wipe over legs '
+                         'that hold a superblock')
+    check('wipe' in msg, 'the refusal should name wipe: %r' % msg)
+    check(not common.mirror_exists(c, 'm1'), 'a refused create must register nothing')
+    check_unwritten(x, before, 'a refused create')
+    for b in legs:
+        got = leg_head_seeds(c, b, off, n)
+        check(all(s == seed2 for s in got), 'a refused create must write nothing: %s should still hold seed '
+              '%d over leg blocks [%d, %d): %s' % (b, seed2, off, off + n, checker.summarize_seeds(got)))
 
 
 TESTS = [
@@ -2829,6 +3343,12 @@ TESTS = [
     (29, 'replace_wipe', t29_replace_wipe),
     (30, 'lease_expiry', t30_lease_expiry),
     (31, 'read_superblock', t31_read_superblock),
+    (32, 'start_expected_uuid', t32_start_expected_uuid),
+    (33, 'slot_unread', t33_slot_unread),
+    (34, 'start_dry_run', t34_start_dry_run),
+    (35, 'start_min_term', t35_start_min_term),
+    (36, 'fill_no_source', t36_fill_no_source),
+    (37, 'create_zeroes_data_head', t37_create_zeroes_data_head),
 ]
 
 

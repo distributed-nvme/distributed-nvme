@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -655,6 +656,153 @@ func TestCntlrInfoParkedGate(t *testing.T) {
 	}
 }
 
+// TestCntlrInfoParkedGateOfAClone pins the park of a suspended namespace
+// whose volume an auto_resume clone copies into. The reading parks by the
+// cn agent's pass rule (cnagent.md CN41): the clone unparks the namespace
+// once its copy started, by its record (parented) or on the node (the
+// clones lever's parented, read while the stores stand, which the clone's
+// reading reports too); a clone not started yet, and a deleting one, which
+// the request carries until its record goes, unpark nothing. A parked gate
+// over a standing volume fails every IO and is drained, an unparked one
+// passes. GetCnStore's parked list takes the records alone (nsParkedOf):
+// there only the deleting clone leaves the namespace parked.
+func TestCntlrInfoParkedGateOfAClone(t *testing.T) {
+	const (
+		startedOnNode = `{"objects": {"cntlr 1:1": {
+		  "clones": {"41": {"parented": true}}}}}`
+		storeDown = `{"objects": {"cntlr 1:1": {
+		  "mirrors": {"12": {"state": "NONE"}}}}}`
+		startedOnNodeStoreDown = `{"objects": {"cntlr 1:1": {
+		  "clones": {"41": {"parented": true}},
+		  "mirrors": {"12": {"state": "NONE"}}}}}`
+	)
+	for _, tc := range []struct {
+		name      string
+		behavior  string
+		recorded  bool // the clone's record carries parented
+		deleting  bool
+		storeDown bool // slice 1's store does not stand
+		parked    bool // the reading parks the namespace
+	}{
+		{name: "a clone not started", parked: true},
+		{name: "a clone started on the node", behavior: startedOnNode},
+		{name: "a clone started by its record", recorded: true},
+		{name: "a clone started on the node, a store down",
+			behavior: startedOnNodeStoreDown, storeDown: true, parked: true},
+		{name: "a clone started by its record, a store down",
+			behavior: storeDown, recorded: true, storeDown: true},
+		{name: "a deleting clone", behavior: startedOnNode, recorded: true,
+			deleting: true, parked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newTestAgent(t)
+			_, cnClient := startAgent(t, agent)
+			if tc.behavior != "" {
+				setBehavior(t, agent, tc.behavior)
+			}
+			req := cntlrFixture(true)
+			req.GetNqnToSubsystem()["nqn.2024-01.io.dnv-it:ss0"].
+				GetNsList()[0].Suspended = true
+			clone := req.GetCloneList()[0]
+			clone.AutoResume = true
+			clone.Parented = tc.recorded
+			clone.Deleting = tc.deleting
+			info := syncupCntlrRequest(t, cnClient, req).GetCntlrInfo()
+
+			reason := noReason
+			if tc.parked {
+				reason = pb.ResReason_RES_REASON_PARKED
+			}
+			wantStatus(t, "ns_id_to_gate.31", info.GetNsIdToGate()[31], stOk,
+				reason)
+			gate := info.GetNsIdToGateInfo()[31]
+			switch {
+			case tc.storeDown:
+				if gate.GetState() != pb.GateState_GATE_STATE_NO_BASE ||
+					gate.GetParkedDrained() {
+					t.Errorf("gate 31 over a waiting volume = %v, want no "+
+						"base", gate)
+				}
+			case tc.parked:
+				if gate.GetMode() != pb.GateMode_GATE_MODE_FAIL_ALL ||
+					gate.GetState() != pb.GateState_GATE_STATE_ACTIVE ||
+					!gate.GetParkedDrained() {
+					t.Errorf("parked gate 31 = %v, want failing every IO, "+
+						"drained", gate)
+				}
+			default:
+				if gate.GetMode() != pb.GateMode_GATE_MODE_PASS ||
+					gate.GetState() != pb.GateState_GATE_STATE_ACTIVE ||
+					gate.GetParkedDrained() {
+					t.Errorf("unparked gate 31 = %v, want passing", gate)
+				}
+			}
+			if !tc.storeDown && !tc.recorded {
+				// The clone's reading and the park pair as the cn agent
+				// pairs them: not parented with the namespace parked,
+				// parented with it serving.
+				if got := info.GetCloneIdToCloneInfo()[41].GetParented(); got ==
+					tc.parked {
+					t.Errorf("clone 41 parented = %v with the namespace "+
+						"parked = %v", got, tc.parked)
+				}
+			}
+
+			reply, err := cnClient.GetCnStore(context.Background(),
+				&pb.GetCnStoreRequest{ClusterId: 1, CnId: 1})
+			if err != nil {
+				t.Fatalf("GetCnStore: %v", err)
+			}
+			var stored []*pb.GetCnStoreReply_StoredCntlr
+			if cns := reply.GetCnList(); len(cns) == 1 {
+				stored = cns[0].GetCntlrList()
+			}
+			if len(stored) != 1 {
+				t.Fatalf("GetCnStore = %v, want one node of one cntlr", reply)
+			}
+			var wantParked []uint64
+			if tc.deleting {
+				wantParked = []uint64{31}
+			}
+			if got := stored[0].GetParkedNsIdList(); !slices.Equal(got,
+				wantParked) {
+				t.Errorf("GetCnStore's parked list = %v, want %v", got,
+					wantParked)
+			}
+		})
+	}
+}
+
+// TestCntlrInfoCloneLevers pins the clones lever's marks: each of detached,
+// degraded and parented is reported in the clone's typed reading as set,
+// and none of them unless set.
+func TestCntlrInfoCloneLevers(t *testing.T) {
+	agent := newTestAgent(t)
+	_, cnClient := startAgent(t, agent)
+	req := cntlrFixture(true)
+	info := syncupCntlrRequest(t, cnClient, req).GetCntlrInfo()
+	if clone := info.GetCloneIdToCloneInfo()[41]; clone.GetDetached() ||
+		clone.GetDegraded() || clone.GetParented() {
+		t.Fatalf("clone 41 = %v, want no mark", clone)
+	}
+	setBehavior(t, agent, `{"objects": {"cntlr 1:1": {"clones": {
+	  "41": {"parented": true}
+	}}}}`)
+	info = syncupCntlrRequest(t, cnClient, req).GetCntlrInfo()
+	if clone := info.GetCloneIdToCloneInfo()[41]; !clone.GetParented() ||
+		clone.GetDetached() || clone.GetDegraded() {
+		t.Fatalf("clone 41 = %v, want parented alone", clone)
+	}
+	setBehavior(t, agent, `{"objects": {"cntlr 1:1": {"clones": {
+	  "41": {"parented": true, "detached": true, "degraded": true}
+	}}}}`)
+	info = syncupCntlrRequest(t, cnClient, req).GetCntlrInfo()
+	if clone := info.GetCloneIdToCloneInfo()[41]; !clone.GetParented() ||
+		!clone.GetDetached() || !clone.GetDegraded() {
+		t.Fatalf("clone 41 = %v, want every mark", clone)
+	}
+}
+
 // replaceRequest is the fixture with a repair of leg 104 by leg 105 in
 // group 12 and a migration of leg 203's side to leg 205 in group 22, both
 // new legs confirmed.
@@ -856,6 +1004,47 @@ func TestCntlrInfoMirrorLevers(t *testing.T) {
 	}
 }
 
+// TestCntlrInfoForcedTerms pins the primary's forced-start terms
+// (CntlrInfo.grp_id_to_forced_term), as the cn agent reports its made file's
+// forced starts that acted: a group whose mirror reads running and started
+// with force, by its mark at the request's term or by the lever, carries the
+// term; a group whose mirror reads not forced, or forced and not running,
+// carries none. The term is kept in the state file: an agent restarted over
+// it reports it for a request whose mark is gone and whose mirror reads not
+// forced.
+func TestCntlrInfoForcedTerms(t *testing.T) {
+	agent := newTestAgent(t)
+	_, cnClient := startAgent(t, agent)
+	req := replaceRequest(false, false)
+	slice1 := req.GetIdToSlice()[fmt.Sprintf(common.IdKeyFmt, 1)]
+	slice1.GetMetaGrpList()[0].ForcedStart = &pb.ForcedStart{
+		LegId: 101, Revision: testTerm,
+	}
+	setBehavior(t, agent, `{"objects": {"cntlr 1:1": {"mirrors": {
+	  "12": {"state": "FROZEN", "forced": true},
+	  "0x16": {"forced": true}
+	}}}}`)
+	info := syncupCntlrRequest(t, cnClient, req).GetCntlrInfo()
+	want := map[uint64]uint64{11: testTerm, 22: testTerm}
+	if got := info.GetGrpIdToForcedTerm(); !maps.Equal(got, want) {
+		t.Fatalf("grp_id_to_forced_term = %v, want %v", got, want)
+	}
+
+	again, _, cnAgain := restartAgent(t, agent)
+	setBehavior(t, again, `{}`)
+	slice1.GetMetaGrpList()[0].ForcedStart = nil
+	req.Revision++
+	confirm(req)
+	info = syncupCntlrRequest(t, cnAgain, req).GetCntlrInfo()
+	if got := info.GetGrpIdToForcedTerm(); !maps.Equal(got, want) {
+		t.Fatalf("after a restart grp_id_to_forced_term = %v, want %v",
+			got, want)
+	}
+	if info.GetGrpIdToMirrorInfo()[11].GetForced() {
+		t.Errorf("mirror 11 forced with no mark")
+	}
+}
+
 // TestCntlrInfoStoreLevers pins the stores lever and the store row's
 // reasons: the clusters in use leave the rest free; no free cluster reads
 // RES_REASON_NO_SPACE; metadata pages in use at the warning mark read
@@ -957,7 +1146,7 @@ func TestDataPlaneRestartLever(t *testing.T) {
 	before := cnInfo().GetCnInfo().GetDataPlane()
 	if before.GetVersion() != fakeDataPlaneVersion ||
 		before.GetApiVersion() != fakeDataPlaneApiVersion ||
-		before.GetInstance() == "" {
+		before.GetBuild() != fakeDataPlaneBuild || before.GetInstance() == "" {
 		t.Fatalf("data_plane = %v", before)
 	}
 
@@ -1156,4 +1345,47 @@ func TestDnAndCnInfoRows(t *testing.T) {
 	}
 	wantStatus(t, "listener_info", cn.GetListenerInfo(), stOk, noReason)
 	wantStatus(t, "local_store_info", cn.GetLocalStoreInfo(), stOk, noReason)
+}
+
+// TestDataPlaneRestartNamesWhatItTook pins the rounds of a cntlr a restart of
+// the cn's data plane took the objects of: they answer ReplyCodeLeftover, as
+// the cn agent's reads name a wanted object its last converge built and the
+// node no longer lists (cnagent.md CN63), until an accepted SyncupCntlr,
+// whose converge builds them again.
+func TestDataPlaneRestartNamesWhatItTook(t *testing.T) {
+	agent := newTestAgent(t)
+	_, cnClient := startAgent(t, agent)
+	round := func() uint32 {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		stream, err := cnClient.CheckCntlr(ctx)
+		if err != nil {
+			t.Fatalf("CheckCntlr: %v", err)
+		}
+		if err := stream.Send(&pb.CheckCntlrRequest{ClusterId: 1, CnId: 1,
+			CntlrPointer: cntlrPtr(1, 1), Revision: 5}); err != nil {
+			t.Fatalf("CheckCntlr send: %v", err)
+		}
+		reply, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("CheckCntlr recv: %v", err)
+		}
+		return reply.GetAgentReply().GetCode()
+	}
+	syncupCntlrFixture(t, cnClient, false)
+	if c := round(); c != 0 {
+		t.Fatalf("a round before the restart: code %d", c)
+	}
+	update(t, agent, CnKey, func(ob *Object) { ob.DataPlaneRestarted = true })
+	for range 2 {
+		if c := round(); c != common.ReplyCodeLeftover {
+			t.Fatalf("a round after the restart: code %d, want %d", c,
+				common.ReplyCodeLeftover)
+		}
+	}
+	syncupCntlrFixture(t, cnClient, false)
+	if c := round(); c != 0 {
+		t.Fatalf("a round after the re-send: code %d", c)
+	}
 }

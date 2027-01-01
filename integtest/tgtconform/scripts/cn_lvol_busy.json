@@ -1,6 +1,6 @@
 {
   "name": "cn_lvol_busy",
-  "doc": "An lvol busy with a hydrate over a slow source (a delay bdev of the test build): its delete answers EBUSY as -32603 text, its store's unload EBUSY, which the agent retries; the hydrate then ends with every cluster allocated.",
+  "doc": "An lvol busy with a hydrate over a slow source (a delay bdev of the test build): its delete answers EBUSY as -32603 text, its store's unload EBUSY, which the agent retries, and the reading of its allocated clusters EBUSY; the hydrate then ends with every cluster allocated, and the source's counters count its reads.",
   "role": "cn",
   "build": "test",
   "setup": {"files": [{"name": "src", "size_mib": 4}, {"name": "base", "size_mib": 32}]},
@@ -71,10 +71,22 @@
       "expect": {"error": {"errno": "EBUSY"}}
     },
     {
+      "note": "the reading of the lvol's allocated clusters is refused while a hydrate runs: the hydrator sees its call still runs",
+      "method": "bdev_lvol_get_allocated_clusters",
+      "params": {"name": "dnv-0000000000000001-000000000000000e-0000000000000001/c3-0000000000000081"},
+      "expect": {"error": {"errno": "EBUSY"}}
+    },
+    {
       "join": "hydrate",
       "expect": {
         "result": {"cluster_size": 1048576, "start_cluster": 0, "num_clusters": 4, "unallocated_clusters": 0}
       }
+    },
+    {
+      "note": "the hydrate's reads of the source completed: the hydrator's sample of the source's counters sees them",
+      "method": "bdev_get_iostat",
+      "params": {"names": ["src-slow"]},
+      "expect": {"result": {"bdevs": [{"name": "src-slow", "num_read_ops": {"$gt": 0}}]}}
     },
     {
       "method": "bdev_lvol_delete",

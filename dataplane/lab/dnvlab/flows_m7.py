@@ -1097,7 +1097,7 @@ def _discard_frees_nothing(w, p, o, exp, journal, sh, cluster):
     check(st1 == st0 and own1 == own0,
           'a whole-cluster discard of cluster %d of %s (its own copy), which has a snapshot, '
           'changed free_clusters %s -> %s or its num_allocated_clusters %d -> %d: the candidate '
-          'difference of plan 5.2 (M7_DESIGN 10 item 3) no longer holds; record the change'
+          'difference of decision row 89 no longer holds; record the change'
           % (cluster, o.name, st0[0] if one else st0, st1[0] if one else st1, own0, own1))
     return {'cluster': cluster, 'free_clusters': st1[0] if one else st1, 'own_clusters': own1,
             'f4_before': f40, 'f4_after': f41}

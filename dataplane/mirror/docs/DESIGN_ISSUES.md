@@ -59,11 +59,18 @@ SPDK paths without a prefix mean SPDK's own tree.
   refused), which state the reading below.
 - **Problem:** a start could instead go on without the refused leg.
 - **Chosen:** the whole start is refused and the error names the leg; the
-  agent can retry without it. This keeps a start all or nothing and never
+  agent retries without it. This keeps a start all or nothing and never
   makes the mirror decide which legs to use. A given leg whose UUID is not
   in S's member table (its slot was emptied by a remove whose "removed"
   copy did not land) is refused as removed. Two given legs with the same
-  leg UUID are refused.
+  leg UUID are refused. The CN agent starts again without every leg the
+  start refuses by name as unreadable, with an unread slot (item 25),
+  removed or of another array, whatever the leg's role in the group, and
+  never drops a leg the answer did not name (`CONTRACTS.md` 5 item 4). It
+  passes the group's array UUID (`uuid`), so the leg of another array is
+  the one named even when it is the only leg of its array. The start rule
+  keeps the retry safe: the legs given without the refused ones must still
+  include every leg S calls healthy.
 
 ## 4. Leg block size
 
@@ -204,7 +211,8 @@ SPDK paths without a prefix mean SPDK's own tree.
   superblock is durable on H − X (same contents, a second step). A crash
   between the two leaves X with its older superblock, which is no longer a
   member of S, so a start with X refuses it as removed (item 3) and a start
-  without X works. The model's `remove-no-tombstone` result (no violation)
+  without X works; the CN agent makes that second start itself, without X
+  (item 3). The model's `remove-no-tombstone` result (no violation)
   shows the "removed" copy is not needed for safety, so delaying it cannot
   weaken a checked rule.
 - **DESIGN 14 rule 6:** the removed leg's own copy may still be in
@@ -510,13 +518,20 @@ SPDK paths without a prefix mean SPDK's own tree.
   lease old before the deadline has acted. With P = L/16 this needs
   D + 0.1 s < 11 L / 16, which is stronger than D < L. A probe that
   succeeds moves the contact only to the time it was sent (issue 23), and
-  the next probe goes out only once it has ended, so an idle leg whose
-  every probe takes t shows a contact up to 2 t + P old just before a
-  probe ends: such a leg keeps the lease only while 2 t + P < L, that is
-  t below 1.875 s at a pool's default timers, short of its 2 s deadline. A slower
-  leg is failed by the lease rule (DNV_FAIL_LEASE), and when it is a
+  the next probe goes out only at the first lease check after it has
+  ended, so an idle leg whose every probe takes t, more than a quarter
+  lease, shows a contact up to 2 t + P + J old just before a probe ends.
+  The lease check reads that age only at its own runs, the ones the
+  probes go out at: with every run on time it reads at most
+  (2 ceil(t / P) - 1) P, and the lateness of each run since the contact
+  adds to that. Such a leg keeps the lease while 2 t + P + J < L, that is
+  t below 1.875 s at a pool's default timers with J left out. From there
+  it can be failed when the runs between are late by P in all, about
+  17 ms each at a pool's default timers, and with every run on time it is
+  failed once t passes L / 2, at a pool's default timers its 2 s
+  deadline. A leg so failed gets DNV_FAIL_LEASE, and when it is a
   mirror's last healthy leg the lease is lost: a contact newer than a
-  lease is what the lease needs, and such a leg cannot show one.
+  lease is what the lease needs, and the check found none.
 - **The margin** M covers clock rate and network delay (CONTRACTS 5 item
   6): the new primary opens no earlier than T + L + M by its own clock, M
   after the old primary's gates went silent; P and J do not enter it,
@@ -683,3 +698,127 @@ SPDK paths without a prefix mean SPDK's own tree.
   `TestMirrorsLegStepOnTheFake`, "a long copy goes on to its end"; the
   conformance script `cn_mirror` (`integtest/tgtconform`), whose replace
   passes `deadline_s` 0, on the lane.
+
+## 25. A superblock slot that cannot be read
+
+- **Where:** DESIGN 3.2 (each slot read on its own), 3.4 (no saved map for
+  a given leg with an unread slot), 7.1 step 1, 7.2 steps 1, 2 and 8, 7.4,
+  9.3, 9.4, 9.6 and 13 (`dnv_mirror_read_superblock`'s `unread`).
+- **Problem:** with both slots read by one 8 KiB read, one unreadable 4 KiB
+  block would hide a valid superblock in the other slot: the leg would be
+  refused as unreadable by every start, forced or not, and nothing could
+  start from it. Reading the slots apart lets the other slot be seen, but it
+  cannot simply decide for a start no person asked for. The unread slot may
+  hold the leg's newest superblock. That superblock can have excluded a leg
+  the older one calls healthy, or have made healthy a leg that is not given
+  and that alone took the writes afterwards. An ordinary start that trusted
+  the older slot would pass the start rule without the latest durable
+  superblock (DESIGN 6.4) and could serve, or equalize from, a stale leg.
+- **Chosen:** a leg's probe reads slot A, then slot B, a 4 KiB read each with
+  the leg deadline (no second read after a deadline). A slot whose read
+  fails is unread and counts as a slot with no valid superblock
+  (`dnv_sb_pick_slots`); the leg is unreadable only when both fail. An
+  ordinary start refuses, naming it (-EIO), a given leg with an unread slot
+  that it would keep healthy; it takes such a leg only as one it marks out.
+  A forced start keeps such a leg healthy only when it is the one leg it
+  keeps healthy, which is a person's decision: the dry run shows the leg's
+  `read` as `slot_unread` with the term and generation of the slot it read,
+  and `dnv_mirror_read_superblock` names the slot that was not read;
+  otherwise it refuses the leg the same way.
+  Create, add, the re-add of a leg that is not attached, and replace
+  refuse a leg with an unread slot (-EIO) as one whose superblock area
+  cannot be read, `wipe` or not; a given leg the start marks out stays
+  attached, and its re-add probes nothing (below).
+  `dnv_mirror_read_superblock` answers both slots, the unread one marked
+  `unread`, and fails only when both reads fail. The lease probe and the
+  reads of attached legs keep one 8 KiB read: they test contact.
+- **Why a leg the start marks out is safe:** within S's lineage no durable
+  superblock newer than S can hide in its unread slot, since such a
+  superblock would also be on a leg S calls healthy, and every such leg is
+  given and read in full. Another lineage can have put one there: a forced
+  start from that leg alone writes its superblocks to that leg only, and
+  writes its data there in regions S's saved missed map of the leg does not
+  hold. So a given leg with an unread slot gets no saved map (DESIGN 3.4,
+  7.2 step 8): its history is unknown, and its re-add, which probes no
+  superblock again since the leg stays attached, compares every region of
+  the data bitmap. Which lineage the start takes is the floor's matter
+  (DESIGN 7.2 step 3a), as for a start that is not given that leg at all.
+- **Checked rules:** none is weakened: every refusal of the start rule
+  holds for a leg with one unread slot; such a leg is kept healthy only by
+  a forced start that keeps it alone, a given set the operator chooses,
+  which the model's forced start covers; marked out, it has the unknown
+  history of a leg with no map.
+- **Tests:** `format_ut`'s `test_sb_pick_slots`, `test_start_slot_unread`
+  and `test_sb_answer_unread`; `fill_ut`'s `t_slot_unread_refused`; module
+  test 33 (`slot_unread`), whose last step is a clean start given an out
+  leg whose unread slot holds a forced start's superblock.
+
+## 26. A retried superblock write never lands on the slot of the durable one
+
+- **Where:** DESIGN 3.2 (generation g in slot g mod 2), 6.2 step 2 and 6.5.
+- **Problem:** with generation + 1 for every attempt, a retry after a failed
+  attempt goes to the slot of the last durable superblock. After a durable
+  g - 1 and an attempt g that reached no leg, the retry g + 1 is written
+  over g - 1, while the leg's other slot still holds g - 2; a torn write of
+  g + 1 there leaves the leg's newest valid superblock at g - 2. When g - 1
+  excluded a leg, a later start sees that leg healthy again. A stuck writer
+  repeats the retry every second.
+- **Chosen:** the writer takes the lowest generation above every
+  generation it has tried whose slot is not the slot of the last durable
+  superblock (`dnv_sbw_next_gen`); without a failed attempt the generations
+  stay consecutive. `dnv_sbw_planned_gen` stays `last_gen + 1`, a lower
+  bound of the generation of the first write that can carry a change made
+  now: an exclusion's wait, the leg-set word's decided generation and a
+  parked write compare with "at least", and every write that starts after
+  the change meets it. The orderly stop, whose saved maps carry the exact
+  generation as their key, uses `dnv_sbw_next_gen`.
+- **What it does not cover:** a start's first superblock goes to slot
+  (S.generation + 1) mod 2 (DESIGN 7.2 step 6). On a healthy leg that does
+  not hold S, that can be the slot of the leg's own newest superblock, and
+  no single generation avoids the newest slot of every leg. A torn start
+  superblock fails the start, which is all or nothing.
+- **Checked rules:** none is touched; the model orders superblocks by key
+  alone, and a skipped generation keeps the order of the keys.
+- **Tests:** `owner_ut`'s `test_retry_keeps_the_durable_slot` (a torn
+  retry leaves the durable superblock), and the generations of the retries
+  in `owner_ut` and `concurrency_ut`.
+
+## 27. A create zeroes the start of its data area on every leg
+
+- **Where:** DESIGN 7.1 steps 3 and 4 (the create's writes; no first copy),
+  which state the rule below, and `CONTRACTS.md` 1 and 5 (what the store
+  and the agent may rest on).
+- **Problem:** with a create that writes superblocks only, and a read of a
+  region served from one leg as it is, legs made on extents another pool
+  used give that pool's bytes back, and the first load of a new slice's
+  store parses what the legs hold where its super block goes: a stale
+  store's super block (the load answers something other than "no valid
+  store", and the agent never creates the store), or bytes a tenant wrote
+  there that crash the load.
+- **Chosen:** the create's first write is one Write Zeroes per leg over the
+  first `DNV_MIRROR_CREATE_ZERO_BYTES` (1 MiB) of its data area, or the
+  whole data area when it is smaller (`dnv_create_zero_blocks`), before slot
+  A is zeroed and generation 1 written. A store's load reads one 4 KiB page
+  at offset 0 and stops at a page of zeros, so 4 KiB would do; 1 MiB also
+  covers the first cluster at the smallest cluster size (the super block,
+  the first mask and metadata pages), equals the data offset's alignment,
+  and costs at most 3 MiB per group. A leg that fails it fails the create
+  with -EIO before any superblock slot is written, so a leg that carries
+  the array's superblock proves the zeroing ended on every leg; the other
+  order would leave, after a crash between the two, a mirror that the next
+  pass starts with its head not zeroed. A create made again over a create
+  that never completed zeroes again and loses nothing: the bdev was never
+  registered. A start, an add, a replace and a re-add zero nothing, and the
+  value is no field of the on-disk format.
+- **What it does not cover:** a member that loses its superblock later
+  (not by a read error, which counts as carried) while every other leg
+  still shows generation 1 without the orderly stop and the group is not
+  recorded created: the agent then creates again, and a store made on the
+  mirror loses its head. The agents give a created mirror no such member: a
+  disk node never makes an empty side in place of a provisioned one.
+- **Checked rules:** none is touched; the model has no data area.
+- **Tests:** `format_ut`'s `test_create_zero_blocks`; `core_ut` (the
+  create on SPDK's bdev layer: the zeroing natively and emulated, before
+  every superblock write, a leg that fails it, and a create refused before
+  its writes that writes nothing); module test 37
+  (`create_zeroes_data_head`).

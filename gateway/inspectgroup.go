@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/distributed-nvme/distributed-nvme/etcdutil"
 	"github.com/distributed-nvme/distributed-nvme/model"
@@ -23,8 +24,8 @@ const notInRequest = "not read: the primary's held request does not name " +
 // group's leg_list, then the new leg of its open repair or migration — the
 // first refusal no override passes that ForceStartGroup would answer from
 // its planning read for the dry run's legs, nil when it has none, and, for
-// the loss guard's read of the pool's other cntlrs, the pool's term and
-// those cntlrs.
+// the loss guard's reads, the pool's term, the pool's other cntlrs and the
+// other groups' standing marks a ForceStartGroup would carry.
 type inspectRecords struct {
 	tgt          grpReportTarget
 	spRevision   uint64
@@ -33,6 +34,7 @@ type inspectRecords struct {
 	startRefusal error
 	term         uint64
 	others       []grpReportTarget
+	carried      []carriedMark
 }
 
 // InspectGroup is the InspectGroup of architecture.md, Repairs: a read-only
@@ -55,12 +57,15 @@ type inspectRecords struct {
 // is INVALID_ARGUMENT. Then two calls to the primary's agent: GetCntlrInfo,
 // for each leg's row, the report's stamp and the revision of the request the
 // agent holds; and InspectGrp, for the mirror, each member's superblock read
-// and, with a leg, the agent's dry run of the start. A transport failure or
-// an agent's error is ABORTED, as InspectCntlr's is. When neither the
-// planning refusals nor the agent's dry run refuse the start, the loss
-// guard's read of the pool's other cntlrs runs as ForceStartGroup runs it
-// (otherCntlrsRefusal), and its refusal is the dry run's (inspectDryRun), so
-// the dry run gives the refusal the call would. Nothing is written.
+// and, with a leg, the agent's dry run of the start, which asks the
+// mirror's own dry run. A transport failure or an agent's error is ABORTED,
+// as InspectCntlr's is. When neither the planning refusals nor the agent's
+// dry run refuse the start, the loss guard's reads run as ForceStartGroup
+// runs them, at once under one deadline (readGuard): the pool's other
+// cntlrs, and the dry run of every standing mark the call would carry; their
+// refusal is the dry run's (inspectDryRun), so the dry run gives the
+// refusal the call would, and it lists the carried groups. Nothing is
+// written.
 func (s *Server) InspectGroup(
 	ctx context.Context,
 	req *pb.InspectGroupRequest,
@@ -173,11 +178,14 @@ func (s *Server) InspectGroup(
 // inspectDryRun is InspectGroup's dry run from the agent's (agentDry) and
 // the gateway's own refusals, in ForceStartGroup's order: the first refusal
 // its planning read would make that no override passes; else the agent's
-// dry run when it refuses the start (dryRunRefusal); else the refusal of the
-// loss guard's read of the other cntlrs (otherCntlrsRefusal). A gateway
+// dry run when it refuses the start (dryRunRefusal); else the refusal of
+// the loss guard's reads (readGuard): the other cntlrs' reports for the
+// group (othersRefusal), then the carried marks (carriedRefusal). A gateway
 // refusal is the dry run's refusal, whole, word for word the call's, with
-// the agent's list of refusals an override passes beside it; the agent's dry
-// run stands otherwise.
+// the agent's findings beside it: its list of refusals an override passes,
+// the legs the start would keep, the legs the mirror refuses by name, and
+// the legs it leaves out. The agent's dry run stands otherwise. Either way
+// the dry run lists the groups whose standing marks the call would carry.
 func inspectDryRun(
 	ctx context.Context,
 	rec inspectRecords,
@@ -187,16 +195,27 @@ func inspectDryRun(
 	refusal := rec.startRefusal
 	if refusal == nil && dryRunRefusal(req.GetGrpId(), agentDry,
 		req.GetOverrideList()) == nil {
-		refusal = otherCntlrsRefusal(ctx, rec.others, rec.term,
-			req.GetGrpId())
-	}
-	if refusal != nil {
-		return &pb.ForcedStartDryRun{
-			Refusal:     status.Convert(refusal).Message(),
-			RefusalList: agentDry.GetRefusalList(),
+		reads := readGuard(ctx, rec.tgt, rec.others, rec.carried)
+		refusal = othersRefusal(reads.others, rec.term, req.GetGrpId())
+		if refusal == nil {
+			refusal = carriedRefusal(reads, rec.term)
 		}
 	}
-	return agentDry
+	dry := &pb.ForcedStartDryRun{}
+	if agentDry != nil {
+		dry = proto.Clone(agentDry).(*pb.ForcedStartDryRun)
+	}
+	if refusal != nil {
+		dry = &pb.ForcedStartDryRun{
+			Refusal:          status.Convert(refusal).Message(),
+			RefusalList:      agentDry.GetRefusalList(),
+			LeftOutLegIdList: agentDry.GetLeftOutLegIdList(),
+			KeptLegIdList:    agentDry.GetKeptLegIdList(),
+			RefusedLegList:   agentDry.GetRefusedLegList(),
+		}
+	}
+	dry.CarriedGrpIdList = carriedIds(rec.carried)
+	return dry
 }
 
 // inspectGroupChecks is InspectGroup's snapshot read (InspectGroup).
@@ -258,6 +277,13 @@ func inspectGroupChecks(
 		rec.others, err = cntlrTargets(stm, sc, rec.tgt.CntlrId)
 		if err != nil {
 			return inspectRecords{}, err
+		}
+		rec.carried, err = carriedMarks(stm, sc, req.GetGrpId())
+		if err != nil {
+			return inspectRecords{}, err
+		}
+		if rec.startRefusal == nil {
+			rec.startRefusal = carriedLegsRefusal(stm, sc, rec.carried)
 		}
 	}
 	return rec, nil

@@ -1,0 +1,430 @@
+{
+  "name": "cn_mirror_unread",
+  "doc": "A mirror leg whose superblock slot cannot be read, under error bdevs: the superblock read answers that slot unread and the other read; an ordinary start, and a forced start that keeps another leg healthy, refuse the leg with EIO and write nothing; a forced start from that leg alone runs; a re-add refuses such a leg; a leg whose two slots cannot be read is unreadable.",
+  "role": "cn",
+  "build": "test",
+  "setup": {
+    "files": [
+      {
+        "name": "leg0",
+        "size_mib": 17
+      },
+      {
+        "name": "leg1",
+        "size_mib": 17
+      }
+    ]
+  },
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "leg0",
+        "filename": "${file.leg0}",
+        "block_size": 4096
+      },
+      "expect": {
+        "result": "leg0"
+      }
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "leg1",
+        "filename": "${file.leg1}",
+        "block_size": 4096
+      },
+      "expect": {
+        "result": "leg1"
+      }
+    },
+    {
+      "method": "bdev_error_create",
+      "params": {
+        "base_name": "leg0"
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "method": "bdev_error_create",
+      "params": {
+        "base_name": "leg1"
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001",
+        "legs": [
+          "EE_leg0",
+          "EE_leg1"
+        ],
+        "region_size": 1048576,
+        "term": 3,
+        "lease_group": "dnv-0000000000000001-000000000000000e",
+        "uuid": "3a6d40dc-4fc3-43f4-a05a-2238f5eec649",
+        "size": 8388608,
+        "wipe": true
+      },
+      "expect": {
+        "result": {
+          "state": "running",
+          "legs": {
+            "$includes": [
+              {
+                "bdev": "EE_leg0",
+                "state": "healthy"
+              },
+              {
+                "bdev": "EE_leg1",
+                "state": "healthy"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "note": "generation 1 in slot B, the orderly stop's generation 2 in slot A",
+      "method": "dnv_mirror_stop",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001"
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_leg0",
+        "io_type": "read",
+        "error_type": "failure",
+        "num": 1
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "note": "slot A's read fails: it is unread, slot B is read",
+      "method": "dnv_mirror_read_superblock",
+      "params": {
+        "bdev": "EE_leg0"
+      },
+      "expect": {
+        "result": {
+          "bdev": "EE_leg0",
+          "slots": [
+            {
+              "slot": 0,
+              "valid": false,
+              "reason": "read error",
+              "unsupported": false,
+              "unread": true
+            },
+            {
+              "slot": 1,
+              "valid": true,
+              "generation": 1,
+              "unread": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_leg0",
+        "io_type": "read",
+        "error_type": "failure",
+        "num": 1
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "note": "an ordinary start that would keep the leg healthy refuses it: EIO, nothing written",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001",
+        "legs": [
+          "EE_leg0",
+          "EE_leg1"
+        ],
+        "term": 4,
+        "lease_group": "dnv-0000000000000001-000000000000000e",
+        "uuid": "3a6d40dc-4fc3-43f4-a05a-2238f5eec649"
+      },
+      "expect": {
+        "error": {
+          "errno": "EIO",
+          "contains": "nothing written: start refused: leg has a superblock slot that could not be read; only a forced start from this leg alone may use it: leg EE_leg0"
+        }
+      }
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_leg0",
+        "io_type": "read",
+        "error_type": "failure",
+        "num": 1
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "note": "a forced start that keeps another leg healthy too refuses it the same",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001",
+        "legs": [
+          "EE_leg0",
+          "EE_leg1"
+        ],
+        "term": 5,
+        "lease_group": "dnv-0000000000000001-000000000000000e",
+        "uuid": "3a6d40dc-4fc3-43f4-a05a-2238f5eec649",
+        "force": true
+      },
+      "expect": {
+        "error": {
+          "errno": "EIO",
+          "contains": "only a forced start from this leg alone may use it: leg EE_leg0"
+        }
+      }
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_leg0",
+        "io_type": "read",
+        "error_type": "failure",
+        "num": 1
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "note": "a forced start from the leg alone runs from its slot that was read",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001",
+        "legs": [
+          "EE_leg0"
+        ],
+        "term": 5,
+        "lease_group": "dnv-0000000000000001-000000000000000e",
+        "uuid": "3a6d40dc-4fc3-43f4-a05a-2238f5eec649",
+        "force": true
+      },
+      "expect": {
+        "result": {
+          "state": "running",
+          "forced": true,
+          "term": 5
+        }
+      }
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001"
+      },
+      "expect": {
+        "result": [
+          {
+            "state": "running",
+            "forced": true,
+            "legs": {
+              "$includes": [
+                {
+                  "bdev": "EE_leg0",
+                  "state": "healthy"
+                },
+                {
+                  "slot": 1,
+                  "state": "out"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_leg1",
+        "io_type": "read",
+        "error_type": "failure",
+        "num": 1
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "note": "a re-add refuses a leg with a slot that could not be read: EIO, nothing attached",
+      "method": "dnv_mirror_readd_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001",
+        "bdev": "EE_leg1"
+      },
+      "expect": {
+        "error": {
+          "errno": "EIO",
+          "contains": "a superblock slot could not be read"
+        }
+      }
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001"
+      },
+      "expect": {
+        "result": [
+          {
+            "legs": {
+              "$none": {
+                "bdev": "EE_leg1"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "method": "dnv_mirror_stop",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001"
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_leg0",
+        "io_type": "read",
+        "error_type": "failure",
+        "num": 2
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "note": "both slots unread: the leg is unreadable",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001",
+        "legs": [
+          "EE_leg0",
+          "EE_leg1"
+        ],
+        "term": 5,
+        "lease_group": "dnv-0000000000000001-000000000000000e",
+        "uuid": "3a6d40dc-4fc3-43f4-a05a-2238f5eec649"
+      },
+      "expect": {
+        "error": {
+          "errno": "EIO",
+          "contains": "nothing written: start refused: leg unreadable (read error, no valid superblock, or newer major version): leg EE_leg0"
+        }
+      }
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001"
+      },
+      "expect": {
+        "error": {
+          "code": -19,
+          "class": "not_found"
+        }
+      }
+    },
+    {
+      "method": "bdev_error_delete",
+      "params": {
+        "name": "EE_leg0"
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "method": "bdev_error_delete",
+      "params": {
+        "name": "EE_leg1"
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {
+        "name": "leg0"
+      },
+      "expect": {
+        "result": true
+      }
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {
+        "name": "leg1"
+      },
+      "expect": {
+        "result": true
+      }
+    }
+  ],
+  "cleanup": [
+    {
+      "method": "dnv_mirror_delete",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001"
+      }
+    },
+    {
+      "method": "bdev_error_delete",
+      "params": {
+        "name": "EE_leg0"
+      }
+    },
+    {
+      "method": "bdev_error_delete",
+      "params": {
+        "name": "EE_leg1"
+      }
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {
+        "name": "leg0"
+      }
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {
+        "name": "leg1"
+      }
+    }
+  ]
+}

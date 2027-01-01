@@ -34,10 +34,33 @@ type spLinks struct {
 	xferHosts map[uint64][]string
 }
 
-// srcPaths is the request's clone_id_to_src_paths (RW16): for each live
-// clone whose source is a transfer of a pool of this cluster, the listeners
-// of that pool's cntlrs; for any other source, the clone's own
-// src_tr_conf_list. nil when no clone has a path.
+// cloneInRequests is whether a clone record goes into the pool's cntlr
+// requests (RW16; dnv-worker.md CLD5): a clone that is not deleting always;
+// a deleting one while the pool holds its destination, a thin device of
+// state.Tds that carries its dst_td_id, so that the primary detaches its
+// volume from the source before the record goes (CLD14). A load that lacks
+// a thin device td_name_list names proves nothing of the destination, so the
+// clone stays then too. It reads the records alone, never a report: a
+// request is a function of the pool's records at one revision.
+func cloneInRequests(state *model.SpState, clone *pb.Clone) bool {
+	if !clone.GetDeleting() {
+		return true
+	}
+	if len(state.Tds) != len(state.Conf.GetTdNameList()) {
+		return true
+	}
+	for _, td := range state.Tds {
+		if td.GetTdId() == clone.GetDstTdId() {
+			return true
+		}
+	}
+	return false
+}
+
+// srcPaths is the request's clone_id_to_src_paths (RW16): for each clone of
+// the requests (cloneInRequests) whose source is a transfer of a pool of this
+// cluster, the listeners of that pool's cntlrs; for any other source, the
+// clone's own src_tr_conf_list. nil when no clone has a path.
 func (l *spLinks) srcPaths(
 	cid uint64,
 	state *model.SpState,
@@ -45,7 +68,7 @@ func (l *spLinks) srcPaths(
 	var out map[uint64]*pb.NvmeTrConfList
 	for _, cloneName := range state.Conf.GetCloneNameList() {
 		clone, ok := state.Clones[cloneName]
-		if !ok || clone.GetDeleting() {
+		if !ok || !cloneInRequests(state, clone) {
 			continue
 		}
 		paths := clone.GetSrcTrConfList()
@@ -165,10 +188,11 @@ func xferClonePools(clones map[uint64]map[uint64]bool) []uint64 {
 
 // loadSpLinks reads one pool's links (spLinks): when it has a transfer, the
 // cluster's clones by one range, whose source NQN names one of its
-// transfers; then, in one snapshot, the cntlrs of every pool its live clones
-// copy from and of every pool that clones from one of its transfers. A pool
-// whose name record or conf is gone adds nothing: its clones and transfers
-// are being deleted.
+// transfers, every clone record counted, deleting or not (xferClones); then,
+// in one snapshot, the cntlrs of every pool the clones of its requests copy
+// from (cloneInRequests) and of every pool that clones from one of its
+// transfers. A pool whose name record or conf is gone adds nothing: its
+// clones and transfers are being deleted.
 func loadSpLinks(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -183,7 +207,7 @@ func loadSpLinks(
 	srcPools := make(map[uint64]bool)
 	for _, clone := range state.Clones {
 		if srcSp, ok := clusterXferPool(cid, clone.GetSrcNqn()); ok &&
-			!clone.GetDeleting() {
+			cloneInRequests(state, clone) {
 			srcPools[srcSp] = true
 		}
 	}

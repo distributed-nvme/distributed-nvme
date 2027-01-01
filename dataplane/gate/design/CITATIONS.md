@@ -21,6 +21,8 @@ before relying on a reference, and after moving to another SPDK release.
 | `spdk-26.09/include/spdk/bdev_module.h:101` | "int (*get_ctx_size)(void);" | Per-IO context size of a module |
 | `spdk-26.09/include/spdk/bdev_module.h:173-203` | "enum spdk_bdev_claim_type {" | Claim types |
 | `spdk-26.09/include/spdk/bdev_module.h:186-187` | "The descriptor passed with this claim request is the only writer. Other claimless readers" | READ_MANY_WRITE_ONE admits claimless readers |
+| `spdk-26.09/include/spdk/bdev_module.h:196-202` | "future aspiring writers should open read-only and pass the read-only descriptor." | READ_MANY_WRITE_SHARED: writers of one key; a later one opens read-only and is upgraded |
+| `spdk-26.09/include/spdk/bdev_module.h:214-218` | "Used with SPDK_BDEV_CLAIM_READ_MANY_WRITE_SHARED claims. Any non-zero value is considered" | Any non-zero value is a shared claim's key |
 | `spdk-26.09/include/spdk/bdev_module.h:239-258` | "Claim the bdev referenced by the open descriptor. The claim is released as the descriptor is" | A descriptor claim is released at close |
 | `spdk-26.09/include/spdk/bdev_module.h:384-389` | "some lack of resources.  It may not be returned for RESET I/O.  I/O completed" | NOMEM never for a reset |
 | `spdk-26.09/include/spdk/bdev_module.h:441` | "int write_cache;" | The bdev's write-cache flag |
@@ -67,9 +69,12 @@ before relying on a reference, and after moving to another SPDK release.
 | `spdk-26.09/lib/bdev/bdev.c:9375-9377` | "bdev_desc_release_claims(desc);" | Close releases the descriptor's claims |
 | `spdk-26.09/lib/bdev/bdev.c:9419` | "assert(desc->thread == spdk_get_thread());" | Close asserts the opening thread |
 | `spdk-26.09/lib/bdev/bdev.c:9663-9678` | "Cannot obtain read-write-once claim while " | Read-many-write-one refused if claimed or another writer is open |
+| `spdk-26.09/lib/bdev/bdev.c:9721-9762` | "LOG_ALREADY_CLAIMED_ERROR("already claimed with another key", bdev);" | A shared claim: refused with another key, or unclaimed beside a writer without a claim |
+| `spdk-26.09/lib/bdev/bdev.c:9796-9798` | "if (!desc->write && claim_type_promotes_to_write(type)) {" | The claim promotes a read-only descriptor to read-write |
 | `spdk-26.09/lib/bdev/bdev.c:9827-9832` | "bdev->internal.claim_type != type) {" | A claim of another type is refused |
 | `spdk-26.09/lib/bdev/bdev.c:11189-11192` | "SPDK_ERRLOG("Bdev does not belong to specified module.\n");" | Quiesce only by the registering module |
 | `spdk-26.09/lib/bdev/part.c:581` | "part->internal.bdev.write_cache = base->bdev->write_cache;" | A part bdev (the error bdev) copies its base's write cache flag |
+| `spdk-26.09/lib/nvmf/ctrlr.c:489` | "cdata->oncs.reservs = transport->opts.oncs.reservs;" | A controller reports reservations as its transport's ONCS says |
 | `spdk-26.09/lib/nvmf/ctrlr.c:1276-1305` | "spdk_bdev_reset(ns->desc, ns_info->channel, nvmf_bdev_complete_reset, NULL);" | Target resets namespace bdevs after the CC timeout |
 | `spdk-26.09/lib/nvmf/ctrlr.c:4169` | "rsp->cdw0 = 1U; /* Command not aborted */" | Abort preset: not aborted |
 | `spdk-26.09/lib/nvmf/ctrlr.c:4220-4232` | "return SPDK_NVME_SC_ASYMMETRIC_ACCESS_INACCESSIBLE;" | ANA state to path status |
@@ -92,11 +97,17 @@ before relying on a reference, and after moving to another SPDK release.
 | `spdk-26.09/lib/nvmf/subsystem.c:3008-3018` | "Host ID is already attached to a different controller id 0x%04x" | restrict_per_listener refuses a second controller of one host on a listener |
 | `spdk-26.09/lib/nvmf/subsystem.c:4565-4566` | "subsystem->state == SPDK_NVMF_SUBSYSTEM_PAUSED);" | Setting the listener ANA state needs a pause |
 | `spdk-26.09/lib/nvmf/tcp.c:41-43` | "#define SPDK_NVMF_TCP_DEFAULT_MAX_QPAIRS_PER_CTRLR 128" | TCP defaults: 128 queues of depth 128 |
+| `spdk-26.09/lib/nvmf/transport.c:862` | "opts_local.oncs.raw = UINT16_MAX;" | A transport's default ONCS has every bit set, reservations included |
 | `spdk-26.09/lib/nvmf/transport.c:932` | "buffer = spdk_iobuf_get(group->buf_cache, iov_len, entry," | Target data buffers come from iobuf |
 | `spdk-26.09/lib/thread/iobuf.c:14-15` | "#define IOBUF_DEFAULT_LARGE_POOL_SIZE" | iobuf default pools |
 | `spdk-26.09/lib/thread/iobuf.c:16` | "#define IOBUF_ALIGNMENT" | iobuf buffers are 4 KiB aligned |
 | `spdk-26.09/lib/thread/thread.c:2655-2673` | "i->ch = thread_get_io_channel(i->cur_thread, i->dev);" | A walk looks up the thread's channel on arrival |
+| `spdk-26.09/lib/thread/thread.c:2664-2672` | "spdk_for_each_channel_continue(i, 0);" | A walk passes a thread whose channel went before its message ran |
+| `spdk-26.09/lib/thread/thread.c:2682-2687` | "SPDK_ERRLOG("Unable to allocate iterator\n");" | A walk's iterator that cannot be allocated: logged, asserted, and no completion |
+| `spdk-26.09/lib/thread/thread.c:2715-2719` | "spdk_thread_send_msg(i->cur_thread, _call_channel, i);" | A walk's first hop is a message to the first thread |
 | `spdk-26.09/lib/thread/thread.c:2751-2770` | "thread = io_dev_get_next_thread(i->dev, i->cur_thread);" | The next thread is chosen at continue |
+| `spdk-26.09/lib/thread/thread.c:2766-2769` | "spdk_thread_send_msg(i->cur_thread, _call_channel, i);" | Each later hop is a message to the next thread |
+| `spdk-26.09/module/bdev/aio/bdev_aio.c:1049` | "fdisk->disk.write_cache = 1;" | An AIO bdev reports a write cache |
 | `spdk-26.09/module/bdev/error/vbdev_error.c:374-382` | "case SPDK_BDEV_ERROR_TYPE_PENDING:" | Error bdev: NVMe statuses and pending IO |
 | `spdk-26.09/module/bdev/error/vbdev_error_rpc.c:159` | "SPDK_RPC_REGISTER("bdev_error_resume_pending", rpc_bdev_error_resume_pending," | Releasing pending IO by RPC |
 | `spdk-26.09/module/bdev/malloc/bdev_malloc.c:957` | "mdisk->disk.write_cache = 1;" | Malloc reports a write cache |

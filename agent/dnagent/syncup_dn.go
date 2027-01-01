@@ -140,7 +140,7 @@ func (s *DnAgentServer) convergeDn(
 		return info, res, ""
 	}
 	l := s.list(ctx, d)
-	diskRow, base, ok := s.ensureDisk(ctx, t, d, l, mutate)
+	diskRow, base, ok := s.ensureDisk(ctx, t, st, d, l, mutate)
 	info.DiskInfo = diskRow
 	if ok {
 		store, row := s.ensureStore(ctx, t, d, l, base, req, mutate)

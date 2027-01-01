@@ -1,6 +1,7 @@
 package cnagent
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -26,9 +27,11 @@ import (
 // does not decode exactly is never touched. An object goes once a syncup
 // dropped it (the prompt set) or once this process first saw it unwanted
 // common.OrphanGrace ago, on the monotonic clock. A listing that did not
-// answer removes nothing in the pass and fails its verdict. Everything
-// present and unwanted that stays is a leftover of the verdict (code 4),
-// so that the worker sends the syncup again.
+// answer fails the pass's verdict and removes nothing in the pass, but for
+// a gate step 4 removed before the listing was read (freeReusedIndexes;
+// cnagent.md CN21). Everything present and unwanted that stays is a
+// leftover of the verdict (code 4), so that the worker sends the syncup
+// again.
 //
 // The order is the stack's, top down: gates (released, their namespaces
 // removed when idle, deleted), stripes no gate holds, volume lvols no
@@ -36,12 +39,13 @@ import (
 // when the cntlr serves at the held term, else abandoned), member views,
 // concats no store is loaded on, mirrors no concat holds (stopped in order
 // only under a served term, else deleted), controllers no mirror holds
-// (a clone source's kept while a view or an esnap clone of its pool
-// exists), and subsystems whose gates are idle. The cntlr's sweep
-// (sweepCntlr) judges its pool's objects; the node's (sweepNode) the
-// objects of pools no held cntlr names and the host-facing subsystems no
-// held request names, and it forgets the term and made files of a pool
-// with nothing left.
+// (a clone source's kept while a member view over one of its namespace
+// bdevs, or an lvol of the node, of any pool, whose external snapshot is
+// such a bdev, stands: cloneSourceInUse), and subsystems whose gates are
+// idle. The cntlr's sweep (sweepCntlr) judges its pool's objects; the
+// node's (sweepNode) the objects of pools no held cntlr names and the
+// host-facing subsystems no held request names, and it forgets the term and
+// made files of a pool with nothing left.
 
 // sweepSet are the candidates of one sweep by kind: present, attributed to
 // the sweep's scope, and not wanted.
@@ -67,11 +71,12 @@ type sweepHow struct {
 // serves at the held term, else abandoned; a mirror stopped in order only
 // under a served term, else deleted; a listing that did not answer removes
 // nothing. With remove false it only judges. It records every leftover and
-// failure in pass.sweep, a hydrated clone that waits for its detach
-// (cloneVerdict) and, in a read, the leg step's work its mirrors made
+// failure in pass.sweep, a clone a converge advances (cloneVerdict: a
+// hydrated clone that waits for its detach, at every level that keeps the
+// stores) and, in a read, the leg step's work its mirrors made
 // (legVerdict), so that a read's verdict asks for the converge too.
 func (p *pass) sweepCntlr(remove bool) {
-	if p.layers.has(layerHydrate) {
+	if p.layers.has(layerStores) {
 		p.cloneVerdict()
 	}
 	p.legVerdict()
@@ -287,7 +292,7 @@ func (p *pass) sweepRemove(set sweepSet, how sweepHow) {
 	}
 	for _, name := range set.ctrlrs {
 		if !p.due(name, how, true) || p.mirrorLeg(name) ||
-			p.cloneSourceInUse(name) || !p.detachCtrlr(name) {
+			p.cloneSourceInUse(name) || !p.detachSwept(name) {
 			left(agent.LeftoverKindCtrlr, name)
 		}
 	}
@@ -445,48 +450,228 @@ func (p *pass) mirrorLeg(ctrlr string) bool {
 }
 
 // cloneSourceInUse reports whether a clone source's controller must stay:
-// a member view of its pool, or an esnap clone in a store of its pool,
-// still holds its bdev, and detaching it would hang the bdev's unregister.
-// A leg's controller is never one.
+// something of the node, of any pool, still reads one of its namespace
+// bdevs (cloneSourceReader), and detaching it would hang the bdev's
+// unregister, since an lvol's hold on its external snapshot ignores the
+// bdev's removal. A listing that did not answer keeps it. A leg's
+// controller is never one. A controller it lets go is detached by
+// cloneSrcDetach, which looks again on a fresh listing.
 func (p *pass) cloneSourceInUse(ctrlr string) bool {
 	n, ok := common.ParseObjName(ctrlr)
 	if !ok || n.Kind != common.ObjKindCnCloneSrc {
 		return false
 	}
-	sp, _ := n.SpId()
-	views, err := p.probe.ViewNames()
+	return p.cloneSourceReader(ctrlr) != ""
+}
+
+// cloneSourceReader names what of the node reads a namespace bdev of the
+// clone source controller ctrlr: a member view over it, or an lvol, of any
+// store, whose external snapshot is it (an esnap clone names its external
+// snapshot by the bdev's UUID, which only that bdev holds on the node); ""
+// when nothing does. A degraded lvol has no bdev and holds nothing. A
+// candidate lvol is read again, so that a detach from its parent this pass
+// made counts. It answers the listing's name when a listing it needs did not
+// answer.
+func (p *pass) cloneSourceReader(ctrlr string) string {
+	return p.cloneSourceReaderOf(ctrlr, false)
+}
+
+// cloneSourceReaderOf is cloneSourceReader; with others, what of the pass's
+// own pool reads the bdev does not count: a member view of the pool, or an
+// lvol of a slice store of the pool. It judges the probe's bdev listing, the
+// pass's first read; a detach decides on a listing read afresh
+// (cloneSrcDetach).
+func (p *pass) cloneSourceReaderOf(ctrlr string, others bool) string {
+	bdevs, err := p.probeBdevs()
 	if err != nil {
-		return true
+		return ListingBdevs
 	}
-	for _, v := range views {
-		if vn, ok := common.ParseObjName(v); ok && vn.ClusterId == p.ids.c &&
-			vn.NodeId == p.ids.cn {
-			if vsp, _ := vn.SpId(); vsp == sp {
-				return true
-			}
+	return p.cloneSourceReaderIn(ctrlr, others, bdevs, true)
+}
+
+// probeBdevs are the bdevs the pass's probe lists, else the listing's
+// error.
+func (p *pass) probeBdevs() ([]*tgt.Bdev, error) {
+	names, err := p.probe.BdevNames()
+	if err != nil {
+		return nil, err
+	}
+	bdevs := make([]*tgt.Bdev, 0, len(names))
+	for _, name := range names {
+		if b, _ := p.probe.Bdev(name); b != nil {
+			bdevs = append(bdevs, b)
 		}
 	}
-	stores, err := p.probe.StoreNames()
-	if err != nil {
-		return true
-	}
-	for _, lvs := range stores {
-		ln, ok := common.ParseLvsName(lvs)
-		if !ok || ln.Kind != common.LvsKindSlice || ln.ClusterId != p.ids.c ||
-			ln.Ids[0] != sp {
+	return bdevs, nil
+}
+
+// cloneSourceReaderIn is cloneSourceReaderOf on the bdevs given; with
+// refresh, a candidate lvol is read again, so that a detach from its parent
+// this pass made counts.
+func (p *pass) cloneSourceReaderIn(ctrlr string, others bool,
+	bdevs []*tgt.Bdev, refresh bool) string {
+	srcs := map[string]bool{}
+	uuids := map[string]bool{}
+	for _, b := range bdevs {
+		if !strings.HasPrefix(b.Name, ctrlr+"n") {
 			continue
 		}
-		lvols, err := p.probe.Lvols(lvs)
-		if err != nil {
-			return true
+		srcs[b.Name] = true
+		if b.UUID != "" {
+			uuids[strings.ToLower(b.UUID)] = true
 		}
-		for _, lv := range lvols {
-			if lv.IsEsnapClone {
-				return true
-			}
+	}
+	if len(srcs) == 0 {
+		return ""
+	}
+	views, err := p.probe.ViewNames()
+	if err != nil {
+		return ListingViews
+	}
+	for _, vname := range views {
+		if others && p.ownView(vname) {
+			continue
+		}
+		if v, _ := p.probe.View(vname); v != nil && v.Source != nil &&
+			srcs[v.Source.Bdev] {
+			return vname
+		}
+	}
+	for _, b := range bdevs {
+		if !esnapOfAny(b, uuids) || others && p.ownStoreBdev(b) {
+			continue
+		}
+		if !refresh {
+			return b.Name
+		}
+		fresh, err := p.probe.RefreshBdev(b.Name)
+		if err != nil {
+			return ListingBdevs
+		}
+		if fresh != nil && esnapOfAny(fresh, uuids) {
+			return b.Name
+		}
+	}
+	return ""
+}
+
+// cloneSrcDetach detaches clone-source controller ctrlr (detachCtrlr)
+// unless something of the node reads one of its namespace bdevs
+// (cloneSourceReaderIn; with others, what of the pass's own pool reads them
+// does not count); it answers that reader, a listing's name when the bdevs
+// did not list, cloneSrcBusy when the node's cloneSrcMu is held, and whether
+// the controller is gone. It decides on a bdev listing it reads itself,
+// holding cloneSrcMu alone from that read to the detach's answer, while a
+// store's load holds it shared (storeLoadOrCreate): an lvol that another
+// pool's load opened over the controller's bdev while this pass ran is
+// found, and no load whose call is still in flight opens one between the
+// look and the detach, whose wait that lvol's hold would make fail with the
+// controller left being deleted (cloneSourceInUse); a load the client gave
+// up on runs on in dnv_tgt outside the lock (cnagent.md, Known limits). It
+// takes the lock only when it is free (TryLock), so that no detach waits
+// for a load, nor holds every later load of the node behind it as a writer
+// that waits on a sync.RWMutex would: a held lock sends nothing, and a later
+// pass sends the detach. A bdev being deleted opens for no later load, so
+// the wait for the controller to leave the listing runs without the lock.
+func (p *pass) cloneSrcDetach(ctrlr string, others bool) (string, bool) {
+	if !p.s.cloneSrcMu.TryLock() {
+		return cloneSrcBusy, false
+	}
+	list, err := p.tgt.BdevGetBdevs(p.ctx, "")
+	if err != nil {
+		p.s.cloneSrcMu.Unlock()
+		return ListingBdevs, false
+	}
+	bdevs := make([]*tgt.Bdev, len(list))
+	for i := range list {
+		bdevs[i] = &list[i]
+	}
+	if r := p.cloneSourceReaderIn(ctrlr, others, bdevs, false); r != "" {
+		p.s.cloneSrcMu.Unlock()
+		return r, false
+	}
+	err = p.tgt.BdevNvmeDetachController(p.ctx,
+		tgt.BdevNvmeDetachControllerParams{Name: ctrlr})
+	p.s.cloneSrcMu.Unlock()
+	return "", p.detachCtrlrSent(ctrlr, err)
+}
+
+// cloneSrcBusy is cloneSrcDetach's answer, in place of a reader, while the
+// node's cloneSrcMu is held: a store load of the node runs, or another clone
+// source's detach looks and sends. Its caller keeps the controller for a
+// later pass, as for a reader, but a teardown does not count it ended
+// (endCtrlr).
+const cloneSrcBusy = "a store load or another clone source's detach of " +
+	"this node runs"
+
+// cloneSrcReaderNamed reports whether r, a reader cloneSrcDetach or
+// cloneSourceReaderOf answered, names what of the node reads the controller:
+// not "", not a listing that did not answer, and not cloneSrcBusy.
+func cloneSrcReaderNamed(r string) bool {
+	return r != "" && r != ListingBdevs && r != ListingViews &&
+		r != cloneSrcBusy
+}
+
+// detachSwept is the sweep's detach of a controller nothing above it holds:
+// a clone source's through cloneSrcDetach, any other's at once
+// (detachCtrlr). It reports whether the controller is gone.
+func (p *pass) detachSwept(name string) bool {
+	if !isCloneSrcCtrlr(name) {
+		return p.detachCtrlr(name)
+	}
+	_, gone := p.cloneSrcDetach(name, false)
+	return gone
+}
+
+// ownView reports whether a member view's name is one of the pass's pool on
+// the node.
+func (p *pass) ownView(name string) bool {
+	n, ok := common.ParseObjName(name)
+	if !ok || n.Kind != common.ObjKindCnView || n.ClusterId != p.ids.c ||
+		n.NodeId != p.ids.cn {
+		return false
+	}
+	sp, _ := n.SpId()
+	return sp == p.ids.sp
+}
+
+// ownStoreBdev reports whether bdev b is an lvol of a slice store of the
+// pass's pool: one of its aliases names such a store.
+func (p *pass) ownStoreBdev(b *tgt.Bdev) bool {
+	for _, a := range b.Aliases {
+		lvs, _, found := strings.Cut(a, "/")
+		if !found {
+			continue
+		}
+		if n, ok := common.ParseLvsName(lvs); ok && n.Kind == common.LvsKindSlice &&
+			n.ClusterId == p.ids.c && len(n.Ids) > 0 && n.Ids[0] == p.ids.sp {
+			return true
 		}
 	}
 	return false
+}
+
+// esnapLvolDriver is the part of an lvol bdev's driver_specific that names
+// its external snapshot.
+type esnapLvolDriver struct {
+	Lvol *struct {
+		EsnapClone           bool   `json:"esnap_clone"`
+		ExternalSnapshotName string `json:"external_snapshot_name"`
+	} `json:"lvol"`
+}
+
+// esnapOfAny reports whether bdev b is an esnap clone's lvol whose external
+// snapshot is one of uuids (lower case).
+func esnapOfAny(b *tgt.Bdev, uuids map[string]bool) bool {
+	if len(b.DriverSpecific) == 0 {
+		return false
+	}
+	var d esnapLvolDriver
+	if json.Unmarshal(b.DriverSpecific, &d) != nil {
+		return false
+	}
+	return d.Lvol != nil && d.Lvol.EsnapClone &&
+		uuids[strings.ToLower(d.Lvol.ExternalSnapshotName)]
 }
 
 // removeSubsystem removes a subsystem no held request wants: every gate of
@@ -689,6 +874,8 @@ func (np *nodePass) poolPass(sp uint64) *pass {
 		sources:   map[uint64][]string{},
 		slices:    map[uint64]*sliceBuild{},
 		bases:     map[uint64]string{},
+
+		cloneRefused: map[uint64]string{},
 	}
 	p.instance, _ = s.dp.current()
 	return p

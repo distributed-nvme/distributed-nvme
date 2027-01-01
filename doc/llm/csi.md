@@ -53,16 +53,25 @@ volume in at most `MaxMaxDataGroups` groups (`volumeGroups`). A data group
 holds less than its extents, its legs' superblock area and the rounding to
 the mirror's region and the store's cluster taken off (`common.DataGroupSize`),
 so the pool's `max_data_groups` is the number of data groups of the first
-one's data size that cover the volume. Auto-grow adds a data group of that
-size each time the pool's data use passes the mark the driver sets at every
-create, `DefaultPoolLowWatermarkPct`, until the slice holds its
+one's data size that cover the volume. A volume of more clusters than a
+slice's store counts (`common.CheckStoreClusters`) is out of range before
+any group is sized; the gateway judges the store's whole
+`max_growable_size`, the metadata region with it (`architecture.md`,
+Storage pools). The pool's `max_data_groups` data groups of that data size
+cover the volume, so the gateway's volume ceiling, the slice count times
+`max_data_groups` times the first data group's data size
+(`architecture.md`, Thin devices), holds every volume the driver creates by
+construction. Auto-grow adds a data group of that size each time the
+pool's data use passes the mark the driver sets at every create,
+`DefaultPoolLowWatermarkPct`, until the slice holds its
 `max_data_groups` data groups and so covers the volume (`dnv-worker.md`
 AR6); the metadata region does not grow. So a volume reserves its metadata
 group's extents and one part in `volumeSteps` of its size when it is
-created and the cluster can be over-committed; when no free extent is left
-for its next grow, a write that needs a new cluster of its full store fails
-at once with Capacity Exceeded, as on any full pool, and so does one that
-comes while the pool's next grow has not landed (Known limits). Every volume exposes
+created and the cluster can be over-committed; a write that needs a new
+cluster of its full store while the pool's next grow has not landed waits in
+the volume's gate for the grow, up to the pool's gate hold, and when no
+free extent is left for its next grow it fails with Capacity Exceeded, as
+on any full pool (Known limits). Every volume exposes
 logical blocks of `BlockSize` bytes (`architecture.md`, Host view).
 
 Attach sets the subsystem's allowed hosts to the node's host NQN alone, and
@@ -161,11 +170,12 @@ clusters of the pool's store: the required bytes rounded up, or the limit
 rounded down when only a limit is given, or the driver's default when
 neither is, and at least one cluster, the smallest volume dnv makes, and
 OUT_OF_RANGE when no positive multiple of the cluster fits the range, or
-when no data group covers the volume, before the pool's step makes
-anything. The gateway takes a size only as a positive multiple of the
-slice count times the larger of the stripe unit and the store's cluster
-size (`architecture.md`, Common validation), which for one slice is the
-cluster size, since no stripe unit is above the smallest cluster size. The
+when the volume is above a store's limit or no data group covers it (The
+volume model), before the pool's step makes anything. The gateway takes a
+size only as a positive multiple of the slice count times the larger of
+the stripe unit and the store's cluster size (`architecture.md`, Common
+validation), which for one slice is the cluster size, since no stripe unit
+is above the smallest cluster size. The
 driver reads the cluster's extent size, store cluster size and mirror
 region on every create, ahead of the pool's step, as a one-slice pool that
 names none takes its cluster's, and a cluster that stores a zero for any of
@@ -291,7 +301,8 @@ another node waits as long, so no other node gets the volume meanwhile.
 CSI11. **Capacity is the gateway's answer.** The plugin asks the gateway's
 capacity read for a pool of the class's shape — its legs, its cntlr count
 as the class states it, the gateway's default where it states none, as a
-create sends it, and one slice — and does no capacity
+create sends it, one slice, and `maxVolumeGroups` data groups, the most
+`volumeGroups` gives any volume — and does no capacity
 arithmetic of its own: which nodes count, the limits, the locations and the
 largest first data group are the gateway's (`architecture.md`, Clusters,
 GetClusterCapacity), so the driver and an operator's `dnvctl cluster
@@ -304,9 +315,12 @@ only a first data group that holds data, so such a volume gets that first
 data group and the `max_data_groups` that cover it (The volume model). Both
 are estimates, as the gateway's answer is: the available bytes can be
 over-promised, since a volume reserves its metadata group's extents and one
-part in `volumeSteps` of itself (The volume model), and the answer sizes a
-pool's metadata group for the cluster's most data groups, while a volume's
-pool names its own. A create does not check them: whether it builds a claim
+part in `volumeSteps` of itself (The volume model). The driver asks for the
+most data groups it gives a volume, so the largest volume it reports has a
+pool whose metadata group is no larger than the answer assumed, and that
+pool fits where the answer says so; the answer can fall short of the true
+largest volume by the difference of two metadata groups. A create does not
+check them: whether it builds a claim
 depends on the gateway's placement, which draws each slice's metadata group
 first and at random and can take a retry. A cluster that does
 not exist has nothing free: both answers are zero, not an error, since
@@ -367,8 +381,9 @@ queues while a standby's path is left (`architecture.md`, Host view) and
 otherwise waits with no error, since the plugin's connect never gives up
 (CSI14); on a pool with an enabled standby of a zero
 health epoch the operator ends that by disabling first each such standby
-that a node using the pool cannot reach, since `dnv-worker.md` AR5 takes
-the smallest such `cntlr_id` whatever the nodes see and a standby's
+that a node using the pool cannot reach, since `dnv-worker.md` AR5 elects
+among such standbys by what their agents reach of the pool's legs, then by
+`cntlr_id`, whatever the nodes see, and a standby's
 disable starts no failover, then, while such a standby that every node
 using the pool reaches is left, the primary (`UpdateCntlrEnabled`), which
 starts a failover with no threshold wait (`dnv-worker.md` AR5), and by
@@ -970,9 +985,8 @@ and once the cut goes the data the pod wrote while cut off reads back; a
 node keeps a volume's paths while another mount namespace holds a copy of
 its mount, and drops them once the copy goes; several volumes live at once;
 a fresh volume written from its first block to its last at the device's
-speed, faster than its pool grows, fails the writes past its grown store at
-once with no space and no other error, and its pool grows on until a later
-pass writes the whole volume, which reads back whole;
+speed, faster than its pool grows, in one pass whose writes past its grown
+store wait for the grow, with no error, and which reads back whole;
 the upstream conformance test passes; and every delete leaves nothing
 behind, in the cluster, in any `dnv_tgt` or on the node.
 
@@ -981,10 +995,10 @@ agent is stopped is a pause: its `dnv_tgt` serves on until the fence and
 the lease end it, and no write fails. A detach takes the node off the
 subsystem's hosts, and the primary's `dnv_tgt` admits the node until the
 primary converges, then ends its connections, while the node's other
-volumes are untouched. A full pool fails a write that needs a new cluster at
-once, with Capacity Exceeded, which the kernel host reports as no space, and
-the pool's growth goes on, one data group per crossing of its mark, each
-from the total the one before reached, until the store holds the volume.
+volumes are untouched. A full store holds a write that needs a new cluster
+in the volume's gate until the grow lands, and the pool's growth goes on, one
+data group per crossing of its mark, each from the total the one before
+reached, until the store holds the volume.
 A volume's logical blocks are 4096 bytes. Every delete gives back every
 object of the volume in each `dnv_tgt`.
 
@@ -1262,26 +1276,21 @@ are its class's; the cluster holds four pools; then every delete, and
 nothing left.
 
 **fill.** A fresh claim of 4 GiB in block mode, held by a pod, and fio, a
-process of the host role, against the volume's device, a pass at a time:
-each pass writes every block from the first to the last with direct IO,
-eight writes of 1 MiB in flight, each block carrying its own check, then
-reads every block against its check. The pool starts with one data group of
-about one part in `volumeSteps` of the volume and grows one group at a time
-while the fill runs (`dnv-worker.md` AR6), and a full slice store fails a
-write that needs a new cluster at once with Capacity Exceeded, which the
-kernel host reports as no space: a pass that outruns the grows ends there,
-and the next starts once the worker has logged a grow of the store past
-where it ended (Known limits). A write that fails with any error but no
-space, a pass that meets no space with as many passes behind it as the
-pool's data groups may number, a grow that does not come, a check that fails
-or a short count on the pass that meets no error fails the case; and so does
-a count of the worker's data grow records for the pool other than the data
-groups the pool added past its first, or a record that does not start from
-the total the one before it reached (`dnv-worker.md` AR6, its record `grow
-done`). Each pass's bytes, write rate, longest write and median, and each
-grow's record, its time and its seconds, are measured and logged, not
-asserted, since no rule bounds how long a grow takes. Then the pod and the
-claim go, and nothing left.
+process of the host role, against the volume's device, in one pass: it
+writes every block from the first to the last with direct IO, eight writes
+of 1 MiB in flight, each block carrying its own check, then reads every
+block against its check. The pool starts with one data group of about one
+part in `volumeSteps` of the volume and grows one group at a time while the
+fill runs (`dnv-worker.md` AR6), and a write past the grown store waits in
+the volume's gate for the grow (`cnagent.md` CN66). Any error fails the
+case, as do a check that fails, a short count, and a count of the worker's
+data grow records for the pool other than the data groups the pool added
+past its first, or a record that does not start from the total the one
+before it reached (`dnv-worker.md` AR6, its record `grow done`). The pass's
+bytes, write rate, longest write and median, and each grow's record, its
+time and its seconds, are measured and logged, not asserted, since no rule
+bounds how long a grow takes. Then the pod and the claim go, and nothing
+left.
 
 **sanity.** csi-sanity, the upstream conformance test, built on the suite's
 machine from its pinned module in a module of its own, runs on the lane
@@ -1400,18 +1409,17 @@ limits, marks them; whether dnv accepts a limit or fixes it is `scope.md`'s.
   the cntlrs of different pools (`dnagent.md`, Concurrency — `locks.go`),
   and the e2e suite's many-pools case asserts that no pool fails over while
   its pools build (`e2e_integtest.md`, The cases).
-* **A writer faster than its pool's growth meets Capacity Exceeded.** A
-  volume's pool starts with about one part in `volumeSteps` of the
-  volume's data and grows
-  by a data group at a time once its data use passes the mark (The volume
-  model), and a full slice store fails a write that needs a new cluster at
-  once, with Capacity Exceeded, rather than queueing it (`architecture.md`,
-  Primary cntlr). A writer that fills the pool's free clusters before the
-  next grow lands has its writes fail, which the filesystem or the pod
-  sees as an IO error, though the volume's size holds them. On the lane a
-  writer at the device's speed outruns the grows: the fill case meets no
-  space at the store's end and writes the volume whole only in later passes,
-  once the grows have landed (The cases, fill).
+* **A writer faster than its pool's growth pauses.** A volume's pool starts
+  with about one part in `volumeSteps` of the volume's data and grows by a
+  data group at a time once its data use passes the mark (The volume
+  model). A write that needs a new cluster of a full slice store waits in
+  the volume's gate, with every IO of the volume, for the pool's gate hold
+  at most, until the grow lands (`cnagent.md` CN66), and fails with Capacity
+  Exceeded when the hold ends first; a Linux host sends it again up to five
+  times, so a grow of up to about six gate holds is covered, and a slower
+  one is an IO error the filesystem or the pod sees. On the lane a writer at
+  the device's speed outruns the grows, and the fill case's writes past the
+  store's end wait for them (The cases, fill).
 * **A removed node's controller that outlives the cut's waiter is not
   waited for.** A detach and an attach to another node wait for an OK row
   of the volume's subsystem (CSI10), which the primary reports once no

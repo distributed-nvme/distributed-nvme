@@ -408,9 +408,26 @@ owner_done(struct owner_priv *priv, dnv_sbw_cb cb, void *arg, int rc)
 uint64_t
 dnv_sbw_planned_gen(struct dnv_mirror *m)
 {
-	/* ARCHITECTURE.md "Leg-set word": the next write carries last_gen + 1
-	 * and is the first that can carry a change made now. */
+	/* ARCHITECTURE.md "Leg-set word": a lower bound of the generation of
+	 * the first write that can carry a change made now. Every write that
+	 * starts after the change takes a generation at or above it
+	 * (dnv_sbw_next_gen), and its users compare with "at least". */
 	return m->sbw.last_gen + 1;
+}
+
+uint64_t
+dnv_sbw_next_gen(struct dnv_mirror *m)
+{
+	uint64_t gen = m->sbw.last_gen + 1;
+
+	/* DESIGN 3.2, DESIGN_ISSUES.md 26: never the slot of the last durable
+	 * superblock. After a failed attempt the next generation would go to
+	 * that slot; one is skipped, so a torn retry cannot leave the leg with
+	 * an older superblock than the durable one. */
+	if (dnv_sb_slot_of_gen(gen) == dnv_sb_slot_of_gen(m->sbw.durable.generation)) {
+		gen++;
+	}
+	return gen;
 }
 
 void
@@ -1046,8 +1063,10 @@ sbw_start(struct dnv_mirror *m, bool orderly, uint8_t maps_present, dnv_sbw_cb c
 	/* Requests made before this write started are covered by it. */
 	OWNER_LIST_MOVE(&m->sbw.inflight_reqs, &m->sbw.reqs);
 
-	/* DESIGN 6.2 step 2: generation + 1, never reused (6.5). */
-	w->gen = ++m->sbw.last_gen;
+	/* DESIGN 6.2 step 2: the next generation, never reused (6.5), never
+	 * in the slot of the last durable superblock (3.2). */
+	w->gen = dnv_sbw_next_gen(m);
+	m->sbw.last_gen = w->gen;
 	m->sbw.writes++;
 	sbw_derive(m, w, maps_present);
 
@@ -1420,8 +1439,9 @@ sbw_write_done(struct owner_priv *priv)
 #endif
 	if (!w->invalid && (remaining & dnv_sb_healthy_mask(&m->sbw.durable)) != 0) {
 		/* DESIGN 6.5: drop the failed legs it named healthy and write
-		 * again, generation + 1. The rest shares a leg with the durable
-		 * healthy set (6.4). */
+		 * again with the next generation (dnv_sbw_next_gen: never the
+		 * slot of the durable superblock, DESIGN 3.2). The rest shares
+		 * a leg with the durable healthy set (6.4). */
 		SPDK_WARNLOG("%s: superblock generation %" PRIu64 " failed on legs 0x%x; writing "
 			     "again without them\n", m->name, w->gen, failed);
 		if (m->sbw.stuck) {
@@ -1550,7 +1570,7 @@ dnv_sbw_write_orderly(struct dnv_mirror *m, uint64_t expected_gen, uint8_t maps_
 		return;
 	}
 	if (priv->w.active || m->sbw.stuck || m->sbw.dirty || !TAILQ_EMPTY(&m->sbw.reqs) ||
-	    !TAILQ_EMPTY(&m->sbw.inflight_reqs) || dnv_sbw_planned_gen(m) != expected_gen) {
+	    !TAILQ_EMPTY(&m->sbw.inflight_reqs) || dnv_sbw_next_gen(m) != expected_gen) {
 		/* The saved maps carry expected_gen as their key (DESIGN 3.4):
 		 * the caller rewrites them and tries again. */
 		owner_done(priv, cb, arg, -EAGAIN);

@@ -254,12 +254,22 @@ type Agent struct {
 	// (Object.DataPlaneRestarted), and lostTerms, by cntlr key, the term a
 	// cntlr's stack was taken under by a restart of the cn's data plane;
 	// terms is the term the cn holds for each cntlr by its key, and fences
-	// each pool's fence on the dn by sp_id. All four are kept in the state
+	// each pool's fence on the dn by sp_id; forcedTerms, by cntlr key and
+	// group id, the largest term at which the cntlr's reading showed the
+	// group's mirror running started with force, as the cn agent's made file
+	// records its forced starts that acted. All five are kept in the state
 	// file (stateFile).
-	planes    map[string]*dataPlane
-	lostTerms map[string]uint64
-	terms     map[string]uint64
-	fences    map[uint64]*fenceRecord
+	planes      map[string]*dataPlane
+	lostTerms   map[string]uint64
+	terms       map[string]uint64
+	fences      map[uint64]*fenceRecord
+	forcedTerms map[string]map[uint64]uint64
+	// rebuildDue are the cntlr keys whose objects a restart of the cn's
+	// data plane took while their last converge reported them built: their
+	// rounds name them (ReplyCodeLeftover) until an accepted SyncupCntlr,
+	// as the cn agent's reads do under its re-drive rule (cnagent.md CN63).
+	// It is memory only, as the cn agent's last converge is.
+	rebuildDue map[string]bool
 
 	// serving is the in-process serving of a Fleet member (fleet.go),
 	// guarded by smu, which is never taken under mu.
@@ -271,23 +281,25 @@ type Agent struct {
 // given.
 func New(ctx context.Context, cfg Config) (*Agent, error) {
 	a := &Agent{
-		cfg:        cfg,
-		started:    time.Now().Round(0),
-		state:      make(map[string]*objectState),
-		beh:        &Behavior{},
-		epochs:     make(map[string]map[string]*epochEntry),
-		observed:   make(map[string]*observation),
-		heldRounds: make(map[string]uint32),
-		leftRounds: make(map[string]uint32),
-		readLeft:   make(map[string]uint32),
-		reads:      make(map[string]*pendingRead),
-		changed:    make(chan struct{}),
-		records:    make(map[string]*objectRecord),
-		calls:      make(map[string]int),
-		planes:     newPlanes(),
-		lostTerms:  make(map[string]uint64),
-		terms:      make(map[string]uint64),
-		fences:     make(map[uint64]*fenceRecord),
+		cfg:         cfg,
+		started:     time.Now().Round(0),
+		state:       make(map[string]*objectState),
+		beh:         &Behavior{},
+		epochs:      make(map[string]map[string]*epochEntry),
+		observed:    make(map[string]*observation),
+		heldRounds:  make(map[string]uint32),
+		leftRounds:  make(map[string]uint32),
+		readLeft:    make(map[string]uint32),
+		reads:       make(map[string]*pendingRead),
+		changed:     make(chan struct{}),
+		records:     make(map[string]*objectRecord),
+		calls:       make(map[string]int),
+		planes:      newPlanes(),
+		lostTerms:   make(map[string]uint64),
+		terms:       make(map[string]uint64),
+		fences:      make(map[uint64]*fenceRecord),
+		forcedTerms: make(map[string]map[uint64]uint64),
+		rebuildDue:  make(map[string]bool),
 	}
 	if err := a.openStore(ctx); err != nil {
 		return nil, err

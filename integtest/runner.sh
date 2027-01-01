@@ -30,17 +30,21 @@
 #
 # The lane: every role flag may name the same guest, and --lane <guest> does
 # so for every name the file uses, of any role and position (it takes no
-# role flag beside it). integtest/runner-lane.conf runs the suites so, each
-# in its lane mode (integtest/lanesuite.sh): every role a set of processes
-# on the one machine, on a loopback address of its own. A run's guests
-# being one machine, the runner checks that machine once every run is over,
-# by a read-only look as root: no dnv_tgt, no process that carries a suite's
-# mark (DNV_LANE_SUITE), no 2 MiB hugepage, no nftables table of a suite
-# (inet dnvlane_*), no kernel NVMe controller of a suite's host NQN, no k3s;
-# and, against a baseline the runner reads before the first run, the kernel
-# settings a k3s changes as they were, and no link, iptables chain, nftables
-# table, process or network namespace of k3s or of podman's own networks
-# that was not there.
+# role flag beside it). integtest/runner-lane.conf runs the suites so, those
+# of the lane mode (cdc, e2e, csi, tutorial; integtest/lanesuite.sh) with
+# every role a set of processes on the one machine, on a loopback address of
+# its own. A run's guests being one machine, the runner checks that machine
+# once every run is over, by a read-only look as root: no dnv_tgt, no
+# process that carries a suite's mark (DNV_LANE_SUITE), no 2 MiB hugepage,
+# no nftables table of a suite (inet dnvlane_*), no kernel NVMe controller
+# of a suite's or an agent smoke's host NQN (nqn.2026-12.io.dnv-lane:,
+# nqn.2026-12.io.dnv-smoke:) or of a subsystem whose NQN dnv mints
+# (nqn.2024-01.io.dnv:, common.NqnPrefix: a leg subsystem, which the dn
+# smoke's kernel host connects to and no suite's end leaves connected), no
+# k3s; and, against a baseline the runner reads before the first run, the
+# kernel settings a k3s changes as they were, and no link, iptables chain,
+# nftables table, process or network namespace of k3s or of podman's own
+# networks that was not there.
 # The check's lines go into the summary, and a check that finds something,
 # or cannot look, fails the runner's exit status. It runs when --lane is
 # given, or when the command line gave more than one guest and all of them
@@ -674,7 +678,14 @@ if command -v nft >/dev/null; then
 fi
 for c in /sys/class/nvme/nvme*; do
 	h=$(cat "$c/hostnqn" 2>/dev/null) || continue
-	case $h in nqn.2026-12.io.dnv-lane:*) say "a kernel NVMe controller of a suite: ${c##*/} ($h)" ;; esac
+	s=$(cat "$c/subsysnqn" 2>/dev/null) || s=""
+	case $h in
+	nqn.2026-12.io.dnv-lane:* | nqn.2026-12.io.dnv-smoke:*)
+		say "a kernel NVMe controller of a suite: ${c##*/} ($h)"
+		continue
+		;;
+	esac
+	case $s in nqn.2024-01.io.dnv:*) say "a kernel NVMe controller of a dnv subsystem: ${c##*/} ($s, host $h)" ;; esac
 done
 if [ -e /usr/local/bin/k3s ] || pgrep -x k3s-server >/dev/null 2>&1; then
 	say "k3s is installed or runs"

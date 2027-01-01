@@ -55,10 +55,11 @@ dnv's CN agent (in the repository, `agent/cnagent`) puts a volume over several s
 made, or adopted only as the request has it, never healed, and torn down after the gate and before
 the lvols and the stores; its unit tests run it against the Go fake of `dnv_tgt`. The lab's maps of
 the stripe (`lab/dnvlab/stripes.py`) predict where a volume byte lands, and its cases at four
-slices (the design's section 13.4: the cases of `flows.py`, `flows_m5.py` and `flows_m7.py`, and
-`clone` and `clone_takeover`, with `lab --slices=4`; and `lab.stripe_no_space`, always at four
-slices) run over it. A clone over several slices uses the member views (`agent/cnagent/clones.go`;
-the lab cases `clone` and `clone_takeover` at four slices).
+slices (the design's section 13.4: the cases of `flows.py`, `flows_m5.py` and `flows_m7.py`,
+`clone`, `clone_takeover` and `clone_force_delete`, with `lab --slices=4`; and
+`lab.stripe_no_space`, always at four slices) run over it. A clone over several slices uses the
+member views (`agent/cnagent/clones.go`; the lab cases `clone`, `clone_takeover` and
+`clone_force_delete` at four slices).
 
 The module has one mutant, `stripe_view_member` (`DNV_MUTANT_STRIPE_VIEW_MEMBER`: view i maps
 member i + 1 of its source; `DNV_MUTANTS_stripe` of the top `Makefile`, the suite `stripe` of

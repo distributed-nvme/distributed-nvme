@@ -85,11 +85,41 @@ func TestTimerProblemsDefaults(t *testing.T) {
 		DefaultHoldMs); len(p) != 0 {
 		t.Errorf("the default timers break the rule: %q", p)
 	}
+	// Each default within its own ends.
+	if !(MinLeaseMs <= DefaultLeaseMs && DefaultLeaseMs <= MaxLeaseMs) ||
+		!(MinDeadlineMs <= DefaultDeadlineMs) ||
+		!(DefaultMarginMs <= MaxMarginMs) ||
+		!(MinGateHoldMs <= DefaultHoldMs && DefaultHoldMs <= MaxGateHoldMs) {
+		t.Error("a default timer is outside its own ends")
+	}
+	// The ends leave room for the relations: the least deadline fits the
+	// least lease, and the longest lease leaves a hold at its floor below
+	// a host's IO timeout.
+	if p := TimerProblems(MinLeaseMs, MinDeadlineMs, MaxMarginMs,
+		MinGateHoldMs); len(p) != 0 {
+		t.Errorf("the least lease and deadline break the rule: %q", p)
+	}
+	if !(MaxLeaseMs+MinGateHoldMs < HostIoTimeoutMs) {
+		t.Error("the longest lease leaves no hold at its floor")
+	}
 	if !(GateAgeCapMs < HostIoTimeoutMs) {
 		t.Error("the gates' age cap is not below a host's IO timeout")
 	}
 	if !(MaxGateHoldMs < MaxGateSuspendMs) {
 		t.Error("the longest hold is not below the longest suspend")
+	}
+}
+
+// A planned handover's wait for the old primary's release ends before the
+// old primary's gates give up the hosts' IO they hold from the HOLD, and is
+// never shorter than a takeover's demotion hold.
+func TestHandoverReleaseStaysBelowTheGatesDeadline(t *testing.T) {
+	if !(HandoverReleaseTimeout*1000 < MaxGateSuspendMs) {
+		t.Error("the handover's release wait is not below the gates' " +
+			"longest suspend")
+	}
+	if !(HandoverReleaseTimeout >= DemotionHoldTimeout) {
+		t.Error("the handover's release wait is below the demotion hold")
 	}
 }
 
@@ -103,11 +133,24 @@ func TestTimerProblemsEdges(t *testing.T) {
 		wantProblemCnt int
 	}{
 		{"the defaults", 4000, 2000, 3000, 10000, "", 0},
+		// 1000 <= L <= 20000
+		{"lease at its floor", 1000, 500, 563, 10000, "", 0},
+		{"lease below its floor", 999, 500, 563, 10000, "outside", 1},
+		{"lease at its ceiling", 20000, 2000, 3000, 9999, "", 0},
+		{"lease past its ceiling", 20001, 2000, 3000, 9998, "outside", 1},
+		// D >= 500
+		{"deadline at its floor", 4000, 500, 3000, 10000, "", 0},
+		{"deadline below its floor", 4000, 499, 3000, 10000, "is below 500", 1},
 		// D + 100 < 11 L / 16: at L 4000, 11 L / 16 is 2750.
 		{"deadline at the probe share", 4000, 2649, 3000, 10000, "", 0},
 		{"deadline past the probe share", 4000, 2650, 3000, 10000, "11/16", 1},
+		// at the longest lease, 11 L / 16 is 13750
+		{"deadline at the probe share of the longest lease", 20000, 13649,
+			14000, 9999, "", 0},
+		{"deadline past the probe share of the longest lease", 20000, 13650,
+			14000, 9999, "11/16", 1},
 		// a zero deadline is no default here
-		{"zero deadline", 4000, 0, 3000, 10000, "is 0 ms", 1},
+		{"zero deadline", 4000, 0, 3000, 10000, "is below 500", 1},
 		// D < L, with the probe share broken too
 		{"deadline at the lease", 4000, 4000, 4000, 10000, "not below the lease", 2},
 		// M >= D
@@ -116,15 +159,25 @@ func TestTimerProblemsEdges(t *testing.T) {
 		{"margin at the poll floor", 4000, 600, 750, 10000, "", 0},
 		{"margin below the poll floor", 4000, 600, 749, 10000, "lease poll", 1},
 		{"margin below a fractional poll", 4001, 600, 750, 10000, "lease poll", 1},
-		// 0 < H <= 19000
+		// at the least lease and deadline, L / 16 + 500 is 562.5
+		{"margin at the poll floor of the least lease", 1000, 500, 563,
+			10000, "", 0},
+		{"margin below the poll floor of the least lease", 1000, 500, 562,
+			10000, "lease poll", 1},
+		// M <= 60000
+		{"margin at its ceiling", 4000, 2000, 60000, 10000, "", 0},
+		{"margin past its ceiling", 4000, 2000, 60001, 10000, "is above 60000", 1},
+		// 2000 <= H <= 19000
 		{"zero hold", 4000, 2000, 3000, 0, "gate hold 0", 1},
+		{"hold at its floor", 4000, 2000, 3000, 2000, "", 0},
+		{"hold below its floor", 4000, 2000, 3000, 1999, "outside 2000 to 19000", 1},
 		{"hold at its most", 4000, 2000, 3000, 19000, "", 0},
 		{"hold past its most", 4000, 2000, 3000, 19001, "outside", 1},
 		// L + H < 30000
 		{"lease and hold at the IO timeout", 11000, 2000, 3000, 19000,
 			"IO timeout", 1},
 		{"lease and hold below the IO timeout", 10999, 2000, 3000, 19000, "", 0},
-		{"zero lease", 0, 0, 0, 10000, "", 4},
+		{"zero lease", 0, 0, 0, 10000, "", 5},
 	} {
 		got := TimerProblems(tc.l, tc.d, tc.m, tc.h)
 		if len(got) != tc.wantProblemCnt {

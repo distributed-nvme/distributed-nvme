@@ -671,10 +671,10 @@ func MaintainDnCapacity(
 	// first write: a key embeds the bin it was written under, so a different
 	// ladder names a key nothing ever wrote and leaves the live one behind.
 	// In model the gates are those of GrowSlice, DrainSpSlice,
-	// DrainSpRepairs, CreateRepair, FinishRepair, CancelRepair,
-	// CreateMigration, FinishMigration, CancelMigration, WithdrawGrow and
-	// SetDnFormatted; the gateway's and the worker's writers gate it on their
-	// side.
+	// DrainSpRepairs, DrainSpMigrations, CreateRepair, FinishRepair,
+	// CancelRepair, CreateMigration, FinishMigration, CancelMigration,
+	// ForceCancelMigration, WithdrawGrow and SetDnFormatted; the gateway's
+	// and the worker's writers gate it on their side.
 	conf := cc.GetDnBinConf()
 	oldKey := dnCapacityKeyOf(cid, addrPort, conf, oldDn)
 	newKey := dnCapacityKeyOf(cid, addrPort, conf, newDn)

@@ -510,6 +510,26 @@ dnv_sb_pick(const void *buf8k, struct dnv_sb *out)
 	return 0;
 }
 
+int
+dnv_sb_pick_slots(void *buf8k, const int slot_rc[2], struct dnv_sb *out)
+{
+	uint8_t *p = buf8k;
+	int i;
+
+	if (slot_rc[0] != 0 && slot_rc[1] != 0) {
+		return -EIO;
+	}
+	/* DESIGN 3.2, DESIGN_ISSUES.md 25: a slot that was not read counts as a
+	 * slot with no valid superblock; whatever the failed read left in the
+	 * buffer is not looked at. */
+	for (i = 0; i < 2; i++) {
+		if (slot_rc[i] != 0) {
+			memset(p + (size_t)i * DNV_MIRROR_SB_SIZE, 0, DNV_MIRROR_SB_SIZE);
+		}
+	}
+	return dnv_sb_pick(buf8k, out);
+}
+
 /* ------------------------------------------------------------------ */
 /* Layout (DESIGN 3.1, 3.4, 7.1)                                       */
 /* ------------------------------------------------------------------ */
@@ -613,6 +633,16 @@ dnv_layout_compute(uint64_t leg_blocks, uint64_t region_bytes,
 	return 0;
 }
 
+uint64_t
+dnv_create_zero_blocks(uint64_t data_blocks)
+{
+	/* DESIGN 7.1 step 3: the store's super block and the first pages after
+	 * it, never past the data area. */
+	uint64_t head = DNV_MIRROR_CREATE_ZERO_BYTES / DNV_MIRROR_BLOCK_SIZE;
+
+	return data_blocks < head ? data_blocks : head;
+}
+
 /* ------------------------------------------------------------------ */
 /* The start rule (DESIGN 7.2 steps 2-6, 7.4)                          */
 /* ------------------------------------------------------------------ */
@@ -643,6 +673,12 @@ dnv_start_verdict_str(enum dnv_start_verdict v)
 		return "no given leg is healthy in the newest superblock";
 	case DNV_START_REFUSE_GEOMETRY:
 		return "superblock geometry or member table is inconsistent";
+	case DNV_START_REFUSE_SLOT_UNREAD:
+		return "leg has a superblock slot that could not be read; only a forced start "
+		       "from this leg alone may use it";
+	case DNV_START_REFUSE_FLOOR:
+		return "the newest superblock among the given legs is older than the group's last "
+		       "forced start";
 	}
 	return "unknown verdict";
 }
@@ -669,6 +705,10 @@ dnv_start_verdict_errno(enum dnv_start_verdict v)
 		return -EAGAIN;
 	case DNV_START_REFUSE_NO_HEALTHY:
 		return -ENODEV;
+	case DNV_START_REFUSE_SLOT_UNREAD:
+		return -EIO;
+	case DNV_START_REFUSE_FLOOR:
+		return -ERANGE;
 	}
 	return -EINVAL;
 }
@@ -829,11 +869,20 @@ dnv_start_decide(const struct dnv_start_input *in, struct dnv_start_result *res)
 		}
 	}
 
-	/* DESIGN 7.2 step 2: refuse a leg with another array's UUID. */
-	ref = dnv_start_ref_leg(legs, nlegs);
-	for (i = 0; i < nlegs; i++) {
-		if (!uuid_eq(&legs[i].sb.array_uuid, &legs[ref].sb.array_uuid)) {
-			return dnv_start_refuse(res, DNV_START_REFUSE_FOREIGN, i);
+	/* DESIGN 7.2 step 2: refuse a leg with another array's UUID: the array
+	 * the caller names, or else the one most given legs carry. */
+	if (in->has_uuid) {
+		for (i = 0; i < nlegs; i++) {
+			if (!uuid_eq(&legs[i].sb.array_uuid, &in->uuid)) {
+				return dnv_start_refuse(res, DNV_START_REFUSE_FOREIGN, i);
+			}
+		}
+	} else {
+		ref = dnv_start_ref_leg(legs, nlegs);
+		for (i = 0; i < nlegs; i++) {
+			if (!uuid_eq(&legs[i].sb.array_uuid, &legs[ref].sb.array_uuid)) {
+				return dnv_start_refuse(res, DNV_START_REFUSE_FOREIGN, i);
+			}
 		}
 	}
 
@@ -917,6 +966,15 @@ dnv_start_decide(const struct dnv_start_input *in, struct dnv_start_result *res)
 		given_mask |= (uint8_t)(1u << slot);
 	}
 
+	/* DESIGN 7.2 step 3a: the group's last forced start kept legs that each
+	 * hold a superblock of its term or newer; an ordinary start whose newest
+	 * superblock is older than that was given none of them. Every refusal
+	 * that names a leg for its superblock comes before; this one comes
+	 * before "healthy legs missing", which it explains better. */
+	if (!in->force && in->min_term != 0 && S->term < in->min_term) {
+		return dnv_start_refuse(res, DNV_START_REFUSE_FLOOR, -1);
+	}
+
 	healthy_s = dnv_sb_healthy_mask(S);
 	if (!in->force) {
 		if (healthy_s == 0) {
@@ -965,6 +1023,17 @@ dnv_start_decide(const struct dnv_start_input *in, struct dnv_start_result *res)
 			if (left_out & (1u << i)) {
 				res->missing_uuids[res->nmissing++] = S->members[i].uuid;
 			}
+		}
+	}
+
+	/* DESIGN 7.2 step 2, 7.4, DESIGN_ISSUES.md 25: a leg kept healthy needs
+	 * both its slots read; its unread slot may hold its newest superblock.
+	 * Only a forced start that keeps that leg healthy alone may use it. */
+	for (i = 0; i < nlegs; i++) {
+		slot = res->leg_slot[i];
+		if (legs[i].slot_unread && (healthy & (1u << slot)) != 0 &&
+		    !(in->force && healthy == (uint8_t)(1u << slot))) {
+			return dnv_start_refuse(res, DNV_START_REFUSE_SLOT_UNREAD, i);
 		}
 	}
 
@@ -1030,6 +1099,54 @@ dnv_start_decide(const struct dnv_start_input *in, struct dnv_start_result *res)
 	res->given_out_mask = given_mask & (uint8_t)~healthy;
 	res->verdict = DNV_START_OK;
 	res->bad_leg = -1;
+	return 0;
+}
+
+int
+dnv_start_layout_check(const struct dnv_start_result *res, const uint64_t *leg_blocks,
+		       const char *const *leg_names, int nlegs, int *bad_leg, char *msg, size_t len)
+{
+	const struct dnv_sb *S = &res->S;
+	uint64_t region_count, positions_block, need_blocks;
+	int i, s;
+
+	*bad_leg = -1;
+	if (len > 0) {
+		msg[0] = '\0';
+	}
+	/* DESIGN 3.1: the geometry the mirror takes from S. */
+	if (S->block_size != DNV_MIRROR_BLOCK_SIZE || S->region_blocks == 0 ||
+	    S->region_blocks > UINT32_MAX || S->data_blocks == 0 ||
+	    S->data_blocks % S->region_blocks != 0) {
+		snprintf(msg, len, "start refused: the superblock's geometry is invalid");
+		return -EINVAL;
+	}
+	/* DESIGN 3.4: the saved-map area (five maps, then the positions block)
+	 * ends before the data. */
+	region_count = S->data_blocks / S->region_blocks;
+	positions_block = DNV_SB_AREA_BLOCKS +
+			  (uint64_t)DNV_MIRROR_MAP_COUNT * dnv_map_blocks_per_map(region_count);
+	if (positions_block >= S->data_offset_blocks) {
+		snprintf(msg, len, "start refused: the data offset leaves no room for the saved-map "
+			 "area");
+		return -EINVAL;
+	}
+	/* dnv_start_decide refused an S whose data would end past UINT64_MAX. */
+	need_blocks = S->data_offset_blocks + S->data_blocks;
+	for (i = 0; i < nlegs; i++) {
+		s = res->leg_slot[i];
+		if (s < 0 || s >= DNV_MIRROR_MAX_SLOTS) {
+			*bad_leg = i;
+			snprintf(msg, len, "start refused: leg %s has no slot", leg_names[i]);
+			return -EINVAL;
+		}
+		if (leg_blocks[i] < need_blocks) {
+			*bad_leg = i;
+			snprintf(msg, len, "start refused: leg %s is smaller than the mirror's layout",
+				 leg_names[i]);
+			return -EINVAL;
+		}
+	}
 	return 0;
 }
 

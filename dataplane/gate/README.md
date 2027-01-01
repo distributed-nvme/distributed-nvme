@@ -14,7 +14,9 @@ stays (rows 14 and 27 of [docs/DECISIONS.md](../docs/DECISIONS.md)). Start with 
    queue, not with `spdk_bdev_quiesce`, which has no timeout and no cancel (section 2 of
    [design/DESIGN.md](design/DESIGN.md)).
 2. One gate per namespace, at the top of the stack only. It registers with its own size, block size
-   and UUID, so a standby shows the namespace with a gate that has no base.
+   and UUID, so a standby shows the namespace with a gate that has no base. A read-write gate takes
+   a claim on its base that only other gates share, so two namespaces of one volume are two gates
+   over one base.
 3. Every hold has a deadline and an action (resume, or fail with a chosen NVMe status), and every
    held IO fails 20 s after it reached the gate at the latest. A resume may bring another base and
    replays the held IO in arrival order.
@@ -26,7 +28,10 @@ stays (rows 14 and 27 of [docs/DECISIONS.md](../docs/DECISIONS.md)). Start with 
    waits for its replay. An IO that comes back from the base with success completes with success
    only while the flag reads 0 and the expiry is ahead.
 5. Hold on error, on by default: a base error other than no-space holds the gate until the agent
-   resumes or demotes, or the deadline fails the queue with a path status.
+   resumes (its gate watch within a second, or a converge) or demotes, or the deadline fails the
+   queue with a path status. With the option `hold_on_no_space` on (off by default; the agent sets
+   it while the pool can grow), a no-space answer of the base holds the gate too, until the agent
+   resumes it once the store has room, or the deadline fails the queue with Capacity Exceeded.
 6. Read, write, Unmap, Write Zeroes and reset; no write cache, no flush, no abort. A reset is
    completed by the gate and fails what is queued.
 7. Nine RPCs: `dnv_gate_create`, `dnv_gate_delete`, `dnv_gate_attach`, `dnv_gate_suspend`,
@@ -37,11 +42,11 @@ stays (rows 14 and 27 of [docs/DECISIONS.md](../docs/DECISIONS.md)). Start with 
 
 ## Status
 
-The module, its two unit-test programs, its seven mutants and the lane suite `gate` (18 cases, with
+The module, its two unit-test programs, its seven mutants and the lane suite `gate` (20 cases, with
 the `reset` op of `dnvtest_io`) are built as [design/DESIGN.md](design/DESIGN.md) sections 11 to 14
 describe them; `dnv_tgt` links the module and calls `dnv_gate_rpc_shutdown()` from its shutdown
-callback. Expected results: `gate_io_ut` 13 of 13 and `gate_ctl_ut` 13 of 13 under
-`make unit-run`; the suite 18 of 18 `DNV-RESULT gate.*` lines PASS on a debug stage, no sanitizer
+callback. Expected results: `gate_io_ut` 15 of 15 and `gate_ctl_ut` 15 of 15 under
+`make unit-run`; the suite 20 of 20 `DNV-RESULT gate.*` lines PASS on a debug stage, no sanitizer
 report; each of the seven mutants CAUGHT. The suite and the mutants are in the regression of the
 top-level README (section 4, `scripts/regression.sh`). Section 15 of the design lists the design's
 working choices, kept as built (decision row 108).
@@ -53,8 +58,8 @@ working choices, kept as built (decision row 108).
 | [design/DESIGN.md](design/DESIGN.md) | the contract, SPDK facts, threads, IO path, states (suspend, hold on error, resume and replay, deadlines and the age cap, release, delete, shutdown, reset, queue limit), attach checks, statuses, RPCs, the lab's flows, reservations, tests, mutants, and the design's working choices |
 | [design/CITATIONS.md](design/CITATIONS.md) | a checked quote for every `spdk-26.09/<path>:<line>` reference of the design |
 | `module/` | `dnv_gate.c` (bdev module, create, attach and its checks, the states: suspend, hold on error, resume and replay, deadlines, release, base removal; delete, destruct, set_mode, set_lease, set_options, shutdown), `dnv_gate_io.c` (channels, the IO path, the walks, the channel side of a replay, the age cap, reset), `dnv_gate_rpc.c` (the nine RPCs, the status JSON, `dnv_gate_rpc_shutdown()`), `dnv_gate_internal.h`, `include/dnv_gate.h` |
-| `test/unit/` | two CUnit programs on SPDK's simulated threads, `gate_io_ut` (13 tests: rows 1-10, 5a, 5b and 5c of DESIGN.md section 11) and `gate_ctl_ut` (13 tests: rows 11-23), the fake bdev layer and JSON-RPC server they share (`gate_ut_fakes.h`), and the `Makefile` around `mk/unit.mk` |
-| `test/lane/` | `test_gate.py`, the lane suite `gate` (18 cases, DESIGN.md section 13: 14 in-process cases with exact statuses, the mutants' catchers; 4 cases through the lane's kernel NVMe/TCP host), and `hostload.py`, the host's journaled load (worker threads, O_DIRECT, dnvtest's block pattern and journal lines, checked live, by a read of the whole range from the host, and by `dnvtest_verify` in the target) |
+| `test/unit/` | two CUnit programs on SPDK's simulated threads, `gate_io_ut` (15 tests: rows 1-10, 5a, 5b, 5c, 24 and 27 of DESIGN.md section 11) and `gate_ctl_ut` (15 tests: rows 11-23, 25 and 26), the fake bdev layer and JSON-RPC server they share (`gate_ut_fakes.h`), and the `Makefile` around `mk/unit.mk` |
+| `test/lane/` | `test_gate.py`, the lane suite `gate` (20 cases, DESIGN.md section 13: 16 in-process cases with exact statuses, the mutants' catchers; 4 cases through the lane's kernel NVMe/TCP host), and `hostload.py`, the host's journaled load (worker threads, O_DIRECT, dnvtest's block pattern and journal lines, checked live, by a read of the whole range from the host, and by `dnvtest_verify` in the target) |
 
 ## How the code follows the design
 

@@ -194,6 +194,92 @@ func TestFaultAppliesThenDoesNotAnswer(t *testing.T) {
 	}
 }
 
+// TestCallEndsWhenTheFakeIsDoneWithIt: a call is ended once applied and
+// answered, once applied with no answer, and once dropped with its
+// instance; a held call is not ended while its hold holds it.
+func TestCallEndsWhenTheFakeIsDoneWithIt(t *testing.T) {
+	f, c := filesFake(t)
+	if err := aio(c, "a", "/a"); err != nil {
+		t.Fatal(err)
+	}
+	if calls := f.Calls(); !calls[0].Ended {
+		t.Fatalf("an answered call not ended: %+v", calls[0])
+	}
+	h := NewHold()
+	f.AddFault(Fault{Method: tgt.MethodBdevAioCreate, Hold: h, NoAnswer: true,
+		Times: 1})
+	done := make(chan error, 1)
+	go func() { done <- aio(c, "b", "/b") }()
+	<-h.Reached()
+	if calls := f.Calls(); calls[1].Ended {
+		t.Fatalf("a held call ended: %+v", calls[1])
+	}
+	h.Release()
+	<-done
+	deadline := time.Now().Add(3 * time.Second)
+	for !f.Calls()[1].Ended {
+		if time.Now().After(deadline) {
+			t.Fatal("a released call with no answer never ended")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if calls := f.Calls(); calls[1].Answered || getBdev(t, c, "b") == nil {
+		t.Fatalf("not applied with no answer: %+v", calls[1])
+	}
+	h2 := NewHold()
+	f.AddFault(Fault{Method: tgt.MethodBdevAioCreate, Hold: h2})
+	go func() { done <- aio(c, "c", "/c") }()
+	<-h2.Reached()
+	n := len(f.Calls())
+	if err := f.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	deadline = time.Now().Add(3 * time.Second)
+	for !f.Calls()[n-1].Ended {
+		if time.Now().After(deadline) {
+			t.Fatal("a call dropped with its instance never ended")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestIdleOnceTheClientWentAndItsCallsEnded: the fake is idle only once no
+// client is connected and every call it received ended, a held call of a
+// client that went away included.
+func TestIdleOnceTheClientWentAndItsCallsEnded(t *testing.T) {
+	f, c := filesFake(t)
+	if err := aio(c, "a", "/a"); err != nil {
+		t.Fatal(err)
+	}
+	if f.Idle() {
+		t.Fatal("idle with a client connected")
+	}
+	h := NewHold()
+	f.AddFault(Fault{Method: tgt.MethodBdevAioCreate, Hold: h, NoAnswer: true,
+		Times: 1})
+	done := make(chan error, 1)
+	go func() { done <- aio(c, "b", "/b") }()
+	<-h.Reached()
+	c.Close()
+	<-done
+	time.Sleep(50 * time.Millisecond)
+	if f.Idle() {
+		t.Fatal("idle with a held call")
+	}
+	h.Release()
+	deadline := time.Now().Add(3 * time.Second)
+	for !f.Idle() {
+		if time.Now().After(deadline) {
+			t.Fatal("never idle after the release")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !f.Calls()[1].Ended {
+		t.Fatalf("idle with a call not ended: %+v", f.Calls()[1])
+	}
+}
+
 func TestFaultDelays(t *testing.T) {
 	f, c := filesFake(t)
 	f.AddFault(Fault{Method: tgt.MethodBdevGetBdevs, Delay: 150 * time.Millisecond})

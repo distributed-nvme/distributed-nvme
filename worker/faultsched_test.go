@@ -1148,7 +1148,8 @@ func (fs *faultSched) finishRepairTargets(t *testing.T) []faultTarget {
 			}
 			fs.setSlot(t, ref, state, rep.GetGrpId(), rep.GetNewLegList()[0].GetLegId())
 			_, err := model.FinishRepair(context.Background(), fs.h.cli,
-				fs.c.cl.Id, ref.Shard, ref.Id, ref.Name, 0, name, fs.c.cl.Conf)
+				fs.c.cl.Id, ref.Shard, ref.Id, ref.Name, 0, name,
+				rep.GetRepId(), fs.c.cl.Conf)
 			return fs.outcome(err)
 		})
 }
@@ -1450,7 +1451,7 @@ func (fs *faultSched) endOpen(t *testing.T) []string {
 				fs.setSlot(t, ref, state, rep.GetGrpId(),
 					rep.GetNewLegList()[0].GetLegId())
 				_, _ = model.FinishRepair(ctx, fs.h.cli, fs.c.cl.Id, ref.Shard,
-					ref.Id, ref.Name, 0, name, fs.c.cl.Conf)
+					ref.Id, ref.Name, 0, name, rep.GetRepId(), fs.c.cl.Conf)
 			case pb.RepStage_REP_STAGE_ABORTED:
 				_, _ = model.CancelRepair(ctx, fs.h.cli, fs.c.cl.Id, ref.Shard,
 					ref.Id, ref.Name, 0, name, fs.c.cl.Conf)

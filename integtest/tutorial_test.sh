@@ -1587,8 +1587,9 @@ build_archive() {
 	ARCHIVE=$RELEASE_TMP/dnv-$RELEASE_VERSION-linux-amd64.tar.gz
 }
 
-# archive_check reads the archive: its folder, and the files the tutorials
-# run from it.
+# archive_check reads the archive: its folder, the files the tutorials run
+# from it, and THIRD_PARTY_NOTICES, the license notices of the code linked
+# into dnv_tgt.
 archive_check() {
 	local list f
 	[ -f "$ARCHIVE" ] || fail "no archive $ARCHIVE"
@@ -1601,6 +1602,8 @@ archive_check() {
 		grep -qxF "$DIR_NAME/$f" <<<"$list" ||
 			fail "$ARCHIVE holds no $DIR_NAME/$f: no release of the SPDK data plane"
 	done
+	grep -qxF "$DIR_NAME/THIRD_PARTY_NOTICES" <<<"$list" ||
+		fail "$ARCHIVE holds no $DIR_NAME/THIRD_PARTY_NOTICES, the license notices of the code linked into dnv_tgt: made by a release recipe that does not copy them"
 	log "  the archive $ARCHIVE: the folder $DIR_NAME"
 }
 

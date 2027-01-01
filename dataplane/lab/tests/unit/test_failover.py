@@ -170,11 +170,15 @@ class Timers(unittest.TestCase):
         self.assertRegex(src, r'storeUnloadTries\s*=\s*%d\b' % fo.UNLOAD_TRIES)
         self.assertRegex(src, r'MaxGateSuspendMs\s*=\s*%d\b' % fo.HOLD_DEADLINE_MS)
         self.assertRegex(src, r'DefaultMarginMs\s*=\s*%d\b' % pbconv.MARGIN_MS)
-        # the planned handover's bounds of 3.5: the term-served wait, the product's demotion
-        # hold the lab logs a longer release against
+        # the planned handover's bounds of 3.5: the term-served wait, the product's wait for
+        # the release the lab logs a longer release against, and a takeover's demotion hold
         self.assertRegex(src, r'FenceRoundIntervals\s*=\s*%d\b' % fo.FENCE_ROUND_INTERVALS)
         self.assertRegex(src, r'DefaultHealthCheckInterval\s*=\s*%d\b' % fo.CNTLR_INTERVAL_S)
         self.assertRegex(src, r'DemotionHoldTimeout\s*=\s*%d\b' % int(fo.DEMOTION_HOLD_S))
+        self.assertRegex(src, r'HandoverReleaseTimeout\s*=\s*%d\b' % int(fo.HANDOVER_RELEASE_S))
+        # the wait for the release ends before the old primary's gates give up the HOLD
+        self.assertLess(fo.HANDOVER_RELEASE_S * 1000, fo.HOLD_DEADLINE_MS)
+        self.assertGreaterEqual(fo.HANDOVER_RELEASE_S, fo.DEMOTION_HOLD_S)
 
     def test_budgets(self):
         t = T()
@@ -729,9 +733,9 @@ class FenceBeforeTerm(unittest.TestCase):
 
 class Expectations(unittest.TestCase):
     """Every promotion the lab's flows check states which rule it must take (the lane flows are
-    not run on the build host: this reads their source): a planned handover the skip, every
-    takeover, deposed or forced promotion the wait (the old primary never stopped its mirrors
-    in order)."""
+    not run on the build host: this reads their source): a planned handover the skip (but over
+    a mirror that carries no_orderly, the wait), every takeover, deposed or forced promotion the
+    wait (the old primary never stopped its mirrors in order)."""
 
     def calls(self):
         here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'dnvlab')
@@ -746,7 +750,8 @@ class Expectations(unittest.TestCase):
                     continue
                 for n in ast.walk(fn):
                     if isinstance(n, ast.Call) and getattr(n.func, 'attr', getattr(
-                            n.func, 'id', None)) in ('promotion_checks', 'takeover'):
+                            n.func, 'id', None)) in ('promotion_checks', 'takeover',
+                                                     'handover'):
                         kw = {k.arg: k.value for k in n.keywords}
                         out.append((name, fn.name, getattr(n.func, 'attr', getattr(
                             n.func, 'id', None)), kw.get('expect')))
@@ -755,8 +760,14 @@ class Expectations(unittest.TestCase):
     def test_every_promotion_states_its_rule(self):
         checks = [(m, f, ast.unparse(e) if e is not None else None)
                   for m, f, what, e in self.calls() if what == 'promotion_checks']
-        self.assertIn(('failover.py', 'handover', "'skip'"), checks)
+        self.assertIn(('failover.py', 'handover', 'expect'), checks)
         self.assertIn(('failover.py', 'takeover', 'expect'), checks)
+        # handover() skips unless told otherwise; only gate_hold_resumed tells it to wait, since
+        # its data mirror's writes failed on its one leg (no_orderly: no orderly-stop flag)
+        self.assertEqual(inspect.signature(fo.handover).parameters['expect'].default, 'skip')
+        handed = {(m, f, ast.unparse(e)) for m, f, what, e in self.calls()
+                  if what == 'handover' and e is not None}
+        self.assertEqual(handed, {('flows_go.py', 'gate_hold_resumed', "'wait'")})
         self.assertIn(('legflows.py', 'takeover_same', "'wait'"), checks)
         others = [x for x in checks if x[0] != 'failover.py']
         self.assertEqual({x[2] for x in others}, {"'wait'"}, others)
@@ -810,6 +821,139 @@ class Sequences(unittest.TestCase):
         bad = have[:5] + ['dnv_mirror_stop', 'dnv_mirror_delete'] + have[7:]
         self.assertTrue(fo.match_sequence(bad, pat))
         self.assertTrue(fo.match_sequence(have[1:], pat))        # no freeze
+
+    def test_deposed_gate_watch(self):
+        """A fenced primary's gate watch resumes each held gate once before the freeze, while
+        its lease still reads held: deposed_split takes those resumes, each answered one
+        matched by its event before the frozen event, each failed one by the watch's record of
+        a failed resume, and leaves the teardown that the pattern matches; the pattern alone
+        takes no call before the freeze."""
+        tear = ['dnv_mirror_freeze', 'nvmf_subsystem_listener_set_ana_state',
+                'dnv_gate_suspend', 'bdev_lvol_unload_lvstore', 'dnv_concat_delete',
+                'dnv_mirror_delete', 'dnv_mirror_delete', 'bdev_nvme_detach_controller']
+        pat = fo.teardown_pattern(False, set_mode=(0, 1), detach_lo=0)
+        gates = {'g1', 'g2'}
+
+        def calls(pre, after=()):
+            return list(pre) + [(m, None, True) for m in tear] + list(after)
+
+        def ev(gate, why='error'):
+            return (fo.GATE_WATCH_EVENT, gate, why)
+
+        def rec(gate, start, why='error', early=True):
+            return (gate, why, start + ' dnv_gate_get: no answer', early)
+        frozen = ('frozen', None, None)
+        res = ('dnv_gate_resume', 'g1', True)
+        self.assertTrue(fo.match_sequence(['dnv_gate_resume'] + tear, pat))
+        # nothing before the freeze
+        self.assertEqual(fo.deposed_split(calls([]), [frozen], [], gates), ([], tear))
+        # one resume of each gate, each with its event before the frozen event
+        two = [res, ('dnv_gate_resume', 'g2', True)]
+        probs, rest = fo.deposed_split(calls(two), [ev('g2'), ev('g1'), frozen], [], gates)
+        self.assertEqual((probs, rest), ([], tear))
+        self.assertEqual(fo.match_sequence(rest, pat), [])
+        # a failed resume (no event, no memo) with the watch's record of a failed resume
+        bad = ('dnv_gate_resume', 'g1', False)
+        failed = rec('g1', fo.WATCH_RESUME_FAILED)
+        self.assertEqual(fo.deposed_split(calls([bad]), [frozen], [failed], gates)[0], [])
+        self.assertTrue(fo.deposed_split(calls([bad]), [frozen], [], gates)[0])
+        self.assertTrue(fo.deposed_split(calls([bad]), [ev('g1'), frozen], [], gates)[0])
+        self.assertTrue(fo.deposed_split(calls([]), [frozen], [failed], gates)[0])
+        self.assertTrue(fo.deposed_split(calls([bad]), [frozen], [failed[:3] + (False,)],
+                                         gates)[0])
+        # ... sent again by the next round, which it answers
+        self.assertEqual(fo.deposed_split(calls([bad, res]), [ev('g1'), frozen], [failed],
+                                          gates)[0], [])
+        # an answered resume whose listing after it failed: its record, its event
+        unl = rec('g1', fo.WATCH_NOT_LISTED)
+        self.assertEqual(fo.deposed_split(calls([res]), [ev('g1'), frozen], [unl], gates)[0],
+                         [])
+        self.assertTrue(fo.deposed_split(calls([]), [frozen], [unl], gates)[0])
+        self.assertTrue(fo.deposed_split(calls([bad]), [frozen], [failed, unl], gates)[0])
+        self.assertTrue(fo.deposed_split(calls([res]), [ev('g1'), frozen], [unl, unl],
+                                         gates)[0])
+        self.assertTrue(fo.deposed_split(calls([res]), [ev('g1'), frozen],
+                                         [rec('g2', fo.WATCH_NOT_LISTED)], gates)[0])
+        # any other record of the watch: another call failed, another reason, after the freeze
+        for other in (rec('g1', 'mode pass:'), rec('g1', 'hold on no space:', 'no_space_stuck'),
+                      rec('g1', fo.WATCH_NOT_LISTED, 'hold_deadline'),
+                      rec('g1', fo.WATCH_NOT_LISTED, early=False)):
+            self.assertTrue(fo.deposed_split(calls([res]), [ev('g1'), frozen], [other],
+                                             gates)[0], other)
+        # not matched: a resume without its event, an event without its resume
+        self.assertTrue(fo.deposed_split(calls([res]), [frozen], [], gates)[0])
+        self.assertTrue(fo.deposed_split(calls([]), [ev('g1'), frozen], [], gates)[0])
+        self.assertTrue(fo.deposed_split(calls([res]), [ev('g2'), frozen], [], gates)[0])
+        # the event after the frozen event, or another event after it
+        self.assertTrue(fo.deposed_split(calls([res]), [frozen, ev('g1')], [], gates)[0])
+        self.assertTrue(fo.deposed_split(calls([res]), [ev('g1'), frozen, ev('g2')], [],
+                                         gates)[0])
+        # a second resume of one gate after its answered one, a gate not of the pool, another
+        # reason, another call
+        self.assertTrue(fo.deposed_split(calls([res, res]), [ev('g1'), ev('g1'), frozen], [],
+                                         gates)[0])
+        self.assertTrue(fo.deposed_split(calls([res, bad]), [ev('g1'), frozen], [failed],
+                                         gates)[0])
+        self.assertTrue(fo.deposed_split(calls([('dnv_gate_resume', 'gx', True)]),
+                                         [ev('gx'), frozen], [], gates)[0])
+        self.assertTrue(fo.deposed_split(calls([res]), [ev('g1', 'hold_deadline'), frozen], [],
+                                         gates)[0])
+        mode = ('dnv_gate_set_mode', 'g1', True)
+        self.assertTrue(fo.deposed_split(calls([mode]), [frozen], [], gates)[0])
+        # a resume after the freeze is no teardown
+        probs, rest = fo.deposed_split(calls([], [res]), [frozen], [], gates)
+        self.assertEqual(probs, [])
+        self.assertTrue(fo.match_sequence(rest, pat))
+        # no freeze: every call is left to the pattern, which wants the freeze first
+        probs, rest = fo.deposed_split([res], [ev('g1')], [], gates)
+        self.assertTrue(probs)
+        self.assertEqual(rest, ['dnv_gate_resume'])
+        self.assertTrue(fo.match_sequence(rest, pat))
+
+    def test_deposed_no_watch(self):
+        """A primary deposed while every leg still admits it holds nothing in its gates:
+        without watch, deposed_split takes no call before the freeze, and no event or failure
+        record of the gate watch at all, even one that would match a resume."""
+        tear = ['dnv_mirror_freeze', 'dnv_gate_suspend', 'dnv_mirror_delete']
+        gates = {'g1'}
+        frozen = ('frozen', None, None)
+        res = ('dnv_gate_resume', 'g1', True)
+        ok = [(m, None, True) for m in tear]
+        ev = (fo.GATE_WATCH_EVENT, 'g1', 'error')
+        self.assertEqual(fo.deposed_split(ok, [frozen], [], gates, watch=False), ([], tear))
+        self.assertEqual(fo.deposed_split([res] + ok, [ev, frozen], [], gates)[0], [])
+        self.assertTrue(fo.deposed_split([res] + ok, [ev, frozen], [], gates, watch=False)[0])
+        self.assertTrue(fo.deposed_split(ok, [ev, frozen], [], gates, watch=False)[0])
+        self.assertTrue(fo.deposed_split(ok, [frozen, ev], [], gates, watch=False)[0])
+        self.assertTrue(fo.deposed_split(
+            ok, [frozen], [('g1', 'error', fo.WATCH_RESUME_FAILED + ' x', True)], gates,
+            watch=False)[0])
+
+    def test_watch_failures(self):
+        """The gate watch's failure records of one pool, in order, each marked before or after
+        the pool's first frozen event; another pool's records and events left out."""
+        sp, other = names.hex16(0x11), names.hex16(0x22)
+        c, cn = names.hex16(1), names.hex16(2)
+
+        def failed(spid, gate, err='resume the hold: x'):
+            return {'msg': fo.MSG_GATE_WATCH_FAILED, 'cntlr': '%s-%s-%s-%s'
+                    % (c, cn, spid, names.hex16(5)), 'gate': gate, 'why': 'error',
+                    'error': err}
+
+        def frozen(spid):
+            return {'msg': fo.MSG_TIMELINE, 'event': 'frozen', 'sp_id': spid}
+        recs = [failed(sp, 'g1'), failed(other, 'h1'), frozen(other), failed(sp, 'g2'),
+                {'msg': 'tgt rpc', 'method': 'dnv_gate_resume'}, frozen(sp),
+                failed(sp, 'g1', 'not listed: y'), frozen(sp)]
+        self.assertEqual(fo.watch_failures(recs, sp), [
+            ('g1', 'error', 'resume the hold: x', True),
+            ('g2', 'error', 'resume the hold: x', True),
+            ('g1', 'error', 'not listed: y', False)])
+        self.assertEqual(fo.watch_failures(recs, other),
+                         [('h1', 'error', 'resume the hold: x', True)])
+        # the pool's id elsewhere in the key names another pool's cntlr
+        self.assertEqual(fo.watch_failures([dict(failed(other, 'h2'), cntlr='%s-%s-%s-%s' % (
+            sp, cn, other, sp))], sp), [])
 
     def test_unload_retries(self):
         """An unload answered -EBUSY or -ENOMEM is sent again: the pattern takes up to

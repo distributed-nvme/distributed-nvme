@@ -115,6 +115,65 @@ class Transfers(unittest.TestCase):
         self.assertTrue(model.Record.load(self.r.path).volume('p2', d.id).clone['detached'])
         self.r.add_transfer(self.dst, d.id)
 
+    def test_clone_parented(self):
+        """parented (dnv's SetCloneParented): written once, kept across a round trip, never
+        written for a clone latched for deletion; each write one revision."""
+        v = self.made(self.src, 'v1')
+        x = self.r.add_transfer(self.src, v.id)
+        d = self.r.add_clone(self.dst, 'c1', self.src, x.id, {0: [[0, 1]]})
+        self.assertEqual((d.clone['parented'], d.clone['deleting']), (False, False))
+        rev = self.dst.revision
+        self.assertTrue(self.r.set_clone_parented(self.dst, d.id))
+        self.assertEqual(self.dst.revision, rev + 1)
+        self.assertFalse(self.r.set_clone_parented(self.dst, d.id))
+        self.assertEqual(self.dst.revision, rev + 1)
+        self.assertTrue(model.Record.load(self.r.path).volume('p2', d.id).clone['parented'])
+        e = self.r.add_clone(self.dst, 'c2', self.src, x.id, {0: [[0, 1]]})
+        self.r.latch_clone(self.dst, e.id)
+        self.assertFalse(self.r.set_clone_parented(self.dst, e.id))
+        self.assertFalse(e.clone['parented'])
+        with self.assertRaises(model.RecordError):
+            self.r.set_clone_parented(self.dst, self.made(self.dst, 'plain').id)
+
+    def test_clone_latched_for_deletion(self):
+        """latch_clone (dnv's DeleteClone with force): one way, the clone a destination and its
+        transfer kept until the agent reports the detach; then the transfer goes."""
+        v = self.made(self.src, 'v1')
+        x = self.r.add_transfer(self.src, v.id)
+        d = self.r.add_clone(self.dst, 'c1', self.src, x.id, {0: [[0, 1]]})
+        rev = self.dst.revision
+        self.assertTrue(self.r.latch_clone(self.dst, d.id))
+        self.assertFalse(self.r.latch_clone(self.dst, d.id))
+        self.assertEqual(self.dst.revision, rev + 1)
+        self.assertTrue(model.Record.load(self.r.path).volume('p2', d.id).clone['deleting'])
+        self.assertTrue(self.r.is_clone_destination(self.dst, d.id))
+        self.assertEqual(self.r.clones_of_transfer(self.src, x.id), [(self.dst, d)])
+        with self.assertRaises(model.RecordError):
+            self.r.remove_transfer(self.src, x.id)
+        self.r.report(self.dst, 'clone_detached', d.id)
+        self.assertTrue(d.clone['deleting'])
+        self.r.remove_transfer(self.src, x.id)
+        with self.assertRaises(model.RecordError):
+            self.r.latch_clone(self.dst, self.made(self.dst, 'plain').id)
+
+    def test_clone_forgotten(self):
+        """forget_clone: the clone goes from the record with no detach (a record changed by
+        hand); the volume stays a plain created volume and the transfer can go."""
+        v = self.made(self.src, 'v1')
+        x = self.r.add_transfer(self.src, v.id)
+        d = self.r.add_clone(self.dst, 'c1', self.src, x.id, {0: [[0, 1]]})
+        rev = self.dst.revision
+        cl = self.r.forget_clone(self.dst, d.id)
+        self.assertEqual(cl['nqn'], x.nqn)
+        self.assertEqual(self.dst.revision, rev + 1)
+        self.assertIsNone(self.r.volume(self.dst, d.id).clone)
+        self.assertIsNone(model.Record.load(self.r.path).volume('p2', d.id).clone)
+        self.assertFalse(self.r.is_clone_destination(self.dst, d.id))
+        self.assertEqual(self.r.clones_of_transfer(self.src, x.id), [])
+        self.r.remove_transfer(self.src, x.id)
+        with self.assertRaises(model.RecordError):
+            self.r.forget_clone(self.dst, d.id)
+
     def test_clone_refusals(self):
         v = self.made(self.src, 'v1')
         x = self.r.add_transfer(self.src, v.id)

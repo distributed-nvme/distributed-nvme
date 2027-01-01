@@ -2,8 +2,8 @@
 // vote layer that registers this process and computes shard ownership
 // (VW1-VW11), the shard workers that watch one revision prefix each (SW1-SW6),
 // the per-object revision workers that drive the agents through Syncup*/Check*
-// (RW1-RW24), the health bookkeeping (HL1-HL9), the bitmap pushes (BM1-BM6) and
-// the automatic reactions (AR1-AR18, SPD1-SPD15, CLD1-CLD13).
+// (RW1-RW24), the health bookkeeping (HL1-HL10), the bitmap pushes (BM1-BM6)
+// and the automatic reactions (AR1-AR18, SPD1-SPD16, CLD1-CLD15).
 //
 // It talks to etcd only through etcdutil and to the agents only as a gRPC
 // client (layout.md, Dependency rules); it never serves gRPC and never talks to
@@ -201,7 +201,7 @@ type etcdStore interface {
 
 // deps is what every layer of the worker shares: one etcd client, one
 // ClusterConf cache (RW21), one connection cache (RW7), one health writer
-// (HL1/HL2), one clock and the four fixed timeouts.
+// (HL1/HL2), one clock and the five fixed timeouts.
 type deps struct {
 	cfg    Config
 	store  etcdStore
@@ -235,30 +235,35 @@ func randomPassOffset(period time.Duration) time.Duration {
 	return time.Duration(mrand.Int64N(int64(period))) + 1
 }
 
-// timeouts are the worker's four fixed timeouts: the per-call deadlines of a
-// Syncup* and of a bitmap push (RW5, BM3), the bound of the demotion hold
-// (RW22), and the bound of each etcd operation the worker bounds itself, the
-// deletes of its orderly stop (CM5, shutdownCtx). The first two and the last
-// are deadlines on the real clock, which no clock of deps shortens; the
-// demotion hold runs on deps.clk, but its length is fixed with the others.
-// Run uses prodTimeouts; the worker's whole-worker Go tests shorten them
-// (dnv-worker.md, Integration test plan). The etcdutil client bounds each of
-// its own operations by common.DefaultEtcdOpTimeout (EU5) whatever etcdOp
-// says; a shorter deadline of the caller wins there.
+// timeouts are the worker's five fixed timeouts: the per-call deadlines of a
+// Syncup* and of a bitmap push (RW5, BM3), the two bounds of the demotion
+// hold (RW22) — a takeover's, and a planned handover's, which waits for the
+// old primary's release — and the bound of each etcd operation the worker
+// bounds itself, the deletes of its orderly stop (CM5, shutdownCtx). The
+// first two and the last are deadlines on the real clock, which no clock of
+// deps shortens; the demotion hold runs on deps.clk, but its lengths are
+// fixed with the others. Run uses prodTimeouts; the worker's whole-worker Go
+// tests shorten them (dnv-worker.md, Integration test plan). The etcdutil
+// client bounds each of its own operations by common.DefaultEtcdOpTimeout
+// (EU5) whatever etcdOp says; a shorter deadline of the caller wins there.
 type timeouts struct {
 	syncup       time.Duration
 	push         time.Duration
 	demotionHold time.Duration
-	etcdOp       time.Duration
+	// handoverRelease bounds a demotion hold in which a demoted cntlr's
+	// plan carries a release in HOLD (holdDemotion).
+	handoverRelease time.Duration
+	etcdOp          time.Duration
 }
 
-// prodTimeouts are the production values of the four fixed timeouts.
+// prodTimeouts are the production values of the five fixed timeouts.
 func prodTimeouts() timeouts {
 	return timeouts{
-		syncup:       common.DefaultWorkerSyncupTimeout * time.Second,
-		push:         common.DefaultWorkerPushTimeout * time.Second,
-		demotionHold: common.DemotionHoldTimeout * time.Second,
-		etcdOp:       common.DefaultEtcdOpTimeout * time.Second,
+		syncup:          common.DefaultWorkerSyncupTimeout * time.Second,
+		push:            common.DefaultWorkerPushTimeout * time.Second,
+		demotionHold:    common.DemotionHoldTimeout * time.Second,
+		handoverRelease: common.HandoverReleaseTimeout * time.Second,
+		etcdOp:          common.DefaultEtcdOpTimeout * time.Second,
 	}
 }
 
@@ -330,7 +335,7 @@ func Run(ctx context.Context, cli *etcdutil.Client, cfg Config) error {
 }
 
 // runEnv is what run takes in place of the production wiring: the clock, the
-// dial of one agent connection (the connection cache's, RW7) and the four
+// dial of one agent connection (the connection cache's, RW7) and the five
 // fixed timeouts. Run passes the production ones; the worker's whole-worker
 // Go tests pass their own (dnv-worker.md, Integration test plan).
 type runEnv struct {

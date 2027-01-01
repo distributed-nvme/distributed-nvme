@@ -307,6 +307,22 @@ func TestWantedNames(t *testing.T) {
 			t.Errorf("a two-slice pool wants no view %d", i)
 		}
 	}
+	// A clone latched for deletion whose volume went: no source, no view.
+	gone := clonesReq(2)
+	gone.CloneList[0].SrcSliceCnt = 1
+	gone.CloneList[0].Deleting = true
+	gone.CloneList[0].DstTdId = testTd + 1
+	wg := h.s.wantedNames(gone, nil)
+	for _, name := range []string{
+		nf.CloneSrcCtrlrName(testCluster, testCn, testSp, testTd+1),
+		nf.CloneViewName(testCluster, testCn, testSp, testTd+1, 0),
+		nf.CloneViewName(testCluster, testCn, testSp, testTd+1, 1),
+	} {
+		if _, ok := wg[name]; ok {
+			t.Errorf("a clone whose volume the request does not name wants %s",
+				name)
+		}
+	}
 	st := newCntlrState(primary)
 	st.cloneInfo[9] = &pb.CntlrInfo_CloneInfo{Detached: true}
 	if _, ok := h.s.wantedNames(primary, st)[nf.CloneSrcCtrlrName(

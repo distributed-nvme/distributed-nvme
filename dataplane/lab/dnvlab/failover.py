@@ -158,8 +158,11 @@ HANDOVER_SERVED_S = FENCE_ROUND_INTERVALS * CNTLR_INTERVAL_S    # a planned hand
 #                                 the old primary's term served (A1), then a takeover instead
 RELEASED_S = RELEASE_DEADLINE_MS / 1000.0 + 2.0     # the old primary's released after the HOLD
 #                                 (B.4: the release deadline + 2 s)
-DEMOTION_HOLD_S = 3.0           # common.DemotionHoldTimeout: the product's demotion hold, after
-#                                 which its fence round goes on (a longer release is logged)
+DEMOTION_HOLD_S = 3.0           # common.DemotionHoldTimeout: the product's demotion hold of a
+#                                 takeover, after which its fence round goes on
+HANDOVER_RELEASE_S = 15.0       # common.HandoverReleaseTimeout: the product's wait for a planned
+#                                 handover's release, after which its fence round goes on (a
+#                                 longer release is logged)
 FLIP_LATE_S = 30.0              # a FLIP sent past the HOLD's deadline: its wait, for a clean
 #                                 standby only (the handover has failed already)
 ROUND_S = 1.0                   # a syncup round of legs_back, wait_resync
@@ -734,6 +737,112 @@ def teardown_pattern(orderly, gates=1, stores=1, concats=1, mirrors=2, ctrlrs=6,
     return pat
 
 
+GATE_WATCH_EVENT = flows.GATE_WATCH_EVENT   # the CN agent's timeline event of its gate watch
+GATE_WATCH_ERROR = 'error'                  # its why for a gate held on an error of its base
+MSG_GATE_WATCH_FAILED = 'cn gate watch failed'  # the CN agent's record of a call of its gate
+#   watch that failed (gate, why, error): the error starts with WATCH_RESUME_FAILED when the
+#   resume itself failed (no event, no memo: the next round sends it again), with
+#   WATCH_NOT_LISTED when the gate's listing after an answered resume failed or missed it (the
+#   resume is the watch's: its memo and its event follow the record)
+WATCH_RESUME_FAILED = 'resume the hold:'
+WATCH_NOT_LISTED = 'not listed:'
+
+
+def watch_failures(records, sp):
+    """The gate watch's failure records (MSG_GATE_WATCH_FAILED) of pool sp (16 hex digits) in a
+    CN agent's records, in order, each (gate, why, error, early: it comes before the pool's
+    first frozen timeline event) (pure)."""
+    out = []
+    early = True
+    for rec in records:
+        if (rec.get('msg') == MSG_TIMELINE and rec.get('event') == 'frozen'
+                and rec.get('sp_id') == sp):
+            early = False
+        elif (rec.get('msg') == MSG_GATE_WATCH_FAILED
+              and str(rec.get('cntlr') or '').split('-')[2:3] == [sp]):
+            out.append((rec.get('gate'), rec.get('why'), str(rec.get('error') or ''), early))
+    return out
+
+
+def deposed_split(calls, events, failed, gates, watch=True):
+    """The writes of a primary deposed by a fence, split at its freeze, with what its gate watch
+    may send before it (pure). Fenced legs fail the IO up to the gates, which hold it; while the
+    pool's lease still reads held, the watch resumes each held gate once (its memo keeps a second
+    resume away for the gate hold; a resume that failed sets none and is sent again), and once
+    the lease is lost the fence watch freezes and tears down, and the gate watch sends nothing
+    more. calls: the node's agent's write calls since a mark, in order, each (method, the params'
+    name, answered: no error); events: the pool's timeline events on that node since the mark,
+    in order, each (event, gate, why); failed: watch_failures of the node's records since the
+    mark; gates: the pool's gate names on the node; watch: whether the watch may act before the
+    freeze (False: a primary deposed while every leg still admits it, whose gates hold nothing).
+    With watch: before the first dnv_mirror_freeze only dnv_gate_resume, each of a gate of gates,
+    none after the gate's answered one; the answered ones exactly the gates of the
+    GATE_WATCH_EVENT events (why error) before the pool's frozen event; the failed ones exactly
+    the gates of the failure records (why error) of a failed resume; besides those, only a
+    failure record of a failed listing (why error), at most one per gate, of a gate whose resume
+    was answered; every failure record before the frozen event; no GATE_WATCH_EVENT from it on.
+    Without watch: no call before the freeze, no GATE_WATCH_EVENT, no failure record. (problems,
+    the methods from the first freeze on, which teardown_pattern(False) matches; every method
+    when no freeze came)."""
+    meths = [c[0] for c in calls]
+    i = meths.index('dnv_mirror_freeze') if 'dnv_mirror_freeze' in meths else 0
+    pre = calls[:i]
+    k = next((j for j, e in enumerate(events) if e[0] == 'frozen'), len(events))
+    seen = [e for e in events[:k] if e[0] == GATE_WATCH_EVENT]
+    late = [e for e in events[k:] if e[0] == GATE_WATCH_EVENT]
+    out = []
+    if not watch:
+        if pre:
+            out.append('calls before the freeze: %s' % [m for m, _g, _ok in pre])
+        if seen or late:
+            out.append('%s events: %s' % (GATE_WATCH_EVENT, seen + late))
+        if failed:
+            out.append('the gate watch\'s failure records: %s' % failed)
+        return out, meths[i:]
+    other = [m for m, _g, _ok in pre if m != 'dnv_gate_resume']
+    if other:
+        out.append('calls before the freeze other than the gate watch\'s dnv_gate_resume: %s'
+                   % other)
+    resumed = [(g, ok) for m, g, ok in pre if m == 'dnv_gate_resume']
+    stray = sorted({str(g) for g, _ok in resumed if g not in gates})
+    if stray:
+        out.append('dnv_gate_resume before the freeze of gates not of the pool: %s' % stray)
+    again = sorted({str(g) for j, (g, _ok) in enumerate(resumed)
+                    if (g, True) in resumed[:j]})
+    if again:
+        out.append('a dnv_gate_resume after the gate\'s answered one before the freeze: %s'
+                   % again)
+    why = [e for e in seen if e[2] != GATE_WATCH_ERROR]
+    if why:
+        out.append('gate watch events before the freeze for another reason than an error: %s'
+                   % why)
+    answered = sorted(str(g) for g, ok in resumed if ok)
+    if answered != sorted(str(e[1]) for e in seen):
+        out.append('the answered dnv_gate_resume before the freeze name %s, the %s events '
+                   'before the frozen event %s' % (answered, GATE_WATCH_EVENT,
+                                                   sorted(str(e[1]) for e in seen)))
+
+    def kind(f, start):
+        return f[3] and f[1] == GATE_WATCH_ERROR and f[2].startswith(start)
+    refused = sorted(str(f[0]) for f in failed if kind(f, WATCH_RESUME_FAILED))
+    unanswered = sorted(str(g) for g, ok in resumed if not ok)
+    if unanswered != refused:
+        out.append('the failed dnv_gate_resume before the freeze name %s, the gate watch\'s '
+                   'records of a failed resume %s' % (unanswered, refused))
+    unlisted = [str(f[0]) for f in failed if kind(f, WATCH_NOT_LISTED)]
+    bad = sorted({g for g in unlisted if g not in answered or unlisted.count(g) > 1})
+    if bad:
+        out.append('the gate watch\'s records of a failed listing name %s, of no answered '
+                   'resume before the freeze or more than once' % bad)
+    rest = [f for f in failed if not kind(f, WATCH_RESUME_FAILED)
+            and not kind(f, WATCH_NOT_LISTED)]
+    if rest:
+        out.append('the gate watch\'s other failure records: %s' % rest)
+    if late:
+        out.append('%s events from the frozen event on: %s' % (GATE_WATCH_EVENT, late))
+    return out, meths[i:]
+
+
 def build_order_problems(events, sp, slices, stripes):
     """The order of a promotion's build of pool sp (16 hex digits) over several slices
     (stripe/design/DESIGN.md 13.4), from the timeline events: every slice's store loaded (one
@@ -1114,7 +1223,7 @@ def fence_result(fr):
 
 
 def handover(w, pool, to_cn=None, what='handover', after_release=None, allow=None,
-             unserved='fail'):
+             unserved='fail', expect='skip'):
     """A planned handover (Q23, 3.5), each wait by cntlr_until (the request again each round,
     check rounds between): the old primary's term served (A1), within HANDOVER_SERVED_S (3.5
     step 1; past it, unserved 'takeover' takes the pool over instead, without HOLD or FLIP:
@@ -1122,14 +1231,17 @@ def handover(w, pool, to_cn=None, what='handover', after_release=None, allow=Non
     promote to_cn (default the first standby); the old primary's SyncupCntlr as a standby with
     release HOLD at the new term (its listener kept, its gates queueing, its stack released in
     order) and its typed released, within RELEASED_S of the HOLD (B.4's bound; a release past
-    the product's demotion hold, DEMOTION_HOLD_S, is logged); after_release() (a check right
+    the product's wait for it, HANDOVER_RELEASE_S, is logged); after_release() (a check right
     after it); the fence round; the new primary's converge until its term is served (every
     mirror started clean, so no lease wait) and its rows ok (allow()ed); the old primary's FLIP
     until its gates hold no base, within what is left of the HOLD's deadline (HOLD_DEADLINE_MS
     from the HOLD: past it the old gates fail their queues by themselves, so a gate with no base
     proves nothing of the FLIP), and the FLIP's own writes in the old agent's log (flip_problems:
     each gate's queue failed with the path status after the listener went inaccessible, before
-    the HOLD's deadline); the DNs'; promotion_checks with expect 'skip'. A release that does not
+    the HOLD's deadline); the DNs'; promotion_checks with expect ('skip': every mirror stopped in
+    order by the HOLD; 'wait' where a mirror of the pool carries no_orderly, set by a write
+    that failed on every healthy leg, whose instance never writes the orderly-stop flag, mirror
+    DESIGN 5.2 step 8 and 10). A release that does not
     end in time does not stop it: the worker goes on (the new starts are then unclean) and then
     fails, naming it. A Result: term, old, new, fault_mono, release_s (HOLD to released),
     release_rows, served_wait_s, fence, timing, total_s, lease_wait_s, settle_s (the FLIP),
@@ -1143,6 +1255,7 @@ def handover(w, pool, to_cn=None, what='handover', after_release=None, allow=Non
     check(old in live_cns(w), '%s: the primary %s gets no call: a planned handover needs it '
           '(a takeover does not)' % (what, old))
     check(unserved in ('fail', 'takeover'), 'handover: unserved %r' % (unserved,))
+    check(expect in ('skip', 'wait'), 'handover: expect %r' % (expect,))
     old_ct = r.primary(p)
     new_ct = r.cntlr(p, new)
     m = marks(w)
@@ -1179,10 +1292,10 @@ def handover(w, pool, to_cn=None, what='handover', after_release=None, allow=Non
     except TimeoutError as e:
         rel_probs.append('%s (B.4: the release deadline + 2 s from the HOLD)' % e)
     faults.event(w, 'released', node=old, term=term, ok=not rel_probs)
-    if release_s is not None and release_s > DEMOTION_HOLD_S:
-        log('%s: the release of %s took %.1f s, past the product\'s demotion hold (%.0f s), '
-            'whose fence round would have gone on before it ended', what, old, release_s,
-            DEMOTION_HOLD_S)
+    if release_s is not None and release_s > HANDOVER_RELEASE_S:
+        log('%s: the release of %s took %.1f s, past the product\'s wait for a planned '
+            'handover\'s release (%.0f s), whose fence round would have gone on before it ended',
+            what, old, release_s, HANDOVER_RELEASE_S)
     after = after_release() if after_release is not None else None
     fence = _fence(w, p, what)
     goagents.sync_cn(w, new)
@@ -1227,7 +1340,7 @@ def handover(w, pool, to_cn=None, what='handover', after_release=None, allow=Non
     check(not rel_probs, '%s: the release of %s did not end in time (the worker went on): %s'
           % (what, old, '; '.join(rel_probs)))
     check(not flip_probs, '%s: %s' % (what, '; '.join(flip_probs)))
-    lease_wait_s = promotion_checks(w, p, new, m[new], m[new], term, expect='skip')
+    lease_wait_s = promotion_checks(w, p, new, m[new], m[new], term, expect=expect)
     tm = timing(merge_timelines(pool_timeline(w, new, m[new], p), faults.timeline(w)[nw:]), t0)
     res = Result(pool=p.name, term=term, old=old, new=new, fault_mono=t0,
                  release_s=release_s, release_rows=len(rel),

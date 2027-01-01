@@ -145,11 +145,12 @@ func (a *Agent) epochLocked(
 // ---------------------------------------------------------------------------
 
 // The data plane the fake reports for a node (DataPlaneInfo): a version of
-// its own, the API version the agents accept, and an instance numbered by
-// the restarts the lever played.
+// its own, the API version the agents accept, the product build, which a
+// node runs, and an instance numbered by the restarts the lever played.
 const (
 	fakeDataPlaneVersion    = "agentfake"
-	fakeDataPlaneApiVersion = 1
+	fakeDataPlaneApiVersion = 2
+	fakeDataPlaneBuild      = "product"
 )
 
 // dataPlane is one node's data plane: Restarted once the node's
@@ -187,7 +188,9 @@ func (a *Agent) planeOfLocked(key string) *dataPlane {
 // applyDataPlaneLocked applies a node's DataPlaneRestarted lever, ob being
 // the node's levers: its setting plays a restart of the node's dnv_tgt,
 // which gives the data plane a new instance and, on the cn, takes from
-// every cntlr the stack of the term its held request carries (lostTerms).
+// every cntlr the stack of the term its held request carries (lostTerms)
+// and the objects its last converge built, which its rounds then name
+// (rebuildDue).
 // The planes and the lost terms are saved with the stored state, as the cn
 // agent keeps the instance its term was entered under in its term file; the
 // state file is re-read first, so that the save keeps an edit made by hand
@@ -210,6 +213,7 @@ func (a *Agent) applyDataPlaneLocked(nodeKey string, ob *Object) {
 				req, _ := obj.msg.(*pb.SyncupCntlrRequest)
 				if req != nil {
 					a.lostTerms[key] = req.GetTerm()
+					a.rebuildDue[key] = true
 				}
 			}
 		}
@@ -225,6 +229,7 @@ func (a *Agent) dataPlaneInfoLocked(nodeKey string) *pb.DataPlaneInfo {
 		ApiVersion: fakeDataPlaneApiVersion,
 		Instance: common.DnvUuid("agentfake-"+nodeKey,
 			a.planes[nodeKey].Instance),
+		Build: fakeDataPlaneBuild,
 	}
 }
 
@@ -640,7 +645,9 @@ func (r *cntlrReading) row(base rowBase, keys ...string) *pb.ResInfo {
 // a typed reading per clone; its verdict on every repair whose group's
 // mirror runs; the request's term served (the term_served lever replaces
 // it) once every mirror runs; and the legs the held_legs lever holds. A
-// cntlr that is no serving primary reports stack_left as its lever says.
+// cntlr that is no serving primary reports stack_left as its lever says, and
+// one whose request does not make it the primary the unreached legs of its
+// unreached_legs lever, at a level that keeps a primary's legs.
 func (a *Agent) cntlrInfoLocked(key string) *pb.CntlrInfo {
 	if r := a.cntlrReadingLocked(key); r != nil {
 		return r.info
@@ -695,6 +702,10 @@ func (a *Agent) cntlrReadingLocked(key string) *cntlrReading {
 	}
 	if !r.serving && r.ob != nil && r.ob.StackLeft {
 		r.info.StackLeft = true
+	}
+	if !r.primary && r.keepsLegs() && r.ob != nil &&
+		len(r.ob.UnreachedLegs) > 0 {
+		r.info.UnreachedLegIdList = slices.Clone(r.ob.UnreachedLegs)
 	}
 	return r
 }
@@ -753,9 +764,36 @@ func (r *cntlrReading) gateInfo(base, parked bool) *pb.CntlrInfo_GateInfo {
 	}
 }
 
+// parkedNs is whether the primary keeps namespace ns parked, the cn agent's
+// pass rule (agent/cnagent parkedNs, cnagent.md CN41): nsParkedOf, where an
+// auto_resume clone that is not deleting unparks its destination only once
+// its copy started (cloneUnparks). GetCnStore's parked list stays on the
+// records alone (nsParkedOf).
+func (r *cntlrReading) parkedNs(ns *pb.Namespace) bool {
+	return nsParkedBy(r.req, ns, r.cloneUnparks)
+}
+
+// cloneUnparks reports whether a clone's auto_resume takes its destination
+// out of the park: its copy started, by its record (parented), or on the
+// node, which the clones lever's Parented stands for while the stores
+// stand, as it does for the clone's reading (CloneInfo.parented). The cn
+// agent reports that mark only of a clone it does not refuse, and the fake
+// derives no refusal, so the lever's start is one the pass does not refuse.
+// A clone not started keeps the park: by default the fake reports
+// CloneInfo.parented false and the destination parked, as the cn agent
+// does before the lvols read their source.
+func (r *cntlrReading) cloneUnparks(clone *pb.Clone) bool {
+	if clone.GetParented() {
+		return true
+	}
+	return r.storesUp() && r.ob != nil &&
+		r.ob.Clones[clone.GetCloneId()].Parented
+}
+
 // hostSide derives the host-facing rows: the subsystems, their namespaces
 // and the namespaces' gates, a parked one's gate row with RES_REASON_PARKED
-// on a primary, and the transfers' subsystems, namespaces and gates.
+// on a primary (parkedNs), and the transfers' subsystems, namespaces and
+// gates.
 func (r *cntlrReading) hostSide() {
 	base := baseOk
 	if !r.keepsHostSide() {
@@ -769,7 +807,7 @@ func (r *cntlrReading) hostSide() {
 			nsId := ns.GetNsId()
 			info.NsIdToNamespace[nsId] = r.row(base,
 				rowKey("ns_id_to_namespace", nsId))
-			parked := r.serving && nsParkedOf(r.req, ns)
+			parked := r.serving && r.parkedNs(ns)
 			gateBase := base
 			if parked && base == baseOk {
 				gateBase.reason = pb.ResReason_RES_REASON_PARKED
@@ -1024,6 +1062,7 @@ func (r *cntlrReading) stack() {
 		r.clone(clone)
 	}
 	r.repairs()
+	r.forcedTerms()
 	for _, leg := range slices.Sorted(maps.Keys(held)) {
 		h := held[leg]
 		info.HeldLegList = append(info.HeldLegList, &pb.CntlrInfo_HeldLeg{
@@ -1033,6 +1072,38 @@ func (r *cntlrReading) stack() {
 			ForcedGeneration: h.ForcedGeneration,
 		})
 	}
+}
+
+// forcedTerms reports, for each group of the request, the largest term at
+// which the cntlr's reading showed the group's mirror running started with
+// force (CntlrInfo.grp_id_to_forced_term), as the cn agent reports its made
+// file's forced starts that acted; a group with no such term has no entry.
+func (r *cntlrReading) forcedTerms() {
+	for _, grp := range r.groups() {
+		term := r.a.forcedTerms[r.key][grp.GetGrpId()]
+		if term == 0 {
+			continue
+		}
+		if r.info.GrpIdToForcedTerm == nil {
+			r.info.GrpIdToForcedTerm = make(map[uint64]uint64)
+		}
+		r.info.GrpIdToForcedTerm[grp.GetGrpId()] = term
+	}
+}
+
+// noteForcedLocked records that the cntlr at key read the group's mirror
+// running started with force at term, as the cn agent's made file records a
+// forced start that acted: the largest term per group, saved with the
+// stored state when it moves.
+func (a *Agent) noteForcedLocked(key string, grpId uint64, term uint64) {
+	if term == 0 || a.forcedTerms[key][grpId] >= term {
+		return
+	}
+	if a.forcedTerms[key] == nil {
+		a.forcedTerms[key] = make(map[uint64]uint64)
+	}
+	a.forcedTerms[key][grpId] = term
+	a.saveStateLocked(context.Background())
 }
 
 // mirror derives one group's mirror row and reading (MirrorLever has the
@@ -1081,6 +1152,9 @@ func (r *cntlrReading) mirror(grp *pb.Group, states map[uint64]legState) {
 		grp.GetForcedStart().GetRevision() == r.req.GetTerm()
 	if lever.Forced != nil {
 		forced = *lever.Forced
+	}
+	if forced && state == pb.MirrorState_MIRROR_STATE_RUNNING {
+		r.a.noteForcedLocked(r.key, grpId, r.req.GetTerm())
 	}
 	scrubDone := grp.GetScrub().GetRequestEpoch()
 	if lever.ScrubDone != nil {
@@ -1358,6 +1432,7 @@ func (r *cntlrReading) clone(clone *pb.Clone) {
 	reading := &pb.CntlrInfo_CloneInfo{
 		Detached: lever.Detached,
 		Degraded: lever.Degraded,
+		Parented: lever.Parented,
 	}
 	for _, td := range r.req.GetTdList() {
 		if td.GetTdId() == clone.GetDstTdId() {

@@ -56,9 +56,12 @@ The start of a machine (World.start; start_all starts the DNs, the CNs, then the
                  --grpc-address <address>:<gRPC port> --tr-type tcp --adr-fam ipv4
                  --tr-addr <address> --tr-svc-id <port> --local-store <folder>/store
                  --log-level <--agent-log-level> --test-wrap-file <folder>/wrap.json
-             cn  the same without the disk's flags, with --test-hold-dir <folder>/hold, and
-                 DNV_LAB_MUTANT in its environment when World.mutant names a mutant (default:
-                 the lab's own DNV_LAB_MUTANT)
+             cn  the same without the disk's flags, with --leg-src-addr <address> when the
+                 processes do not all share one address (--addrs, or a layout of several
+                 addresses: World.per_node_addrs; its legs and clone sources leave from its
+                 address, so that a drop by that address cuts them), with --test-hold-dir
+                 <folder>/hold, and DNV_LAB_MUTANT in its environment when World.mutant names
+                 a mutant (default: the lab's own DNV_LAB_MUTANT)
            then wait_agent: GetDnSize (GetCnSize) answers, then GetDnInfo (GetCnInfo) answers a
            code other than AGENT_STARTING (6, the agent's startup pass runs), within
            AGENT_START_S. An agent refuses a dnv_tgt without its role's settings (it stays
@@ -190,7 +193,7 @@ GO_CRASH_RE = re.compile(r'^(panic: |fatal error: )')
 # The record of a call to dnv_tgt in an agent's log (agent/tgt's MsgRpc)
 MSG_TGT_RPC = 'tgt rpc'
 # Methods that read although no word of theirs is "get" (agent/tgt's IsRead)
-READS_BY_NAME = frozenset(['dnv_mirror_read_superblock', 'dnvtest_read_raw'])
+READS_BY_NAME = frozenset(['dnv_tgt_probe_bdev', 'dnv_mirror_read_superblock', 'dnvtest_read_raw'])
 
 # A CN's initiator options (mirror/design/CONTRACTS.md 4; the CN role's start-up config carries
 # them), for a process the World does not start from a role's config (the kit's stock spdk_tgt)
@@ -206,7 +209,7 @@ HOST_NVME_OPTS = {'bdev_retry_count': 3, 'nvme_error_stat': True}
 SOCK_NO_ZCOPY = {'impl_name': 'posix', 'enable_zerocopy_send_server': False,
                  'enable_zerocopy_send_client': False}
 # The api_version of dnv_tgt_get_info that the lab is written for (decision row 145)
-TGT_API_VERSION = 1
+TGT_API_VERSION = 2
 
 # The options of the lab suite (world.add_args) and their defaults
 DEFAULTS = {
@@ -544,7 +547,8 @@ def agent_disk_kind(kind):
 
 def is_read_method(method):
     """True for a dnv_tgt method that changes nothing (agent/tgt's IsRead): one of whose
-    underscore-separated words is "get", and dnv_mirror_read_superblock and dnvtest_read_raw."""
+    underscore-separated words is "get", and dnv_tgt_probe_bdev, dnv_mirror_read_superblock and
+    dnvtest_read_raw."""
     return method in READS_BY_NAME or 'get' in str(method).split('_')
 
 
@@ -915,8 +919,9 @@ class World:
         return s.addr, s.port
 
     def per_node_addrs(self):
-        """True with --addrs (or a layout of several addresses): a CN attaches its legs with
-        hostaddr = its own address."""
+        """True with --addrs (or a layout of several addresses): a CN agent starts with
+        --leg-src-addr its own address (agent_command), so it attaches its legs with hostaddr =
+        that address."""
         if self._specs is not None:
             return len({x.addr for x in self._specs.values()}) > 1
         return bool(self.args.addrs)
@@ -1249,6 +1254,8 @@ class World:
         if role == 'dn':
             cmd += ['--test-wrap-file', self.wrap_file(name)]
         else:
+            if self.per_node_addrs():
+                cmd += ['--leg-src-addr', addr]
             cmd += ['--test-hold-dir', self.hold_dir(name)]
         return cmd
 

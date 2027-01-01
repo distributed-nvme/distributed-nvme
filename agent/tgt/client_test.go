@@ -217,6 +217,178 @@ func TestPoolBoundsTheConnections(t *testing.T) {
 	}
 }
 
+// heldCalls is a test server's handler that holds each call until the test
+// releases its method (release), or every call, those still to come
+// included (releaseAll).
+type heldCalls struct {
+	mu   sync.Mutex
+	wait map[string]chan struct{}
+	done map[string]bool
+	all  bool
+}
+
+func newHeldCalls() *heldCalls {
+	return &heldCalls{wait: map[string]chan struct{}{}, done: map[string]bool{}}
+}
+
+// ch is the channel the calls of method wait for; caller holds mu.
+func (h *heldCalls) ch(method string) chan struct{} {
+	if h.wait[method] == nil {
+		h.wait[method] = make(chan struct{})
+		if h.all {
+			h.done[method] = true
+			close(h.wait[method])
+		}
+	}
+	return h.wait[method]
+}
+
+func (h *heldCalls) handle(r srvReq) srvAnswer {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return srvAnswer{Result: true, Wait: h.ch(r.Method)}
+}
+
+func (h *heldCalls) release(method string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	c := h.ch(method)
+	if !h.done[method] {
+		h.done[method] = true
+		close(c)
+	}
+}
+
+func (h *heldCalls) releaseAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.all = true
+	for m, c := range h.wait {
+		if !h.done[m] {
+			h.done[m] = true
+			close(c)
+		}
+	}
+}
+
+// TestBulkCallsTakeAtMostTheirShare: calls marked bulk (WithBulk) hold at
+// most Options.Bulk connections at once, all of them together; calls not
+// marked go through beside them on the connections left, never behind the
+// marked ones that wait; a marked call that ends lets the next one in.
+func TestBulkCallsTakeAtMostTheirShare(t *testing.T) {
+	held := newHeldCalls()
+	s := newTestServer(t, held.handle)
+	c := New(s.path, Options{Conns: 4, Bulk: 2})
+	defer c.Close()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer held.releaseAll()
+	call := func(ctx context.Context, method string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.Call(ctx, method, nil, nil); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	bulk := WithBulk(context.Background())
+	for _, m := range []string{"x_bulk0", "x_bulk1", "x_bulk2", "x_bulk3"} {
+		call(bulk, m)
+	}
+	first := s.await(t).Method
+	s.await(t)
+	time.Sleep(50 * time.Millisecond)
+	if n := len(s.requests()); n != 2 {
+		t.Fatalf("%d marked calls in flight with a share of 2", n)
+	}
+	call(context.Background(), "x_plain0")
+	call(context.Background(), "x_plain1")
+	for range 2 {
+		if r := s.await(t); !strings.HasPrefix(r.Method, "x_plain") {
+			t.Fatalf("%s came in while the share was taken", r.Method)
+		}
+	}
+	held.release(first)
+	if r := s.await(t); !strings.HasPrefix(r.Method, "x_bulk") {
+		t.Fatalf("%s came in when a marked call ended: want the next marked one", r.Method)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(s.requests()); n != 5 {
+		t.Fatalf("%d requests: want the 2 marked calls of the share, the 2 unmarked ones "+
+			"and the marked one that took the place of the one that ended", n)
+	}
+}
+
+// TestBulkWaitEndsWithItsContext: a marked call that waits for its share
+// ends with its ctx, unsent, with an error that names the share and wraps
+// the ctx's, never ErrNoAnswer; an unmarked call goes through meanwhile.
+func TestBulkWaitEndsWithItsContext(t *testing.T) {
+	held := newHeldCalls()
+	s := newTestServer(t, held.handle)
+	c := New(s.path, Options{Conns: 2, Bulk: 1})
+	defer c.Close()
+	done := make(chan error, 1)
+	go func() { done <- c.Call(WithBulk(context.Background()), "x_bulk", nil, nil) }()
+	defer func() {
+		held.releaseAll()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	s.await(t)
+	ctx, cancel := context.WithTimeout(WithBulk(context.Background()), 30*time.Millisecond)
+	defer cancel()
+	err := c.Call(ctx, "x_waits", nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || IsNoAnswer(err) {
+		t.Errorf("a marked call that found its share taken: %v; want the ctx's error, not ErrNoAnswer", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "x_waits") ||
+		!strings.Contains(err.Error(), "no bulk connection free") {
+		t.Errorf("err %v: want the method and \"no bulk connection free\"", err)
+	}
+	held.release("x_plain")
+	if err := c.Call(context.Background(), "x_plain", nil, nil); err != nil {
+		t.Errorf("an unmarked call beside the share: %v", err)
+	}
+	for _, r := range s.requests() {
+		if r.Method == "x_waits" {
+			t.Error("the marked call that found no share reached the server")
+		}
+	}
+}
+
+// TestBulkDefaultsToHalfThePool: Options.Bulk unset is half of the pool,
+// never below one; one that is set is taken as it is. Only a marked ctx is
+// bulk.
+func TestBulkDefaultsToHalfThePool(t *testing.T) {
+	for _, tc := range []struct {
+		opts Options
+		want int
+	}{
+		{Options{}, DefaultConns / 2},
+		{Options{Conns: 8}, 4},
+		{Options{Conns: 16}, 8},
+		{Options{Conns: 3}, 1},
+		{Options{Conns: 1}, 1},
+		{Options{Conns: 8, Bulk: 3}, 3},
+	} {
+		c := New("unused.sock", tc.opts)
+		if got := cap(c.bulk); got != tc.want {
+			t.Errorf("%+v: a share of %d, want %d", tc.opts, got, tc.want)
+		}
+	}
+	ctx := context.Background()
+	if IsBulk(ctx) || !IsBulk(WithBulk(ctx)) {
+		t.Errorf("IsBulk: %t unmarked, %t marked", IsBulk(ctx), IsBulk(WithBulk(ctx)))
+	}
+	child, cancel := context.WithCancel(WithBulk(ctx))
+	defer cancel()
+	if !IsBulk(child) {
+		t.Error("a ctx derived from a marked one is not bulk")
+	}
+}
+
 // TestTimeoutIsNoAnswerAndTheConnectionGoes: a call whose answer does not come
 // within its timeout fails with ErrNoAnswer naming the method, its
 // connection is closed, and the late answer is never read: the next call
@@ -285,6 +457,11 @@ func TestContextEndsTheCall(t *testing.T) {
 	err := c.Call(ctx, "x_hang", nil, nil)
 	if !IsNoAnswer(err) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err %v: want ErrNoAnswer and the ctx's deadline", err)
+	}
+	// The first call's request is taken here, so that the next await is
+	// the second call's.
+	if r := s.await(t); r.Method != "x_hang" {
+		t.Fatalf("the first request is %q", r.Method)
 	}
 
 	ctx2, cancel2 := context.WithCancel(context.Background())
@@ -391,12 +568,17 @@ func TestTimeoutClasses(t *testing.T) {
 	if RemoveHostTimeout(0) != 25*time.Second || RemoveHostTimeout(2000) != 12*time.Second {
 		t.Errorf("RemoveHostTimeout: %v, %v", RemoveHostTimeout(0), RemoveHostTimeout(2000))
 	}
+	if ProbeTimeout(0) != 7*time.Second || ProbeTimeout(500) != 5500*time.Millisecond {
+		t.Errorf("ProbeTimeout: %v, %v", ProbeTimeout(0), ProbeTimeout(500))
+	}
 	s := newTestServer(t, func(r srvReq) srvAnswer {
 		switch r.Method {
 		case MethodBdevLvolLoadLvstore:
 			return srvAnswer{Result: map[string]any{"name": "s"}}
 		case MethodBdevLvolHydrate:
 			return srvAnswer{Result: map[string]any{}}
+		case MethodDnvTgtProbeBdev:
+			return srvAnswer{Result: map[string]any{"ok": true, "write_cache": false}}
 		}
 		return srvAnswer{Result: true}
 	})
@@ -419,7 +601,11 @@ func TestTimeoutClasses(t *testing.T) {
 	if err := c.DnvMirrorStop(ctx, "m"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := c.DnvTgtProbeBdev(ctx, DnvTgtProbeBdevParams{Name: "dk", TimeoutMs: 1000}); err != nil {
+		t.Fatal(err)
+	}
 	want := map[string]time.Duration{
+		MethodDnvTgtProbeBdev:         6 * time.Second,
 		MethodNvmfSubsystemRemoveHost: 13 * time.Second,
 		MethodBdevLvolLoadLvstore:     61 * time.Second,
 		MethodBdevLvolHydrate:         10 * time.Second,
@@ -541,8 +727,9 @@ func TestLogLevelsPerIsRead(t *testing.T) {
 	}
 }
 
-// TestIsRead holds the read list: every method with a "get" word and the two
-// reads named otherwise.
+// TestIsRead holds the read list: every method with a "get" word and the three
+// reads named otherwise (dnv_tgt_probe_bdev, dnv_mirror_read_superblock,
+// dnvtest_read_raw).
 func TestIsRead(t *testing.T) {
 	reads := []string{
 		MethodBdevGetBdevs, MethodBdevGetIostat, MethodFrameworkGetConfig,
@@ -553,7 +740,7 @@ func TestIsRead(t *testing.T) {
 		MethodBdevLvolGetAllocatedClusters, MethodDnvTgtGetInfo, MethodDnvMirrorReadSuperblock,
 		MethodDnvMirrorGet, MethodDnvGateGet, MethodDnvConcatGet, MethodDnvStripeGet,
 		MethodDnvStripeViewGet, MethodDnvBlk4kGet, MethodRpcGetMethods, MethodSpdkGetVersion,
-		MethodDnvtestReadRaw,
+		MethodDnvtestReadRaw, MethodDnvTgtProbeBdev,
 	}
 	writes := []string{
 		MethodBdevLvolCreate, MethodBdevLvolLoadLvstore, MethodDnvMirrorCreate,

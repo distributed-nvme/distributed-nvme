@@ -54,6 +54,36 @@ func TestErrno(t *testing.T) {
 	}
 }
 
+// TestStartRefusal: a dnv_mirror_start answer that begins with
+// MirrorNothingWritten loses the prefix and says so; one without it keeps its
+// message; an error that is no answer is its text, never unwritten.
+func TestStartRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		err       error
+		text      string
+		unwritten bool
+	}{
+		{fmt.Errorf("start: %w", &Error{Method: MethodDnvMirrorStart, Code: -2,
+			Message: "nothing written: start refused: leg was removed from the array: leg a"}),
+			"start refused: leg was removed from the array: leg a", true},
+		{&Error{Method: MethodDnvMirrorStart, Code: -5,
+			Message: "start failed: the start superblock could not be written to leg x"},
+			"start failed: the start superblock could not be written to leg x", false},
+		{&Error{Method: MethodDnvMirrorStart, Code: -5, Message: "a note: nothing written: x"},
+			"a note: nothing written: x", false},
+		{noAnswer(MethodDnvMirrorStart, context.DeadlineExceeded), "", false},
+		{errors.New("nothing written: not an answer"), "nothing written: not an answer", false},
+	} {
+		text, unwritten := StartRefusal(tc.err)
+		if tc.text == "" {
+			tc.text = tc.err.Error()
+		}
+		if text != tc.text || unwritten != tc.unwritten {
+			t.Errorf("%v: %q %v, want %q %v", tc.err, text, unwritten, tc.text, tc.unwritten)
+		}
+	}
+}
+
 // TestErrorClasses: IsNotFound, IsRemoveHostTimeout, IsMethodMissing and
 // IsWrongState on the answers the agents tell apart.
 func TestErrorClasses(t *testing.T) {

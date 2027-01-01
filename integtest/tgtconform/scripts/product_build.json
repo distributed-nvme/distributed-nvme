@@ -1,17 +1,22 @@
 {
   "name": "product_build",
-  "doc": "The product build carries no test RPC: the fault and wrapper bdevs, the dnvtest RPCs and the stock modules the test build adds answer method not found (-32601), which a test agent tells from a refusal; dnv_tgt_get_info is there as in every build.",
+  "doc": "The product build carries no test RPC: the fault and wrapper bdevs, the dnvtest RPCs and the stock modules the test build adds answer method not found (-32601), which a test agent tells from a refusal; dnv_tgt_get_info is there as in every build, and answers build product.",
   "role": "dn",
   "build": "product",
   "setup": {},
   "steps": [
-    {"method": "dnv_tgt_get_info", "expect": {"result": {"api_version": 1, "instance": {"$type": "uuid"}}}},
+    {
+      "note": "the product build says it is the product build",
+      "method": "dnv_tgt_get_info",
+      "expect": {"result": {"api_version": 2, "instance": {"$type": "uuid"}, "build": "product"}}
+    },
     {
       "method": "rpc_get_methods",
       "expect": {
         "result": {
           "$includes": [
             "dnv_tgt_get_info",
+            "dnv_tgt_probe_bdev",
             "dnv_mirror_read_superblock",
             "dnv_gate_create",
             "dnv_concat_create",

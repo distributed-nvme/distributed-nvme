@@ -565,6 +565,168 @@ func TestCancelMigration(t *testing.T) {
 	env.wantNoWrite(err, opCancelMigration, reasonMarkNamesNewLeg, before)
 }
 
+// forceCancel runs ForceCancelMigration on the fixture's migration.
+func (e *opsEnv) forceCancel(
+	name string,
+	migrId uint64,
+	expectRev uint64,
+) (uint64, error) {
+	e.t.Helper()
+	return ForceCancelMigration(e.ctx, e.cli, e.cid, opsShard, opsSpId,
+		opsSpName, expectRev, name, migrId, e.cc)
+}
+
+// TestForceCancelMigration: a forced cancel ends a COPYING migration, its
+// abort flag clear or set, and an ABORTED one, each in one write: the
+// record and its name gone, the new side's disk node credited once with one
+// DnRev bump, one SpRev bump, the group's legs untouched and a lineage
+// confirmation of the new leg dropped, one of another leg kept.
+func TestForceCancelMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(env *opsEnv, migrId uint64)
+	}{
+		{"COPYING with the flag clear", func(*opsEnv, uint64) {}},
+		{"COPYING with the flag set", func(env *opsEnv, migrId uint64) {
+			if _, _, err := CancelMigration(env.ctx, env.cli, env.cid,
+				opsShard, opsSpId, opsSpName, noExpectRev, opsMigrName,
+				migrId, env.cc); err != nil {
+				env.t.Fatalf("CancelMigration: %v", err)
+			}
+		}},
+		{"ABORTED", func(env *opsEnv, migrId uint64) {
+			env.setMigrState(migrId, pb.MigrState_MIGR_STATE_ABORTED)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newOpsEnv(t)
+			migrId, legId := env.createMigration()
+			tc.setup(env, migrId)
+			slice := env.slice()
+			grp := findGroup(slice, opsDataGrpId)
+			grp.LineageOkList = []*pb.LineageOk{
+				{LegId: legId, ForcedTerm: 5, ForcedGeneration: 1},
+				{LegId: opsDataLegA, ForcedTerm: 5, ForcedGeneration: 1},
+			}
+			mustPut(t, env.cli, SliceKey(env.cid, opsSpId, opsSliceId), slice)
+			legsBefore := proto.Clone(grp).(*pb.Group).GetLegList()
+			dnC, dnCRev, spRev := env.dn(opsDnC), env.dnRev(opsDnC),
+				env.spRev()
+			done, err := env.forceCancel(opsMigrName, migrId, spRev)
+			if err != nil || done != migrId {
+				t.Fatalf("ForceCancelMigration = %d, %v, want %d", done, err,
+					migrId)
+			}
+			if env.exists(MigrationKey(env.cid, opsSpId, opsMigrName)) ||
+				len(env.spConf().GetMigrNameList()) != 0 {
+				t.Errorf("the record or the name survived")
+			}
+			dn := env.dn(opsDnC)
+			if dn.GetFreeExtCnt() != dnC.GetFreeExtCnt()+opsDataExtCnt ||
+				dn.GetFreeExtCnt() != opsDnFree ||
+				len(dn.GetSidePtrList()) != 0 {
+				t.Errorf("dn-c: free %d, pointers %v, want %d and none",
+					dn.GetFreeExtCnt(), dn.GetSidePtrList(), opsDnFree)
+			}
+			if env.dnRev(opsDnC) != dnCRev+1 || env.spRev() != spRev+1 {
+				t.Errorf("revisions: dn-c %d (want %d), sp %d (want %d)",
+					env.dnRev(opsDnC), dnCRev+1, env.spRev(), spRev+1)
+			}
+			after := findGroup(env.slice(), opsDataGrpId)
+			if len(after.GetLegList()) != len(legsBefore) {
+				t.Fatalf("the group's legs: %v, want %v", after.GetLegList(),
+					legsBefore)
+			}
+			for idx, leg := range after.GetLegList() {
+				if !proto.Equal(leg, legsBefore[idx]) {
+					t.Errorf("leg %d moved: %v, want %v", idx, leg,
+						legsBefore[idx])
+				}
+			}
+			oks := after.GetLineageOkList()
+			if len(oks) != 1 || oks[0].GetLegId() != opsDataLegA {
+				t.Errorf("lineage confirmations %v, want leg A's alone", oks)
+			}
+		})
+	}
+}
+
+// TestForceCancelMigrationRefusals is every refusal of the forced cancel,
+// each with nothing written: a WHOLE migration, a COPYING one whose group's
+// mark names the new leg (as the extra leg too), another migr_id, a name
+// the pool does not list, a moved SpRev, a latched pool, and an invalid
+// stored conf. A mark of another leg lets it through.
+func TestForceCancelMigrationRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		setup  func(env *opsEnv, migrId, legId uint64)
+		call   func(env *opsEnv, migrId uint64) error
+		reason string
+	}{
+		{"a WHOLE migration", func(env *opsEnv, migrId, _ uint64) {
+			env.setMigrState(migrId, pb.MigrState_MIGR_STATE_WHOLE)
+		}, nil, ReasonMigrationWhole},
+		{"a mark that names the new leg", func(env *opsEnv, _, legId uint64) {
+			env.putMarkIn(opsSliceId, opsDataGrpId,
+				&pb.ForcedStart{LegId: legId, Revision: 3})
+		}, nil, reasonMarkNamesNewLeg},
+		{"a mark that names the new leg as an extra leg",
+			func(env *opsEnv, _, legId uint64) {
+				env.putMarkIn(opsSliceId, opsDataGrpId, &pb.ForcedStart{
+					LegId: opsDataLegA, ExtraLegIdList: []uint64{legId},
+					Revision: 3})
+			}, nil, reasonMarkNamesNewLeg},
+		{"another migr_id", nil, func(env *opsEnv, migrId uint64) error {
+			_, err := env.forceCancel(opsMigrName, migrId+1, noExpectRev)
+			return err
+		}, ReasonMigrationGone},
+		{"a name not listed", nil, func(env *opsEnv, migrId uint64) error {
+			_, err := env.forceCancel("none", migrId, noExpectRev)
+			return err
+		}, ReasonMigrationNotFound},
+		{"a moved SpRev", nil, func(env *opsEnv, migrId uint64) error {
+			_, err := env.forceCancel(opsMigrName, migrId, env.spRev()-1)
+			return err
+		}, ReasonStaleRevision},
+		{"a latched pool", func(env *opsEnv, _, _ uint64) {
+			env.setDeleting()
+		}, nil, "sp deleting"},
+		{"an invalid stored conf", func(env *opsEnv, _, _ uint64) {
+			env.cc.DnBinConf.ExtentSize = 0
+		}, nil, "invalid stored conf: dn_bin_conf.extent_size is zero"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newOpsEnv(t)
+			migrId, legId := env.createMigration()
+			if tc.setup != nil {
+				tc.setup(env, migrId, legId)
+			}
+			call := tc.call
+			if call == nil {
+				call = func(env *opsEnv, migrId uint64) error {
+					_, err := env.forceCancel(opsMigrName, migrId,
+						noExpectRev)
+					return err
+				}
+			}
+			before := env.storeRev()
+			env.wantNoWrite(call(env, migrId), opForceCancelMigration,
+				tc.reason, before)
+		})
+	}
+	// A mark of another leg is no refusal, and the end leaves it standing.
+	env := newOpsEnv(t)
+	migrId, _ := env.createMigration()
+	mark := env.putMarkIn(opsSliceId, opsDataGrpId,
+		&pb.ForcedStart{LegId: opsDataLegA, Revision: 3})
+	if _, err := env.forceCancel(opsMigrName, migrId, noExpectRev); err != nil {
+		t.Fatalf("ForceCancelMigration under another leg's mark: %v", err)
+	}
+	if got := env.markIn(opsSliceId, opsDataGrpId); !proto.Equal(got, mark) {
+		t.Errorf("the mark: %v, want %v", got, mark)
+	}
+}
+
 // TestSetMigrationState: COPYING moves once, to WHOLE or, with the flag, to
 // ABORTED; a moved migration, another id or no move is refused.
 func TestSetMigrationState(t *testing.T) {

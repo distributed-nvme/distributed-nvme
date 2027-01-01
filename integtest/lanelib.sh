@@ -64,6 +64,20 @@
 #   lane_copy DEST SRC... files to DEST on the lane (rsync, as root)
 #   lane_fetch_logs       the run folder's logs, at any depth, into LANE_LOCAL
 #   lane_residue_check    no SPDK process left, 0 hugepages
+#   lane_need_jq          jq on this machine for the suite's own use: the
+#                         gojq of integtest/bin when there is none
+#   lane_fail_report STAGE TRACE REASON...
+#                         the failure report integtest/runner.sh reads, and
+#                         LANE_FAIL_STAGE
+#   lane_fail_now REASON...
+#                         that report at the stage the suite is in,
+#                         LANE_STAGE_NOW, unless it keeps none or a report
+#                         came before in this shell
+#   lane_cleanup_only [ADDR PORT...]
+#                         a suite's --cleanup-only, in place of everything
+#                         after lane_init: the lane taken, what an earlier run
+#                         of the suite left removed (LANE_SWEEP_SCRIPT, then
+#                         LANE_CLEAN_SCRIPT)
 # The exit handler, also on INT, TERM and HUP, ends the long command it waits
 # for, stops every dnv_tgt started, kills what is left below DNV_VM_DIR and
 # removes SPDK's files (the stage's dnv/scripts/vm/clean.sh, or with
@@ -71,7 +85,15 @@
 # leaves the kernel's NVMe controllers alone), gives the hugepage pool back
 # (0 pages), fetches the logs, checks the residue, releases the locks, and
 # prints the folder of the logs on a line of its own, LANE_LOGS=<folder>,
-# which integtest/runner.sh reads. A run that deployed but never took the lane (its preflight or its lock
+# which integtest/runner.sh reads. Before that line a failed run prints
+# "exit <status>; failing stage '<stage>'", the stage line the runner reads,
+# for LANE_FAIL_STAGE, else for the stage the suite is in, LANE_STAGE_NOW (no
+# line when both are empty). The failure report the stage line goes with
+# (lane_fail_report) comes from the suite, and from the harness at
+# LANE_STAGE_NOW on a lane_die, a signal or a lane in use (exit 75), unless a
+# report came before in this shell, so that the first failure stays the one
+# named; a run whose steps passed but whose release finds residue reports the
+# stage "the release". A run that deployed but never took the lane (its preflight or its lock
 # failed, or a signal came first) still gives back the pool the preflight's
 # clean step raised: it takes the lane for that, waiting up to
 # LANE_RELEASE_LOCK_WAIT seconds, and leaves the pool to the run that holds the
@@ -104,6 +126,13 @@
 #                         host's too) and needs no deployed stage; 0 (the
 #                         default): the deploy as it is, and the release with
 #                         the stage's clean.sh
+#
+# Set by a suite as it goes, once this file is sourced:
+#   LANE_STAGE_NOW        the stage the suite is in, which the harness's own
+#                         failure reports and the exit handler name (empty,
+#                         the default: the suite keeps none, and the harness
+#                         reports nothing for it)
+#   LANE_TRACE_NOW        that stage's trace id (- when empty)
 
 LANE_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 LANE_DATAPLANE=$LANE_ROOT/dataplane
@@ -151,12 +180,52 @@ LANE_BUSY=0
 LANE_BG_PID=
 LANE_BG_TAIL=
 LANE_CMD=()
+# LANE_FAIL_STAGE is the stage a failed run failed at, once lane_fail_report
+# named it in this shell (a report printed in a command substitution sets it
+# in that subshell alone): the exit handler names it again on the runner's
+# stage line, and names LANE_STAGE_NOW when it is empty. LANE_STAGE_NOW and
+# LANE_TRACE_NOW are the stage the suite is in and its trace id (the header).
+LANE_FAIL_STAGE=
+LANE_STAGE_NOW=
+LANE_TRACE_NOW=
 
+# lane_die REASON...: the error line, the failure report at the stage the
+# suite is in (lane_fail_now), exit 1.
 lane_die() {
 	printf '%s: ERROR: %s\n' "$LANE_PROG" "$*" >&2
+	lane_fail_now "$*"
 	exit 1
 }
 lane_say() { printf '%s: %s\n' "$LANE_PROG" "$*"; }
+
+# lane_fail_report STAGE TRACE REASON...: the failure report of a failed
+# stage, as integtest/runner.sh reads it (failure_of), on stderr from the
+# line's first column: "FAILED at stage '<STAGE>' (trace_id <TRACE>)", and
+# on the next line, after two blanks, the reason. LANE_FAIL_STAGE becomes
+# STAGE, which the exit handler names on the runner's stage line, in the
+# shell that calls it alone. It does not exit.
+lane_fail_report() {
+	LANE_FAIL_STAGE=$1
+	printf "\nFAILED at stage '%s' (trace_id %s)\n  %s\n" "$1" "$2" "${*:3}" >&2
+}
+
+# lane_fail_now REASON...: the failure report at the stage the suite is in,
+# LANE_STAGE_NOW with its trace LANE_TRACE_NOW (else -), for a failure the
+# harness sees: nothing when the suite keeps no stage, or when a report came
+# before in this shell, so that the first failure stays the one named (the
+# exit handler's stage line names that one).
+lane_fail_now() {
+	[[ -n $LANE_STAGE_NOW && -z $LANE_FAIL_STAGE ]] || return 0
+	lane_fail_report "$LANE_STAGE_NOW" "${LANE_TRACE_NOW:--}" "$*"
+}
+
+# lane_signalled SIG STATUS: the trap of the signal SIG: the failure report
+# at the stage the suite is in (lane_fail_now), then exit STATUS, which runs
+# the exit handler.
+lane_signalled() {
+	lane_fail_now "interrupted by SIG$1"
+	exit "$2"
+}
 
 # lane_init [DEST]: the settings of dataplane/local.env and the environment;
 # DEST, when given, is the lane.
@@ -183,9 +252,29 @@ lane_init() {
 	LANE_LOCAL=$LANE_ROOT/integtest/bin/lane/$suite-$run
 	mkdir -p "$LANE_LOCAL"
 	trap lane_on_exit EXIT
-	trap 'exit 130' INT
-	trap 'exit 143' TERM
-	trap 'exit 129' HUP
+	trap 'lane_signalled INT 130' INT
+	trap 'lane_signalled TERM 143' TERM
+	trap 'lane_signalled HUP 129' HUP
+}
+
+# lane_need_jq: jq on this machine for the suite's own use, after lane_init:
+# nothing when one is on the PATH; else the gojq of integtest/bin, built
+# there when it is missing (the drop-in the other suites build), linked as
+# LANE_LOCAL/bin/jq, whose folder goes first on the PATH; a build that fails
+# ends the run.
+lane_need_jq() {
+	command -v jq > /dev/null 2>&1 && return 0
+	local bin=$LANE_ROOT/integtest/bin
+	if [[ ! -x $bin/gojq ]]; then
+		lane_say "no jq on this machine: build the gojq drop-in into integtest/bin"
+		GOBIN=$bin GOFLAGS=-mod=mod go install github.com/itchyny/gojq/cmd/gojq@v0.12.17 >&2 ||
+			lane_die "no jq on this machine, and building gojq failed"
+	fi
+	if ! mkdir -p "$LANE_LOCAL/bin" || ! ln -sf "$bin/gojq" "$LANE_LOCAL/bin/jq"; then
+		lane_die "cannot link $bin/gojq as $LANE_LOCAL/bin/jq"
+	fi
+	export PATH=$LANE_LOCAL/bin:$PATH
+	lane_say "jq: $bin/gojq (no jq on this machine)"
 }
 
 # lane_q ARG...: the arguments quoted for the lane's shell.
@@ -305,6 +394,7 @@ lane_deploy() {
 	if ((rc == 75)); then
 		LANE_BUSY=1
 		lane_say "the lane stayed in use by another run for $DNV_LOCK_WAIT s (vm-run.sh, above)"
+		lane_fail_now "the lane stayed in use by another run for $DNV_LOCK_WAIT s"
 		exit 75
 	fi
 	((rc == 0)) || lane_die "the deploy or the preflight failed (above)"
@@ -385,6 +475,7 @@ lane_lock() {
 	75)
 		LANE_BUSY=1
 		lane_say "$LANE_LOCK_ERR"
+		lane_fail_now "$LANE_LOCK_ERR"
 		exit 75
 		;;
 	*) lane_die "$LANE_LOCK_ERR" ;;
@@ -874,17 +965,180 @@ lane_release_unheld() {
 	return "$rc"
 }
 
+# What an earlier run of a suite left, run as root under the lane's lock this
+# harness holds: every process whose environment holds the suite's mark,
+# DNV_LANE_SUITE=<suite>, killed (SIGKILL); with an address and ports, every
+# kernel NVMe/TCP controller whose address names that traddr and one of
+# those trsvcid disconnected (nvme disconnect -d), up to 15 s for them to
+# go; every loop device over a file of a run folder of the suite detached;
+# every run folder of the suite, <vm_dir>/go/<suite>-<run>, removed. It kills
+# no other process, never runs nvme disconnect-all and unloads no module.
+# suite vm_dir [addr port...]. Exit status 1 when something stays.
+LANE_SWEEP_SCRIPT=$(
+	cat << 'EOF'
+set -u
+export PATH=$PATH:/usr/sbin:/sbin LC_ALL=C
+suite=${1:-} vm_dir=${2:-}
+vm_dir=${vm_dir%/}
+(($# >= 2)) && shift 2
+addr=${1:-}
+(($#)) && shift
+[[ -e /etc/dnv-test-vm ]] || { echo "sweep: no marker /etc/dnv-test-vm: nothing done"; exit 1; }
+[[ $suite =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || { echo "sweep: '$suite' is no suite's name"; exit 2; }
+[[ $vm_dir =~ ^/[A-Za-z0-9._/-]+$ && $vm_dir != *..* && $vm_dir == /*/* ]] ||
+	{ echo "sweep: '$vm_dir' is no run directory"; exit 2; }
+[[ -z $addr || $# -gt 0 ]] || { echo "sweep: the address $addr with no port"; exit 2; }
+rc=0
+# marked: the pids of the suite's processes, but this script's.
+marked() {
+	local p pid
+	for p in /proc/[0-9]*; do
+		pid=${p#/proc/}
+		((pid == $$ || pid == BASHPID)) && continue
+		grep -qzxF -e "DNV_LANE_SUITE=$suite" "$p/environ" 2> /dev/null && printf '%s ' "$pid"
+	done
+}
+pids=$(marked)
+if [[ -n $pids ]]; then
+	echo "sweep: killing the processes of $suite: $pids"
+	# shellcheck disable=SC2086 # a list of pids
+	kill -9 $pids 2> /dev/null
+fi
+# ctrls PORT...: the kernel's NVMe/TCP controllers at addr on one of the
+# ports.
+ctrls() {
+	local c a p
+	for c in /sys/class/nvme/nvme*; do
+		[[ -r $c/address && $(cat "$c/transport" 2> /dev/null) == tcp ]] || continue
+		a=$(cat "$c/address" 2> /dev/null) || continue
+		a=,${a//[[:space:]]/},
+		[[ $a == *",traddr=$addr,"* ]] || continue
+		for p; do
+			[[ $a == *",trsvcid=$p,"* ]] && { printf '%s ' "${c##*/}"; break; }
+		done
+	done
+}
+if [[ -n $addr ]]; then
+	names=$(ctrls "$@")
+	if [[ -n $names ]] && ! command -v nvme > /dev/null; then
+		echo "sweep: no nvme-cli to disconnect $names"
+		rc=1
+	elif [[ -n $names ]]; then
+		for n in $names; do
+			nvme disconnect -d "$n" > /dev/null 2>&1 && echo "sweep: disconnected $n"
+		done
+		for _ in $(seq 75); do
+			[[ -z $(ctrls "$@") ]] && break
+			sleep 0.2
+		done
+		left=$(ctrls "$@")
+		[[ -z $left ]] || { echo "sweep: still connected after 15 s: $left"; rc=1; }
+	fi
+fi
+# The processes killed are gone once their IO through those controllers
+# ended, which the disconnect ends when a controller waits for its target.
+if [[ -n $pids ]]; then
+	for _ in $(seq 100); do
+		[[ -z $(marked) ]] && break
+		sleep 0.1
+	done
+	left=$(marked)
+	[[ -z $left ]] || { echo "sweep: still running 10 s after kill -9: $left"; rc=1; }
+fi
+# ours DIR: DIR is a run folder of the suite, <vm_dir>/go/<suite>-<run>.
+ours() {
+	local rest=${1#"$vm_dir/go/"}
+	[[ $rest != "$1" && $rest =~ ^$suite-[0-9]{8}-[0-9]{6}-[0-9]+$ ]]
+}
+for b in /sys/block/loop*/loop/backing_file; do
+	[[ -r $b ]] || continue
+	f=$(cat "$b" 2> /dev/null) || continue
+	f=${f% (deleted)}
+	d=${f%/*}
+	while [[ $d == "$vm_dir"/go/*/* ]]; do d=${d%/*}; done
+	ours "$d" || continue
+	dev=${b#/sys/block/}
+	dev=/dev/${dev%%/*}
+	if losetup -d "$dev" 2> /dev/null; then
+		echo "sweep: detached $dev ($f)"
+	else
+		echo "sweep: $dev ($f) is not detached"
+		rc=1
+	fi
+done
+for d in "$vm_dir"/go/"$suite"-*/; do
+	d=${d%/}
+	if [[ ! -d $d ]] || ! ours "$d"; then
+		continue
+	fi
+	if rm -rf "$d"; then
+		echo "sweep: removed $d"
+	else
+		echo "sweep: $d is not removed"
+		rc=1
+	fi
+done
+echo "sweep: done"
+exit $rc
+EOF
+)
+
+# lane_cleanup_only [ADDR PORT...]: a suite's --cleanup-only, called after
+# lane_init in place of the rest of the suite: the lane taken, waited for as
+# any run waits for it (a run whose bash was killed holds the lane only
+# through the calls it left running, each of which ends by itself); the logs
+# of the suite's run folders on the lane fetched into LANE_LOCAL/stale/; the
+# sweep (LANE_SWEEP_SCRIPT) of the suite's processes, of the kernel
+# controllers at ADDR on one of the PORTs, of its loop devices and of its run
+# folders, with the suite's name LANE_SUITE (else LANE_PROG without .sh);
+# then LANE_CLEAN_SCRIPT, which kills what runs from below DNV_VM_DIR and
+# removes SPDK's files of the processes gone. No stage, no deploy, no build.
+# The exit handler's release then gives the pool back and checks the
+# residue; the suite exits after it, and its exit status is the cleanup's. A
+# failure names the stage "cleanup-only".
+lane_cleanup_only() {
+	local suite=${LANE_SUITE:-${LANE_PROG%.sh}} dirs
+	LANE_STAGE_NOW=cleanup-only LANE_TRACE_NOW=-
+	lane_lock
+	# No run folder of this run on the lane: the release fetches nothing and
+	# removes nothing of its own.
+	LANE_DIR=
+	dirs=$(lane_sudo find "$DNV_VM_DIR/go" -mindepth 1 -maxdepth 1 -type d -name "$suite-*" 2> /dev/null) || dirs=
+	if [[ -n $dirs ]]; then
+		lane_say "the logs of the suite's run folders on the lane into $LANE_LOCAL/stale/"
+		mkdir -p "$LANE_LOCAL/stale"
+		dnv_rsync -a -m --include="/$suite-*/" --exclude='/*' --include='*/' --include='*.log' --exclude='*' \
+			"$LANE:$DNV_VM_DIR/go/" "$LANE_LOCAL/stale/" > /dev/null 2>&1 ||
+			lane_say "could not fetch every log of $DNV_VM_DIR/go/$suite-*"
+	fi
+	lane_root_script "$LANE_SWEEP_SCRIPT" "$suite" "$DNV_VM_DIR" "$@" ||
+		lane_die "what an earlier run of $suite left does not go (above)"
+	lane_root_script "$LANE_CLEAN_SCRIPT" "$DNV_VM_DIR" ||
+		lane_die "the lane's clean step failed (above)"
+	lane_say "cleanup-only: done"
+}
+
 # lane_on_exit: the exit handler lane_init installs.
 lane_on_exit() {
 	local rc=$?
 	trap - EXIT INT TERM HUP
 	trap '' INT TERM HUP
 	lane_bg_end
-	if ! lane_release; then
-		((rc != 0)) || rc=1
+	# A failure that no report in this shell named (one reported in a command
+	# substitution, an unchecked command) is named by the stage the suite is
+	# in.
+	if ((rc != 0)) && [[ -z $LANE_FAIL_STAGE ]]; then
+		LANE_FAIL_STAGE=$LANE_STAGE_NOW
+	fi
+	if ! lane_release && ((rc == 0)); then
+		lane_fail_report "the release" - "the lane is not clean after a run whose steps passed (above)"
+		rc=1
 	fi
 	lane_unlock
 	lane_say "logs in $LANE_LOCAL"
+	if ((rc != 0)) && [[ -n $LANE_FAIL_STAGE ]]; then
+		lane_say "exit $rc; failing stage '$LANE_FAIL_STAGE'"
+	fi
 	printf 'LANE_LOGS=%s\n' "$LANE_LOCAL"
 	exit "$rc"
 }

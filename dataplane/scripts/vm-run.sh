@@ -11,7 +11,7 @@
 #
 # Suites (stage kind in brackets; scripts/stage.sh assembles the stages):
 #   f-<name>             one F-suite script, ./test/lvol/dnv/<name>.sh, e.g. f-smoke   [dnv; spdk, stock]
-#   fsuite               the 18 F-suite scripts, one run (and one clean) each           [dnv; spdk]
+#   fsuite               the 20 F-suite scripts, one run (and one clean) each           [dnv; spdk]
 #   stock-baseline       12 of the F-suite scripts (PHASE1 below) on stock SPDK programs,
 #                        compared case by case with the expected 14 FAIL / 9 PASS       [stock]
 #   spdk-lvol            test/lvol/lvol.sh (expected: exit 0, 70 END TEST lines)        [spdk]
@@ -105,7 +105,7 @@ usage_die() {
 FSUITE=(smoke bsinspect_selftest zero_on_alloc alloc_window snapshot_md0_race failing_base_teardown
 	growth_reserve no_space_status md_exhaustion failed_load_clean_flag hotremove_during_load
 	load_unload_rpc options_config recovery_validation md_size used_clusters allocated_clusters
-	esnap_hydrate_detach)
+	esnap_hydrate_detach super_fields create_cut_short)
 # The stock baseline's scripts: the F-suite scripts whose cases reproduce defects of stock SPDK
 # that the fork fixes, with their control cases (smoke and bsinspect_selftest are controls only).
 # stock-baseline runs them as they are in this folder on the stock stage's stock SPDK programs; the
@@ -114,12 +114,14 @@ PHASE1=(smoke bsinspect_selftest zero_on_alloc alloc_window snapshot_md0_race fa
 	growth_reserve no_space_status md_exhaustion failed_load_clean_flag hotremove_during_load
 	recovery_validation)
 
-# The F-suite's 61 cases, all PASS on the fork: 37 in the first 14 scripts of FSUITE, 18 for md_size
-# and the used and allocated clusters, 6 for hydrate and detach.
+# The F-suite's 67 cases, all PASS on the fork: 37 in the first 14 scripts of FSUITE, 18 for md_size
+# and the used and allocated clusters, 6 for hydrate and detach, 4 for the super block's layout, 2
+# for a store create cut short.
 declare -A FSUITE_CASES=(
 	[alloc_window]="alloc_window"
 	[allocated_clusters]="own ancestors esnap unmap refusals degraded"
 	[bsinspect_selftest]="offline clean_image dirty_image corrupt"
+	[create_cut_short]="no_super_blob no_uuid"
 	[esnap_hydrate_detach]="hydrate_range hydrate_again host_writes detach_holes refusals crash"
 	[failed_load_clean_flag]="clean_flag sanity_reload"
 	[failing_base_teardown]="resize_dirty takeover_dirty"
@@ -133,6 +135,7 @@ declare -A FSUITE_CASES=(
 	[recovery_validation]="sanity bad_chain_page"
 	[smoke]="smoke"
 	[snapshot_md0_race]="md0_race"
+	[super_fields]="cluster_size_zero mask_len_wrap md_range_wrap sanity"
 	[used_clusters]="basic in_flight free_paths dirty_load many_ranges refusals"
 	[zero_on_alloc]="old_bytes wz_noop wz_allocated"
 )
@@ -183,11 +186,11 @@ declare -A LANE_SCRIPT=(
 declare -A LANE_ROLE=([concat]=mirror [gate]=blobstore [stripe]=mirror [blk4k]=blobstore [lab]=blobstore [campaign]=blobstore)
 declare -A LANE_CLASS=([concat]=mirror [gate]=fullstack [stripe]=mirror [blk4k]=fullstack [lab]=fullstack [campaign]=fullstack)
 # concat: concat/design/DESIGN.md section 11, in its order; gate: gate/design/DESIGN.md section 13,
-# in its order (14 in-process cases, then the 4 cases with the kernel NVMe/TCP host); stripe:
+# in its order (16 in-process cases, then the 4 cases with the kernel NVMe/TCP host); stripe:
 # stripe/design/DESIGN.md section 13.1, in its order (8 cases of stripes, then 3 of member views).
 # blk4k: blk4k/design/DESIGN.md section 11, in its order (class fullstack: its last two cases,
 # lab_dn_role and kit_stale_store, run lab worlds with the adapter under the DNs' stores).
-# lab: the 60 flows of lab/dnvlab/flows_go.py's LAB_FLOWS, in the order of lab/tests/run_lab.py:
+# lab: the 65 flows of lab/dnvlab/flows_go.py's LAB_FLOWS, in the order of lab/tests/run_lab.py:
 # those of lab/dnvlab/flows.py (M4_FLOWS), then lab/dnvlab/flows_m5.py (M5_FLOWS),
 # lab/dnvlab/flows_m6.py (M6_FLOWS), lab/dnvlab/flows_m7.py (M7_FLOWS), lab/dnvlab/flows_m8.py
 # (M8_FLOWS, one flow), lab/dnvlab/flows_m10.py (M10_FLOWS), lab/dnvlab/flows_m11.py (M11_FLOWS)
@@ -199,21 +202,22 @@ declare -A LANE_CLASS=([concat]=mirror [gate]=fullstack [stripe]=mirror [blk4k]=
 # pool has four slices whatever --slices says.
 declare -A LANE_CASES=(
 	[concat]="layout md_on_member0 grow_under_load member_error_status write_zeroes_unmap member_removed refusals"
-	[gate]="no_base attach_refused drain_stuck replay_order deadline_resume deadline_fail modes lease_loss hold_on_error no_space queue_limit resume_geometry reset shutdown_held host_suspend_resume host_suspend_swap host_hold_on_error host_reset"
+	[gate]="no_base attach_refused shared_base drain_stuck replay_order deadline_resume deadline_fail modes lease_loss hold_on_error no_space no_space_hold queue_limit resume_geometry reset shutdown_held host_suspend_resume host_suspend_swap host_hold_on_error host_reset"
 	[stripe]="layout refusals unmap_whole_ranges write_zeroes nvme_status member_removed delete_claimed reset view_read_only view_clone view_source_removed"
 	[blk4k]="pattern_io unmap_end lacking_types error_status mirror_on_adapter delete_under_io base_removed refusals lab_dn_role kit_stale_store"
-	[lab]="dn_role pool_create_delete volume_create_delete host_io growth data_bitmap discard no_space status converge_idempotent auto_grow converge_sweep standby planned_handover takeover deposed_primary host_acl host_cut park read_only teardown_ladder md_leg_fail_readd data_leg_fail_readd leg_deadline md_leg_replace data_leg_replace leg_repair scrub md_forced_start data_forced_start snapshot snapshot_diverge snapshot_torn snapshot_delete_order stripe_no_space transfer clone clone_takeover clone_source clone_snapshot live_migration single_path agent_restart data_plane_restart reply_codes hold_flip_handover non_destructive_create shared_dn_process store_full dn_disk_error dn_side_held attach_silent_dn group_cut_long metadata_damage volume_lost handover_waits_served release_unserved forced_start_once clone_agent_restart dn_partition"
+	[lab]="dn_role pool_create_delete volume_create_delete host_io growth data_bitmap discard no_space status converge_idempotent auto_grow converge_sweep standby planned_handover takeover deposed_primary host_acl host_cut park read_only teardown_ladder md_leg_fail_readd data_leg_fail_readd leg_deadline md_leg_replace data_leg_replace leg_repair leg_repair_restart scrub md_forced_start data_forced_start snapshot snapshot_diverge snapshot_torn snapshot_delete_order stripe_no_space transfer clone clone_takeover clone_force_delete clone_source clone_snapshot live_migration single_path agent_restart data_plane_restart reply_codes hold_flip_handover non_destructive_create shared_dn_process store_full dn_disk_error dn_side_held attach_silent_dn group_cut_long metadata_damage volume_lost handover_waits_served release_unserved forced_start_once clone_agent_restart dn_partition crafted_store_image gate_hold_resumed shared_volume"
 	[campaign]="primary_kill all_kill primary_stop snapshot_kill merge_kill clone_kill md_error dn_kill dn_cut delete_kill replace_kill growth_kill leg_error"
 )
-# The lab cases that run at one slice only (lab/dnvlab/flows_go.py ONE_SLICE_FLOWS, 32: the leg
+# The lab cases that run at one slice only (lab/dnvlab/flows_go.py ONE_SLICE_FLOWS, 35: the leg
 # operations of flows_m6.py; transfer, clone_source, clone_snapshot and live_migration of
-# flows_m10.py; single_path of flows_m11.py; every case of flows_go.py; the 28 others, the cases
-# of flows.py, flows_m5.py and flows_m7.py, stripe_no_space, and clone and clone_takeover of
-# flows_m10.py, also run at four slices):
+# flows_m10.py; single_path of flows_m11.py; every case of flows_go.py but shared_volume; the 30
+# others, the cases of flows.py, flows_m5.py and flows_m7.py, stripe_no_space, clone,
+# clone_takeover and clone_force_delete of flows_m10.py, and shared_volume of flows_go.py, also
+# run at four slices):
 # a lab run with --slices above 1 expects the cases of LANE_CASES[lab] but these (run_lab.py
 # fails them at once at several slices), runs those others when no --only is given, and is
 # refused when its --only names one of these.
-LAB_ONE_SLICE="md_leg_fail_readd data_leg_fail_readd leg_deadline md_leg_replace data_leg_replace leg_repair scrub md_forced_start data_forced_start transfer clone_source clone_snapshot live_migration single_path agent_restart data_plane_restart reply_codes hold_flip_handover non_destructive_create shared_dn_process store_full dn_disk_error dn_side_held attach_silent_dn group_cut_long metadata_damage volume_lost handover_waits_served release_unserved forced_start_once clone_agent_restart dn_partition"
+LAB_ONE_SLICE="md_leg_fail_readd data_leg_fail_readd leg_deadline md_leg_replace data_leg_replace leg_repair leg_repair_restart scrub md_forced_start data_forced_start transfer clone_source clone_snapshot live_migration single_path agent_restart data_plane_restart reply_codes hold_flip_handover non_destructive_create shared_dn_process store_full dn_disk_error dn_side_held attach_silent_dn group_cut_long metadata_damage volume_lost handover_waits_served release_unserved forced_start_once clone_agent_restart dn_partition crafted_store_image gate_hold_resumed"
 
 # The performance kit (perf/README.md): the cases are the configurations of its matrices
 # (perf/dnvperf/matrix.py, in its order; perf/tests/unit/test_matrix.py checks these lists against

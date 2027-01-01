@@ -16,7 +16,10 @@
 // (and -dn when it attaches legs); a script whose process is not given, or
 // that needs the other build, is skipped. Both processes run on this
 // machine: the aio files go into -work; the DN-role process listens on -addr
-// at -port and the next port, the CN-role one at the port after them. The
+// at -port and the next port, the CN-role one at the port after them. A
+// script's restart step runs -restart-cmd's words with the role and "kill"
+// or "term" appended (integtest/tgtconform/restart_lane.sh on the lane); a
+// script with a restart step is skipped when -restart-cmd is not given. The
 // exit status is 0 when every script that ran passed, 1 on a difference, 2 on
 // wrong use.
 package main
@@ -31,9 +34,11 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
 	"regexp"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -81,6 +86,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	logLevel := fl.String("log-level", common.LogLevelWarn, "the level of the client's log records: debug, info or warn")
 	verbose := fl.Bool("v", false, "also print the cleanup steps' answers")
 	list := fl.Bool("list", false, "list the scripts and their methods, run nothing")
+	restartCmd := fl.String("restart-cmd", "", "the command a restart step runs, with the role and "+
+		"kill or term appended: it ends that process and starts it again")
 	if err := fl.Parse(args); err != nil {
 		return 2
 	}
@@ -131,6 +138,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "tgtconform: no script matches -run %q\n", *only)
 		return 2
 	}
+	var procs Procs
+	if isSet(fl, "restart-cmd") {
+		words := strings.Fields(*restartCmd)
+		if len(words) == 0 {
+			fmt.Fprintf(stderr, "tgtconform: -restart-cmd names no command\n")
+			return 2
+		}
+		procs = &cmdProcs{words: words, out: stdout}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -156,13 +172,59 @@ func run(args []string, stdout, stderr io.Writer) int {
 		targets[role] = c
 	}
 	r := &Runner{Targets: targets, Build: *build, Work: *work, Addr: *addr, Port: *port,
-		Files: osFiles{}, Out: stdout, Verbose: *verbose}
-	fmt.Fprintf(stdout, "tgtconform: build %s, %d scripts, dn %q, cn %q, work %s\n", *build,
-		len(scripts), *dn, *cn, *work)
+		Files: osFiles{}, Out: stdout, Verbose: *verbose, Procs: procs}
+	fmt.Fprintf(stdout, "tgtconform: build %s, %d scripts, dn %q, cn %q, work %s, restart %q\n", *build,
+		len(scripts), *dn, *cn, *work, *restartCmd)
 	if !r.Run(ctx, scripts).OK() {
 		return 1
 	}
 	return 0
+}
+
+// isSet says whether the command line gave flag name.
+func isSet(fl *flag.FlagSet, name string) bool {
+	set := false
+	fl.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
+// restartCmdTimeout bounds one run of -restart-cmd: a SIGTERM's wait, the
+// start and the wait for the new process's start-up.
+const restartCmdTimeout = 180 * time.Second
+
+// cmdProcs is the Procs of -restart-cmd: it runs the command's words with
+// the role and "kill" or "term" appended, its output copied into the
+// driver's; an exit status other than 0 fails the restart.
+type cmdProcs struct {
+	words []string
+	out   io.Writer
+}
+
+func (p *cmdProcs) Restart(ctx context.Context, role string, clean bool) error {
+	mode := "kill"
+	if clean {
+		mode = "term"
+	}
+	cctx, cancel := context.WithTimeout(ctx, restartCmdTimeout)
+	defer cancel()
+	args := append(append([]string(nil), p.words[1:]...), role, mode)
+	cmd := exec.CommandContext(cctx, p.words[0], args...)
+	cmd.Stdout, cmd.Stderr = p.out, p.out
+	// A process the command leaves running with its output open must not
+	// hold the driver past the command's own end.
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil {
+		if cctx.Err() != nil && ctx.Err() == nil {
+			return fmt.Errorf("%s %s %s: not done within %s", strings.Join(p.words, " "), role, mode,
+				restartCmdTimeout)
+		}
+		return fmt.Errorf("%s %s %s: %w", strings.Join(p.words, " "), role, mode, err)
+	}
+	return nil
 }
 
 func orAny(b string) string {

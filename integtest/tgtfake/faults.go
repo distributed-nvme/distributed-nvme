@@ -27,11 +27,30 @@ type Call struct {
 	Answered bool
 	// Code is the error code answered, 0 for a result.
 	Code int
+	// Ended says whether the fake is done with the call: applied and
+	// answered, applied with no answer (a NoAnswer fault), or dropped
+	// unapplied with its instance or its connection's end. A held call
+	// is not ended until its hold lets it go.
+	Ended bool
 }
 
-// Mutating says whether the call's method changes dnv_tgt's state: every
-// method agent/tgt's IsRead refuses.
-func (c Call) Mutating() bool { return !tgt.IsRead(c.Method) }
+// Mutating says whether the call changes dnv_tgt's state: every method
+// agent/tgt's IsRead refuses, but a dnv_mirror_start with dry_run, which
+// decides only.
+func (c Call) Mutating() bool {
+	if tgt.IsRead(c.Method) {
+		return false
+	}
+	if c.Method == tgt.MethodDnvMirrorStart {
+		var p struct {
+			DryRun bool `json:"dry_run"`
+		}
+		if json.Unmarshal(c.Params, &p) == nil && p.DryRun {
+			return false
+		}
+	}
+	return true
+}
 
 // recordLocked adds a received request to the calls. The caller holds the
 // lock.
@@ -55,6 +74,24 @@ func (f *Fake) Calls() []Call {
 		out[i] = *c
 	}
 	return out
+}
+
+// Idle says whether no client is connected and the fake is done with
+// every call it received (Call.Ended): what a client that went away left in
+// flight, read or still unread on its connection, has been applied or
+// dropped.
+func (f *Fake) Idle() bool {
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	if len(f.conns) > 0 {
+		return false
+	}
+	for _, c := range f.calls {
+		if !c.Ended {
+			return false
+		}
+	}
+	return true
 }
 
 // Mutations lists the calls of Calls whose methods change state (Mutating):
@@ -360,6 +397,102 @@ func (f *Fake) LoseLease(mirror string) error {
 func (f *Fake) CorruptSuperblock(bdev string, slot int) error {
 	return f.lever("CorruptSuperblock", levers.corruptSuperblock != nil, func() error {
 		return levers.corruptSuperblock(f, bdev, slot)
+	})
+}
+
+// PlantStoreImage leaves on the mirror leg under bdev what a deleted pool's
+// slice leaves on extents a new side reuses: the superblock of another array
+// (generation 1 in slot B, the leg its one healthy member, slot A zeros) and
+// that array's data region holding the image of a store named lvsName (1 MiB
+// clusters, 4 MiB, no lvol), which a load finds wherever that data region is
+// read again.
+func (f *Fake) PlantStoreImage(bdev, lvsName string) error {
+	return f.lever("PlantStoreImage", true, func() error {
+		b := f.lookupBdev(bdev)
+		if b == nil || b.removing {
+			return errnof(syscall.ENODEV, "no bdev named %s", bdev)
+		}
+		if lvsName == "" || len(lvsName) >= lvsNameMax {
+			return errnof(syscall.EINVAL, "store name %q", lvsName)
+		}
+		lay, e := mirrorComputeLayout(b.numBlocks*uint64(b.blockSize)/mirrorBlockSize, 1<<20, 0)
+		if e != 0 {
+			return errnof(e, "bdev %s cannot hold a mirror", bdev)
+		}
+		med, err := f.mediumOf(bdev, ioWrite)
+		if err != nil {
+			return err
+		}
+		leg := newUUID()
+		sb := &mirrorSB{major: mirrorMajor, arrayUUID: newUUID(), legUUID: leg, term: 1,
+			instance: newUUID(), generation: 1, blockSize: mirrorBlockSize,
+			regionBlocks: lay.regionBlocks, dataOffsetBlocks: lay.dataOffsetBlocks,
+			dataBlocks: lay.dataBlocks, mapAreaBytes: lay.mapAreaBytes, resyncSource: mirrorNoSource}
+		sb.members[0] = mirrorMember{uuid: leg, state: mirrorMemberHealthy}
+		a := mirrorAreaOf(med, true)
+		a.slots, a.maps = [2]mirrorSBSlot{{}, {sb: sb}}, nil
+		const cs, total, ps = 1 << 20, 4, lvsPageSize
+		mdLen := uint64(lvsDefaultMdRatio * total / 100)
+		room := lvRoom(mdLen, total, 0, ps)
+		img := &lvsImage{bstype: lvsBstype, uuid: newUUID(), name: lvsName, clusterSize: cs,
+			ioUnit: mirrorBlockSize, mdPageSize: ps, mdStart: 1 + 2*lvMaskPages(mdLen, ps) + room,
+			mdLen: mdLen, maxMaskLen: room, size: cs * total, totalClusters: total,
+			clean: true, clear: tgt.ClearMethodNone, nextID: 1}
+		img.rebuildUsed()
+		data := NewMedium("dnv_mirror " + sb.arrayUUID)
+		data.Put(lvsMediumKey, img)
+		med.Put(mirrorDataKey, data)
+		return nil
+	})
+}
+
+// PlantCutShortStore leaves on bdev what a store's create that was cut short
+// after the blobstore's super block and before its last write leaves: a
+// blobstore of the lvol module's type over the whole bdev (1 MiB clusters,
+// not marked clean) whose super blob carries no uuid and no name. It lands on
+// the Medium the bdev writes to, where it outlives the instance; a load of
+// it answers EILSEQ, as for a base without a valid store.
+func (f *Fake) PlantCutShortStore(bdev string) error {
+	return f.lever("PlantCutShortStore", true, func() error {
+		b := f.lookupBdev(bdev)
+		if b == nil || b.removing {
+			return errnof(syscall.ENODEV, "no bdev named %s", bdev)
+		}
+		const cs = 1 << 20
+		size := b.numBlocks * uint64(b.blockSize)
+		total := size / cs
+		if total == 0 {
+			return errnof(syscall.ENOSPC, "bdev %s holds no cluster", bdev)
+		}
+		med, err := f.mediumOf(bdev, ioWrite)
+		if err != nil {
+			return err
+		}
+		ps := max(uint64(lvsPageSize), uint64(b.blockSize))
+		mdLen := lvsDefaultMdRatio * total / 100
+		room := lvRoom(mdLen, total, 0, ps)
+		img := &lvsImage{bstype: lvsBstype, clusterSize: cs, ioUnit: b.blockSize,
+			mdPageSize: ps, mdStart: 1 + 2*lvMaskPages(mdLen, ps) + room, mdLen: mdLen,
+			maxMaskLen: room, size: size, totalClusters: total,
+			clear: tgt.ClearMethodNone, nextID: 1}
+		img.rebuildUsed()
+		med.Put(lvsMediumKey, img)
+		return nil
+	})
+}
+
+// BdevPasses says whether an IO of that kind (a write with write, else a
+// read) through bdev name reaches a medium: nil when it does, the error it
+// fails with when not (a gate that holds or fails IO, a base gone, an
+// injected error). It lets a test say "IO passes through this gate".
+func (f *Fake) BdevPasses(name string, write bool) error {
+	return f.lever("BdevPasses", true, func() error {
+		op := ioRead
+		if write {
+			op = ioWrite
+		}
+		_, err := f.mediumOf(name, op)
+		return err
 	})
 }
 

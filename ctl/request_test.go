@@ -114,12 +114,13 @@ var sweepRows = []sweepRow{
 
 	{6, "GetClusterCapacity",
 		[]string{"cluster", "get-capacity", "--leg-cnt", "2",
-			"--cntlr-cnt", "1", "--slice-cnt", "1"},
+			"--cntlr-cnt", "1", "--slice-cnt", "1",
+			"--max-data-groups", "16"},
 		// No --name: the fallback to the global --cluster, as for
 		// `cluster get`; a read, so the request has no token field. The
-		// three counts name the pool shape of the space answer.
+		// four counts name the pool shape of the space answer.
 		&pb.GetClusterCapacityRequest{ClusterName: itCluster,
-			LegCnt: 2, CntlrCnt: 1, SliceCnt: 1}},
+			LegCnt: 2, CntlrCnt: 1, SliceCnt: 1, MaxDataGroups: 16}},
 
 	// ---- dn ----
 	{7, "CreateDiskNode",
@@ -537,12 +538,13 @@ var sweepRows = []sweepRow{
 			MigrName:    "m0",
 		}},
 	{55, "CancelMigration",
-		[]string{"migr", "cancel", "--name", "m0", "--rev", "7"},
+		[]string{"migr", "cancel", "--name", "m0", "--force", "--rev", "7"},
 		&pb.CancelMigrationRequest{
 			ClusterName: itCluster,
 			SpName:      itSp,
 			SpRev:       wantSpRev(itRevValue),
 			MigrName:    "m0",
+			Force:       true,
 		}},
 	{56, "GetMigration",
 		[]string{"migr", "get", "--name", "m0"},
@@ -2158,6 +2160,21 @@ func TestForceFlagsAreSent(t *testing.T) {
 		Cancel:      true,
 		OverrideList: []pb.ForcedStartOverride{
 			pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG},
+	})
+	// migr cancel sends force only when it is typed.
+	cancel := runArgv(t, "CancelMigration", "migr", "cancel", "--name", "m0")
+	wantRequest(t, cancel, &pb.CancelMigrationRequest{
+		ClusterName: itCluster,
+		SpName:      itSp,
+		MigrName:    "m0",
+	})
+	forced := runArgv(t, "CancelMigration", "migr", "cancel", "--name", "m0",
+		"--force")
+	wantRequest(t, forced, &pb.CancelMigrationRequest{
+		ClusterName: itCluster,
+		SpName:      itSp,
+		MigrName:    "m0",
+		Force:       true,
 	})
 	// A word that names no refusal kind the overrides pass is a usage
 	// error, and so are an upper-case word and an empty item.

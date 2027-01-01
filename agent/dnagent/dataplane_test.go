@@ -95,8 +95,8 @@ func TestDataPlaneRefused(t *testing.T) {
 		opts tgtfake.Options
 		want string
 	}{
-		{"api version", tgtfake.Options{Role: tgtfake.RoleDN, APIVersion: 2},
-			"api_version 2"},
+		{"api version", tgtfake.Options{Role: tgtfake.RoleDN, APIVersion: 3},
+			"api_version 3"},
 		{"cn role", tgtfake.Options{Role: tgtfake.RoleCN}, "zero_on_allocate"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

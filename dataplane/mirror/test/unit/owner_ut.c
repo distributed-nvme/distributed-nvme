@@ -129,22 +129,33 @@ void spdk_bdev_free_io(struct spdk_bdev_io *io) {}
 /* ---------------- cross-file stubs ---------------- */
 static struct dnv_legio *g_lios[16];
 static int g_nlios;
+/* Each leg's superblock area as a disk would hold it: written only by a
+ * superblock write that ends with success (its 4 KiB at its block), or with
+ * garbage by a torn one. */
+static uint8_t g_img[4][8192];
 void
 dnv_legio_submit(struct dnv_mirror_channel *ch, struct dnv_legio *lio)
 {
 	g_lios[g_nlios++] = lio;
 }
 static void
-complete_lio_slot(int slot, bool ok)
+complete_lio_slot_as(int slot, bool ok, bool torn)
 {
 	int i;
 
 	for (i = 0; i < g_nlios; i++) {
 		if (g_lios[i]->slot == slot) {
 			struct dnv_legio *l = g_lios[i];
+			bool sb_write = l->op == DNV_LEGIO_WRITE && l->iovcnt == 1 &&
+					l->iov.iov_base != NULL && l->offset_blocks < 2;
 
 			memmove(&g_lios[i], &g_lios[i + 1], sizeof(g_lios[0]) * (size_t)(g_nlios - i - 1));
 			g_nlios--;
+			if (sb_write && ok) {
+				memcpy(g_img[slot] + l->offset_blocks * 4096, l->iov.iov_base, 4096);
+			} else if (sb_write && torn) {
+				memset(g_img[slot] + l->offset_blocks * 4096, 0x5a, 4096);
+			}
 			l->sct = ok ? 0 : 1;
 			l->sc = ok ? 0 : 6;
 			l->cb(l, ok);
@@ -152,6 +163,11 @@ complete_lio_slot(int slot, bool ok)
 		}
 	}
 	CHECK(!"no lio for slot");
+}
+static void
+complete_lio_slot(int slot, bool ok)
+{
+	complete_lio_slot_as(slot, ok, false);
 }
 
 static dnv_ch_leg_cb g_detach_cb;
@@ -249,6 +265,7 @@ setup(int nlegs, uint64_t gen)
 
 	memset(&g_m, 0, sizeof(g_m));
 	memset(g_buckets, 0, sizeof(g_buckets));
+	memset(g_img, 0, sizeof(g_img));
 	g_nlios = 0;
 	g_nmsgs = 0;
 	g_m.name = "m0";
@@ -389,14 +406,17 @@ test_partial_retry_and_merge(void)
 	complete_lio_slot(0, true);
 	complete_lio_slot(1, false);	/* leg 1 fails the sb write */
 	complete_lio_slot(2, true);
-	/* Retry at once: gen 12, legs 1 and 2 failing -> only leg 0. */
+	/* Retry at once: legs 1 and 2 failing -> only leg 0. Generation 12
+	 * would go to the slot of the durable 10: the retry is 13. Leg 2's
+	 * exclusion waits for 12, a lower bound that 13 meets. */
 	CHECK(g_m.legs[1].state == DNV_LEG_FAILING && g_m.legs[2].state == DNV_LEG_FAILING);
-	CHECK(g_nlios == 1 && g_lios[0]->slot == 0);
+	CHECK(g_nlios == 1 && g_lios[0]->slot == 0 && g_lios[0]->offset_blocks == 1);
 	CHECK(g_cb_calls == 0);
-	decode_slot(0, 12, &sb);
+	CHECK(g_m.legs[2].excl_gen == 12 && g_m.sbw.last_gen == 13);
+	decode_slot(0, 13, &sb);
 	CHECK(sb.members[1].state == DNV_SB_MEMBER_OUT && sb.members[2].state == DNV_SB_MEMBER_OUT);
 	complete_lio_slot(0, true);
-	CHECK(g_m.durable_gen == 12 && g_cb_calls == 1 && g_cb_rc == 0);
+	CHECK(g_m.durable_gen == 13 && g_cb_calls == 1 && g_cb_rc == 0);
 	CHECK(g_m.legs[1].state == DNV_LEG_OUT && g_m.legs[2].state == DNV_LEG_OUT);
 	teardown();
 	printf("test_partial_retry_and_merge ok\n");
@@ -428,11 +448,12 @@ test_stuck_and_anchor(void)
 	CHECK(g_nlios == 0);	/* not before the retry time */
 	g_ticks += 1000 * 1000 + 1;
 	opoll();
-	CHECK(g_nlios == 3 && g_m.sbw.last_gen == 22);
+	/* 22 would go to the slot of the durable 20: the retry is 23. */
+	CHECK(g_nlios == 3 && g_m.sbw.last_gen == 23);
 	complete_lio_slot(0, true);
 	complete_lio_slot(1, true);
 	complete_lio_slot(2, true);
-	CHECK(!g_m.sbw.stuck && g_m.durable_gen == 22);
+	CHECK(!g_m.sbw.stuck && g_m.durable_gen == 23);
 	CHECK(g_cb_calls == 1 && g_cb_rc == 0);
 	CHECK(!g_m.legs[2].promoting && g_m.legs[2].in_sb);
 	free(g_m.legs[2].sb_buf);
@@ -461,19 +482,20 @@ test_promotion_fails(void)
 	complete_lio_slot(2, false);
 	complete_lio_slot(0, true);
 	complete_lio_slot(1, true);
-	/* Retry without X, decided gen raised to the retry. */
+	/* Retry without X, decided gen raised to the planned 32; the retry
+	 * itself is 33 (32 would go to the slot of the durable 30). */
 	CHECK(!g_m.legs[2].promoting);
 	w = g_m.legset;
 	CHECK(DNV_LS_GEN(w) == 32 && DNV_LS_HEALTHY(w) == 0x3);
 	CHECK(g_nlios == 2);
-	decode_slot(0, 32, &sb);
+	decode_slot(0, 33, &sb);
 	CHECK(sb.members[2].state == DNV_SB_MEMBER_EMPTY);
 	CHECK(g_cb_calls == 0);
 	opoll();
 	CHECK(g_cb_calls == 1 && g_cb_rc == -EIO);
 	complete_lio_slot(0, true);
 	complete_lio_slot(1, true);
-	CHECK(g_m.durable_gen == 32);
+	CHECK(g_m.durable_gen == 33);
 	free(g_m.legs[2].sb_buf);
 	g_m.legs[2].sb_buf = NULL;
 	teardown();
@@ -625,14 +647,15 @@ test_remove_retry_no_tombstone(void)
 	CHECK(g_nlios == 2 && !lio_pending_for(2));
 	complete_lio_slot(0, true);
 	complete_lio_slot(1, false);
-	/* gen 52 to leg 0 only; leg 1 failing; still nothing to X */
+	/* gen 53 to leg 0 only (52 would go to the slot of the durable 50);
+	 * leg 1 failing; still nothing to X */
 	CHECK(g_m.legs[1].state == DNV_LEG_FAILING);
 	CHECK(g_nlios == 1 && g_lios[0]->slot == 0 && !lio_pending_for(2));
 	CHECK(sb_area_untouched(2) && g_cb_calls == 0 && g_detach_slot == -1);
 	complete_lio_slot(0, true);
-	CHECK(g_m.durable_gen == 52 && g_cb_calls == 1 && g_cb_rc == 0);
-	CHECK(g_nlios == 1 && g_lios[0]->slot == 2 && g_lios[0]->offset_blocks == 0);
-	decode_slot(2, 52, &own);
+	CHECK(g_m.durable_gen == 53 && g_cb_calls == 1 && g_cb_rc == 0);
+	CHECK(g_nlios == 1 && g_lios[0]->slot == 2 && g_lios[0]->offset_blocks == 1);
+	decode_slot(2, 53, &own);
 	CHECK(own.members[2].state == DNV_SB_MEMBER_REMOVED);
 	CHECK(own.members[1].state == DNV_SB_MEMBER_OUT && own.members[0].state == DNV_SB_MEMBER_HEALTHY);
 	complete_lio_slot(2, true);
@@ -659,9 +682,9 @@ test_remove_retry_no_tombstone(void)
 	opoll();
 	CHECK(g_nlios == 1 && g_lios[0]->slot == 0 && sb_area_untouched(1));
 	complete_lio_slot(0, true);
-	CHECK(!g_m.sbw.stuck && g_m.durable_gen == 62 && g_cb_calls == 1 && g_cb_rc == 0);
+	CHECK(!g_m.sbw.stuck && g_m.durable_gen == 63 && g_cb_calls == 1 && g_cb_rc == 0);
 	CHECK(g_nlios == 1 && g_lios[0]->slot == 1);
-	decode_slot(1, 62, &own);
+	decode_slot(1, 63, &own);
 	CHECK(own.members[1].state == DNV_SB_MEMBER_REMOVED && own.members[0].state == DNV_SB_MEMBER_HEALTHY);
 	complete_lio_slot(1, true);
 	g_detach_cb(&g_m, 1, g_detach_arg);
@@ -745,18 +768,21 @@ test_orderly(void)
 	CHECK(sb.saved.generation == 61 && sb.saved.term == 7 && sb.saved.maps_present == 0x5);
 	complete_lio_slot(0, true);
 	complete_lio_slot(1, false);
-	/* -EIO, leg 1 failed, an ordinary write follows at once */
+	/* -EIO, leg 1 failed, an ordinary write follows at once: 63, since 62
+	 * would go to the slot of the durable 60 */
 	CHECK(g_m.legs[1].state == DNV_LEG_FAILING);
 	CHECK(g_nlios == 1);
-	decode_slot(0, 62, &sb);
+	decode_slot(0, 63, &sb);
 	CHECK(sb.flags == 0);
 	opoll();
 	CHECK(g_cb_calls == 2 && g_cb_rc == -EIO);
 	complete_lio_slot(0, true);
-	CHECK(g_m.durable_gen == 62 && dnv_sbw_idle(&g_m));
-	dnv_sbw_write_orderly(&g_m, 63, 0x0, sbw_cb, NULL);
+	CHECK(g_m.durable_gen == 63 && dnv_sbw_idle(&g_m));
+	/* The orderly superblock needs the exact next generation. */
+	CHECK(dnv_sbw_next_gen(&g_m) == 64 && dnv_sbw_planned_gen(&g_m) == 64);
+	dnv_sbw_write_orderly(&g_m, 64, 0x0, sbw_cb, NULL);
 	complete_lio_slot(0, true);
-	CHECK(g_cb_calls == 3 && g_cb_rc == 0 && g_m.durable_gen == 63);
+	CHECK(g_cb_calls == 3 && g_cb_rc == 0 && g_m.durable_gen == 64);
 	CHECK(g_m.sbw.durable.flags & DNV_SB_FLAG_ORDERLY_STOP);
 	teardown();
 	printf("test_orderly ok\n");
@@ -955,10 +981,10 @@ test_busy_since(void)
 	g_ticks += 5000;
 	complete_lio_slot(0, true);
 	complete_lio_slot(1, false);
-	/* the retry (gen 502 to leg 0) starts now */
+	/* the retry (gen 503 to leg 0) starts now */
 	CHECK(g_nlios == 1 && g_m.sbw.busy && g_m.sbw.busy_since == g_ticks);
 	complete_lio_slot(0, true);
-	CHECK(!g_m.sbw.busy && g_m.durable_gen == 502);
+	CHECK(!g_m.sbw.busy && g_m.durable_gen == 503);
 	teardown();
 	printf("test_busy_since ok\n");
 }
@@ -1042,11 +1068,12 @@ test_leg_removed(void)
 	CHECK(g_close_calls == 0);
 	complete_lio_slot(1, false);
 	complete_lio_slot(0, true);
-	/* leg 1 named healthy in 111 and failed: retry 112 to leg 0 */
+	/* leg 1 named healthy in 111 and failed: retry 113 to leg 0 (112
+	 * would go to the slot of the durable 110) */
 	CHECK(g_close_calls == 1 && g_m.legs[1].desc == NULL);
 	CHECK(g_nlios == 1);
 	complete_lio_slot(0, true);
-	CHECK(g_m.durable_gen == 112 && g_m.legs[1].state == DNV_LEG_OUT);
+	CHECK(g_m.durable_gen == 113 && g_m.legs[1].state == DNV_LEG_OUT);
 	/* last healthy leg removed: stays healthy, writer stuck */
 	dnv_owner_leg_removed(&g_m, 0);
 	CHECK(g_m.legs[0].state == DNV_LEG_HEALTHY);
@@ -1144,9 +1171,64 @@ test_teardown_edges(void)
 	opoll();
 	CHECK(g_nlios == 1);
 	complete_lio_slot(0, true);
-	CHECK(!g_m.sbw.stuck && g_m.durable_gen == 222 && g_cb_calls == 1 && g_cb_rc == 0);
+	/* 221 failed with no IO; 222 would go to the slot of the durable 220 */
+	CHECK(!g_m.sbw.stuck && g_m.durable_gen == 223 && g_cb_calls == 1 && g_cb_rc == 0);
 	teardown();
 	printf("test_teardown_edges ok\n");
+}
+
+/*
+ * DESIGN 3.2, DESIGN_ISSUES.md 26: a retry never writes the slot of the last
+ * durable superblock. Durable 6 in slot A, 5 in slot B; attempt 7 reaches no
+ * leg (stuck); the retry is 9, to slot B again, and torn on leg 0 there:
+ * leg 0 still holds 6. (A retry of 8 would go to slot A and, torn, leave
+ * leg 0 with 5.)
+ */
+static void
+test_retry_keeps_the_durable_slot(void)
+{
+	struct dnv_sb sb, picked;
+	int i;
+
+	setup(2, 6);
+	for (i = 0; i < 2; i++) {
+		sb = g_m.sbw.durable;
+		sb.leg_uuid = g_m.legs[i].uuid;
+		dnv_sb_encode(&sb, g_img[i]);
+		sb.generation = 5;
+		dnv_sb_encode(&sb, g_img[i] + 4096);
+		CHECK(dnv_sb_pick(g_img[i], &picked) == 0 && picked.generation == 6);
+	}
+	CHECK(dnv_sbw_next_gen(&g_m) == 7);
+	dnv_sbw_request(&g_m, NULL, NULL);
+	opoll();
+	CHECK(g_nlios == 2 && g_m.sbw.last_gen == 7 && g_lios[0]->offset_blocks == 1);
+	/* attempt 7 lands on no leg: stuck */
+	complete_lio_slot(0, false);
+	complete_lio_slot(1, false);
+	CHECK(g_m.sbw.stuck && g_m.durable_gen == 6);
+	CHECK(dnv_sbw_planned_gen(&g_m) == 8 && dnv_sbw_next_gen(&g_m) == 9);
+	g_ticks += 1000 * 1000 + 1;
+	opoll();
+	CHECK(g_nlios == 2 && g_m.sbw.last_gen == 9);
+	CHECK(g_lios[0]->offset_blocks == 1 && g_lios[1]->offset_blocks == 1);
+	/* torn on leg 0, landed on leg 1 */
+	complete_lio_slot_as(0, false, true);
+	CHECK(dnv_sb_pick(g_img[0], &picked) == 0 && picked.generation == 6);
+	complete_lio_slot(1, true);
+	CHECK(dnv_sb_pick(g_img[1], &picked) == 0 && picked.generation == 9);
+	/* leg 1 of the durable healthy set took 9: leg 0 is dropped, and the
+	 * write goes on without it, again past the durable 6's slot */
+	CHECK(g_m.legs[0].state == DNV_LEG_FAILING && !g_m.sbw.stuck);
+	CHECK(g_nlios == 1 && g_lios[0]->slot == 1 && g_m.sbw.last_gen == 11);
+	complete_lio_slot(1, true);
+	CHECK(g_m.durable_gen == 11 && g_m.legs[0].state == DNV_LEG_OUT);
+	CHECK(dnv_sb_pick(g_img[1], &picked) == 0 && picked.generation == 11);
+	CHECK(dnv_sb_pick(g_img[0], &picked) == 0 && picked.generation == 6);
+	/* With no failed attempt the generations follow each other. */
+	CHECK(dnv_sbw_next_gen(&g_m) == 12);
+	teardown();
+	printf("test_retry_keeps_the_durable_slot ok\n");
 }
 
 /* A write that failed on a leg being removed (REMOVED, already out of the
@@ -1195,6 +1277,7 @@ main(void)
 	test_leg_removed();
 	test_removed_during_reset();
 	test_teardown_edges();
+	test_retry_keeps_the_durable_slot();
 	printf("all ok\n");
 	return 0;
 }

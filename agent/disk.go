@@ -58,6 +58,47 @@ func (c *Cmd) DiskSizes(ctx context.Context, dev string) (DiskSizes, error) {
 	return sizes, errors.Join(sizeErr, blockErr)
 }
 
+// The two texts of a block device's queue/write_cache: the device reports a
+// volatile write cache, or none.
+const (
+	WriteCacheBack    = "write back"
+	WriteCacheThrough = "write through"
+)
+
+// WriteCache reads what a block device reports of its volatile write cache,
+// WriteCacheBack or WriteCacheThrough, in the agent's own process, as
+// DiskSizes reads its sizes: the number of the device dev names, then its
+// queue/write_cache, which a partition reads through its disk's directory
+// (queuePath) and a device-mapper or md device in its own queue/, as lsblk
+// resolves them. A failure is never a value: a number read that fails, a
+// file that is not there, a read that did not answer, a text that is
+// neither of the two.
+func (c *Cmd) WriteCache(ctx context.Context, dev string) (string, error) {
+	devNo, err := c.readDevNo(ctx, dev)
+	if err != nil {
+		return "", err
+	}
+	dir := sysDevBlockDir + "/" + devNo
+	_, partition, err := c.readAttrStrict(ctx, dir+"/partition")
+	if err != nil {
+		return "", err
+	}
+	path := queuePath(dir, partition, "write_cache")
+	text, ok, err := c.readAttrStrict(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("block device %s (%s) has no %s", dev, devNo,
+			path)
+	}
+	if text != WriteCacheBack && text != WriteCacheThrough {
+		return "", fmt.Errorf("%s reads %q, neither %q nor %q", path, text,
+			WriteCacheBack, WriteCacheThrough)
+	}
+	return text, nil
+}
+
 // diskSectors reads the "size" file of the block device whose sysfs
 // directory is dir: its size in 512-byte sectors.
 func (c *Cmd) diskSectors(
@@ -156,8 +197,9 @@ func (b *osBase) readAttrStrict(
 // readDevNo reads the number of the block device at path, "major:minor", in
 // the agent's own process (OsClient.ReadDevNo) on a ctx carrying the soft
 // timeout. Every failure is an error naming the read, "device number of
-// <path>: <cause>", a missing path's as well: its caller, Cmd.DiskSizes,
-// reports a device that is not there as a read that failed.
+// <path>: <cause>", a missing path's as well: its callers, Cmd.DiskSizes
+// and Cmd.WriteCache, report a device that is not there as a read that
+// failed.
 func (b *osBase) readDevNo(ctx context.Context, path string) (string, error) {
 	cctx, cancel := cmdCtx(ctx)
 	defer cancel()

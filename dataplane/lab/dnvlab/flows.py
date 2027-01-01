@@ -75,8 +75,9 @@ The flows (M4_FLOWS):
                        makes nothing again
   discard              discards free whole clusters (the used and allocated clusters and
                        the store's free count), fstrim, a deleted volume gives its clusters back
-  no_space             a full slice answers Capacity Exceeded at once, nothing held; a
-                       growth lets writes succeed
+  no_space             a write past a full store waits in the gate for the pool's gate
+                       hold, then Capacity Exceeded; a grow resumes it in its pass; a stuck
+                       store (several slices) answers within a second; at the ceiling at once
   status               every status RPC read and consistent with the record; the "pool
                        sound" predicate names each break (a parked gate, a failed leg, a full
                        store, a listener's ANA state, a stray host on a leg) and the converge
@@ -122,7 +123,7 @@ import time
 import uuid
 
 from . import PYTHON_DIR  # noqa: F401  (sets sys.path)
-from . import bitmap, goagents, model, names, pbconv, world
+from . import bitmap, faults, goagents, model, names, pbconv, world
 from . import host as lhost
 from . import stripes as lstripes
 from . import loads
@@ -148,7 +149,13 @@ SETTLE_S = 120.0            # a converge's rows to settle (sync_dns, sync_cns): 
                             # waits after a reply (a fence's poll, a leg's attach, the lease)
 SETTLE_EVERY_S = 1.0        # the syncups' rounds while they settle (B.4's converge_until)
 SERVED_S = 120.0            # a primary's term to be served (the lease wait, 3.4)
-NO_QUEUE_MS = 5000          # a no-space answer slower than this was held (the hold is 10 s)
+NO_QUEUE_MS = 5000          # a no-space answer slower than this was held (no_space's hold is
+                            # NO_SPACE_HOLD_MS)
+NO_SPACE_HOLD_MS = 15000    # no_space's pool's gate hold: it outlasts a grow (about 6 s)
+NO_SPACE_MAX_GROUPS = 2     # no_space's pool's max_data_groups: a slice reaches its ceiling
+NO_SPACE_IO_MS = 120000     # no_space's held writes: the host process sends one again up to
+                            # three times (world.HOST_NVME_OPTS), each try one gate hold
+GATE_WATCH_EVENT = 'gate_watch_resumed'  # the CN agent's timeline event of its gate watch
 REGION_WAIT_S = 120.0       # a leg add, a re-add or a resync to end
 HOST_WAIT_S = 60.0          # a host path to come back (a reconnect)
 SIDE_CONTROL_BLOCKS = 16    # pool_create_delete: blocks at a data side's end kept as a control
@@ -858,7 +865,7 @@ def made(w, pool):
 
 def create_pool(w, name=DEFAULT_POOL, legs=None, data_mib=None, dns=None, max_data_groups=None,
                 prefill=None, cns=None, slices=None, cluster_size=None, md_inline=False,
-                ratio=None, slot_base=0):
+                ratio=None, slot_base=0, low_water_mark_pct=None, hold_ms=None):
     """A pool of `slices` slices (default --slices), each with its metadata group and data
     group 0 (legs on the first `legs` DNs of dns), a cntlr on each CN of cns (default every
     CN), the first primary at term 1 (B.4's pool create on the protocol).
@@ -873,7 +880,9 @@ def create_pool(w, name=DEFAULT_POOL, legs=None, data_mib=None, dns=None, max_da
     no protocol form: pbconv.ConvError);
     ratio: the slice stores' metadata ratio (default --md-ratio; a case whose sizes rest on
     another, the leg-operation cases').
-    slot_base: the first cntlid slot (a live migration's destination)."""
+    slot_base: the first cntlid slot (a live migration's destination).
+    low_water_mark_pct: the pool's own growth mark (default the relay's; above 100: no
+    auto-grow); hold_ms: the pool's gate hold (default --hold-ms)."""
     a = w.args
     r = w.record
     p = r.create_pool(name, list(cns or w.cn_names()), dns=dns, legs=legs or a.legs,
@@ -881,9 +890,9 @@ def create_pool(w, name=DEFAULT_POOL, legs=None, data_mib=None, dns=None, max_da
                       max_data_groups=max_data_groups or a.max_data_groups,
                       ratio=ratio or a.md_ratio,
                       slices=int(slices or a.slices), lease_ms=a.lease_ms,
-                      deadline_ms=a.deadline_ms, hold_ms=a.hold_ms,
+                      deadline_ms=a.deadline_ms, hold_ms=hold_ms or a.hold_ms,
                       cluster_size=cluster_size or sz.CLUSTER_SIZE, md_inline=md_inline,
-                      slot_base=slot_base)
+                      slot_base=slot_base, low_water_mark_pct=low_water_mark_pct or 0)
     log('pool %s: sp %s, %s, legs on %s', name, names.hex16(p.id), r.sizes(p),
         [d.name for d in r.dns_of(p)])
     m = marks(w)
@@ -3376,16 +3385,26 @@ def _side_iostats(w, pool):
 # -- flow: no space -------------------------------------------------------------------------------
 
 def no_space(w, name=DEFAULT_POOL, data_mib=64):
-    """A full slice: a write into a new cluster answers Capacity Exceeded at once through the
-    host process (nvme_sct 0, nvme_sc 0x81) and ENOSPC at the kernel host, the gate holds
-    nothing, an overwrite still succeeds, the kernel log shows no path error; after a growth
-    the same writes succeed. Over several slices (stripe/design/DESIGN.md
-    13.4) every slice is filled (one block into each volume cluster the stripe's map puts on
-    it), a write into a new cluster of each slice answers 0/0x81 (the kernel host's ENOSPC on
-    each too), and after a growth of every slice the writes succeed."""
+    """A full slice store, in a pool of NO_SPACE_MAX_GROUPS data groups a slice and a gate hold of
+    NO_SPACE_HOLD_MS. (1) The deadline: slice 0 filled alone, a write of the host process into a
+    new cluster of it waits in the gate (held, reason no_space, holds_no_space one more, holds
+    unchanged; the store's row OK with RES_REASON_NO_SPACE; a check read clean) and answers
+    Capacity Exceeded (0/0x81) no sooner than the gate hold; the gate is active in pass by rpc,
+    its base kept. (2) The pause: the same write held again; slice 0 grown: the write completes,
+    and the agent's pass shows bdev_lvol_grow_lvstore before dnv_gate_resume (the gate watch
+    resumes nothing). (3) Over several slices, a stuck store: slice 0 at its ceiling filled again
+    while the others can still grow: a write into a new cluster of it answers 0/0x81 in less than
+    the gate hold (the gate watch switches the hold on no-space off and resumes, with no syncup
+    sent, no deadline of its own), and the next one at once. (4) The ceiling: every other slice
+    grown to its ceiling, the hold on no-space off, every slice filled: a write into a new cluster
+    answers 0/0x81 at once through the host process and ENOSPC at the kernel host, the gate holds
+    nothing, an overwrite still succeeds, the kernel log shows no path error. The end: no grow
+    can give a store room any more, so the host process unmaps one cluster the fills wrote in
+    every slice, which its store frees (_no_space_room), before the shared end."""
     start_world(w)
     r = w.record
-    create_pool(w, name, data_mib=data_mib)
+    create_pool(w, name, data_mib=data_mib, max_data_groups=NO_SPACE_MAX_GROUPS,
+                hold_ms=NO_SPACE_HOLD_MS)
     p = r.pool(name)
     nsl = len(p.slices)
     pc = prim_name(w, p)
@@ -3398,24 +3417,150 @@ def no_space(w, name=DEFAULT_POOL, data_mib=64):
     if kh is not None:
         connect_kernel(w, kh, exp)
     sio = HostIo(exp, sh=sh)
-    st0 = store_states(w, p)
-    for i in range(nsl):
-        for vc in slice_clusters(p, i, st0[i].free):
+    gname = exp.gates[pc]
+    out = Result()
+
+    def gate():
+        g = cl.get_gate(gname)
+        check(g is not None, 'gate %s is not listed' % gname)
+        return g
+
+    def count(g, k):
+        return int((g.get('counters') or {}).get(k) or 0)
+
+    def fill(slc):
+        """Every free cluster of slice slc's store written once (one block each)."""
+        st = store_state(w, p, slc)
+        used = st.total - st.free
+        for vc in slice_clusters(p, slc, st.free, first=used):
             res = sio.write(vc * cpb, 1)
             check(res['ok'], 'filling write at volume cluster %d failed: %s' % (vc, res))
-    full = store_states(w, p)
+        st = store_state(w, p, slc)
+        check(st.free == 0, 'store of slice %d has %d free clusters after the fill'
+              % (slc, st.free))
+        return st
+
+    def new_write(slc, k=0):
+        """An async write of the host process into new member cluster k past slice slc's
+        store's end; its id and start."""
+        st = store_state(w, p, slc)
+        vc = volume_cluster(p, slc, st.total + k)
+        return (checker.io_async(sh.client, exp.spdk_bdev, 'write', vc * cpb, 1,
+                                 checker.SEEDS.one(), timeout_ms=NO_SPACE_IO_MS),
+                time.monotonic())
+
+    def held_no_space(what):
+        common.wait_until(lambda: gate().get('state') == 'held', 10.0, 0.05,
+                          '%s: the gate to hold the write' % what)
+        g = gate()
+        check((g.get('hold') or {}).get('reason') == 'no_space', '%s: the hold %r'
+              % (what, g.get('hold')))
+        return g
+
+    # (1) the deadline
+    fill(0)
+    g0 = gate()
+    check(g0.get('hold_on_no_space') is True, '(1) set-up: the gate\'s hold on no-space is off '
+          'though slice 0 can grow: %r' % g0)
+    io1, t1 = new_write(0)
+    g1 = held_no_space('(1)')
+    check(count(g1, 'holds_no_space') == count(g0, 'holds_no_space') + 1 and
+          count(g1, 'holds') == count(g0, 'holds'), '(1) the counters %r, before %r'
+          % (g1.get('counters'), g0.get('counters')))
+    reply = goagents.fresh_cntlr_reply(w, p, r.primary(p))
+    check(reply.agent_reply.code == 0, '(1) a check read of the primary: code %d (%s), want 0'
+          % (reply.agent_reply.code, reply.agent_reply.details))
+    row = reply.cntlr_info.slice_id_to_store[p.slices[0].id]
+    check(row.status == pbconv.enum_value('ResStatus', 'RES_STATUS_OK') and
+          row.reason == pbconv.enum_value('ResReason', 'RES_REASON_NO_SPACE'),
+          '(1) the full store\'s row %s, want OK with RES_REASON_NO_SPACE' % row)
+    res1 = checker.io_wait(sh.client, io1, timeout=NO_SPACE_IO_MS / 1000.0)
+    el1 = round((time.monotonic() - t1) * 1000.0)
+    check((res1.get('nvme_sct'), res1.get('nvme_sc')) == (0, 0x81),
+          '(1) the held write: %s, want Capacity Exceeded' % checker.describe_io(res1))
+    check(el1 >= NO_SPACE_HOLD_MS - 200, '(1) the held write answered after %d ms, before the '
+          'gate hold (%d ms)' % (el1, NO_SPACE_HOLD_MS))
+    g = gate()
+    mode = g.get('mode') or {}
+    check(g.get('state') == 'active' and g.get('hold') is None and mode.get('mode') == 'pass'
+          and mode.get('by') == 'rpc' and (g.get('base') or {}).get('name'),
+          '(1) the gate after the deadline %r' % g)
+    out['deadline'] = {'ms': el1, 'write': checker.describe_io(res1),
+                       'failed_deadline': count(g, 'failed_deadline')}
+
+    # (2) the pause: held again, the grow resumes it in its pass
+    io2, t2 = new_write(0)
+    held_no_space('(2)')
+    m = w.agent_mark(pc)
+    grown = grow_slice(w, p, slc=0)
+    res2 = checker.io_wait(sh.client, io2, timeout=NO_SPACE_IO_MS / 1000.0)
+    check(checker.status_ok(res2), '(2) the write held over the grow: %s, want success'
+          % checker.describe_io(res2))
+    seq = [x.get('method') for x in agent_rpcs(w, pc, m)
+           if x.get('method') in ('bdev_lvol_grow_lvstore', 'dnv_gate_resume')]
+    check('bdev_lvol_grow_lvstore' in seq and 'dnv_gate_resume' in seq and
+          seq.index('bdev_lvol_grow_lvstore') < seq.index('dnv_gate_resume'),
+          '(2) the agent\'s calls %s, want bdev_lvol_grow_lvstore before dnv_gate_resume' % seq)
+    watched = [e for e in faults.agent_events(w, pc, m, p.id)
+               if e.get('event') == GATE_WATCH_EVENT and e.get('gate') == gname]
+    check(not watched, '(2) the gate watch resumed the gate (%s): the pass that grew the store '
+          'did not' % watched)
+    out['pause'] = {'ms': round((time.monotonic() - t2) * 1000.0),
+                    'grow': {k: grown[k] for k in ('mirror', 'total_data_clusters', 'cn_s')}}
+
+    # (3) a stuck store, at several slices: slice 0 at its ceiling, the others can grow
+    if nsl > 1:
+        fill(0)
+        g3 = gate()
+        check(g3.get('hold_on_no_space') is True, '(3) set-up: the hold on no-space is off '
+              'though slices 1 to %d can grow: %r' % (nsl - 1, g3))
+        m = w.agent_mark(pc)
+        io3, t3 = new_write(0, 1)
+        res3 = checker.io_wait(sh.client, io3, timeout=NO_SPACE_IO_MS / 1000.0)
+        el3 = round((time.monotonic() - t3) * 1000.0)
+        check((res3.get('nvme_sct'), res3.get('nvme_sc')) == (0, 0x81),
+              '(3) a write into a stuck store: %s, want Capacity Exceeded'
+              % checker.describe_io(res3))
+        check(el3 < NO_SPACE_HOLD_MS, '(3) it answered after %d ms, not within the gate hold '
+              '(%d ms): the hold was not ended for the stuck store' % (el3, NO_SPACE_HOLD_MS))
+        calls = [x for x in agent_rpcs(w, pc, m)
+                 if (x.get('params') or {}).get('name') == gname]
+        check(any(x.get('method') == 'dnv_gate_set_options' and
+                  (x.get('params') or {}).get('hold_on_no_space') is False for x in calls) and
+              any(x.get('method') == 'dnv_gate_resume' for x in calls),
+              '(3) the agent\'s calls of the gate %s, want the hold on no-space off and a '
+              'resume' % [x.get('method') for x in calls])
+        g = gate()
+        check(count(g, 'failed_deadline') == count(g3, 'failed_deadline') and
+              g.get('hold_on_no_space') is False, '(3) the gate %r, before the write %r'
+              % (g, g3.get('counters')))
+        t4 = time.monotonic()
+        x = sio.write(volume_cluster(p, 0, store_state(w, p, 0).total + 2) * cpb, 1)
+        el4 = round((time.monotonic() - t4) * 1000.0)
+        check(not x['ok'], '(3) the next write into the stuck store succeeded: %s' % x)
+        check(el4 < NO_QUEUE_MS, '(3) the next write into the stuck store answered after %d ms: '
+              'it was held' % el4)
+        out['stuck'] = {'ms': el3, 'write': checker.describe_io(res3), 'next_ms': el4}
+
+    # (4) the ceiling: every slice at its most data groups, every store full
+    for i in range(1, nsl):
+        grow_slice(w, p, slc=i)
+    g = gate()
+    check(g.get('hold_on_no_space') is False, '(4) the hold on no-space with every slice at '
+          'its ceiling: %r' % g)
+    st0 = store_states(w, p)
     for i in range(nsl):
-        check(full[i].free == 0, 'store%s has %d free clusters after the fill'
-              % ('' if nsl == 1 else ' of slice %d' % i, full[i].free))
-    gname = exp.gates[pc]
-    g0 = cl.get_gate(gname)
+        if st0[i].free:
+            fill(i)
+    full = store_states(w, p)
+    g0 = gate()
     det = loads.NoSpaceDetector(kernel_host=kh, spdk_host=sh,
                                 journal=os.path.join(w.dir, 'nospace.journal'))
     det.mark('no space: %s full' % ', '.join(store_names(w, p)))
-    # per slice: its first new member cluster (the SPDK host's probe) and the next (the
+    # per slice: a new member cluster past its end (the SPDK host's probe) and the next (the
     # kernel host's)
-    new_vcs = [volume_cluster(p, i, st0[i].free) for i in range(nsl)]
-    k_vcs = [volume_cluster(p, i, st0[i].free + 1) for i in range(nsl)]
+    new_vcs = [volume_cluster(p, i, full[i].total + 3) for i in range(nsl)]
+    k_vcs = [volume_cluster(p, i, full[i].total + 4) for i in range(nsl)]
     sp_res = []
     for i, vc in enumerate(new_vcs):
         x = det.spdk_write(exp.spdk_bdev, vc * cpb)
@@ -3424,13 +3569,13 @@ def no_space(w, name=DEFAULT_POOL, data_mib=64):
         check(x['ms'] < NO_QUEUE_MS, 'the Capacity Exceeded answer took %.0f ms: it was held'
               % x['ms'])
         sp_res.append(x)
-    g1 = cl.get_gate(gname)
+    g1 = gate()
     check(g1.get('state') == 'active' and not g1.get('hold'),
           'gate %s after Capacity Exceeded: state %s, hold %s' % (gname, g1.get('state'),
                                                                  g1.get('hold')))
-    holds0 = int((g0.get('counters') or {}).get('holds') or 0)
-    holds1 = int((g1.get('counters') or {}).get('holds') or 0)
-    check(holds1 == holds0, 'gate %s holds %d -> %d' % (gname, holds0, holds1))
+    check(count(g1, 'holds') == count(g0, 'holds') and
+          count(g1, 'holds_no_space') == count(g0, 'holds_no_space'),
+          'gate %s counters %r -> %r' % (gname, g0.get('counters'), g1.get('counters')))
     over = det.spdk_write(exp.spdk_bdev, 0)
     check(over['ok'], 'an overwrite of an allocated cluster failed: %s'
           % checker.describe_io(over))
@@ -3440,34 +3585,52 @@ def no_space(w, name=DEFAULT_POOL, data_mib=64):
             check(kres['no_space'], 'the kernel host\'s write into a new cluster%s: %s, want '
                   'ENOSPC' % ('' if nsl == 1 else ' of slice %d' % i, kres.get('error')))
     report = det.assert_no_space()
-    n = len(det.probes)
-    grown = [grow_slice(w, p, slc=i) for i in range(nsl)]
-    for vc in new_vcs:
-        ok1 = det.spdk_write(exp.spdk_bdev, vc * cpb)
-        check(ok1['ok'], 'after the growth a write into a new cluster failed: %s'
-              % checker.describe_io(ok1))
-    if kh is not None:
-        for vc in k_vcs:
-            det.kernel_write(kh.device(exp.nqn, exp.nsid), vc * cpb)
-    det.assert_writes_ok(since=n)
-    out = Result(filled=st0[0].free if nsl == 1 else [x.free for x in st0],
-                 full_free=full[0].free if nsl == 1 else [x.free for x in full],
-                 capacity_exceeded={'spdk': ({k: sp_res[0].get(k) for k in ('nvme_sct',
-                                                                           'nvme_sc', 'ms')}
-                                             if nsl == 1 else
-                                             [{k: x.get(k) for k in ('nvme_sct', 'nvme_sc',
-                                                                     'ms')} for x in sp_res]),
-                                    'kernel': [{k: x.get(k) for k in ('errno', 'error', 'ms')}
-                                               for x in det.probes if x.get('host') == 'kernel'
-                                               and x.get('no_space')]},
-                 kernel_no_space_lines=report.get('kernel_no_space'),
-                 gate={'state': g1.get('state'), 'hold': g1.get('hold'), 'holds': holds1},
-                 growth=({k: grown[0][k] for k in ('mirror', 'total_data_clusters', 'cn_s')}
-                         if nsl == 1 else
-                         [{k: g[k] for k in ('slice', 'mirror', 'total_data_clusters', 'cn_s')}
-                          for g in grown]))
+    out.update(capacity_exceeded={'spdk': [{k: x.get(k) for k in ('nvme_sct', 'nvme_sc', 'ms')}
+                                           for x in sp_res],
+                                  'kernel': [{k: x.get(k) for k in ('errno', 'error', 'ms')}
+                                             for x in det.probes if x.get('host') == 'kernel'
+                                             and x.get('no_space')]},
+               kernel_no_space_lines=report.get('kernel_no_space'),
+               gate={'state': g1.get('state'), 'hold': g1.get('hold'),
+                     'counters': g1.get('counters')})
+    out['room'] = _no_space_room(w, p, exp, sio, full)
     w.save_flow(no_space=out)
     finish(w, kh, sh)
+    return out
+
+
+def _no_space_room(w, p, exp, sio, full):
+    """no_space's end: every slice is at its ceiling, so no grow gives its full store room; the
+    host process unmaps the last member cluster the fills wrote in each slice (the volume has no
+    snapshot, so the store frees it, as lab.discard shows): that cluster allocated before and
+    freed after, the store's free clusters 0 before and 1 after. full: store_states() of the
+    full stores. {slice index: the volume cluster unmapped}."""
+    nsl = len(p.slices)
+    cpb = p.cluster_size // BLOCK
+    out = {}
+    for i in range(nsl):
+        mc = full[i].total - 1
+        vc = volume_cluster(p, i, mc)
+        frees = discard_frees(p, vc * p.cluster_size, p.cluster_size)
+        check(frees == {j: ({mc} if j == i else set()) for j in range(nsl)},
+              'the end: set-up: an unmap of volume cluster %d frees %s, want member cluster %d of '
+              'slice %d alone' % (vc, frees, mc, i))
+        st0 = store_state(w, p, i)
+        alloc0 = _volume_clusters(w, p, exp.td)[i]
+        check(st0.free == 0 and mc in alloc0, 'the end: set-up: slice %d\'s store lists %d free '
+              'clusters and member cluster %d %s, want a full store and the cluster allocated'
+              % (i, st0.free, mc, 'allocated' if mc in alloc0 else 'not allocated'))
+        d = sio.discard(vc * cpb, cpb)
+        check(d['ok'], 'the end: the unmap of volume cluster %d (slice %d) failed: %s'
+              % (vc, i, d))
+        st1 = store_state(w, p, i)
+        alloc1 = _volume_clusters(w, p, exp.td)[i]
+        check(st1.free == 1 and st1.used == st0.used - 1 and alloc1 == alloc0 - {mc},
+              'the end: after the unmap of member cluster %d, slice %d\'s store lists %d free '
+              'and %d used clusters (before %d and %d), the volume\'s allocated clusters %d '
+              '(before %d): want the one cluster freed'
+              % (mc, i, st1.free, st1.used, st0.free, st0.used, len(alloc1), len(alloc0)))
+        out[i] = vc
     return out
 
 

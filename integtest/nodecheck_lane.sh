@@ -2,11 +2,19 @@
 #
 # nodecheck_lane.sh — the node check on the lane: `dnv-agent check dn` and
 # `dnv-agent check cn` against each role's product dnv_tgt, started as its
-# unit starts it, on a prepared lane, where every row must pass, and on an
-# unprepared one, where both checks must fail on the hugepage pool.
+# unit starts it, on a prepared lane, where every row must pass but the
+# warnings the lane explains, and on an unprepared one, where both checks
+# must fail on the hugepage pool.
 # What it proves is dnagent.md CM5's (Integration test plan).
 #
-#   integtest/nodecheck_lane.sh [--no-stage] <ssh destination>
+#   integtest/nodecheck_lane.sh [--no-stage] [--cleanup-only] <ssh destination>
+#
+# The lane's name may come before or after the flags. --cleanup-only runs no
+# check: it takes the lane, removes what an earlier run left (its processes,
+# which run from below the lane's folder, its loop device, its run folders,
+# SPDK's files of processes gone), gives the hugepage pool back and checks
+# the residue (integtest/lanelib.sh, lane_cleanup_only), and exits 0 when the
+# lane is clean of it.
 #
 # It builds dnv-agent (the product build, CGO_ENABLED=0), stages the release
 # variant (make -C dataplane VARIANT=release stage; --no-stage uses the stage
@@ -31,7 +39,17 @@
 #               --tgt-binary the product program and --etc-dir each settings
 #               folder of the role: each must exit 0 with the rows of its
 #               role, every row ok, but a warning NC_LANE_WARN below explains
-#               by the lane (none does today)
+#               by the lane (the disk write cache of the image file), and
+#               the dnv_tgt process row naming the product build, which the
+#               product dnv-agent accepts alone. Then
+#               check dn on a block device: a loop device of 4096-byte
+#               sectors over a second sparse image; the step reads the loop
+#               device's queue/write_cache itself, and the row must follow
+#               it: for "write back", which a loop device reads, the check
+#               exits 1 with the row failed and every other row ok, and with
+#               --ignore-write-cache exits 0 with the row a warning; for
+#               "write through" both runs exit 0 with the row ok. The loop
+#               device is detached in the step and at the exit
 #   unprepared  both dnv_tgt stopped (each must exit 0 on SIGTERM, with no
 #               sanitizer or failed-assert line in its log), SPDK's files of
 #               them removed and the pool given back (0 pages); the same
@@ -39,10 +57,20 @@
 #               pool ("0 x 2 MiB (0 MiB) reserved")
 #
 # Each check's rows are printed as "<level> <row>: <detail>", and its JSON
-# report is kept as check-<phase>-<role>-<folder>.json among the logs. At the
-# end, also when a step fails or a signal comes, lanelib.sh's release stops
-# what runs, gives the pool back and checks that no SPDK process and no
-# hugepage is left. The logs land in integtest/bin/lane/nodecheck_lane-<run>/.
+# report is kept as check-<phase>-<role>-<folder>.json among the logs. A run
+# with failures (a check that did not come out as above, a dnv_tgt that did
+# not stop cleanly, a step of the loop device that did not work) names the
+# first of them as its failing stage in the failure report
+# integtest/runner.sh reads (lanelib.sh, lane_fail_report), with the count
+# of the failures. A step that ends the run early (a build, the deploy, a
+# dnv_tgt that does not start, the node preparation, the pool not given
+# back) or a signal names the phase it came in, "setup", "prepared", "the
+# write cache step" or "unprepared", with its error as the reason; the
+# failed checks before it are among the FAIL lines above it. At the end,
+# also when a step fails or a signal comes,
+# lanelib.sh's release stops what runs, gives the pool back and checks that
+# no SPDK process and no hugepage is left. The logs land in
+# integtest/bin/lane/nodecheck_lane-<run>/.
 #
 # Needs go and python3 on this machine.
 #
@@ -69,21 +97,28 @@ usage() {
 }
 
 # The warnings the lane explains, one "<row>|<detail regex>|<why>" line
-# each: a prepared check passes such a row as a warning, and says why. Empty
-# today: the lane gives each row what a machine gives it.
-NC_LANE_WARN=()
+# each: a prepared check passes such a row as a warning, and says why.
+NC_LANE_WARN=(
+	"disk write cache|is a file|the lane's disk is an image file"
+)
 
 # The rows of each role's check, in order (dnagent.md CM5; an aio disk has no
 # IOMMU or vfio-pci row).
 declare -A NC_ROWS=(
-	[dn]="dnv_tgt settings|hugepages|core mask|memlock limit|dnv_tgt binary|dnv_tgt process|transport caps|disk block size"
+	[dn]="dnv_tgt settings|hugepages|core mask|memlock limit|dnv_tgt binary|dnv_tgt process|transport caps|disk block size|disk write cache"
 	[cn]="dnv_tgt settings|hugepages|core mask|memlock limit|dnv_tgt binary|dnv_tgt process|transport caps"
 )
 
-# The image file of the dn check's --disk, bytes (sparse).
+# The image file of the dn check's --disk, bytes (sparse); the loop device's
+# image is of the same size.
 NC_DISK_BYTES=$((1 << 30))
 
 NC_FAILED=()
+# NC_CHECKS counts the checks run.
+NC_CHECKS=0
+# NC_LOOP is the loop device of the block device step while it is attached:
+# the exit handler detaches it.
+NC_LOOP=
 
 # nc_fail WHAT: a check that did not come out as it must; the run goes on to
 # the next and fails at its end.
@@ -208,14 +243,18 @@ nc_tgt_stop() {
 	lane_sudo rm -f "$LANE_DIR/run/dnv-tgt-$1/tgt.sock"
 }
 
-# nc_check PHASE ROLE FOLDER: dnv-agent check ROLE as root against the
-# role's socket, with --etc-dir the run folder's FOLDER; the report into
-# LANE_LOCAL/check-PHASE-ROLE-FOLDER.json, its exit status into NC_RC.
+# nc_check PHASE ROLE FOLDER [ARG...]: dnv-agent check ROLE as root against
+# the role's socket, with --etc-dir the run folder's FOLDER, a disk node's
+# --disk NC_DN_DISK (the image file by default) of kind aio, and ARG...; the
+# report into LANE_LOCAL/check-PHASE-ROLE-FOLDER.json, its exit status into
+# NC_RC.
 nc_check() {
 	local phase=$1 role=$2 folder=$3 args=() out
+	shift 3
 	out=$LANE_LOCAL/check-$phase-$role-$folder.json
-	[[ $role == dn ]] && args=(--disk "$LANE_DIR/disk0.img" --disk-kind aio)
-	lane_say "dnv-agent check $role --etc-dir $folder ($phase)"
+	[[ $role == dn ]] && args=(--disk "${NC_DN_DISK:-$LANE_DIR/disk0.img}" --disk-kind aio)
+	args+=("$@")
+	lane_say "dnv-agent check $role --etc-dir $folder ($phase${*:+, $*})"
 	NC_RC=0
 	lane_sudo "$LANE_DIR/bin/dnv-agent" check "$role" --output json \
 		--tgt-socket "$LANE_DIR/run/dnv-tgt-$role/tgt.sock" --tgt-binary "$NC_BIN" \
@@ -227,10 +266,14 @@ nc_check() {
 }
 
 # nc_judge MODE ROLE REPORT RC: the report printed, row by row, and judged:
-# MODE prepared wants exit status 0 and every row ok but the lane's
-# warnings; unprepared wants exit status 1 and the hugepages row failed on
-# the empty pool. Prints the verdict's lines; exit status 1 when the report
-# is not as it must be.
+# MODE prepared wants exit status 0, every row ok but the lane's warnings,
+# and the dnv_tgt process row naming the product build; unprepared wants
+# exit status 1 and the hugepages row failed on the empty pool;
+# wcache:LEVEL:STATUS wants exit status STATUS, the disk write cache row at
+# LEVEL (a failure that names the cache, a warning that names
+# --ignore-write-cache) and every other row as prepared wants it.
+# Prints the verdict's lines; exit status 1 when the report is not as it
+# must be.
 nc_judge() {
 	local mode=$1 role=$2 report=$3 rc=$4
 	python3 -I - "$mode" "$rc" "${NC_ROWS[$role]}" "$report" "${NC_LANE_WARN[@]}" << 'PY'
@@ -253,11 +296,21 @@ names = [r["name"] for r in rep.get("results", [])]
 print(f"  {rep.get('failures')} failures, {rep.get('warnings')} warnings, exit status {rc}")
 if names != rows:
     bad.append(f"rows {names}, want {rows}")
-if mode == "prepared":
-    if rc != 0:
+wc_level = None
+if mode.startswith("wcache:"):
+    _, wc_level, want_rc = mode.split(":")
+    if rc != int(want_rc):
+        bad.append(f"exit status {rc}, want {want_rc}")
+    wc_says = {"fail": "reports a volatile write cache: dnv sends no flush",
+               "warn": "passed by --ignore-write-cache", "ok": "no volatile write cache"}[wc_level]
+    wc = [r for r in rep.get("results", []) if r["name"] == "disk write cache"]
+    if not wc or wc[0]["level"] != wc_level or wc_says not in wc[0]["detail"]:
+        bad.append(f"the disk write cache row is not {wc_level} holding {wc_says!r}")
+if mode == "prepared" or wc_level is not None:
+    if wc_level is None and rc != 0:
         bad.append(f"exit status {rc}, want 0")
     for r in rep.get("results", []):
-        if r["level"] == "ok":
+        if r["level"] == "ok" or wc_level is not None and r["name"] == "disk write cache":
             continue
         why = None
         if r["level"] == "warn":
@@ -268,6 +321,11 @@ if mode == "prepared":
             bad.append(f"row {r['name']!r} is {r['level']}")
         else:
             print(f"  the lane explains the warning of {r['name']!r}: {why}")
+    # The product dnv-agent on the product dnv_tgt: the row names the build
+    # dnv_tgt_get_info answers.
+    proc = [r for r in rep.get("results", []) if r["name"] == "dnv_tgt process"]
+    if not proc or proc[0]["level"] != "ok" or ", product build), instance " not in proc[0]["detail"]:
+        bad.append("the dnv_tgt process row does not name the product build")
 else:
     if rc != 1:
         bad.append(f"exit status {rc}, want 1")
@@ -284,33 +342,103 @@ PY
 
 # nc_run PHASE ROLE FOLDER: nc_check, then nc_judge with PHASE as the mode.
 nc_run() {
+	NC_CHECKS=$((NC_CHECKS + 1))
 	nc_check "$@"
 	nc_judge "$1" "$2" "$NC_REPORT" "$NC_RC" ||
 		nc_fail "check $2 --etc-dir $3 on the $1 lane"
+}
+
+# nc_loop_detach: the loop device of the block device step detached.
+nc_loop_detach() {
+	[[ -n $NC_LOOP ]] || return 0
+	lane_sudo losetup -d "$NC_LOOP" || {
+		lane_say "the loop device $NC_LOOP is not detached"
+		return 1
+	}
+	NC_LOOP=
+}
+
+# nc_wcache_step: check dn on a loop device of 4096-byte sectors over a
+# second sparse image, without and with --ignore-write-cache; the row of the
+# disk write cache must follow what the device's queue/write_cache reads.
+nc_wcache_step() {
+	local dev wc level rc
+	lane_sudo truncate -s "$NC_DISK_BYTES" "$LANE_DIR/disk1.img" || {
+		nc_fail "no second image file on the lane"
+		return
+	}
+	dev=$(lane_sudo losetup --sector-size 4096 --find --show "$LANE_DIR/disk1.img") || {
+		nc_fail "no loop device over $LANE_DIR/disk1.img"
+		return
+	}
+	NC_LOOP=$dev
+	wc=$(lane_sudo cat "/sys/block/${dev#/dev/}/queue/write_cache") || wc=
+	lane_say "the loop device $dev reads queue/write_cache '$wc'"
+	case $wc in
+	"write back") level=fail rc=1 ;;
+	"write through") level=ok rc=0 ;;
+	*)
+		nc_fail "the loop device $dev reads queue/write_cache '$wc', neither 'write back' nor 'write through'"
+		nc_loop_detach
+		return
+		;;
+	esac
+	NC_DN_DISK=$dev
+	NC_CHECKS=$((NC_CHECKS + 1))
+	nc_check loop dn etc
+	nc_judge "wcache:$level:$rc" dn "$NC_REPORT" "$NC_RC" ||
+		nc_fail "check dn --disk $dev (a loop device reading '$wc')"
+	[[ $level == fail ]] && level=warn rc=0
+	NC_CHECKS=$((NC_CHECKS + 1))
+	nc_check loop-ignore dn etc --ignore-write-cache
+	nc_judge "wcache:$level:$rc" dn "$NC_REPORT" "$NC_RC" ||
+		nc_fail "check dn --disk $dev --ignore-write-cache (a loop device reading '$wc')"
+	NC_DN_DISK=
+	nc_loop_detach || nc_fail "the loop device $dev is not detached"
+	lane_sudo rm -f "$LANE_DIR/disk1.img"
+}
+
+# nc_on_exit: the loop device detached, then lanelib's release.
+nc_on_exit() {
+	local rc=$?
+	set +e
+	trap - EXIT
+	nc_loop_detach
+	(exit "$rc")
+	lane_on_exit
 }
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-no_stage=0
+no_stage=0 cleanup_only=0 words=()
 while (($#)); do
 	case "$1" in
 	--no-stage) no_stage=1 ;;
+	--cleanup-only) cleanup_only=1 ;;
 	-h | --help) usage ;;
 	-*) usage ;;
-	*) break ;;
+	*) words+=("$1") ;;
 	esac
 	shift
 done
-(($# == 1)) || usage
+((${#words[@]} == 1)) || usage
 ((no_stage)) && export LANE_NO_STAGE=1
 command -v python3 > /dev/null || {
 	echo "$LANE_PROG: python3 is needed on this machine" >&2
 	exit 2
 }
 
-lane_init "$1"
+lane_init "${words[0]}"
+if ((cleanup_only)); then
+	# shellcheck disable=SC2119 # no address: the run connects no kernel controller
+	lane_cleanup_only
+	exit 0
+fi
+trap nc_on_exit EXIT
+# The phase the run is in, which a failure that ends it names (lanelib.sh).
+LANE_STAGE_NOW=setup
 
 lane_say "build dnv-agent (the product build)"
 (cd "$LANE_ROOT" && CGO_ENABLED=0 go build -o "$LANE_LOCAL/dnv-agent" ./cmd/dnv-agent) ||
@@ -331,6 +459,7 @@ nc_kit
 lane_sudo truncate -s "$NC_DISK_BYTES" "$LANE_DIR/disk0.img" || lane_die "no image file on the lane"
 
 # --- prepared ----------------------------------------------------------------
+LANE_STAGE_NOW=prepared
 lane_say "=== prepared: the pool of node.env ($want_pages pages), both roles' dnv_tgt"
 lane_hugepages_reserve "$want_pages" "$want_pages"
 lane_root_script "$NC_PREP_SCRIPT" "$LANE_DIR" || lane_die "the node preparation failed (above)"
@@ -342,8 +471,11 @@ nc_run prepared dn etc
 nc_run prepared cn etc
 nc_run prepared dn etc-dn
 nc_run prepared cn etc-cn
+LANE_STAGE_NOW="the write cache step"
+nc_wcache_step
 
 # --- unprepared --------------------------------------------------------------
+LANE_STAGE_NOW=unprepared
 lane_say "=== unprepared: both dnv_tgt stopped, the pool given back"
 nc_tgt_stop cn
 nc_tgt_stop dn
@@ -358,8 +490,9 @@ nc_run unprepared dn etc-dn
 nc_run unprepared cn etc-cn
 
 if ((${#NC_FAILED[@]})); then
-	lane_say "FAILED: ${#NC_FAILED[@]} of 8 checks"
+	lane_say "FAILED: ${#NC_FAILED[@]} failures in $NC_CHECKS checks"
 	printf '  %s\n' "${NC_FAILED[@]}"
+	lane_fail_report "${NC_FAILED[0]}" - "${#NC_FAILED[@]} failures in $NC_CHECKS checks (above)"
 	exit 1
 fi
-lane_say "PASSED: 8 checks"
+lane_say "PASSED: $NC_CHECKS checks"

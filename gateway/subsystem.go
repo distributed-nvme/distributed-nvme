@@ -55,6 +55,46 @@ func subsystemByNqn(
 	return subsystem, nil
 }
 
+// devIdentityRef is CreateNamespace's identity guard (architecture.md,
+// Subsystems, namespaces): the first namespace of the SP whose dev_uuid
+// equals a non-empty uuid (what "dev_uuid") or whose dev_nguid equals a
+// non-empty nguid (what "dev_nguid"), letter case ignored, as its
+// subsystem's NQN and its ns_idx. The cn agent gives a namespace's gate the
+// namespace's uuid, and SPDK registers no second bdev of one uuid, so a
+// second namespace of one identity would get no gate on any cntlr; two
+// namespaces of one NGUID are one device to a host.
+//
+// The walk is tdNamespaceRef's, nqn_list × ns_list over at most
+// MaxSsCntPerSp keys, and a listed subsystem whose key is gone is an
+// ABORTED for the same reason: the guard cannot be evaluated.
+func devIdentityRef(
+	stm etcdutil.STM,
+	sc *spScope,
+	uuid string,
+	nguid string,
+) (what string, nqn string, nsIdx uint32, found bool, err error) {
+	if uuid == "" && nguid == "" {
+		return "", "", 0, false, nil
+	}
+	for _, listed := range sc.Conf.GetNqnList() {
+		key := model.SubsystemKey(sc.Cid, sc.SpId(), listed)
+		subsystem := &pb.Subsystem{}
+		if !stm.Get(key, subsystem) {
+			return "", "", 0, false,
+				errAborted("subsystem key %q is missing", key)
+		}
+		for _, ns := range subsystem.GetNsList() {
+			if uuid != "" && strings.EqualFold(ns.GetDevUuid(), uuid) {
+				return "dev_uuid", listed, ns.GetNsIdx(), true, nil
+			}
+			if nguid != "" && strings.EqualFold(ns.GetDevNguid(), nguid) {
+				return "dev_nguid", listed, ns.GetNsIdx(), true, nil
+			}
+		}
+	}
+	return "", "", 0, false, nil
+}
+
 // namespaceByIdx locates one namespace of one subsystem, the opening the three
 // namespace updaters share. The returned Namespace points into the returned
 // Subsystem's ns_list, so a caller mutates it and then writes the subsystem
@@ -529,6 +569,10 @@ func (s *Server) UpdateSubsystemHosts(
 // and the id is never reused (architecture.md, Globals: id allocation + shard
 // buckets).
 //
+// A supplied dev_uuid or dev_nguid is compared with every namespace of the
+// pool (devIdentityRef) and refused when one carries it; a generated one is
+// not compared.
+//
 // Both generated identities are minted INSIDE the closure (GW8): they escape
 // the transaction into stored state, so a retried attempt must produce its own
 // values rather than reuse the ones an aborted attempt drew.
@@ -614,6 +658,22 @@ func (s *Server) CreateNamespace(
 			return err
 		} else if found {
 			return errTdOfTransfer(req.GetTdName(), xferName)
+		}
+		// A supplied identity that another namespace of the pool carries
+		// is INVALID_ARGUMENT, the code of a used ns_idx: a namespace is a
+		// field of its subsystem, not a key. Across pools nothing is
+		// compared, since a move between pools makes the destination's
+		// namespace with the source's identity.
+		if what, nqn, nsIdx, found, err := devIdentityRef(stm, sc,
+			req.GetDevUuid(), req.GetDevNguid()); err != nil {
+			return err
+		} else if found {
+			value := req.GetDevUuid()
+			if what == "dev_nguid" {
+				value = req.GetDevNguid()
+			}
+			return errInvalid("%s %s is carried by namespace %d of "+
+				"subsystem %q", what, value, nsIdx, nqn)
 		}
 		devUuid := req.GetDevUuid()
 		if devUuid == "" {

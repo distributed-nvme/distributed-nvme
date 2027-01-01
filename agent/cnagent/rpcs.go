@@ -3,7 +3,6 @@ package cnagent
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -229,14 +228,15 @@ func thinBmWindow(size, sliceCnt, cluster, start, cnt uint64) (uint64,
 // volumeQuiet refuses a has-data read while anything of the pool on the
 // node may still write the volume, as a read then marks clusters written
 // after it as holding no data: a namespace of the request over the volume
-// that is not parked and drained under the held request (the request parks
-// it, the park drained its gate at the request's revision, and the gate
-// fails every IO by the park's own mode, as the reading's parked_drained
-// says); a clone that still copies into the volume; a gate of the pool
-// whose base, open or closed by a suspend, is the volume's lvol in a slice
-// or its stripe, opened for writes, that is no parked and drained
-// namespace's gate (a namespace deleted or pointed at another volume, whose
-// gate the converge has not taken away yet). A listing that did not answer
+// that is not parked and drained under the held request (the pass parks it,
+// parkedNs, cnagent.md CN41; the park drained its gate at the request's
+// revision; and the gate fails every IO by the park's own mode, as the
+// reading's parked_drained says); a clone that still copies into the
+// volume; a gate of the pool whose base, open or closed by a suspend, is the
+// volume's lvol in a slice or its stripe, opened for writes, that is no
+// parked and drained namespace's gate (a namespace deleted or pointed at
+// another volume, whose gate the converge has not taken away yet). A
+// listing that did not answer
 // refuses the read too (Unavailable): it never reads as "nothing writes".
 func (p *pass) volumeQuiet(td *pb.ThinDevice) error {
 	tdId := td.GetTdId()
@@ -256,7 +256,7 @@ func (p *pass) volumeQuiet(td *pb.ThinDevice) error {
 			return status.Errorf(codes.Unavailable, "the gates' listing "+
 				"did not answer")
 		}
-		if !nsParked(p.req, r.ns) || p.st.drained[nsId] != p.req.GetRevision() ||
+		if !p.parkedNs(r.ns) || p.st.drained[nsId] != p.req.GetRevision() ||
 			g == nil || !parkedMode(g) {
 			return refuse("namespace %d (index %d of %s) is not parked and "+
 				"drained, so a host may still write the volume", nsId,
@@ -466,6 +466,15 @@ type inspectLook struct {
 	// noteInfo): by (leg behind, leg ahead), the mirror's key when the
 	// cntlr's passes last saw the first lag the second.
 	behind map[[2]uint64]mirrorKey
+	// The mirror's dry run of the forced start: the group's mirror name,
+	// its lease group, the pool's leg deadline, and the term it is judged
+	// at, the held request's revision (never below its term) plus one: a
+	// lower bound of the term a mark's write gives, and the start's term
+	// test only gets easier with a larger term.
+	mirrorName string
+	leaseGroup string
+	deadlineMs uint32
+	dryTerm    uint64
 }
 
 // Why a member of InspectGrp is not read.
@@ -504,6 +513,10 @@ func (s *CnAgentServer) inspectLook(ctx context.Context,
 		uuids:   map[uint64]string{},
 	}
 	name := p.nf.MirrorName(p.ids.c, p.ids.cn, p.ids.sp, grpId)
+	o := p.mirrorOpts()
+	look.mirrorName, look.leaseGroup = name, o.leaseGroup
+	look.deadlineMs = o.deadlineMs
+	look.dryTerm = max(p.req.GetRevision(), p.req.GetTerm()) + 1
 	st, known := p.probe.Mirror(name)
 	if !known {
 		if st, err = p.probe.RefreshMirror(name); err != nil {
@@ -603,7 +616,9 @@ func (look *inspectLook) read(req *pb.InspectGrpRequest) *pb.InspectGrpReply {
 	return reply
 }
 
-// readMember reads one attached member's superblock slots.
+// readMember reads one attached member's superblock slots. A slot that
+// could not be read is named in read_error, and the superblock is the
+// other slot's when that one holds one.
 func (look *inspectLook) readMember(m *pb.InspectedMember, bdev string) {
 	ans, err := look.s.tgt.DnvMirrorReadSuperblock(look.ctx, bdev)
 	switch {
@@ -612,6 +627,9 @@ func (look *inspectLook) readMember(m *pb.InspectedMember, bdev string) {
 	case unsupportedSb(ans):
 		m.ReadError = inspectNewerSb
 	default:
+		if n, ok := unreadSlot(ans); ok {
+			m.ReadError = fmt.Sprintf("superblock slot %d could not be read", n)
+		}
 		if sb := legSuperblockOf(ans); sb != nil {
 			m.HasSuperblock, m.Superblock = true, sb
 		}
@@ -636,29 +654,39 @@ func sbNewer(a, b *pb.LegSuperblock) bool {
 }
 
 // dryRun is what a forced start of the group from the request's leg and
-// further legs would do, judged from the members' reads by the forced
-// start's loss guard, with no call to the mirror.
+// further legs would do: the primary's own checks, then the mirror's dry
+// run of the start (dnv_mirror_start with dry_run, which decides as the
+// start would and writes nothing), then the forced start's loss guard.
 //
 // Its refusal, which no override passes, is the first of: the group's
 // mirror runs on the node (a forced start is for a group whose mirror
-// cannot start); a given leg is no member of the group; a given leg's
-// superblock is not read, or is none, or is another array's (the mirror's
-// start would refuse the leg).
+// cannot start); a given leg is no member of the group; a given leg is not
+// attached on the node; the mirror's refusal of the start, which the loop
+// of the real forced start does not pass (forcedLegs: the mirror is asked
+// again without a given leg it refuses as removed from the array or of
+// another array, each such leg in refused_leg_list with the mirror's
+// words); the mirror's dry run not answering. The dry run is given what the
+// forced start gives (the given legs' bdevs, force, the group's array UUID,
+// the pool's leg deadline) at the held request's revision plus one, a
+// lower bound of the term the mark's write gives. kept_leg_id_list is the
+// given legs the mirror would keep healthy.
 //
 // Its refusal_list holds, in this order, COPY_TARGET for each given leg
 // that is the new leg of the group's repair or migration (its copy may not
 // have ended), and OLDER_LEG for each member the start leaves out that
-// holds a superblock of the group's array newer than every given leg's,
-// or whose superblock is not read (not attached, a read that failed, no
-// valid slot) and was healthy while a given leg was out: as a given leg's
-// superblock of the array, the group's mirror on the node, or the
-// cntlr's last report of it, names the two (healthyWhileOut). With no
-// given leg's superblock of the array, every left-out member holding one
-// is newer. A left-out member holding another array's superblock holds
-// nothing of this one. Each refusal is marked overridden when the
-// request's override_list names its kind.
+// holds a superblock of the group's array newer than every given leg's
+// (in the slot read, when its other slot was not), or whose superblock is
+// not read (not attached, a read that failed, a slot not read, no valid
+// slot) and was healthy while a given leg was out:
+// as a given leg's superblock of the array, the group's mirror on the
+// node, or the cntlr's last report of it, names the two (healthyWhileOut).
+// With no given leg's superblock of the array, every left-out member
+// holding one is newer. A left-out member holding another array's
+// superblock holds nothing of this one. The given legs are those of the
+// last dry-run call. Each refusal is marked overridden when the request's
+// override_list names its kind.
 // left_out_leg_id_list is every member the start is not given, in the
-// members' order.
+// members' order, the refused legs among them.
 func (look *inspectLook) dryRun(members []*pb.InspectedMember,
 	req *pb.InspectGrpRequest) *pb.ForcedStartDryRun {
 	given := []uint64{req.GetLegId()}
@@ -691,16 +719,12 @@ func (look *inspectLook) dryRun(members []*pb.InspectedMember,
 		case m == nil:
 			refuse("leg %d is no leg of group %d nor the new leg of its "+
 				"repair or migration", id, look.grpId)
-		case m.GetReadError() != "":
-			refuse("the superblock of leg %d is not read: %s", id,
-				m.GetReadError())
-		case !m.GetHasSuperblock():
-			refuse("leg %d carries no valid superblock", id)
-		case look.arraySb(m) == nil:
-			refuse("leg %d carries a superblock of array %s, not of group "+
-				"%d's array %s", id, m.GetSuperblock().GetArrayUuid(),
-				look.grpId, look.uuid)
+		case !m.GetAvailable():
+			refuse("leg %d is %s", id, m.GetReadError())
 		}
+	}
+	if dry.Refusal == "" {
+		given = look.mirrorDryRun(dry, given)
 	}
 	add := func(kind pb.ForcedStartOverride, format string, args ...any) {
 		dry.RefusalList = append(dry.RefusalList, &pb.ForcedStartRefusal{
@@ -732,15 +756,19 @@ func (look *inspectLook) dryRun(members []*pb.InspectedMember,
 			continue
 		}
 		dry.LeftOutLegIdList = append(dry.LeftOutLegIdList, id)
-		if m.GetReadError() == "" && m.GetHasSuperblock() {
+		if m.GetHasSuperblock() {
 			sb := look.arraySb(m)
 			if sb != nil && (newest == nil || sbNewer(sb, newest)) {
 				add(pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG,
 					"leg %d, which the start leaves out, holds a newer "+
 						"superblock (term %d, generation %d) than every leg "+
 						"it is given", id, sb.GetTerm(), sb.GetGeneration())
+				continue
 			}
-			continue
+			// A slot not read may hold a newer superblock than the one read.
+			if m.GetReadError() == "" {
+				continue
+			}
 		}
 		if out, ok := look.healthyWhileOut(id, given, byLeg, uuids,
 			newest); ok {
@@ -750,6 +778,58 @@ func (look *inspectLook) dryRun(members []*pb.InspectedMember,
 		}
 	}
 	return dry
+}
+
+// mirrorDryRun asks the mirror what the forced start of the given legs
+// would decide, through the loop the real forced start runs (forcedLegs),
+// and writes its answer into dry: the legs it refuses by name, the legs it
+// would keep healthy, or the refusal. It answers the legs of the last call.
+func (look *inspectLook) mirrorDryRun(dry *pb.ForcedStartDryRun,
+	given []uint64) []uint64 {
+	idOf := map[string]uint64{}
+	bdevs := make([]string, len(given))
+	for i, id := range given {
+		bdevs[i] = look.bdevs[id]
+		idOf[bdevs[i]] = id
+	}
+	var last *tgt.MirrorStartDryRun
+	var callErr error
+	legs, out, err := forcedLegs(bdevs, func(b []string) error {
+		r, err := look.s.tgt.DnvMirrorStartDryRun(look.ctx,
+			tgt.DnvMirrorStartParams{Name: look.mirrorName, Legs: b,
+				Term: look.dryTerm, LeaseGroup: look.leaseGroup, Force: true,
+				DeadlineMs: look.deadlineMs, UUID: look.uuid})
+		last, callErr = r, err
+		if err != nil {
+			return err
+		}
+		return r.RefusalError()
+	})
+	for _, x := range out {
+		dry.RefusedLegList = append(dry.RefusedLegList,
+			&pb.ForcedStartDryRun_RefusedLeg{LegId: idOf[x.bdev],
+				Text: agent.CutAgentText(x.text)})
+	}
+	ids := make([]uint64, len(legs))
+	for i, b := range legs {
+		ids[i] = idOf[b]
+	}
+	switch {
+	case callErr != nil:
+		dry.Refusal = agent.CutAgentText("the mirror's dry run did not " +
+			"answer: " + callErr.Error())
+	case err != nil:
+		text, _ := tgt.StartRefusal(err)
+		dry.Refusal = agent.CutAgentText("the mirror refuses the start: " +
+			text)
+	default:
+		for _, l := range last.Legs {
+			if l.State == tgt.LegHealthy {
+				dry.KeptLegIdList = append(dry.KeptLegIdList, idOf[l.Bdev])
+			}
+		}
+	}
+	return ids
 }
 
 // healthyWhileOut finds a given leg that was out while leg left was
@@ -1069,36 +1149,9 @@ func ioStatProvisioned(leg *pb.Leg) bool {
 	return len(leg.GetSideList()) > 0
 }
 
-// bdevIoStat reads one bdev's counters; a read that fails carries its
-// error and no counter.
+// bdevIoStat reads one bdev's counters at the call (agent.ReadBdevIoStat);
+// a read that fails carries its error and no counter.
 func (s *CnAgentServer) bdevIoStat(ctx context.Context,
 	bdev string) *pb.BdevIoStat {
-	out := &pb.BdevIoStat{BdevName: bdev}
-	ans, err := s.tgt.BdevGetIostat(ctx, bdev)
-	if err != nil {
-		out.ReadError = agent.CutIoStatError(err.Error())
-		return out
-	}
-	var c *tgt.BdevIoCounters
-	for i := range ans.Bdevs {
-		if ans.Bdevs[i].Name == bdev {
-			c = &ans.Bdevs[i]
-		}
-	}
-	if c == nil {
-		out.ReadError = agent.CutIoStatError(fmt.Sprintf("%s does not list "+
-			"bdev %s", tgt.MethodBdevGetIostat, bdev))
-		return out
-	}
-	out.TickRate = ans.TickRate
-	out.BytesRead, out.NumReadOps = c.BytesRead, c.NumReadOps
-	out.BytesWritten, out.NumWriteOps = c.BytesWritten, c.NumWriteOps
-	out.BytesUnmapped, out.NumUnmapOps = c.BytesUnmapped, c.NumUnmapOps
-	if len(c.IoError) > 0 {
-		var errs map[string]uint32
-		if json.Unmarshal(c.IoError, &errs) == nil && len(errs) > 0 {
-			out.IoError = errs
-		}
-	}
-	return out
+	return agent.ReadBdevIoStat(ctx, s.tgt, bdev)
 }

@@ -36,7 +36,9 @@ S (the leg a dirty load reads through the resync's equalize-before-read). md_ima
 leg, path) writes that leg's metadata mirror data to a file; bsinspect(path, volumes) runs
 the fork's blobstore/spdk/test/lvol/dnv/bsinspect.py (stage: test/lvol/dnv/bsinspect.py)
 "super", "md0" and "chain --name c3-<td>" per volume, and bsinspect_problems() reads their
-key=value lines and exit codes (0 is clean).
+key=value lines and exit codes (0 is clean). crafted_super(cluster_size) is the other way round:
+a super block the tool's "craft" builds with a chosen cluster size and a valid CRC, which a
+case writes where a store's super block would be read (flows_go.crafted_store_image).
 
 RPC answers and process logs. A node's RpcLog keeps results only in its file
 (<case>/rpc-<node>.jsonl): rpc_records(w, node, since) reads them back (a mirror start's
@@ -51,6 +53,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 from . import PYTHON_DIR  # noqa: F401  (sets sys.path)
@@ -68,6 +71,7 @@ RECOVERY_TEXT = 'Performing recovery on blobstore'
 BSINSPECT_REPO = os.path.join('blobstore', 'spdk', 'test', 'lvol', 'dnv', 'bsinspect.py')
 BSINSPECT_STAGE = os.path.join('test', 'lvol', 'dnv', 'bsinspect.py')
 BSINSPECT_TIMEOUT_S = 120.0
+BS_SIGNATURE = b'SPDKBLOB'      # a blobstore super block's first bytes
 
 LegRange = collections.namedtuple('LegRange', 'label offset length')
 LegRange.__doc__ = 'A byte range of a leg (its side on the DN): label, offset, length.'
@@ -445,6 +449,31 @@ def bsinspect(path, volumes=()):
     for v in volumes:
         out['chain'][v] = _run_bsinspect(tool, ['chain', '--img', path, '--name', v])
     return out
+
+
+def crafted_super(cluster_size=0):
+    """A blobstore super block built by bsinspect.py craft (--out, into a temporary file read
+    back): 4096 bytes of a version 3 LVOLSTORE super block with a valid signature and CRC,
+    cluster_size as given (0: a size a load must never divide by) and the tool's consistent
+    defaults for every other field. RuntimeError when the tool is missing, fails or writes
+    something else."""
+    tool = bsinspect_path()
+    if tool is None:
+        raise RuntimeError('bsinspect.py not found in the stage or the tree')
+    with tempfile.TemporaryDirectory(prefix='dnvlab-craft-') as d:
+        path = os.path.join(d, 'super.bin')
+        r = subprocess.run([sys.executable, tool, 'craft', '--out', path, '--cluster-size',
+                            str(int(cluster_size))], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, timeout=BSINSPECT_TIMEOUT_S)
+        if r.returncode != 0:
+            raise RuntimeError('bsinspect.py craft --cluster-size %d: exit %d (%s)'
+                               % (cluster_size, r.returncode, r.stderr.strip()[-2000:]))
+        with open(path, 'rb') as f:
+            block = f.read()
+    if len(block) != BLOCK or block[:len(BS_SIGNATURE)] != BS_SIGNATURE:
+        raise RuntimeError('bsinspect.py craft wrote %d bytes beginning %r, want a %d-byte super '
+                           'block beginning %r' % (len(block), block[:8], BLOCK, BS_SIGNATURE))
+    return block
 
 
 def bsinspect_problems(res, clean=None):

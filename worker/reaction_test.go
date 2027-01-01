@@ -281,6 +281,7 @@ type fakeReactionOps struct {
 	// what lets a drain test reuse a fixture that sets opErr.
 	drainCntlrCnt int
 	drainRepCnt   int
+	drainMigrCnt  int
 	drainGrpCnt   int
 	drainDone     bool
 	drainErr      error
@@ -328,6 +329,11 @@ type fakeReactionOps struct {
 	// model.LatchCopiedClone writes nothing for a clone latched first.
 	latchErr  error
 	latchSkip bool
+	// parentedErr fails the write of a clone's start (CLD15) apart from
+	// opErr, and parentedSkip makes it find the clone parented already, as
+	// model.SetCloneParented writes nothing for a clone written first.
+	parentedErr  error
+	parentedSkip bool
 	// repairErr fails the leg repair ops (AR8) on the repair they name,
 	// ahead of opErr, so a test can refuse the drive step on one repair
 	// while it drives another.
@@ -470,10 +476,12 @@ func (o *fakeReactionOps) handOver(
 	spName string,
 	oldId uint64,
 	newId uint64,
+	now uint64,
 	passed []uint64,
 ) error {
 	return o.record(reactionCall{
-		op: "handover", oldId: oldId, newId: newId, passed: passed,
+		op: "handover", oldId: oldId, newId: newId, now: now,
+		passed: passed,
 	})
 }
 
@@ -526,7 +534,7 @@ func (o *fakeReactionOps) replaceCntlr(
 ) (uint64, error) {
 	err := o.record(reactionCall{
 		op: "replace", oldId: oldId, asPrimary: asPrimary, now: now,
-		legs: []model.Cand{newCn}, spCn: spCnAddrs,
+		legs: []model.Cand{newCn}, spCn: spCnAddrs, passed: passed,
 	})
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -628,12 +636,13 @@ func (o *fakeReactionOps) finishRepair(
 	spId uint64,
 	spName string,
 	repName string,
+	repId uint64,
 	cc *pb.ClusterConf,
 ) (uint64, error) {
 	err := o.recordRepair(reactionCall{
-		op: "finish_repair", repName: repName, cc: cc,
+		op: "finish_repair", repName: repName, repId: repId, cc: cc,
 	})
-	return 0, err
+	return repId, err
 }
 
 func (o *fakeReactionOps) cancelRepair(
@@ -848,11 +857,11 @@ func (o *fakeReactionOps) clearForcedStart(
 		return false, 0, nil
 	}
 	o.spRev++
-	return true, o.spRev, nil
+	return ref.Revision != 0, o.spRev, nil
 }
 
-// The five sp-drain ops (SPD9, SPD15, SPD10, SPD12). They record like every
-// other mutation — wantOps() therefore pins the drain's phase order exactly
+// The five sp-drain ops (SPD9, SPD15, SPD16, SPD10, SPD12). They record like
+// every other mutation — wantOps() therefore pins the drain's phase order exactly
 // as it pins a reaction's — and report the harness's canned counts.
 
 func (o *fakeReactionOps) drainSpCntlrs(
@@ -887,6 +896,24 @@ func (o *fakeReactionOps) drainSpRepairs(
 		cc: cc,
 	})
 	cnt, err := o.drainRepCnt, o.drainErr
+	o.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	return cnt, nil
+}
+
+func (o *fakeReactionOps) drainSpMigrations(
+	ctx context.Context,
+	cid uint64,
+	shard uint32,
+	spId uint64,
+	spName string,
+	cc *pb.ClusterConf,
+) (int, error) {
+	o.mu.Lock()
+	o.calls = append(o.calls, reactionCall{op: "drain_migrations", cc: cc})
+	cnt, err := o.drainMigrCnt, o.drainErr
 	o.mu.Unlock()
 	if err != nil {
 		return 0, err
@@ -949,6 +976,29 @@ func (o *fakeReactionOps) latchCopiedClone(
 		return false, 0, o.latchErr
 	}
 	if o.latchSkip {
+		return false, 0, nil
+	}
+	o.spRev++
+	return true, o.spRev, nil
+}
+
+func (o *fakeReactionOps) setCloneParented(
+	ctx context.Context,
+	cid uint64,
+	spId uint64,
+	spName string,
+	cloneName string,
+	cloneId uint64,
+) (bool, uint64, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.calls = append(o.calls, reactionCall{
+		op: "set_clone_parented", cloneName: cloneName, cloneId: cloneId,
+	})
+	if o.parentedErr != nil {
+		return false, 0, o.parentedErr
+	}
+	if o.parentedSkip {
 		return false, 0, nil
 	}
 	o.spRev++
@@ -1155,8 +1205,10 @@ func (h *reactHarness) pass() {
 // state the pass loads that the info holds no mirror reading of reads
 // running, at the primary's term and forced when the group carries a
 // forced-start mark, with every leg_list leg in a HEALTHY slot, each of
-// those legs with no row of its own reading OK (leg_id_to_leg); each group
-// with no row reads OK.
+// those legs with no row of its own reading OK (leg_id_to_leg); a group
+// with a mark the info names no forced term of reads force-started at the
+// mark's revision (grp_id_to_forced_term), as the report of a primary that
+// acted on the mark; each group with no row reads OK.
 func (h *reactHarness) fillGrpInfo() {
 	h.ops.mu.Lock()
 	state := h.ops.state
@@ -1201,6 +1253,12 @@ func (h *reactHarness) fillGrpInfo() {
 			mirror.Forced = grp.GetForcedStart() != nil
 			if mirror.Forced {
 				mirror.Term = grp.GetForcedStart().GetRevision()
+				if info.GrpIdToForcedTerm == nil {
+					info.GrpIdToForcedTerm = map[uint64]uint64{}
+				}
+				if _, ok := info.GrpIdToForcedTerm[grp.GetGrpId()]; !ok {
+					info.GrpIdToForcedTerm[grp.GetGrpId()] = mirror.Term
+				}
 			}
 			for _, leg := range grp.GetLegList() {
 				if info.LegIdToLeg == nil {
@@ -1292,8 +1350,9 @@ func (h *reactHarness) setGrpInfo(grpId uint64, whole bool, inSync ...uint64) {
 }
 
 // setActed sets the term of a group's mirror reading on the primary and
-// whether it was started with force: a revision of zero names a start with
-// no force.
+// whether it was started with force, and the term the primary reports it
+// force-started the group at (setForcedTerm): a revision of zero names a
+// start with no force, and no forced term.
 func (h *reactHarness) setActed(grpId, revision uint64) {
 	h.t.Helper()
 	info := h.w.cntlrs[reactCntlrA].driver.lastInfo
@@ -1304,6 +1363,28 @@ func (h *reactHarness) setActed(grpId, revision uint64) {
 	}
 	mirror.Forced = revision != 0
 	mirror.Term = revision
+	h.setForcedTerm(grpId, revision)
+}
+
+// setForcedTerm sets the term at which the primary reports that its node
+// force-started the group (grp_id_to_forced_term); zero removes the
+// group's entry, as of a node that never force-started it.
+func (h *reactHarness) setForcedTerm(grpId, term uint64) {
+	h.t.Helper()
+	child, ok := h.w.cntlrs[reactCntlrA]
+	if !ok {
+		h.setPrimaryInfo(reactCntlrA, &pb.CntlrInfo{})
+		child = h.w.cntlrs[reactCntlrA]
+	}
+	info := child.driver.lastInfo
+	if term == 0 {
+		delete(info.GrpIdToForcedTerm, grpId)
+		return
+	}
+	if info.GrpIdToForcedTerm == nil {
+		info.GrpIdToForcedTerm = map[uint64]uint64{}
+	}
+	info.GrpIdToForcedTerm[grpId] = term
 }
 
 // setPrimaryInfo installs the CntlrInfo a cntlr's child last reported (AR1),
@@ -2642,6 +2723,25 @@ func TestReactionGrowNoPrimaryInfo(t *testing.T) {
 	h.dnCands(reactDnC, reactDnD)
 	h.pass()
 	h.wantOps()
+}
+
+// TestReactionGrowAFullStore pins that a full store needs no reaction of its
+// own: a primary's report whose store row is OK with RES_REASON_NO_SPACE
+// and no free cluster (the cn agent's row of a full store, which its gate
+// holds the writes of while it waits for a grow) gets a grow in that pass,
+// as any store past its mark does.
+func TestReactionGrowAFullStore(t *testing.T) {
+	total := reactDataClusters(t, 2)
+	h := newReactHarness(t, reactFixture(t))
+	h.setPool(reactSliceId, pb.ResStatus_RES_STATUS_OK, poolLine(1, 1000, total, total))
+	info := h.w.cntlrs[reactCntlrA].driver.lastInfo
+	info.SliceIdToStore[reactSliceId].Reason = pb.ResReason_RES_REASON_NO_SPACE
+	if info.SliceIdToStoreInfo[reactSliceId].GetFreeClusters() != 0 {
+		t.Fatalf("store %v, want no free cluster", info.SliceIdToStoreInfo[reactSliceId])
+	}
+	h.dnCands(reactDnC, reactDnD)
+	h.pass()
+	h.wantOps("grow")
 }
 
 // TestReactionDataGrowPending pins AR6's stateless pending rule for the DATA
@@ -4170,9 +4270,10 @@ func okStackInfo() *pb.CntlrInfo {
 }
 
 // TestReactionStoreLoadFailedIsNotATrigger pins HL2's shared-state class
-// for a slice whose store does not load: its store row reads
+// for a slice whose store is not valid: its store row reads
 // RES_STATUS_ERROR with RES_REASON_STORE_LOAD_FAILED (a created slice whose
-// load fails, over which the agent never creates a store), every cntlr that
+// base holds no valid store, or holds a store of another name, over which
+// the agent never creates a store), every cntlr that
 // takes the role meets the same store on the same legs, and neither AR5 nor
 // AR7 moves the role for it; the class also holds the volume lvol rows of
 // that slice and the stack of a td whose lvol row there is not OK. An own
@@ -4236,7 +4337,7 @@ func TestReactionStoreLoadFailedIsNotATrigger(t *testing.T) {
 		{"the stack of a td whose lvol row fails in another slice", func(
 			info *pb.CntlrInfo,
 		) {
-			// The td's lvol row in the slice whose store does not load
+			// The td's lvol row in the slice whose store is not valid
 			// reads OK; the one in the other slice is missing: its stripe
 			// is the cntlr's own.
 			info.SliceIdToStore[reactSliceId] = unloaded()

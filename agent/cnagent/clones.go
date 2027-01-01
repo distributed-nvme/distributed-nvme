@@ -71,14 +71,16 @@ const (
 
 // The hydrator's timers: variables so that a test shortens them.
 var (
-	// hydrateCallTimeout bounds one bdev_lvol_hydrate call. It is also the
-	// probe of the source's paths: SPDK's initiator acts on no missed
-	// keep-alive and the CN sets no command timeout, so a call with no
-	// answer within it means a silent path, unless the call's clusters got
-	// mapped meanwhile (a slow source); on a silent path the agent resets
-	// this node's connections to every path of the source.
+	// hydrateCallTimeout bounds one bdev_lvol_hydrate call at the client.
+	// It is also the window of the probe of the source's paths: SPDK's
+	// initiator acts on no missed keep-alive and the CN sets no command
+	// timeout, so a hydrate call that still runs while the clone's source
+	// bdev completes no read for a whole window means a silent path; the
+	// agent then resets this node's connections to every path of the source
+	// (cnagent.md CN53).
 	hydrateCallTimeout = 10 * time.Second
-	// hydrateBackoff is the wait after a call that failed or had no answer.
+	// hydrateBackoff is the wait after a call that failed or had no answer,
+	// and between two looks at a call that still runs.
 	hydrateBackoff = time.Second
 	// hydrateIdle is the wait of a hydrator that found nothing to copy.
 	hydrateIdle = 200 * time.Millisecond
@@ -121,20 +123,47 @@ func sourceFault(ref rowRef, resName, details string) {
 		pb.ResReason_RES_REASON_SOURCE_FAULT)
 }
 
+// cloneSourceUnready reports whether the pass reads the source of clone
+// cloneId, onto volume tdId, as not ready (cnagent.md CN18): the volume's
+// base waits on it (pass.srcWait, step 11), step 6b wrote the clone's source
+// row as a source fault (sourceFault), or the clone's hydrator backs off
+// (cloneHydrateBacksOff), for which step 12b writes that row so.
+func (p *pass) cloneSourceUnready(tdId, cloneId uint64) bool {
+	if p.srcWait[tdId] || p.cloneHydrateBacksOff(cloneId) {
+		return true
+	}
+	ref := p.rows.CloneSource(cloneId)
+	status, _ := ref.Status()
+	return status == pb.ResStatus_RES_STATUS_MISSING &&
+		ref.Reason() == pb.ResReason_RES_REASON_SOURCE_FAULT
+}
+
+// cloneHydrateBacksOff reports whether the hydrator of clone cloneId waits:
+// it backs off after a call that failed or had no answer (the source does
+// not answer as it should), or while a hydrate call of its lvol still runs
+// (stillRuns), whether the source is slow or silent (cloneProgress). It
+// reads the cntlr's memory alone, as a read's test of a wait may (cnagent.md
+// CN63).
+func (p *pass) cloneHydrateBacksOff(cloneId uint64) bool {
+	hs, ok := p.cloneHydrateStatusOf(cloneId)
+	return ok && hs.waiting
+}
+
 // ---------------------------------------------------------------------------
 // Step 6b: the sources and their member views
 // ---------------------------------------------------------------------------
 
-// cloneSources is step 6b (cnagent.md CN18): each clone not detached gets its
-// source controller (one path per source cntlr from clone_id_to_src_paths,
-// multipath, ctrlr_loss -1, reconnect 1, fast_io_fail 1, hostnqn this cntlr's
-// clone-source host NQN) and, over several slices of the pool, its member
-// views; it fills pass.sources and writes the CloneSource rows. It runs before
-// any mirror starts and any store loads, so that a store loaded in mid-clone
-// opens its clone lvols with their source.
+// cloneSources is step 6b (cnagent.md CN18): each clone that needs a source
+// (cloneNeedsNoSource), deleting or not, gets its source controller (one
+// path per source cntlr from clone_id_to_src_paths, multipath, ctrlr_loss -1,
+// reconnect 1, fast_io_fail 1, hostnqn this cntlr's clone-source host NQN)
+// and, over several slices of the pool, its member views; it fills
+// pass.sources and writes the CloneSource rows. It runs before any mirror
+// starts and any store loads, so that a store loaded in mid-clone opens its
+// clone lvols with their source.
 func (p *pass) cloneSources() {
 	for _, c := range clonesOfReq(p.req) {
-		if p.cloneKnownDetached(c) {
+		if p.cloneNeedsNoSource(c) {
 			continue
 		}
 		if srcs, ok := p.cloneSource(c); ok {
@@ -143,35 +172,31 @@ func (p *pass) cloneSources() {
 	}
 }
 
-// cloneKnownDetached reports whether the clone is detached: as the clones'
-// steps keep it, or, when the agent holds no state of the clone (a
-// restart), as the node shows it (cloneDetachedOnNode), which it then
-// keeps.
-func (p *pass) cloneKnownDetached(c *pb.Clone) bool {
-	id := c.GetCloneId()
-	p.st.bgMu.Lock()
-	ci, known := p.st.cloneInfo[id]
-	p.st.bgMu.Unlock()
-	if known {
-		return ci.GetDetached()
+// cloneNeedsNoSource reports whether the clone needs no source: held
+// detached by the clones' steps, or detached on the node
+// (cloneDetachedOnNode: a restart, a detach whose confirming call has not
+// answered yet). It sets nothing: the clone is held detached only by the
+// step that sent every slice's detach in this process (cloneStep,
+// cloneForced; cnagent.md CN52).
+func (p *pass) cloneNeedsNoSource(c *pb.Clone) bool {
+	if cloneDetached(p.st, c.GetCloneId()) {
+		return true
 	}
-	if !p.cloneDetachedOnNode(c) {
-		return false
-	}
-	p.cloneSetInfo(id, func(ci *pb.CntlrInfo_CloneInfo) {
-		ci.Detached = true
-		ci.Hydrated = ci.GetTotal()
-	})
-	return true
+	return p.cloneDetachedOnNode(c)
 }
 
 // cloneDetachedOnNode reports whether every slice's lvol of the clone
 // lists with no external snapshot at the end of its chain: a clone whose
-// detach ended. A store not loaded, an lvol not listed or degraded, or a
-// read that did not answer is no proof; nor, for a clone not latched for
-// deletion, is an lvol that holds no cluster: the lvol of a volume created
-// before its clone, whose parent the volumes step sets (volCloneParent).
+// detach ended. Only a clone whose record says its copy started (parented)
+// or that is latched for deletion can have one: an lvol with no external
+// snapshot under a clone that is neither is a destination never parented,
+// which the volumes step parents or refuses (cnagent.md CN14). A store not
+// loaded, an lvol not listed or degraded, or a read that did not answer is
+// no proof.
 func (p *pass) cloneDetachedOnNode(c *pb.Clone) bool {
+	if !c.GetParented() && !c.GetDeleting() {
+		return false
+	}
 	ids := sliceIds(p.req)
 	if len(ids) == 0 {
 		return false
@@ -194,9 +219,6 @@ func (p *pass) cloneDetachedOnNode(c *pb.Clone) bool {
 		if err != nil || ac.ExternalSnapshot != nil || ac.IsDegraded {
 			return false
 		}
-		if ac.AllocatedClusters == 0 && !c.GetDeleting() {
-			return false
-		}
 	}
 	return true
 }
@@ -206,16 +228,25 @@ func (p *pass) cloneDetachedOnNode(c *pb.Clone) bool {
 // bdevs the clone's lvols are made over, by slice index, once they all
 // stand. The paths are those the request names (the source pool's current
 // cntlrs): a path it no longer names is detached once a named one is
-// attached (dropCloneSrcPaths).
+// attached (dropCloneSrcPaths). While another clone of the node reads the
+// same source subsystem, the clone waits for that one's detach and attaches
+// nothing (cloneSrcWait). A clone whose copy has not started (neither
+// parented nor deleting) and whose source's size is not its volume's is
+// refused (pass.cloneRefused, cnagent.md CN18): no view is made and no lvol
+// gets the source. A deleting clone whose volume the request no
+// longer names is left to the sweep: no row, nothing attached.
 func (p *pass) cloneSource(c *pb.Clone) ([]string, bool) {
 	id, tdId := c.GetCloneId(), c.GetDstTdId()
 	cname := p.nf.CloneSrcCtrlrName(p.ids.c, p.ids.cn, p.ids.sp, tdId)
 	bname := p.nf.CloneSrcBdevName(p.ids.c, p.ids.cn, p.ids.sp, tdId,
 		c.GetSrcNsIdx())
 	row := p.rows.CloneSource(id)
-	if tdOf(p.req, tdId) == nil {
-		row.Err(cname, fmt.Sprintf("the clone's volume "+common.IdKeyFmt+
-			" is not in the request", tdId))
+	td := tdOf(p.req, tdId)
+	if td == nil {
+		if !c.GetDeleting() {
+			row.Err(cname, fmt.Sprintf("the clone's volume "+common.IdKeyFmt+
+				" is not in the request", tdId))
+		}
 		return nil, false
 	}
 	host := p.nf.CloneSrcHostNqn(p.ids.c, p.ids.sp, p.ids.cntlr)
@@ -230,6 +261,10 @@ func (p *pass) cloneSource(c *pb.Clone) ([]string, bool) {
 			return nil, false
 		}
 	}
+	if why := p.cloneSrcWait(c, cname, bname, ctrl); why != "" {
+		sourceFault(row, cname, why)
+		return nil, false
+	}
 	have := cloneCtrlrPaths(ctrl)
 	var failed []string
 	tried := false
@@ -238,20 +273,21 @@ func (p *pass) cloneSource(c *pb.Clone) ([]string, bool) {
 			continue
 		}
 		tried = true
-		_, err := p.tgt.BdevNvmeAttachController(p.ctx,
-			tgt.BdevNvmeAttachControllerParams{
-				Name:                 cname,
-				Trtype:               strings.ToUpper(tr.GetTrType()),
-				Adrfam:               strings.ToUpper(tr.GetAdrFam()),
-				Traddr:               tr.GetTrAddr(),
-				Trsvcid:              tr.GetTrSvcId(),
-				Subnqn:               c.GetSrcNqn(),
-				Hostnqn:              host,
-				Multipath:            tgt.NvmeMultipathMultipath,
-				CtrlrLossTimeoutSec:  tgt.Ptr(int32(cloneSrcCtrlrLossSec)),
-				ReconnectDelaySec:    tgt.Ptr(uint32(cloneSrcReconnectSec)),
-				FastIoFailTimeoutSec: tgt.Ptr(uint32(cloneSrcFastIoFailSec)),
-			})
+		err := p.cloneAttach(tr, tgt.BdevNvmeAttachControllerParams{
+			Name:                    cname,
+			Trtype:                  strings.ToUpper(tr.GetTrType()),
+			Adrfam:                  strings.ToUpper(tr.GetAdrFam()),
+			Traddr:                  tr.GetTrAddr(),
+			Trsvcid:                 tr.GetTrSvcId(),
+			Subnqn:                  c.GetSrcNqn(),
+			Hostnqn:                 host,
+			Hostaddr:                p.s.hostaddrFor(tr.GetAdrFam()),
+			Multipath:               tgt.NvmeMultipathMultipath,
+			CtrlrLossTimeoutSec:     tgt.Ptr(int32(cloneSrcCtrlrLossSec)),
+			ReconnectDelaySec:       tgt.Ptr(uint32(cloneSrcReconnectSec)),
+			FastIoFailTimeoutSec:    tgt.Ptr(uint32(cloneSrcFastIoFailSec)),
+			FabricsConnectTimeoutUs: p.connectTimeoutUs(),
+		})
 		if err != nil && !tgt.IsErrno(err, syscall.EALREADY) {
 			failed = append(failed, fmt.Sprintf("%s: %v",
 				cloneEndpoint(tr.GetTrAddr(), tr.GetTrSvcId()), err))
@@ -286,10 +322,15 @@ func (p *pass) cloneSource(c *pb.Clone) ([]string, bool) {
 		sourceFault(row, cname, why+note)
 		return nil, false
 	}
+	if why := cloneSourceSizeRefusal(c, td, b); why != "" {
+		p.cloneRefused[id] = why
+		row.ErrReason(cname, why, pb.ResReason_RES_REASON_CLONE_REFUSED)
+		return nil, false
+	}
 	srcs := []string{bname}
 	if n := len(sliceIds(p.req)); n > 1 {
 		var ok bool
-		if srcs, ok = p.cloneViews(row, c, bname, n); !ok {
+		if srcs, ok = p.cloneViews(row, c, td, bname, n); !ok {
 			return nil, false
 		}
 	}
@@ -297,6 +338,85 @@ func (p *pass) cloneSource(c *pb.Clone) ([]string, bool) {
 		"source %s, %d paths%s", c.GetSrcNqn(), len(cloneCtrlrPaths(
 			cloneCtrlrNow(p.probe, cname))), note), pb.ResReason_RES_REASON_NONE)
 	return srcs, true
+}
+
+// cloneAttach attaches one path of a clone's source controller (params),
+// tr being the path the request names. A path to this node's own listener,
+// a transfer subsystem of this process that a cntlr of the source pool on
+// this node serves, is attached under the node's selfPathMu, so that it
+// never lands between a namespace change's look for such paths and the
+// change (nsChange; cnagent.md CN16).
+func (p *pass) cloneAttach(tr *pb.NvmeTrConf,
+	params tgt.BdevNvmeAttachControllerParams) error {
+	if p.isOwnTrid(tgt.NvmeTrid{Trtype: tr.GetTrType(), Traddr: tr.GetTrAddr(),
+		Trsvcid: tr.GetTrSvcId()}) {
+		p.s.selfPathMu.Lock()
+		defer p.s.selfPathMu.Unlock()
+	}
+	_, err := p.tgt.BdevNvmeAttachController(p.ctx, params)
+	return err
+}
+
+// cloneSrcWait is why clone c waits for its source on this node, "" when
+// it does not: another clone-source controller of the node, of any pool,
+// reads the clone's source subsystem (cloneSrcReader) and the clone's own
+// controller, cname, holds no source bdev, bname. One controller node reads
+// a source subsystem for one clone at a time (cnagent.md, Known limits):
+// every controller of a dnv_tgt connects under the process's one Host ID,
+// which a source target that restricts hosts per listener admits once, and
+// a second controller's namespace bdev would carry the identity the first
+// one's holds, which SPDK registers once. A controller of its own that holds
+// no source bdev beside such a reader is detached: it reads nothing and
+// would never get the bdev once the reader goes. It answers the wait's text
+// for the source row, which the worker reads as a wait on the source.
+func (p *pass) cloneSrcWait(c *pb.Clone, cname, bname string,
+	own *tgt.NvmeController) string {
+	reader := p.cloneSrcReader(c.GetSrcNqn(), cname)
+	if reader == "" {
+		return ""
+	}
+	why := "another clone of this node reads the source (" + reader +
+		"): this one waits for its detach"
+	if own == nil {
+		return why
+	}
+	if b, known := p.probe.Bdev(bname); !known || b != nil {
+		return ""
+	}
+	if _, gone := p.cloneSrcDetach(cname, false); !gone {
+		return why + "; its own controller " + cname + " is not detached yet"
+	}
+	return why
+}
+
+// cloneSrcReader names a clone-source controller (kind c7) of the node,
+// other than cname and of any pool, one of whose paths reads the subsystem
+// srcNqn; "" when the node lists none or its controllers' listing did not
+// answer.
+func (p *pass) cloneSrcReader(srcNqn, cname string) string {
+	names, err := p.probe.CtrlrNames()
+	if err != nil {
+		return ""
+	}
+	for _, name := range names {
+		if name == cname {
+			continue
+		}
+		if n, ok := common.ParseObjName(name); !ok ||
+			n.Kind != common.ObjKindCnCloneSrc {
+			continue
+		}
+		ctrl, _ := p.probe.Ctrlr(name)
+		if ctrl == nil {
+			continue
+		}
+		for _, x := range ctrl.Ctrlrs {
+			if x.Trid.Subnqn == srcNqn {
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 // dropCloneSrcPaths detaches each path of the clone source controller
@@ -402,9 +522,11 @@ func cloneEndpoint(addr, port string) string {
 // term (common.ViewUuid), which the clone's lvol of slice index i keeps as
 // its external snapshot. A view of the name over another source or
 // geometry is an error, not touched. It answers the views by slice index,
-// once all stand.
-func (p *pass) cloneViews(row rowRef, c *pb.Clone, bname string,
-	n int) ([]string, bool) {
+// once all stand and, for a clone whose copy has not started, each is the
+// size of the volume's lvol in a slice (else the clone is refused,
+// pass.cloneRefused).
+func (p *pass) cloneViews(row rowRef, c *pb.Clone, td *pb.ThinDevice,
+	bname string, n int) ([]string, bool) {
 	tdId := c.GetDstTdId()
 	unit := p.req.GetBdevConf().GetStripeConf().GetUnit()
 	out := make([]string, n)
@@ -444,7 +566,67 @@ func (p *pass) cloneViews(row rowRef, c *pb.Clone, bname string,
 		p.probe.NoteView(vname, st)
 		p.probe.RefreshBdev(vname)
 	}
-	return out, ok
+	if !ok {
+		return out, false
+	}
+	views := make([]*tgt.StripeStatus, n)
+	for i, vname := range out {
+		views[i], _ = p.probe.View(vname)
+	}
+	if why := cloneViewSizeRefusal(c, td, out, views); why != "" {
+		p.cloneRefused[c.GetCloneId()] = why
+		row.ErrReason(p.nf.CloneSrcCtrlrName(p.ids.c, p.ids.cn, p.ids.sp, tdId),
+			why, pb.ResReason_RES_REASON_CLONE_REFUSED)
+		return out, false
+	}
+	return out, true
+}
+
+// cloneNotStarted reports whether the clone's copy has not started: its
+// record carries neither parented nor deleting. Only such a clone is
+// refused (cnagent.md CN14, CN18).
+func cloneNotStarted(c *pb.Clone) bool {
+	return !c.GetParented() && !c.GetDeleting()
+}
+
+// cloneSizeRefused ends the text of a size refusal.
+const cloneSizeRefused = ": the clone is not started; delete it " +
+	"(DeleteClone with force)"
+
+// cloneSourceSizeRefusal is why a clone whose copy has not started is
+// refused for its source bdev b, whose size is not its volume's; "" when
+// it is, or when the clone's copy started.
+func cloneSourceSizeRefusal(c *pb.Clone, td *pb.ThinDevice,
+	b *tgt.Bdev) string {
+	if !cloneNotStarted(c) || b == nil {
+		return ""
+	}
+	size := b.NumBlocks * uint64(b.BlockSize)
+	if size == td.GetSize() {
+		return ""
+	}
+	return fmt.Sprintf("source size differs: the source %s is %d bytes, the "+
+		"volume %d bytes", b.Name, size, td.GetSize()) + cloneSizeRefused
+}
+
+// cloneViewSizeRefusal is why a clone whose copy has not started is
+// refused for a member view (names, views: by slice index; a view not
+// listed is skipped) whose size is not that of the volume's lvol in a
+// slice; "" when none differs, or when the clone's copy started.
+func cloneViewSizeRefusal(c *pb.Clone, td *pb.ThinDevice, names []string,
+	views []*tgt.StripeStatus) string {
+	if !cloneNotStarted(c) || len(views) == 0 {
+		return ""
+	}
+	want := td.GetSize() / uint64(len(views))
+	for i, v := range views {
+		if v != nil && v.Size != want {
+			return fmt.Sprintf("source size differs: view %s is %d bytes, "+
+				"the volume's lvol %d bytes", names[i], v.Size, want) +
+				cloneSizeRefused
+		}
+	}
+	return ""
 }
 
 // cloneViewDiffers is how a view differs from member index of a stripe of
@@ -483,7 +665,9 @@ func cloneViewDiffers(v *tgt.StripeStatus, bname string, n, index int,
 // term's lease; one whose level keeps no base releases a base it has. The
 // listener's group is inaccessible on a standby (kept as a release in HOLD
 // left it), and on a primary whose term is not served or whose level keeps no
-// optimized listener: step 14 optimizes it (optimizeTransfers).
+// optimized listener: step 14 optimizes it (optimizeTransfers). The listener
+// and the hosts come only once the namespace stands, so that no controller
+// is connected when the namespace is added (nsChange).
 func (p *pass) transferSide(primary bool) {
 	if !p.layers.has(layerSubsystem) {
 		return
@@ -513,6 +697,7 @@ func (p *pass) xferSide(x *pb.Transfer, primary bool, begin *time.Time) {
 		common.NvmeModel); !ok {
 		return
 	}
+	stands := false
 	if p.layers.has(layerNamespaces) {
 		spec := gateSpec{name: gname, numBlocks: td.GetSize() / common.BlockSize,
 			uuid: common.XferGateUuid(p.ids.c, p.ids.sp, id), lease: primary,
@@ -522,11 +707,16 @@ func (p *pass) xferSide(x *pb.Transfer, primary bool, begin *time.Time) {
 				p.releaseGate(gname, 0)
 			}
 			uuid, nguid := common.XferNsIdentity(p.ids.c, p.ids.sp, id)
-			p.ensureNamespace(nsRow, nqn, gname, xferNsid, uuid, nguid)
+			stands = p.ensureNamespace(nsRow, nqn, gname, xferNsid, uuid, nguid)
 		}
 	}
-	p.ensureListener(ssRow, nqn)
-	p.ensureHosts(ssRow, nqn, xferHosts(p.req, x), begin)
+	if stands {
+		// No listener and no host before the namespace stands: a namespace
+		// added under a connected controller sends it a namespace-change
+		// notice, which an SPDK host waits on (cnagent.md CN16, CN17).
+		p.ensureListener(ssRow, nqn)
+		p.ensureHosts(ssRow, nqn, xferHosts(p.req, x), begin)
+	}
 	held := !primary && !p.lost &&
 		p.req.GetRelease() == pb.ReleaseMode_RELEASE_MODE_HOLD
 	if !held && (!primary || !p.layers.has(layerOptimized) || !p.servedNow()) {
@@ -615,8 +805,15 @@ func (p *pass) xferAttach(x *pb.Transfer) {
 	}
 	base := p.bases[td.GetTdId()]
 	if base == "" {
-		noteRow(row, gname, pb.ResStatus_RES_STATUS_PENDING, fmt.Sprintf(
-			"volume "+common.IdKeyFmt+" not ready: no base", td.GetTdId()))
+		// noteRow's rule (a row step 4 wrote at this status or a worse one
+		// stays), with RES_REASON_SOURCE_FAULT when the volume's base waits
+		// on a clone's source not ready (pass.srcWait).
+		if cur, ok := row.Status(); !ok ||
+			worse(pb.ResStatus_RES_STATUS_PENDING, cur) {
+			row.PendingReason(gname, fmt.Sprintf("volume "+common.IdKeyFmt+
+				" not ready: no base", td.GetTdId()),
+				p.srcWaitReason(td.GetTdId()))
+		}
 		return
 	}
 	g, err := p.probe.RefreshGate(gname)
@@ -626,6 +823,7 @@ func (p *pass) xferAttach(x *pb.Transfer) {
 	}
 	if g.State == tgt.GateSuspended && p.st.barriers[gname] {
 		row.Pending(gname, "in this agent's snapshot barrier")
+		p.waitGate("gate/"+gname, gname, g.State)
 		return
 	}
 	if g.Mode.Mode == tgt.GateModePass {
@@ -634,6 +832,7 @@ func (p *pass) xferAttach(x *pb.Transfer) {
 			return
 		}
 	}
+	held := false
 	switch g.State {
 	case tgt.GateNoBase:
 		err = p.tgt.DnvGateAttach(p.ctx, tgt.DnvGateAttachParams{
@@ -658,11 +857,7 @@ func (p *pass) xferAttach(x *pb.Transfer) {
 				baseName(g.Base), base))
 			return
 		}
-		if _, err := p.tgt.DnvGateResume(p.ctx, tgt.DnvGateResumeParams{
-			Name: gname}); err != nil {
-			row.Failed(gname, fmt.Sprintf("resume the hold: %v", err))
-			return
-		}
+		held = true
 	case tgt.GateActive:
 		if !p.baseMatches(g.Base, base) {
 			row.Err(gname, fmt.Sprintf("active on %s, want %s: not touched",
@@ -671,24 +866,16 @@ func (p *pass) xferAttach(x *pb.Transfer) {
 		}
 	default:
 		row.Pending(gname, "state "+g.State)
+		p.waitGate("gate/"+gname, gname, g.State)
 		return
 	}
-	if g, err = p.probe.RefreshGate(gname); err != nil || g == nil {
-		row.Failed(gname, fmt.Sprintf("not listed: %v", err))
+	if g, err = p.gateEndHold(gname, held, tgt.GateModeFailWrites); err != nil {
+		row.Failed(gname, err.Error())
 		return
-	}
-	if g.Mode.Mode != tgt.GateModeFailWrites || g.Mode.By == gateModeByDeadline {
-		if err := p.setGateMode(gname, tgt.GateModeFailWrites); err != nil {
-			row.Failed(gname, fmt.Sprintf("mode fail_writes: %v", err))
-			return
-		}
-		if g, err = p.probe.RefreshGate(gname); err != nil || g == nil {
-			row.Failed(gname, fmt.Sprintf("not listed: %v", err))
-			return
-		}
 	}
 	if g.State != tgt.GateActive {
 		row.Pending(gname, "state "+g.State+" after the attach")
+		p.waitGate("gate/"+gname, gname, g.State)
 	}
 }
 
@@ -741,7 +928,12 @@ func (p *pass) clones() {
 	}
 }
 
-// cloneStep is step 12b for one clone.
+// cloneStep is step 12b for one clone, at every level that keeps the
+// stores: a clone latched for deletion goes to its forced detach
+// (cloneForced); a refused clone (pass.cloneRefused) starts nothing; any
+// other reports whether its copy started (CloneInfo.parented) and hydrates
+// at a level that keeps the hydrators, and is detached once hydrated and
+// once its record says its copy started (Clone.parented, cnagent.md CN52).
 func (p *pass) cloneStep(c *pb.Clone) {
 	id, tdId := c.GetCloneId(), c.GetDstTdId()
 	task := bgName(p.key, cloneHydratorName(id))
@@ -758,13 +950,27 @@ func (p *pass) cloneStep(c *pb.Clone) {
 	p.cloneSetInfo(id, func(ci *pb.CntlrInfo_CloneInfo) {
 		ci.Degraded = degraded
 	})
-	if p.bases[tdId] == "" {
+	if c.GetDeleting() {
+		p.cloneForced(c)
+		return
+	}
+	if p.cloneRefused[id] != "" {
+		p.s.bg.stop(task)
+		return
+	}
+	if parented := c.GetParented() || p.cloneLvolsParented(tdId); parented {
+		p.cloneSetInfo(id, func(ci *pb.CntlrInfo_CloneInfo) {
+			ci.Parented = true
+		})
+	}
+	if !p.layers.has(layerHydrate) || p.bases[tdId] == "" {
 		p.s.bg.stop(task)
 		return
 	}
 	h := p.cloneHydratorOf(id)
 	jobs := h.jobsFor(p, c, td)
-	h.set(jobs, p.req.GetCloneIdToSrcPaths()[id].GetNvmeTrConfList(),
+	h.set(jobs, p.nf.CloneSrcBdevName(p.ids.c, p.ids.cn, p.ids.sp, tdId,
+		c.GetSrcNsIdx()), p.req.GetCloneIdToSrcPaths()[id].GetNvmeTrConfList(),
 		c.GetHydrateConf())
 	p.s.bg.start(task, p.s.rootCtx, h.run)
 	cname := p.nf.CloneSrcCtrlrName(p.ids.c, p.ids.cn, p.ids.sp, tdId)
@@ -775,11 +981,21 @@ func (p *pass) cloneStep(c *pb.Clone) {
 		p.cloneProgress(row, cname, id, st)
 		return
 	}
+	if !c.GetParented() {
+		// The detach needs the record of the clone's start: the worker
+		// writes it from CloneInfo.parented, and that write brings the next
+		// request.
+		cloneNote(row, cname, pb.ResStatus_RES_STATUS_OK, "hydrated: the "+
+			"detach waits for the record of the clone's start",
+			pb.ResReason_RES_REASON_NONE)
+		return
+	}
 	// No hydrate call in flight during the detach: it refuses a busy lvol.
 	p.s.bg.stop(task)
-	if !p.cloneDetach(c, jobs, mutant) {
+	if !p.cloneDetach(c, jobs, mutant, false) {
 		p.sweep.Fail(fmt.Sprintf("clone "+common.IdKeyFmt, id),
 			errCloneDetachWaits)
+		p.waitCloneDetach(id)
 		return
 	}
 	p.cloneSetInfo(id, func(ci *pb.CntlrInfo_CloneInfo) {
@@ -787,7 +1003,85 @@ func (p *pass) cloneStep(c *pb.Clone) {
 		ci.Hydrated = ci.GetTotal()
 	})
 	p.event("clone_detached", slog.String("td",
-		fmt.Sprintf(common.IdKeyFmt, tdId)))
+		fmt.Sprintf(common.IdKeyFmt, tdId)), slog.Bool("forced", false))
+	p.cloneDropSource(c)
+}
+
+// cloneLvolsParented reports whether every slice's store is up and lists
+// the volume's lvol as an esnap clone: the clone's copy started
+// (CloneInfo.parented). The volumes step reads the store again after each
+// parent it sets.
+func (p *pass) cloneLvolsParented(tdId uint64) bool {
+	ids := sliceIds(p.req)
+	if len(ids) == 0 {
+		return false
+	}
+	for _, sid := range ids {
+		lvols, ok := p.cloneStoreLvols(sid)
+		if !ok {
+			return false
+		}
+		if lv := lvols[p.volAlias(sid, tdId)]; lv == nil || !lv.IsEsnapClone {
+			return false
+		}
+	}
+	return true
+}
+
+// cloneStoreLvols are the lvols the probe lists in slice sliceId's store;
+// false when the store is not up or its lvols did not list.
+func (p *pass) cloneStoreLvols(sliceId uint64) (map[string]*tgt.Lvol, bool) {
+	lvs := p.nf.SliceStoreName(p.ids.c, p.ids.sp, sliceId)
+	if st, known := p.probe.Store(lvs); !known || st == nil {
+		return nil, false
+	}
+	lvols, err := p.probe.Lvols(lvs)
+	return lvols, err == nil
+}
+
+// cloneForced is step 12b for a clone latched for deletion (cnagent.md
+// CN52): its hydrator stopped (after its call in flight), then every slice's
+// lvol detached from the source with no final check, under the suspend of
+// every gate that reads it (cloneDetach, forced): the volume keeps the
+// clusters copied and reads zeros in the others. Then, as after a normal
+// detach, the clone is held detached and its views and source go. A slice
+// whose store is not up, or whose lvols do not list, waits (the store's rows
+// say why); a slice whose lvol is not listed needs nothing; a degraded lvol
+// waits for its source and the re-stack (store.go), which SPDK needs to
+// detach it.
+func (p *pass) cloneForced(c *pb.Clone) {
+	id, tdId := c.GetCloneId(), c.GetDstTdId()
+	p.s.bg.stop(bgName(p.key, cloneHydratorName(id)))
+	cname := p.nf.CloneSrcCtrlrName(p.ids.c, p.ids.cn, p.ids.sp, tdId)
+	row := p.rows.CloneSource(id)
+	var jobs []cloneJob
+	for _, sid := range cloneSlicesByIdx(p.req) {
+		lvols, ok := p.cloneStoreLvols(sid)
+		if !ok {
+			return
+		}
+		alias := p.volAlias(sid, tdId)
+		lv := lvols[alias]
+		switch {
+		case lv == nil:
+			continue
+		case p.volDegraded(alias, lv):
+			sourceFault(row, cname, "forced detach waits: "+alias+" is "+
+				"degraded: its source was missing when the store loaded")
+			return
+		}
+		jobs = append(jobs, cloneJob{alias: alias})
+	}
+	if !p.cloneDetach(c, jobs, true, true) {
+		p.sweep.Fail(fmt.Sprintf("clone "+common.IdKeyFmt, id),
+			errCloneDetachWaits)
+		return
+	}
+	p.cloneSetInfo(id, func(ci *pb.CntlrInfo_CloneInfo) {
+		ci.Detached = true
+	})
+	p.event("clone_detached", slog.String("td",
+		fmt.Sprintf(common.IdKeyFmt, tdId)), slog.Bool("forced", true))
 	p.cloneDropSource(c)
 }
 
@@ -800,7 +1094,9 @@ func cloneHydratorName(cloneId uint64) string {
 // cloneProgress writes a hydrating clone's source row: OK with the copy's
 // progress while its calls go through, MISSING with
 // RES_REASON_SOURCE_FAULT while the hydrator backs off after a call that
-// failed or had no answer (the source does not answer as it should).
+// failed or had no answer (the source does not answer as it should), or
+// while one still runs (its last error says that a hydrate call still runs
+// and, at the look that judges the source, whether it is slow or silent).
 func (p *pass) cloneProgress(row rowRef, cname string, id uint64,
 	st cloneHydrateStatus) {
 	p.st.bgMu.Lock()
@@ -858,128 +1154,248 @@ func (p *pass) cloneDegraded(tdId uint64) bool {
 // the gates resumed after. A gate whose suspend reached its deadline
 // passes IO again, and a read of a hole in flight would still use the
 // channel the detach destroys: the detach stops before the next slice and
-// the rest goes in a later pass. A slice detached already (a detach cut
-// short) is skipped. It reports whether every slice is detached; with
-// unchecked (the mutant) the final check is skipped.
-func (p *pass) cloneDetach(c *pb.Clone, jobs []cloneJob, unchecked bool) bool {
-	tdId := c.GetDstTdId()
+// the rest goes in a later pass. A slice that lists no external snapshot
+// (a detach cut short, or one whose metadata write failed and left the
+// detach in memory alone) gets one confirming call with no parent, outside
+// any suspend, unless its detach answered in this process
+// (cntlrState.detachOk): the call writes a blob the failed detach left
+// dirty. A slice that is a clone of a snapshot needs none: the snapshot's
+// take wrote its metadata. It reports whether every slice's detach
+// answered with no error in this process; with unchecked (the mutant, the
+// forced detach) the final check's "has-data cluster not mapped" is
+// skipped. forced is a clone latched for deletion's detach (cloneForced):
+// its rows say so, and a read of its lvols that answers busy (a hydrate
+// call that runs on in dnv_tgt) or a suspend that reaches its timeout (a
+// read in flight to the source) resets this node's connections to the
+// source (cloneResetSource), which fails the call or the read in flight.
+func (p *pass) cloneDetach(c *pb.Clone, jobs []cloneJob, unchecked,
+	forced bool) bool {
+	id, tdId := c.GetCloneId(), c.GetDstTdId()
 	cname := p.nf.CloneSrcCtrlrName(p.ids.c, p.ids.cn, p.ids.sp, tdId)
-	row := p.rows.CloneSource(c.GetCloneId())
-	probs, unmapped, esnaps := p.cloneFinalCheck(jobs)
+	row := p.rows.CloneSource(id)
+	lead := ""
+	if forced {
+		lead = "forced detach: "
+	}
+	probs, unmapped, plain, esnaps, busy := p.cloneFinalCheck(jobs)
 	if !unchecked {
 		probs = append(probs, unmapped...)
 	}
 	if len(probs) > 0 {
-		row.Pending(cname, "not detached, the final check found: "+
+		row.Pending(cname, lead+"not detached, the final check found: "+
 			strings.Join(probs, "; "))
-		return false
-	}
-	if len(esnaps) == 0 {
-		row.Ok(cname, "detached: no slice reads its source")
-		return true
-	}
-	gates, err := p.cloneGatesReading(tdId)
-	if err != nil {
-		row.Pending(cname, fmt.Sprintf("detach waits: the gates' listing: %v",
-			err))
+		if forced && busy {
+			p.cloneResetSource(c, "a read of the clone's lvols answered busy")
+		}
 		return false
 	}
 	var suspended []string
-	resumeAll := func() {
-		for _, g := range suspended {
-			p.cloneResume(row, cname, g)
+	if len(esnaps) > 0 {
+		gates, err := p.cloneGatesReading(tdId)
+		if err != nil {
+			row.Pending(cname, fmt.Sprintf("%sdetach waits: the gates' "+
+				"listing: %v", lead, err))
+			return false
+		}
+		resumeAll := func() {
+			for _, g := range suspended {
+				p.cloneResume(row, cname, g, "the detach")
+			}
+		}
+		for _, gname := range gates {
+			g, _ := p.probe.Gate(gname)
+			if g == nil || g.State != tgt.GateActive && g.State != tgt.GateHeld {
+				continue
+			}
+			_, err := p.tgt.DnvGateSuspend(p.ctx, tgt.DnvGateSuspendParams{
+				Name: gname, DeadlineMs: cloneDetachDeadlineMs,
+				Action: tgt.GateActionResume})
+			if err != nil {
+				p.probe.RefreshGate(gname)
+				resumeAll()
+				msg := fmt.Sprintf("%ssuspend of gate %s for the detach: %v",
+					lead, gname, err)
+				if tgt.IsErrno(err, syscall.ETIMEDOUT, syscall.EBUSY) ||
+					tgt.IsNoAnswer(err) {
+					row.Pending(cname, msg)
+				} else {
+					row.Err(cname, msg)
+				}
+				if forced && tgt.IsErrno(err, syscall.ETIMEDOUT) {
+					p.cloneResetSource(c, "the suspend of gate "+gname+
+						" reached its timeout")
+				}
+				return false
+			}
+			suspended = append(suspended, gname)
+		}
+		ok := true
+		for _, alias := range slices.Sorted(maps.Keys(esnaps)) {
+			var reopened []string
+			for _, g := range suspended {
+				gs, err := p.probe.RefreshGate(g)
+				if err != nil || gs == nil || gs.State != tgt.GateSuspended {
+					reopened = append(reopened, g)
+				}
+			}
+			if len(reopened) > 0 {
+				row.Pending(cname, fmt.Sprintf("%sdetach stopped before %s: "+
+					"gates %s no longer suspended; the rest in a later pass",
+					lead, alias, strings.Join(reopened, ", ")))
+				ok = false
+				break
+			}
+			err := p.tgt.BdevLvolDetachParentBdev(p.ctx,
+				tgt.BdevLvolDetachParentBdevParams{Name: alias,
+					Parent: esnaps[alias]})
+			if err != nil {
+				msg := fmt.Sprintf("%sdetach %s from %s: %v", lead, alias,
+					esnaps[alias], err)
+				if tgt.IsErrno(err, syscall.EBUSY) || tgt.IsNoAnswer(err) {
+					row.Pending(cname, msg)
+				} else {
+					row.Err(cname, msg)
+				}
+				ok = false
+				break
+			}
+			p.noteDetachOk(id, alias)
+		}
+		resumeAll()
+		if !ok {
+			return false
 		}
 	}
-	for _, gname := range gates {
-		g, _ := p.probe.Gate(gname)
-		if g == nil || g.State != tgt.GateActive && g.State != tgt.GateHeld {
+	if !p.cloneConfirmDetach(c, row, cname, lead, plain) {
+		return false
+	}
+	for _, j := range jobs {
+		if !p.st.detachOk[id][j.alias] {
+			return false
+		}
+	}
+	if len(esnaps) == 0 {
+		cloneNote(row, cname, pb.ResStatus_RES_STATUS_OK, lead+"detached: no "+
+			"slice reads its source", pb.ResReason_RES_REASON_NONE)
+	} else {
+		cloneNote(row, cname, pb.ResStatus_RES_STATUS_OK, fmt.Sprintf(
+			"%sdetached (%d slices; gates suspended around it: %s)", lead,
+			len(esnaps), strings.Join(suspended, ", ")),
+			pb.ResReason_RES_REASON_NONE)
+	}
+	return true
+}
+
+// noteDetachOk records that the detach of the clone's lvol alias answered
+// with no error in this process (cntlrState.detachOk). Converge passes
+// alone write it, under the cntlr's object lock.
+func (p *pass) noteDetachOk(cloneId uint64, alias string) {
+	if p.st.detachOk == nil {
+		p.st.detachOk = map[uint64]map[string]bool{}
+	}
+	if p.st.detachOk[cloneId] == nil {
+		p.st.detachOk[cloneId] = map[string]bool{}
+	}
+	p.st.detachOk[cloneId][alias] = true
+}
+
+// cloneConfirmDetach sends the confirming detach of each slice's lvol of
+// plain (no external snapshot listed) whose detach has not answered in this
+// process: bdev_lvol_detach_parent_bdev with no parent, which writes a
+// blob a failed detach left dirty and writes nothing to one that is clean.
+// An lvol that lists is_clone (a clone of a hidden snapshot) is marked with
+// no call: the blobstore refuses it, and the snapshot's take wrote its
+// metadata; so is a thick lvol, which no detach left (an esnap clone is
+// thin) and which the blobstore refuses too. It reports whether every call
+// answered with no error; the first that did not writes the row (pending
+// for EBUSY and for no answer, an error otherwise) and ends it.
+func (p *pass) cloneConfirmDetach(c *pb.Clone, row rowRef, cname, lead string,
+	plain []string) bool {
+	id := c.GetCloneId()
+	for _, alias := range plain {
+		if p.st.detachOk[id][alias] {
 			continue
 		}
-		_, err := p.tgt.DnvGateSuspend(p.ctx, tgt.DnvGateSuspendParams{
-			Name: gname, DeadlineMs: cloneDetachDeadlineMs,
-			Action: tgt.GateActionResume})
+		lvs, _, _ := strings.Cut(alias, "/")
+		if lvols, err := p.probe.Lvols(lvs); err == nil && lvols[alias] != nil &&
+			(lvols[alias].IsClone || !lvols[alias].IsThinProvisioned) {
+			p.noteDetachOk(id, alias)
+			continue
+		}
+		err := p.tgt.BdevLvolDetachParentBdev(p.ctx,
+			tgt.BdevLvolDetachParentBdevParams{Name: alias})
 		if err != nil {
-			p.probe.RefreshGate(gname)
-			resumeAll()
-			msg := fmt.Sprintf("suspend of gate %s for the detach: %v", gname,
-				err)
-			if tgt.IsErrno(err, syscall.ETIMEDOUT, syscall.EBUSY) ||
-				tgt.IsNoAnswer(err) {
+			msg := fmt.Sprintf("%sdetach %s: %v", lead, alias, err)
+			if tgt.IsErrno(err, syscall.EBUSY) || tgt.IsNoAnswer(err) {
 				row.Pending(cname, msg)
 			} else {
 				row.Err(cname, msg)
 			}
 			return false
 		}
-		suspended = append(suspended, gname)
+		p.noteDetachOk(id, alias)
 	}
-	ok := true
-	for _, alias := range slices.Sorted(maps.Keys(esnaps)) {
-		var reopened []string
-		for _, g := range suspended {
-			gs, err := p.probe.RefreshGate(g)
-			if err != nil || gs == nil || gs.State != tgt.GateSuspended {
-				reopened = append(reopened, g)
-			}
-		}
-		if len(reopened) > 0 {
-			row.Pending(cname, fmt.Sprintf("detach stopped before %s: gates %s "+
-				"no longer suspended; the rest in a later pass", alias,
-				strings.Join(reopened, ", ")))
-			ok = false
-			break
-		}
-		err := p.tgt.BdevLvolDetachParentBdev(p.ctx,
-			tgt.BdevLvolDetachParentBdevParams{Name: alias, Parent: esnaps[alias]})
-		if err != nil {
-			msg := fmt.Sprintf("detach %s from %s: %v", alias, esnaps[alias], err)
-			if tgt.IsErrno(err, syscall.EBUSY) || tgt.IsNoAnswer(err) {
-				row.Pending(cname, msg)
-			} else {
-				row.Err(cname, msg)
-			}
-			ok = false
-			break
-		}
-	}
-	resumeAll()
-	if ok {
-		cloneNote(row, cname, pb.ResStatus_RES_STATUS_OK, fmt.Sprintf(
-			"detached (%d slices; gates suspended around it: %s)", len(esnaps),
-			strings.Join(suspended, ", ")), pb.ResReason_RES_REASON_NONE)
-	}
-	return ok
+	return true
 }
 
-// cloneResume resumes a gate the detach suspended; a resume that fails
-// while the gate is not active is an error: the gate holds its host's IO
-// until its deadline.
-func (p *pass) cloneResume(row rowRef, cname, gname string) {
+// cloneResetSource resets this node's connections to every path of a clone
+// latched for deletion's source (resetSourceConns; clone_id_to_src_paths),
+// so that a hydrate call or a read in flight to it fails and the forced
+// detach goes on at the next converge; the timeline event source_reset
+// says why (forced_detach). No hydrate call probes the source of such a
+// clone: its hydrator is stopped.
+func (p *pass) cloneResetSource(c *pb.Clone, cause string) {
+	var reset, failed []string
+	for _, tr := range p.req.GetCloneIdToSrcPaths()[c.GetCloneId()].
+		GetNvmeTrConfList() {
+		ep := cloneEndpoint(tr.GetTrAddr(), tr.GetTrSvcId())
+		k, err := p.s.resetSourceConns(p.ctx, tr.GetTrAddr(), tr.GetTrSvcId())
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("%s (%v)", ep, err))
+			continue
+		}
+		reset = append(reset, fmt.Sprintf("%s (%d)", ep, k))
+	}
+	p.event("source_reset", slog.String("clone_id",
+		fmt.Sprintf(common.IdKeyFmt, c.GetCloneId())),
+		slog.String("why", "forced_detach"), slog.String("cause", cause),
+		slog.String("reset", strings.Join(reset, ", ")),
+		slog.String("failed", strings.Join(failed, ", ")))
+}
+
+// cloneResume resumes a gate suspended around after (the detach, or the
+// parent sets of volParentBarrier); a resume that fails while the gate is
+// not active is an error: the gate holds its host's IO until its deadline.
+func (p *pass) cloneResume(row rowRef, cname, gname, after string) {
 	_, err := p.tgt.DnvGateResume(p.ctx, tgt.DnvGateResumeParams{Name: gname})
 	g, rerr := p.probe.RefreshGate(gname)
 	if err != nil && (rerr != nil || g != nil && g.State != tgt.GateActive) {
-		row.Err(cname, fmt.Sprintf("resume of gate %s after the detach: %v",
-			gname, err))
+		row.Err(cname, fmt.Sprintf("resume of gate %s after %s: %v",
+			gname, after, err))
 	}
 }
 
 // cloneFinalCheck reads every slice's lvol of the clone (every page of its
 // allocated clusters) and answers the problems that forbid the detach (a
 // degraded lvol, a read that did not answer), the final check's (a
-// has-data cluster not mapped), and the external snapshot of each slice
-// that still has one, by lvol alias. A slice detached already is skipped:
+// has-data cluster not mapped), the aliases of the slices that list no
+// external snapshot (plain), the external snapshot of each slice that
+// still has one, by lvol alias, and whether a read answered EBUSY (an
+// operation runs on the lvol). A slice detached already is not checked:
 // its has-data clusters were mapped at its detach, and a host's discard
 // since may unmap one.
-func (p *pass) cloneFinalCheck(jobs []cloneJob) (probs, unmapped []string,
-	esnaps map[string]string) {
+func (p *pass) cloneFinalCheck(jobs []cloneJob) (probs, unmapped,
+	plain []string, esnaps map[string]string, busy bool) {
 	esnaps = map[string]string{}
 	for _, j := range jobs {
 		ac, err := cloneAllocated(p.ctx, p.tgt, j.alias)
 		if err != nil {
 			probs = append(probs, fmt.Sprintf("%s: %v", j.alias, err))
+			busy = busy || tgt.IsErrno(err, syscall.EBUSY)
 			continue
 		}
 		if ac.external == "" {
+			plain = append(plain, j.alias)
 			continue
 		}
 		esnaps[j.alias] = ac.external
@@ -993,7 +1409,7 @@ func (p *pass) cloneFinalCheck(jobs []cloneJob) (probs, unmapped []string,
 				miss[0].First()))
 		}
 	}
-	return probs, unmapped, esnaps
+	return probs, unmapped, plain, esnaps, busy
 }
 
 // cloneGatesReading are the gates that read a clone volume's lvols: every
@@ -1037,9 +1453,13 @@ func (p *pass) cloneGatesReading(tdId uint64) ([]string, error) {
 }
 
 // cloneDropSource drops a detached clone's views, then its source
-// controller (detachCtrlr); it reports whether both are gone. What stays
-// goes with the sweep: the request no longer wants a detached clone's
-// source (wantedNames).
+// controller (cloneSrcDetach); it reports whether both are gone. A
+// controller whose namespace bdev something else of the node still reads
+// stays (cloneSourceInUse, then again on a fresh listing): another clone's
+// lvol that a load opened over it, whose hold on its external snapshot would
+// hang the detach. So does one whose detach found the node's cloneSrcMu
+// held (cloneSrcBusy). What stays goes with the sweep: the request no longer
+// wants a detached clone's source (wantedNames).
 func (p *pass) cloneDropSource(c *pb.Clone) bool {
 	tdId := c.GetDstTdId()
 	ok := true
@@ -1052,8 +1472,12 @@ func (p *pass) cloneDropSource(c *pb.Clone) bool {
 	if !ok {
 		return false
 	}
-	return p.detachCtrlr(p.nf.CloneSrcCtrlrName(p.ids.c, p.ids.cn, p.ids.sp,
-		tdId))
+	cname := p.nf.CloneSrcCtrlrName(p.ids.c, p.ids.cn, p.ids.sp, tdId)
+	if p.cloneSourceInUse(cname) {
+		return false
+	}
+	_, gone := p.cloneSrcDetach(cname, false)
+	return gone
 }
 
 // cloneVerdict records in the pass's verdict each clone of a serving
@@ -1065,34 +1489,110 @@ func (p *pass) cloneDropSource(c *pb.Clone) bool {
 // not list (cloneSourceDue): step 6b attaches the source in a converge
 // alone, and nothing else brings one while the request stays as it is,
 // such as after an attach the source's subsystem refused because the
-// source pool's primary had not admitted the clone's host yet. The sweep
-// calls it, in a converge and in a read.
+// source pool's primary had not admitted the clone's host yet. Under the
+// re-drive rule (cnagent.md CN63) a read names two cases more: a clone
+// latched for deletion and not held detached whose every slice's store
+// lists with no lvol degraded (a converge detaches it, cloneForced), and a
+// clone with a degraded lvol whose source bdev the node lists (a converge
+// stacks its slice again, store.go); a clone whose detach failed in the last
+// converge is named by a read through the wait that converge left
+// (waitCloneDetach). A hydrated clone is named only once its
+// record says its copy started (Clone.parented); a refused clone, a clone
+// whose volume the request does not name and a clone that needs no source
+// (cloneNeedsNoSource) for want of its source are named by nothing. The
+// sweep calls it, in a converge and in a read, at every level that keeps
+// the stores.
 func (p *pass) cloneVerdict() {
 	if !p.primary || p.lost || p.deposed {
 		return
 	}
 	for _, c := range clonesOfReq(p.req) {
 		id := c.GetCloneId()
+		what := fmt.Sprintf("clone "+common.IdKeyFmt, id)
 		if cloneDetached(p.st, id) {
 			continue
 		}
-		if hs, ok := p.cloneHydrateStatusOf(id); ok && hs.hydrated {
-			p.sweep.Fail(fmt.Sprintf("clone "+common.IdKeyFmt, id),
-				errCloneDetachDue)
+		td := tdOf(p.req, c.GetDstTdId())
+		if td == nil || p.cloneRefused[id] != "" || p.cloneRefusal(c, td) != "" {
 			continue
 		}
-		if why := p.cloneSourceDue(c); why != "" {
-			p.sweep.Fail(fmt.Sprintf("clone "+common.IdKeyFmt, id),
-				fmt.Errorf("%s: %w", why, errCloneSourceDue))
+		if why := p.cloneDegradedBack(c); why != "" {
+			p.redrive(what, why)
+			continue
+		}
+		if c.GetDeleting() {
+			if p.cloneForcedDue(c) {
+				p.redrive(what, "latched for deletion and not detached yet")
+				continue
+			}
+		} else if hs, ok := p.cloneHydrateStatusOf(id); ok && hs.hydrated &&
+			c.GetParented() {
+			p.sweep.Fail(what, errCloneDetachDue)
+			continue
+		}
+		if why := p.cloneSourceDue(c); why != "" && !p.cloneNeedsNoSource(c) {
+			p.sweep.Fail(what, fmt.Errorf("%s: %w", why, errCloneSourceDue))
 		}
 	}
+}
+
+// cloneForcedDue reports whether a forced detach of the clone can go on in
+// a converge: every slice's store is listed, its lvols listing answered,
+// and no slice's lvol of the clone's volume lists degraded.
+func (p *pass) cloneForcedDue(c *pb.Clone) bool {
+	ids := sliceIds(p.req)
+	if len(ids) == 0 {
+		return false
+	}
+	for _, sid := range ids {
+		lvols, ok := p.cloneStoreLvols(sid)
+		if !ok {
+			return false
+		}
+		alias := p.volAlias(sid, c.GetDstTdId())
+		if lv := lvols[alias]; lv != nil && p.volDegraded(alias, lv) {
+			return false
+		}
+	}
+	return true
+}
+
+// cloneDegradedBack names a slice's lvol of the clone's volume that lists
+// degraded while the node lists the clone's source bdev (the source's
+// namespace): only a load of the store opens it, which a converge makes once
+// step 6b made the member views over that bdev (store.go,
+// storeDegradedBack); "" for none. Over several slices it reads the source
+// bdev, not the slice's view: the views of a store loaded without its source
+// may be gone, and step 6b makes them only in a converge.
+func (p *pass) cloneDegradedBack(c *pb.Clone) string {
+	tdId := c.GetDstTdId()
+	src := p.nf.CloneSrcBdevName(p.ids.c, p.ids.cn, p.ids.sp, tdId,
+		c.GetSrcNsIdx())
+	if b, known := p.probe.Bdev(src); !known || b == nil {
+		return ""
+	}
+	for _, sid := range sliceIds(p.req) {
+		lvs := p.nf.SliceStoreName(p.ids.c, p.ids.sp, sid)
+		lvols, err := p.probe.Lvols(lvs)
+		if err != nil {
+			continue
+		}
+		alias := p.volAlias(sid, tdId)
+		if lv := lvols[alias]; lv != nil && lv.IsDegraded {
+			return alias + " is degraded and its source " + src +
+				" is listed: a load of its store opens it"
+		}
+	}
+	return ""
 }
 
 // cloneSourceDue names what of a clone's source the node does not list, the
 // source controller or the source bdev over it, or answers "" when both are
 // listed, or when a listing did not answer: then nothing is known missing.
 // A clone whose request names no path to its source waits on the request,
-// not on a converge, and is not named.
+// not on a converge, and is not named; nor is a clone with no controller of
+// its own that waits for another clone of the node to detach (cloneSrcWait),
+// until the node lists no other reader of its source.
 func (p *pass) cloneSourceDue(c *pb.Clone) string {
 	if len(p.req.GetCloneIdToSrcPaths()[c.GetCloneId()].GetNvmeTrConfList()) == 0 {
 		return ""
@@ -1104,6 +1604,11 @@ func (p *pass) cloneSourceDue(c *pb.Clone) string {
 		return ""
 	}
 	if ctrl == nil {
+		if p.cloneSrcReader(c.GetSrcNqn(), cname) != "" {
+			// It waits for another clone of the node (cloneSrcWait): a
+			// wait still blocked, named by nothing (cnagent.md CN63).
+			return ""
+		}
 		return "no source controller " + cname
 	}
 	bname := p.nf.CloneSrcBdevName(p.ids.c, p.ids.cn, p.ids.sp, tdId,
@@ -1112,6 +1617,18 @@ func (p *pass) cloneSourceDue(c *pb.Clone) string {
 		return "no source bdev " + bname
 	}
 	return ""
+}
+
+// waitCloneDetach records the wait of a clone whose detach did not end in
+// this converge (cnagent.md CN52, CN63): the hydrator stopped before the
+// detach is gone, so nothing else names the clone in a read, and a read
+// that answers clean would end the worker's re-sends while the clone, its
+// views and its source stay. A later read names it while the agent does not
+// hold it detached; the next converge's set of waits replaces it.
+func (p *pass) waitCloneDetach(cloneId uint64) {
+	p.wait("detach/"+idKey(cloneId), fmt.Sprintf("clone "+common.IdKeyFmt,
+		cloneId), "its detach did not end in the last converge",
+		func(rp *pass) bool { return !cloneDetached(rp.st, cloneId) })
 }
 
 // errCloneDetachWaits is the verdict's cause for a clone whose detach did
@@ -1136,9 +1653,9 @@ func (p *pass) stopClones() {
 }
 
 // forgetGoneClones forgets what the agent keeps of the clones the request
-// no longer names: their hydrators stopped, their typed state, and their
-// chunk files (removeCloneChunks), which a removal that fails keeps for
-// the next pass.
+// no longer names: their hydrators stopped, their typed state, the detaches
+// that answered (cntlrState.detachOk), and their chunk files
+// (removeCloneChunks), which a removal that fails keeps for the next pass.
 func (p *pass) forgetGoneClones() {
 	keep := map[uint64]bool{}
 	for _, c := range p.req.GetCloneList() {
@@ -1149,6 +1666,11 @@ func (p *pass) forgetGoneClones() {
 		id, err := strconv.ParseUint(strings.TrimPrefix(name, prefix), 16, 64)
 		if err != nil || !keep[id] {
 			p.s.bg.stop(name)
+		}
+	}
+	for id := range p.st.detachOk {
+		if !keep[id] {
+			delete(p.st.detachOk, id)
 		}
 	}
 	p.st.bgMu.Lock()
@@ -1176,9 +1698,10 @@ func (p *pass) forgetGoneClones() {
 
 // teardownClones tears down the clones' views and source controllers after the
 // stores, in a teardown: the views of the pool, then, once none is left, its
-// clone sources' controllers (detachCtrlr), the hydrators stopped first; it
-// reports whether none is left. A listing that did not answer removes nothing
-// of its kind, and is a failure of the pass's verdict.
+// clone sources' controllers (endCtrlr: one that another pool's lvol or view
+// reads stays), the hydrators stopped first; it reports whether none is left
+// but those kept. A listing that did not answer removes nothing of its kind,
+// and is a failure of the pass's verdict.
 func (p *pass) teardownClones() bool {
 	p.s.bg.stopPrefix(bgName(p.key, cloneHydratorWhat))
 	ok := true
@@ -1212,10 +1735,66 @@ func (p *pass) teardownClones() bool {
 	}
 	for _, c := range ctrlrs {
 		if mine(c, common.ObjKindCnCloneSrc) {
-			ok = p.detachCtrlr(c) && ok
+			ok = p.endCtrlr(c) && ok
 		}
 	}
 	return ok
+}
+
+// cloneSrcKept reports whether a teardown of the pool's stack keeps the
+// controller name (cnagent.md CN55): a clone source's controller that
+// something of the node outside the pool reads (cloneSourceReaderOf), another
+// pool's member view over its namespace bdev or an lvol of another pool's
+// store whose external snapshot that bdev is, as a one-slice clone of the
+// same source on the node opens it. Its detach would wait on that lvol's
+// hold, as the sweep's does (cloneSourceInUse); the sweep detaches it once
+// nothing reads it. known is false when a listing it needs did not answer.
+func (p *pass) cloneSrcKept(name string) (kept, known bool) {
+	if !isCloneSrcCtrlr(name) {
+		return false, true
+	}
+	switch r := p.cloneSourceReaderOf(name, true); r {
+	case "":
+		return false, true
+	case ListingBdevs, ListingViews:
+		return false, false
+	default:
+		return true, true
+	}
+}
+
+// endCtrlr ends a controller of the pool's torn-down stack: detached
+// (detachCtrlr; a clone source's through cloneSrcDetach), or kept for a
+// reader outside the pool (cloneSrcKept, or the detach's fresh look), which
+// counts as ended. It reports whether it is gone or kept; a controller whose
+// readers did not list, or whose detach found the node's cloneSrcMu held
+// (cloneSrcBusy), is neither.
+func (p *pass) endCtrlr(name string) bool {
+	kept, known := p.cloneSrcKept(name)
+	switch {
+	case !known:
+		return false
+	case kept:
+		return true
+	case !isCloneSrcCtrlr(name):
+		return p.detachCtrlr(name)
+	}
+	reader, gone := p.cloneSrcDetach(name, true)
+	return gone || cloneSrcReaderNamed(reader)
+}
+
+// stackToEnd are the stack objects of o (poolObjects.stack) that a teardown
+// of the pool's stack ends: a controller it keeps (cloneSrcKept) is not one,
+// so that neither a release in HOLD nor a standby's term step runs again for
+// it. A controller whose readers did not list counts.
+func (p *pass) stackToEnd(o poolObjects) []string {
+	var out []string
+	for _, name := range o.stack() {
+		if kept, _ := p.cloneSrcKept(name); !kept {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // deleteView deletes a member view (EBUSY while a clone uses it); it
@@ -1530,10 +2109,13 @@ func cloneAllocated(ctx context.Context, c *tgt.Client,
 // lock of the LockSet: the converge gives it its jobs (set), reads its
 // status, and does the final check and the detach itself, so that it may
 // stop it and wait for it under the cntlr's object lock. A call that fails
-// is tried again after hydrateBackoff; a call with no answer within
-// hydrateCallTimeout, whose clusters did not get mapped meanwhile, means a
-// silent path to the source: the agent resets this node's connections to
-// every path of the source (resetSourceConns), then backs off.
+// is tried again after hydrateBackoff. A call with no answer within
+// hydrateCallTimeout may still run in dnv_tgt, which then refuses the
+// reading of the lvol's allocated clusters busy: the hydrator sends no call
+// while one runs, and judges the source by its bdev's read counters
+// (stillRuns), resetting this node's connections to every path of the
+// source (resetSourceConns) only when the source completed no read for a
+// whole hydrateCallTimeout (cnagent.md CN53).
 type cloneHydrator struct {
 	s       *CnAgentServer
 	st      *cntlrState
@@ -1557,6 +2139,14 @@ type cloneHydrator struct {
 	errs    uint64
 	waiting bool
 	lastErr string
+	// src is the clone's source bdev (common.CloneSrcBdevName). probeReads
+	// is its count of completed reads when last sampled, at probeAt: before
+	// each call, and by stillRuns. probeAt is zero when no call is known to
+	// run: after a round whose reads all answered, and for a hydrator that
+	// finds a call it did not send.
+	src        string
+	probeAt    time.Time
+	probeReads uint64
 }
 
 // cloneHydratorKey keys the hydrators: one per server, cntlr state and
@@ -1629,12 +2219,12 @@ func (h *cloneHydrator) jobsFor(p *pass, c *pb.Clone,
 	return jobs
 }
 
-// set gives the hydrator its jobs, its source's paths and its pace
-// (HydrateConf: batch and pause; a conf that names neither takes both
-// defaults, a zero batch the default batch); a change of the jobs makes it
-// copy again before it reports done.
-func (h *cloneHydrator) set(jobs []cloneJob, paths []*pb.NvmeTrConf,
-	conf *pb.HydrateConf) {
+// set gives the hydrator its jobs, its source bdev and the source's paths
+// and its pace (HydrateConf: batch and pause; a conf that names neither
+// takes both defaults, a zero batch the default batch); a change of the jobs
+// makes it copy again before it reports done.
+func (h *cloneHydrator) set(jobs []cloneJob, src string,
+	paths []*pb.NvmeTrConf, conf *pb.HydrateConf) {
 	batch := uint64(common.DefaultHydrateBatch)
 	pause := time.Duration(common.DefaultHydratePauseMs) * time.Millisecond
 	if conf.GetBatch() != 0 || conf.GetPauseMs() != 0 {
@@ -1652,6 +2242,9 @@ func (h *cloneHydrator) set(jobs []cloneJob, paths []*pb.NvmeTrConf,
 		h.gen++
 		h.done = false
 	}
+	if h.src != src {
+		h.src, h.probeAt = src, time.Time{}
+	}
 	h.paths, h.batch, h.pause = paths, batch, pause
 }
 
@@ -1666,7 +2259,7 @@ type cloneHydrateStatus struct {
 	// hydrated: a round under the current jobs found nothing left to copy.
 	hydrated bool
 	// waiting: the hydrator backs off after a call that failed or had no
-	// answer.
+	// answer, or while one still runs.
 	waiting     bool
 	calls, errs uint64
 	lastErr     string
@@ -1694,8 +2287,11 @@ func (h *cloneHydrator) run(ctx context.Context) {
 }
 
 // round is one round of the hydrator: every slice's lvol read, the clone's
-// typed state kept, then one call for the first slice with clusters left.
-// It answers how long to wait before the next round.
+// typed state kept, then one call for the first slice with clusters left,
+// the source bdev's read counters sampled right before it. A read that
+// answers busy means that a hydrate call of the lvol still runs: no call,
+// and the source is judged by its counters (stillRuns). It answers how long
+// to wait before the next round.
 func (h *cloneHydrator) round(ctx context.Context) time.Duration {
 	h.mu.Lock()
 	jobs, gen, batch, paths := h.jobs, h.gen, h.batch, h.paths
@@ -1707,12 +2303,16 @@ func (h *cloneHydrator) round(ctx context.Context) time.Duration {
 	var hydrated, total uint64
 	degraded := false
 	first := -1
-	var left, have []tgt.ClusterRange
+	var left []tgt.ClusterRange
 	for i, j := range jobs {
 		ac, err := cloneAllocated(ctx, h.s.tgt, j.alias)
 		if err != nil {
 			if ctx.Err() != nil {
 				return 0
+			}
+			if tgt.IsErrno(err, syscall.EBUSY) {
+				h.stillRuns(ctx, j.alias, paths)
+				return hydrateBackoff
 			}
 			h.fail(fmt.Sprintf("%s allocated clusters: %v", j.alias, err))
 			return hydrateBackoff
@@ -1724,8 +2324,12 @@ func (h *cloneHydrator) round(ctx context.Context) time.Duration {
 		if ac.external == "" || len(miss) == 0 || first >= 0 {
 			continue
 		}
-		first, left, have = i, miss, ac.ranges
+		first, left = i, miss
 	}
+	// Every lvol answered: no hydrate call runs.
+	h.mu.Lock()
+	h.probeAt = time.Time{}
+	h.mu.Unlock()
 	cloneSetInfoOf(h.st, h.cloneId, func(ci *pb.CntlrInfo_CloneInfo) {
 		ci.Hydrated, ci.Total, ci.Degraded = hydrated, total, degraded
 	})
@@ -1739,6 +2343,20 @@ func (h *cloneHydrator) round(ctx context.Context) time.Duration {
 	}
 	alias := jobs[first].alias
 	a, n := cloneNextBatch(left, batch)
+	// The window stillRuns judges the call by starts here; a count that
+	// does not answer leaves no sample, and stillRuns takes the first.
+	reads, ok := h.sourceReads(ctx)
+	if ctx.Err() != nil {
+		// A hydrator stopped during the sample sends no call: its stop
+		// would wait for it.
+		return 0
+	}
+	h.mu.Lock()
+	h.probeAt, h.probeReads = time.Time{}, reads
+	if ok {
+		h.probeAt = h.s.now()
+	}
+	h.mu.Unlock()
 	_, err := h.s.tgt.BdevLvolHydrate(context.WithoutCancel(ctx),
 		tgt.BdevLvolHydrateParams{Name: alias, StartCluster: a, NumClusters: n},
 		hydrateCallTimeout)
@@ -1750,7 +2368,21 @@ func (h *cloneHydrator) round(ctx context.Context) time.Duration {
 		h.mu.Unlock()
 		return pause
 	case cloneSilent(err):
-		h.silent(ctx, alias, a, n, have, paths, err)
+		// The call may still run in dnv_tgt: one read of the lvol tells.
+		// One that answers means the call ended (a late answer, no
+		// reset); busy means it still runs.
+		_, rerr := cloneAllocated(ctx, h.s.tgt, alias)
+		switch {
+		case ctx.Err() != nil:
+		case rerr == nil:
+			h.fail(fmt.Sprintf("%s hydrate [%d, +%d): no answer within %s; "+
+				"the call ended", alias, a, n, hydrateCallTimeout))
+		case tgt.IsErrno(rerr, syscall.EBUSY):
+			h.stillRuns(ctx, alias, paths)
+		default:
+			h.fail(fmt.Sprintf("%s hydrate [%d, +%d): no answer within %s; "+
+				"allocated clusters: %v", alias, a, n, hydrateCallTimeout, rerr))
+		}
 	default:
 		h.fail(fmt.Sprintf("%s hydrate [%d, +%d): %v", alias, a, n, err))
 	}
@@ -1772,43 +2404,87 @@ func (h *cloneHydrator) fail(why string) {
 	h.lastErr = why
 }
 
-// silent handles a hydrate call of [a, a+n) with no answer within
-// hydrateCallTimeout. When the lvol maps a cluster of the call's range it
-// did not map before (have), the source answers, slowly: no reset, the
-// back-off alone. Otherwise the source's path is silent: this node's
-// connections to every path of the source are reset, so that the IO in
-// flight fails and the controller reconnects.
-func (h *cloneHydrator) silent(ctx context.Context, alias string, a, n uint64,
-	have []tgt.ClusterRange, paths []*pb.NvmeTrConf, err error) {
-	moved := uint64(0)
-	if now, rerr := cloneAllocated(ctx, h.s.tgt, alias); rerr == nil {
-		call := []tgt.ClusterRange{{a, n}}
-		moved = cloneCount(cloneSubtract(
-			cloneSubtract(call, cloneSubtract(call, now.ranges)), have))
+// sourceReads is the source bdev's count of completed reads
+// (bdev_get_iostat); false when the call fails or lists no such bdev.
+func (h *cloneHydrator) sourceReads(ctx context.Context) (uint64, bool) {
+	h.mu.Lock()
+	src := h.src
+	h.mu.Unlock()
+	if src == "" {
+		return 0, false
 	}
-	if moved > 0 {
-		h.event(ctx, "source_slow", slog.String("alias", alias),
-			slog.Uint64("start", a), slog.Uint64("num", n),
-			slog.Uint64("mapped", moved))
-		h.fail(fmt.Sprintf("%s hydrate [%d, +%d): slow source (%d mapped in "+
-			"%s): %v", alias, a, n, moved, hydrateCallTimeout, err))
+	st, err := h.s.tgt.BdevGetIostat(ctx, src)
+	if err != nil {
+		return 0, false
+	}
+	for _, b := range st.Bdevs {
+		if b.Name == src {
+			return b.NumReadOps, true
+		}
+	}
+	return 0, false
+}
+
+// stillRuns judges the source while a hydrate call of lvol alias still runs
+// in dnv_tgt (its allocated clusters answer busy), by the source bdev's read
+// counters since the last sample: reads completed mean a slow source (event
+// source_slow, a new sample); no read for a whole hydrateCallTimeout means a
+// silent path: this node's connections to every path of the source are
+// reset, so that the IO in flight fails and the controller reconnects
+// (event source_reset), and the window starts again. A call this hydrator
+// did not send (no sample yet) gets its first sample, so that its window is
+// a whole one too, and so do counters lower than the sample. Every outcome
+// keeps the hydrator waiting, its row the source's fault.
+func (h *cloneHydrator) stillRuns(ctx context.Context, alias string,
+	paths []*pb.NvmeTrConf) {
+	reads, ok := h.sourceReads(ctx)
+	if !ok {
+		if ctx.Err() == nil {
+			h.fail(alias + ": a hydrate call still runs; the source's counters " +
+				"did not answer")
+		}
 		return
 	}
-	var reset, failed []string
-	for _, tr := range paths {
-		ep := cloneEndpoint(tr.GetTrAddr(), tr.GetTrSvcId())
-		k, rerr := h.s.resetSourceConns(ctx, tr.GetTrAddr(), tr.GetTrSvcId())
-		if rerr != nil {
-			failed = append(failed, fmt.Sprintf("%s (%v)", ep, rerr))
-			continue
+	now := h.s.now()
+	h.mu.Lock()
+	at, last := h.probeAt, h.probeReads
+	switch {
+	case at.IsZero() || reads < last:
+		// A first sample, or counters that started again (a source bdev
+		// made anew): the window starts.
+		h.probeAt, h.probeReads = now, reads
+		h.mu.Unlock()
+	case reads > last:
+		h.probeAt, h.probeReads = now, reads
+		h.mu.Unlock()
+		h.event(ctx, "source_slow", slog.String("alias", alias),
+			slog.Uint64("reads", reads-last))
+		h.fail(fmt.Sprintf("%s: slow source: a hydrate call still runs, the "+
+			"source completed %d reads", alias, reads-last))
+		return
+	case now.Sub(at) >= hydrateCallTimeout:
+		h.probeAt = now
+		h.mu.Unlock()
+		var reset, failed []string
+		for _, tr := range paths {
+			ep := cloneEndpoint(tr.GetTrAddr(), tr.GetTrSvcId())
+			k, rerr := h.s.resetSourceConns(ctx, tr.GetTrAddr(), tr.GetTrSvcId())
+			if rerr != nil {
+				failed = append(failed, fmt.Sprintf("%s (%v)", ep, rerr))
+				continue
+			}
+			reset = append(reset, fmt.Sprintf("%s (%d)", ep, k))
 		}
-		reset = append(reset, fmt.Sprintf("%s (%d)", ep, k))
+		h.event(ctx, "source_reset", slog.String("alias", alias),
+			slog.String("reset", strings.Join(reset, ", ")),
+			slog.String("failed", strings.Join(failed, ", ")))
+		h.fail(fmt.Sprintf("%s: silent source: a hydrate call still runs and "+
+			"the source completed no read in %s", alias, hydrateCallTimeout))
+		return
+	default:
+		h.mu.Unlock()
 	}
-	h.event(ctx, "source_reset", slog.String("alias", alias),
-		slog.String("reset", strings.Join(reset, ", ")),
-		slog.String("failed", strings.Join(failed, ", ")))
-	h.fail(fmt.Sprintf("%s hydrate [%d, +%d): silent source: %v", alias, a, n,
-		err))
+	h.fail(alias + ": a hydrate call still runs")
 }
 
 // event is a timeline event of the hydrator (pass.event's record), with

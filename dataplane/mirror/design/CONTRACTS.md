@@ -51,6 +51,15 @@ slice. The store must provide:
    store by removing the concat, which must then keep serving the unload's
    writes until the store lets go of it.
 
+What the mirror gives the store in return: a mirror its create made reads
+zeros in its first 1 MiB (`DESIGN.md` 7.1 step 3), where the store's super
+block and its first metadata pages go, whatever the legs held before. A
+mirror that is started, or a leg that is added, replaced or re-added, keeps
+what the mirror held. So the first load of a store on a new mirror finds no
+store, and the store's own zeroing (item 2, and the zeros its create writes
+over its metadata region) keeps the rest of the legs' old contents from
+ever being read.
+
 The fork in `blobstore/` provides all five (its change
 table in [blobstore/README.md](../../blobstore/README.md)): the set of
 clusters in use, through `bdev_lvol_get_lvstore_used_clusters` (fork
@@ -183,7 +192,12 @@ So the DN side must provide:
    Only then does it admit the new host on those subsystems and write the
    record confirmed.
 4. After a DN restart, only the host of the stored term is allowed.
-5. Every leg namespace supports Write Zeroes natively.
+5. Every leg namespace supports Write Zeroes natively. The mirror's create
+   sends one to every leg, over the first 1 MiB of its data area
+   (`DESIGN.md` 7.1 step 3), and the store's zero-on-allocate one per new
+   cluster; a leg without Write Zeroes of its own gets real zeros written
+   by SPDK's bdev layer instead (`DESIGN.md` 5.4), which works and costs
+   the bandwidth of a write.
 
 **Multipath legs during a migration** (out of scope: decision row 86). A leg
 could be one bdev_nvme bdev with a path to the old DN and one to the new
@@ -214,6 +228,8 @@ A replace (`DESIGN.md` 9.6) moves a leg without any of these conditions.
 | `ctrlr_loss_timeout_sec` | 30, per controller (`spdk-26.09/schema/schema.yaml:2080-2082`) | A reconnect that hangs then ends, and the leg bdev is removed. |
 | `reconnect_delay_sec` | 1, per controller (`spdk-26.09/schema/schema.yaml:2083-2085`) | Must be above 0 when the loss timeout is (`spdk-26.09/module/bdev/nvme/bdev_nvme.c:6829`). |
 | `fast_io_fail_timeout_sec` | 0 | With retries off it changes nothing. |
+| `fabrics_connect_timeout_us` | the pool's leg deadline, per controller (`spdk-26.09/schema/schema.yaml:2070-2072`) | SPDK's default is no bound in a debug build and 500 ms in any other (`spdk-26.09/lib/nvme/nvme_internal.h:224-230`); the bound ends a Connect at an attach and at a reconnect (`spdk-26.09/lib/nvme/nvme_fabric.c:569-572`), which "Every reset must end" needs, and makes both builds wait alike. |
+| `hostaddr` | the leg source address, per controller, when the agent has one of the leg's address family; else none | SPDK binds the socket to it before it connects (`spdk-26.09/lib/sock/sock.c:578`) and parses it in the destination's family (`spdk-26.09/lib/nvme/nvme_tcp.c:2543-2552`), so an address of the other family would fail the attach. It gives the connection its source address, chooses no interface, and nothing judges a leg by it. |
 | Addresses | IP addresses | SPDK's socket layer resolves addresses as numeric only (`spdk-26.09/lib/sock/sock.c:408`). |
 
 One controller may carry every leg of a pool on one DN; the mirror copes
@@ -249,20 +265,42 @@ On the primary's CN the agent must:
    group is created, or an attached leg carries a superblock of the group's
    array, read with `dnv_mirror_read_superblock` (a read that fails counts
    as carrying one); it creates the mirror, with `wipe`, only when neither
-   holds and every leg is attached, so that `wipe` overwrites only
-   superblocks of other arrays. It writes the made file before it builds
-   anything on the mirror. It starts each mirror with its fenced legs and
-   the term. On a refused start, wait for the missing legs, or try again
-   without a leg the mirror refused. A forced start needs a person's
-   confirmation; its fresh term, larger than every term on its legs, comes
-   with the request that carries the forced-start mark (`DESIGN.md` 7.4),
-   and the agent tries it once per group and term, its attempt noted
-   before the call.
+   holds and every leg is attached, so that `wipe`, which overwrites any
+   superblock, reaches only superblocks of other arrays, and makes again,
+   over its first-generation superblocks, a create that never
+   completed (no leg's superblock of the array past generation 1 or marked
+   stopped in order, and a member without one). Either create zeroes the
+   start of the data area (`DESIGN.md` 7.1 step 3), which destroys nothing:
+   the mirror registers its bdev only once generation 1 is on every leg, so
+   a member without the array's superblock means no store was ever written
+   above it. It writes the made file before it builds anything on the
+   mirror. It starts each mirror with its fenced legs, the
+   term and the group's array UUID (`uuid`, `DESIGN.md` 7.2 step 2), and an
+   ordinary start also with the term of the group's last forced start that
+   acted (`min_term`, the larger of the request's and the one its own made
+   file records, `DESIGN.md` 7.2 step 3a). On a refused start that names a
+   leg as unreadable, with an unread slot, removed from the array or of
+   another array, it starts again without that leg, whatever the leg's role,
+   and never drops a leg the mirror did not name; at most as many calls as
+   legs. On a refusal for missing legs, or one below the floor, it waits for
+   the legs. A forced start needs a person's confirmation; its fresh term,
+   larger than every term on its legs, comes with the request that carries
+   the forced-start mark (`DESIGN.md` 7.4). The agent passes `uuid` and no
+   floor, leaves out a given leg only when the mirror refuses it as removed
+   or of another array, and asks the mirror's dry run first when a person
+   inspects the mark. It tries a forced start once per group and term, its
+   attempt noted before the call, and keeps that attempt only when
+   something may have been written: a refusal whose message begins with
+   `nothing written: ` drops it, so the next converge at that term tries
+   again.
 5. **Build the stack**: start the mirrors, create the concat, and load the
    slice's store on it with `bdev_lvol_load_lvstore`
    ([blobstore/README.md](../../blobstore/README.md), fork change 28); create
    a store only when that load finds none and the record allows it
-   (decision row 152).
+   (decision row 152). The agent may rest on a mirror its create made
+   reading zeros where the store's super block goes (section 1): the first
+   load of a slice never created answers "no valid store" (-EILSEQ),
+   whatever the legs held before, and the store is created.
 6. **Wait one lease** (plus a margin for clock rate and network delay) after
    its own receipt of the last fence confirmation, on its own clock, before
    it opens the gate (decision row 150). By then the old

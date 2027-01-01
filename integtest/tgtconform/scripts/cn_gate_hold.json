@@ -1,0 +1,288 @@
+{
+  "name": "cn_gate_hold",
+  "doc": "A gate's holds on the real gate, on the stack of the gate module's lane test (a one-leg mirror on an aio leg, an error bdev over it, a passthru over that, the gate on the passthru with a 3 s hold): one write failure the error bdev injects holds the gate on error (reason error, fail 3/2, counters.holds 1); at the deadline the write fails 3/2 and the gate is active in fail_all by hold_deadline with no hold listed, counters.holds 1, which a resume ends (replayed 0, mode pass by rpc). With the hold on no-space on, an injected Capacity Exceeded (0/129) holds the gate on no-space (counters.holds_no_space 1), which a resume replays (replayed 1, the write succeeds); one more left to its deadline fails 0/129 and leaves the mode pass by rpc.",
+  "role": "cn",
+  "build": "test",
+  "setup": {"files": [{"name": "leg", "size_mib": 33}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg", "filename": "${file.leg}", "block_size": 4096},
+      "expect": {"result": "leg"}
+    },
+    {
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001",
+        "legs": ["leg"],
+        "region_size": 1048576,
+        "term": 1,
+        "lease_group": "dnv-0000000000000001-000000000000000e",
+        "size": 33554432
+      },
+      "expect": {"result": {"state": "running", "size": 33554432}}
+    },
+    {
+      "method": "bdev_error_create",
+      "params": {"base_name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_passthru_create",
+      "params": {
+        "base_bdev_name": "EE_dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001",
+        "name": "hold-pt"
+      },
+      "expect": {"result": "hold-pt"}
+    },
+    {
+      "method": "dnv_gate_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072",
+        "num_blocks": 4096,
+        "block_size": 4096,
+        "base": "hold-pt",
+        "hold_deadline_ms": 3000
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"}
+    },
+    {
+      "note": "one write failure below the gate",
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001",
+        "io_type": "write",
+        "error_type": "failure",
+        "num": 1
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnvtest_io",
+      "params": {
+        "bdev": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072",
+        "op": "write",
+        "offset_blocks": 0,
+        "num_blocks": 1,
+        "seed": 9,
+        "async": true
+      },
+      "expect": {"result": {"id": {"$type": "number"}}},
+      "save": {"io": "id"}
+    },
+    {
+      "note": "held on the base's error: the write queued, the hold's status 3/2",
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"},
+      "expect": {
+        "result": [
+          {
+            "state": "held",
+            "hold": {"reason": "error", "action": "fail", "nvme_sct": 3, "nvme_sc": 2},
+            "counters": {"holds": 1}
+          }
+        ]
+      },
+      "wait_ms": 5000
+    },
+    {
+      "note": "the deadline: active in fail_all by hold_deadline, no hold listed, the counter kept",
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"},
+      "expect": {
+        "result": [
+          {
+            "state": "active",
+            "mode": {"mode": "fail_all", "by": "hold_deadline", "nvme_sct": 3, "nvme_sc": 2},
+            "hold": null,
+            "counters": {"holds": 1, "failed_deadline": 1}
+          }
+        ]
+      },
+      "wait_ms": 10000
+    },
+    {
+      "method": "dnvtest_io_status",
+      "params": {"id": "${io}"},
+      "expect": {"result": {"done": true, "status": "failed", "nvme_sct": 3, "nvme_sc": 2}},
+      "wait_ms": 10000
+    },
+    {
+      "note": "a resume ends the deadline's mode; nothing is held",
+      "method": "dnv_gate_resume",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"},
+      "expect": {"result": {"replayed": 0}}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"},
+      "expect": {"result": [{"state": "active", "mode": {"mode": "pass", "by": "rpc"}, "hold": null}]}
+    },
+    {
+      "note": "the hold on no-space",
+      "method": "dnv_gate_set_options",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072",
+        "hold_on_no_space": true
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001",
+        "io_type": "write",
+        "error_type": "nvme_failure",
+        "nvme_sct": 0,
+        "nvme_sc": 129,
+        "num": 1
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnvtest_io",
+      "params": {
+        "bdev": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072",
+        "op": "write",
+        "offset_blocks": 1,
+        "num_blocks": 1,
+        "seed": 10,
+        "async": true
+      },
+      "expect": {"result": {"id": {"$type": "number"}}},
+      "save": {"io2": "id"}
+    },
+    {
+      "note": "held on no-space: Capacity Exceeded as the hold's status, counted apart",
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"},
+      "expect": {
+        "result": [
+          {
+            "state": "held",
+            "hold_on_no_space": true,
+            "hold": {"reason": "no_space", "action": "fail", "nvme_sct": 0, "nvme_sc": 129},
+            "counters": {"holds": 1, "holds_no_space": 1}
+          }
+        ]
+      },
+      "wait_ms": 5000
+    },
+    {
+      "method": "dnv_gate_resume",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"},
+      "expect": {"result": {"replayed": 1}}
+    },
+    {
+      "method": "dnvtest_io_status",
+      "params": {"id": "${io2}"},
+      "expect": {"result": {"done": true, "status": "success"}},
+      "wait_ms": 10000
+    },
+    {
+      "note": "one more no-space left to its deadline: Capacity Exceeded, the mode kept",
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001",
+        "io_type": "write",
+        "error_type": "nvme_failure",
+        "nvme_sct": 0,
+        "nvme_sc": 129,
+        "num": 1
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnvtest_io",
+      "params": {
+        "bdev": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072",
+        "op": "write",
+        "offset_blocks": 2,
+        "num_blocks": 1,
+        "seed": 11,
+        "async": true
+      },
+      "expect": {"result": {"id": {"$type": "number"}}},
+      "save": {"io3": "id"}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"},
+      "expect": {"result": [{"state": "held", "hold": {"reason": "no_space"}}]},
+      "wait_ms": 5000
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"},
+      "expect": {
+        "result": [
+          {
+            "state": "active",
+            "mode": {"mode": "pass", "by": "rpc"},
+            "hold": null,
+            "counters": {"holds_no_space": 2, "failed_deadline": 2}
+          }
+        ]
+      },
+      "wait_ms": 10000
+    },
+    {
+      "method": "dnvtest_io_status",
+      "params": {"id": "${io3}"},
+      "expect": {"result": {"done": true, "status": "failed", "nvme_sct": 0, "nvme_sc": 129}},
+      "wait_ms": 10000
+    },
+    {
+      "method": "dnvtest_close",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"},
+      "expect": {"result": true}
+    },
+    {"method": "bdev_passthru_delete", "params": {"name": "hold-pt"}, "expect": {"result": true}},
+    {
+      "method": "bdev_error_delete",
+      "params": {"name": "EE_dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg"}, "expect": {"result": true}}
+  ],
+  "cleanup": [
+    {
+      "method": "dnvtest_close",
+      "params": {"bdev": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"}
+    },
+    {
+      "method": "dnv_gate_set_mode",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072",
+        "mode": "fail_all",
+        "nvme_sct": 3,
+        "nvme_sc": 2
+      }
+    },
+    {"sleep_ms": 4000},
+    {
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-000000000000000e-0000000000000072"}
+    },
+    {"method": "bdev_passthru_delete", "params": {"name": "hold-pt"}},
+    {
+      "method": "bdev_error_delete",
+      "params": {"name": "EE_dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001"}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-000000000000000e-0000000000000001"}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "leg"}}
+  ]
+}

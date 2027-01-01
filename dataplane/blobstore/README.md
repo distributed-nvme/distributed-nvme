@@ -2,7 +2,7 @@
 
 The fork holds SPDK's lvol stack with dnv's fixes and additions: copies of SPDK v26.09's
 `lib/blob` (the blobstore), `lib/lvol` (lvol stores) and `module/bdev/lvol` (the lvol bdev and its
-RPCs), with the 66 changes of the table in "The fork's changes against SPDK v26.09" below. It is
+RPCs), with the 69 changes of the table in "The fork's changes against SPDK v26.09" below. It is
 built out of tree against an unmodified, built SPDK v26.09 and linked into `dnv_tgt` and into
 rebuilds of SPDK's own programs. Start with the top-level [README.md](../README.md) for the rules
 and the quick start.
@@ -27,9 +27,9 @@ and RPC names and its on-disk format, not a patched SPDK tree.
 | | |
 |---|---|
 | Base | SPDK `v26.09` = commit `0bbb7fe4dccfb31e8d446da8822360704949d1e9` (the tag is an annotated tag; compare with `v26.09^{commit}`) |
-| Changes | 66, one row each in the table of "The fork's changes against SPDK v26.09" below: 60 of dnv's own, and six upstream Gerrit reviews carried with their upstream authors (29522, 29523, 29524 and 29525 by David Cheng; 29555 and 29556 by Dilip Dalton) |
-| Difference | `scripts/fork-diff.sh --stat`: 87 files, about +36,300 and -480 lines against `spdk-26.09/` |
-| Files | 94 under `spdk/`: 27 of SPDK v26.09's files (20 that the fork changes, and 7 identical to upstream: the three `Makefile`s, `lib/blob/blob_bs_dev.c`, `request.h` and `zeroes.c`, and SPDK's `LICENSE`) and 67 of the fork's own (21 in `test/lvol/dnv/`, 46 in `changelog.d/`) |
+| Changes | 69, one row each in the table of "The fork's changes against SPDK v26.09" below: 63 of dnv's own, and six upstream Gerrit reviews carried with their upstream authors (29522, 29523, 29524 and 29525 by David Cheng; 29555 and 29556 by Dilip Dalton) |
+| Difference | `scripts/fork-diff.sh --stat`: 93 files, about +37,800 and -510 lines against `spdk-26.09/` |
+| Files | 99 under `spdk/`: 27 of SPDK v26.09's files (21 that the fork changes, and 6 identical to upstream: the three `Makefile`s, `request.h` and `zeroes.c`, and SPDK's `LICENSE`) and 72 of the fork's own (23 in `test/lvol/dnv/`, 49 in `changelog.d/`) |
 
 `spdk/` keeps SPDK's own directory layout, so a path under it is the same path in an SPDK tree, and
 an upstream diff applies by path. It holds:
@@ -57,7 +57,7 @@ same script with a line naming its origin).
 
 ## The fork's changes against SPDK v26.09
 
-The fork is SPDK v26.09's files listed above with the 66 changes of the table below. To print its
+The fork is SPDK v26.09's files listed above with the 69 changes of the table below. To print its
 whole difference from upstream, from the top-level folder:
 
 ```
@@ -65,7 +65,7 @@ scripts/fork-diff.sh            # a unified diff per changed file, against spdk-
 scripts/fork-diff.sh --stat     # one line per changed file, then the totals
 ```
 
-`--stat` gives 87 files, about +36,300 and -480 lines: SPDK's 20 changed files and the fork's 67
+`--stat` gives 93 files, about +37,800 and -510 lines: SPDK's 21 changed files and the fork's 72
 new ones. The diff compares every file under `spdk/` with the same path in an unmodified SPDK tree
 (`spdk-26.09/`, which `scripts/bootstrap.sh` makes, or `--spdk-dir DIR`); it reads the files on
 disk and uses no git, and it applies to a copy of that tree with `patch -p1`.
@@ -77,7 +77,7 @@ to change the fork" below. Elsewhere in this folder a change is cited as "fork c
 The changes are numbered in the order in which they apply; a later one builds on the earlier ones.
 Changes 2, 3, 4, 25, 61 and 62 are upstream Gerrit reviews, carried with their upstream author,
 message, `Signed-off-by` and `Change-Id`; the patch set each one carries is saved in
-[blobstore/docs/upstream/](docs/upstream/). The other 60 are dnv's. Each title is the change's
+[blobstore/docs/upstream/](docs/upstream/). The other 63 are dnv's. Each title is the change's
 SPDK-style subject. Unit tests are in `blob_ut` (names that start with `blob_` or `bs_`),
 `lvol_ut` (`lvol_`, `lvs_`, `test_lvs_load`) and `vbdev_lvol_ut` (`ut_`); F-suite scripts are in
 `spdk/test/lvol/dnv/`. Later changes extend some of the tests a row names. "Upstream draft N" is
@@ -151,6 +151,9 @@ a draft report of a stock defect in [docs/upstream/](../docs/upstream/README.md)
 | 64 | `test/lvol: dnv F-suite: hotremove_during_load: a read delay for the batched scan` | `hotremove_during_load` delays every read by 500 ms (`F9_READ_US`), so that the removal of the base still arrives during the dirty load: the batched scan makes that load about 14 delayed reads long (the serial scan, about 76). | F-suite: `hotremove_during_load` | - |
 | 65 | `test/blob: run the md_size and grow tests' recovery loads in both modes` | The recovery loads of `ut_bs_load_logged()` and `ut_bs_load_blockcnt()` run in both modes too (on a logged device the caller's write log is kept, and the other load's writes are held to the caller's rule); `bs_md_size_layout` gets a dirty load of a store with `md_size` and a growth reserve; every batched load of an image that needs recovery must read several md pages at once. So the batched scan is tested on the layout of every slice store the lab makes, a store grown live, a version 2 store and a store after a failed offline grow, and a silent fall-back to the serial scan fails. | `blob_ut`: `bs_md_size_layout`, `bs_md_size_io_split`, `bs_md_size_grow_live`, `bs_max_growable_size_small_md`, `bs_max_growable_size_v2`, `bs_test_grow_unclean`; with change 63, the 288 dirty loads through the load helpers (24 tests in the 5 configurations) run in both modes; the file's other direct `spdk_bs_load()` calls (about 45, mostly upstream's) run one | - |
 | 66 | `test/blob: make the dirty load of blob_esnap_detach_reads_zeros recover` | The test writes and syncs an xattr before its dirty load, so that the load finds a dirty super block and replays the metadata (it found a clean one, and tested a second clean load), and `ut_bs_dirty_load()` asserts that every image it loads needs recovery. | `blob_ut`: `blob_esnap_detach_reads_zeros` | - |
+| 67 | `lib/blob: check the super block's layout before a load uses it` | `bs_super_check_layout()`, at the end of `bs_super_validate()` (after the bstype's -ENXIO and the size check) and in `spdk_bs_dump()` before the parse, answers -EILSEQ, with a notice that names the field, for a layout the blobstore cannot use: a cluster size of 0, not a multiple of 4 KiB or below the block length; a metadata page below 4 KiB or above the cluster; an io unit above the cluster; no cluster or more than `UINT32_MAX`; no metadata pages; masks out of `spdk_bs_init()`'s order, shorter than what they track or past the next region; metadata pages past the store or past 32-bit page numbers. Each rule holds for every layout `spdk_bs_init()` and both grows write (lengths "at least", never "equal"). A clean load answers -EILSEQ for a mask page of the wrong type or a length that does not fit (a used-cluster mask longer than the store is still clipped), where stock asserts; the mask buffers are sized in 64 bits. Stock used every other field as read: a division by zero, a mask read past a buffer sized in 32 bits, metadata pages past the store (upstream draft 22). | `blob_ut`: `bs_load_super_layout`, `bs_load_mask_header`, `bs_dump_super_layout`, `bs_grow_super_layout`, and `bs_grow_limit_32bit` with its faked room in a layout the checks accept; F-suite: `super_fields` | - |
+| 68 | `lib/blob: free the blobstore when the blob iteration of a load fails` | `bs_load_iter()` frees the blobstore after the callback of a load that ends in an error, as `bs_load_ctx_fail()` does: every blob still open is freed, among them the one the iteration holds and each snapshot a clone holds through its back device, and the device is destroyed, so its descriptor on a bdev is closed and a new load of it works. `bs_dev_destroy()` frees a clone's back device without closing the snapshot (`blob_bs_dev_free_unclosed()`), as the close would start metadata I/O on the released metadata channel and the loop frees the snapshot anyway. Stock finished the load with the error and freed only its context; the caller got no handle, and the blobstore leaked with its descriptor open (upstream draft 23). | `blob_ut`: `bs_load_iter_error_frees_bs` (the iteration fails at a plain blob, at a thin clone, at a snapshot held for its repair and at such a snapshot that is itself a clone) | - |
+| 69 | `lib/lvol: answer -EILSEQ for a store whose create never completed` | `lvs_open_super()` answers -EILSEQ, the answer for "no valid store", when the blobstore names no super blob (`spdk_bs_get_super()` answers -ENOENT), and `lvs_read_uuid()` when the super blob has no `uuid` xattr, each with a notice; the failed load abandons the blobstore and releases the base, as every failed load does. A create writes `uuid` and `name` in one metadata write, its last, and hands the store to its caller only in the callback that follows it (the lvol bdev module lists the store there), so such a store never held an lvol; dnv's agents create a store only where the load answers -EILSEQ, and a create cut short between its super block and that write left a slice or a disk node without a store for good. Every other answer keeps its errno: -ENODEV for a super blob that does not open (whatever the open's errno, also the -ENOENT of a root page whose CRC failed) or does not close, -EINVAL for a `uuid` that is not valid and for a `name` absent or too long, -EEXIST for a name that is taken. Stock answers -ENODEV and -EINVAL for the two states; it has no defect there (its examine reports no errno, and the RPC that answers one is change 28's). | `lvol_ut`: `lvs_load_create_cut_short`, `test_lvs_load`, `lvs_load_failure_abandons`; F-suite: `create_cut_short` | - |
 
 **What it changes for a user of SPDK.** New RPCs: `bdev_lvol_set_options`,
 `bdev_lvol_load_lvstore`, `bdev_lvol_unload_lvstore`, `bdev_lvol_get_lvstore_used_clusters`,
@@ -167,7 +170,8 @@ to 116 bytes (the fork's `zero_on_alloc`, `max_growable_clusters` and `md_size`,
 stock struct must be rebuilt. `struct spdk_bs_dev` is unchanged; the private `struct spdk_lvol`
 has one more field (`parent_op_in_progress`). A user who calls no new RPC and sets no new option
 sees the fixes of the table (for example: a full store answers Capacity Exceeded, a failed load
-leaves a dirty store dirty, a teardown on a failing base completes), the new fields of
+leaves a dirty store dirty, a teardown on a failing base completes, a store whose create never
+completed loads as no valid store), the new fields of
 `bdev_lvol_get_lvstores`, `bdev_lvol_set_options` in every `save_config`, and the batched scan at
 every dirty load of an lvol store.
 
@@ -215,7 +219,7 @@ wrong `-L` order, or a stock program copied into a stage).
 ## Tests
 
 **Unit tests**, on the build host: `make unit-run UT="blob_ut lvol_ut vbdev_lvol_ut"` (or
-`make unit-run` for all 19 programs). Expected: `blob_ut` 996 tests, `lvol_ut` 58,
+`make unit-run` for all 21 programs). Expected: `blob_ut` 1021 tests, `lvol_ut` 59,
 `vbdev_lvol_ut` 65, all pass, no sanitizer report (stock v26.09: 500, 37, 23). The runner fails
 when a count differs from the expected one (`UNIT_EXPECT_*` in the top-level `Makefile`).
 `blob_bdev_ut` tests SPDK's `module/blob/bdev`, which the fork does not change, so it is not built
@@ -228,7 +232,7 @@ step, as inflate does, and runs `blob_esnap_hydrate_races_write` in its five con
 Expected: CAUGHT (exit 0), the test failing in its five configurations; MISSED exits 1, a failed
 build or patch 2.
 
-**The F-suite**, on a test VM only: 18 scripts, 61 cases, in `spdk/test/lvol/dnv/`. Each prints
+**The F-suite**, on a test VM only: 20 scripts, 67 cases, in `spdk/test/lvol/dnv/`. Each prints
 `DNV-RESULT <script>.<case> PASS|FAIL|INCONCLUSIVE <detail>` and exits non-zero when a case did not
 pass. The tests start one CN process (core mask 0xF, NVMe/TCP port 4420) that holds the store and
 up to three DN processes (0x10, 0x20, 0x40, ports 4421-4423), and do host IO through the VM's
@@ -255,18 +259,20 @@ kernel NVMe/TCP host on 127.0.0.1. They run from a **dnv stage**, in which `buil
 | `used_clusters` | 6 | `bdev_lvol_get_lvstore_used_clusters`: creates, writes, frees, a write in flight, a dirty load, many ranges (also in pages of 100), refusals |
 | `allocated_clusters` | 6 | `bdev_lvol_get_allocated_clusters`: own clusters (also one range per page), ancestors, an esnap clone, unmap, refusals, a degraded lvol |
 | `esnap_hydrate_detach` | 6 | `bdev_lvol_hydrate` and `bdev_lvol_detach_parent_bdev` on an esnap clone of an NVMe-oF source: hydrate of ranges, again, under host writes; detach, its holes, the source's delete and a reload; refusals (also a degraded clone, and a delete and an unload during a hydrate); a kill -9 in mid-hydrate |
+| `super_fields` | 4 | a load of a crafted super block (`bsinspect.py craft`) with a zero cluster size, a used-page mask whose 32-bit size wraps, or md pages past 32-bit page numbers answers -84 (-EILSEQ) with the notice of the field, leaves the process up and the bdev unclaimed and unwritten; a store created on the same bdev loads again |
+| `create_cut_short` | 2 | a store create cut short by a kill -9 (each write held 2 s by a delay bdev): with the super block naming no super blob, and with a super blob without its `uuid`; the next process's load answers -84 (-EILSEQ) twice, leaves the process up, no store listed, the bdev unclaimed and the super block dirty; a store created on the bdev then loads again with its lvol |
 
 Run them from the top-level folder (`dataplane/`), after the setup of the top-level README,
 section 4:
 
 ```
 scripts/vm-run.sh f-smoke                                # one script: f-<name>
-scripts/vm-run.sh --rounds 5 fsuite                      # all 18, debug with sanitizers
-scripts/vm-run.sh --variant release --rounds 30 fsuite   # all 18, release
+scripts/vm-run.sh --rounds 5 fsuite                      # all 20, debug with sanitizers
+scripts/vm-run.sh --variant release --rounds 30 fsuite   # all 20, release
 scripts/vm-run.sh --env DNV_KEEP=1 f-zero_on_alloc       # a knob (keep the images): --env NAME=VALUE
 ```
 
-Expected: 61 of 61 `DNV-RESULT` lines PASS on each variant, and no sanitizer report on debug.
+Expected: 67 of 67 `DNV-RESULT` lines PASS on each variant, and no sanitizer report on debug.
 `--rounds` sets `ROUNDS`, the rounds of `snapshot_md0_race` (10 when not given); the examples give
 it 5 on debug and 30 on release. Every dirty load of an lvol store in these scripts takes the
 batched scan (changes 61 and 62). Each script's knobs are documented at its top and at the top of
@@ -279,7 +285,7 @@ runs it), its cases into `FSUITE_CASES`.
 fixes, with their controls) on stock SPDK programs (a **stock stage**). Expected: 23 cases, 14
 FAIL and 9 PASS, each case as `STOCK_EXPECTED` in `scripts/vm-run.sh` lists it. The tests detect
 the defects; FAIL is the expected outcome on stock. The stage takes the scripts from
-`spdk/test/lvol/dnv/` as they are in this folder; the other six F-suite scripts test RPCs and
+`spdk/test/lvol/dnv/` as they are in this folder; the other eight F-suite scripts test RPCs and
 options that only the fork has.
 
 **SPDK's own suites** with the fork-linked programs (a **spdk stage**): `scripts/vm-run.sh
@@ -296,9 +302,11 @@ each exits 0, with 70, 0, 0 and 2 `END TEST` lines; the same with `--variant rel
 What the fork leaves as it is, and the choices its code makes. The open points are in
 [open_questions.md](../open_questions.md).
 
-**Defects the fork does not fix.** All but two (in the first item) are stock SPDK v26.09's, and
-each of those has a draft report for upstream in [docs/upstream/](../docs/upstream/README.md);
-none is posted.
+**Defects the fork does not fix.** All but three, two in the first item and the last item, are
+stock SPDK v26.09's. Each stock one has a draft report for upstream in
+[docs/upstream/](../docs/upstream/README.md), and none is posted, but three that have none: the
+failed metadata write of a set external parent, the masks of a clean load, and the free of a
+discarded cluster.
 
 - Six failure paths of snapshot create, clone create and snapshot delete after a failed metadata
   write: items 8 to 11 of upstream draft 17; a failed close in `bs_delete_corrupted_blob()` that
@@ -320,8 +328,22 @@ none is posted.
   allocation (draft 3); a split op creates an esnap channel before the frozen check (draft 7); a
   freeze does not wait for reads in flight to an external snapshot (draft 8);
   `spdk_bs_free_io_channel()` drops every esnap channel of the thread (draft 9). dnv's flows do
-  not reach these and the one above, or avoid them as the choices below say (decision row 77).
+  not reach these and the one above, or avoid them as the choices below say (decision row 77),
+  save draft 7 in a clone's set of an external parent on a created volume, which runs under a
+  suspend of the volume's gates.
   [open_questions.md](../open_questions.md) B4.
+- When the metadata write of a set external parent fails, `lvol_set_external_parent_cb()` in
+  lib/lvol destroys the device the blob reads through since the swap, so the lvol's next read of
+  an unallocated cluster, or its close, uses freed memory. The CN agent sets an external parent
+  once on each created, empty volume of a clone ([open_questions.md](../open_questions.md) B4).
+- Five of lib/blob, lib/lvol and the lvol bdev, each in its upstream draft: a thick blob grown
+  while a persist of it is in flight loses the growth (draft 5); `spdk_lvol_open()` answers its
+  own allocation failure with a NULL lvol, which the examine dereferences (draft 11); the early
+  failures of `lvs_load()` and the -ENOMEM returns of `spdk_lvs_grow()` leak the `bs_dev` and its
+  base descriptor (draft 12); a store's unload does not see a rename in flight (draft 13); inflate
+  and decouple hold back the writes queued behind their allocations (draft 19; change 55 makes the
+  fork's hydrate take turns with them). dnv's lvols are thin, and its flows rename no store and
+  call neither inflate nor decouple ([open_questions.md](../open_questions.md) B5).
 - At shutdown, an unregister whose callback holds the lvol can still end in the shutdown unload
   that frees it: a delete already in flight when the module's fini starts, and
   `_create_lvol_disk`'s unregister when the alias cannot be added (changes 47 to 49 close the
@@ -329,6 +351,22 @@ none is posted.
   loaded; a CN-role process is stopped after its primaries are handed over and holds no store
   then; a DN-role stop that meets a delete in flight, or a create whose alias fails, reaches these
   paths (decision row 83; [open_questions.md](../open_questions.md) B6).
+- A load of a store unloaded clean takes its three masks, of the used metadata pages, clusters
+  and blob ids, as read. Change 67 refuses a mask of the wrong type or of a length that does not
+  fit, but the bits carry no checksum and nothing holds them against the blobs' metadata: a used
+  cluster or metadata page read as free is given to a second lvol. The `force_recover` load
+  option (change 26) rebuilds the masks, and no agent passes it. A disk node's store, which holds
+  the sides of every pool with a leg on its disk, loads clean after each orderly stop
+  ([open_questions.md](../open_questions.md) B35).
+- A discard of a whole cluster of a thin blob frees the cluster without waiting for a write to it
+  in flight on another thread (`blob_request_submit_op_single()`, its unmap case): the cluster can
+  go to another lvol, and the late write then lands in that lvol's cluster. It needs a host that
+  discards a range it is still writing ([open_questions.md](../open_questions.md) B36).
+- A latent defect of change 4: with an extent table a new cluster is mapped only once its extent
+  page is written, so a persist of a resized blob that writes the same extent page meanwhile
+  (`blob_persist_write_extent_pages()`) writes it without the new cluster, and the write that
+  lands last stays on disk; stock SPDK maps first, so that both writes carry the cluster. No agent
+  resizes an lvol, a volume or a side ([open_questions.md](../open_questions.md) B37).
 
 **Choices.**
 
@@ -347,7 +385,10 @@ none is posted.
   the cluster allocations in flight but not for reads in flight to the external snapshot; `blob.h`
   leaves that to the caller. The CN agent detaches after its final check with every gate on the
   clone's lvols or stripe suspended, checked still suspended before each slice
-  (`agent/cnagent/clones.go`); no fork code (decision row 71).
+  (`agent/cnagent/clones.go`); no fork code (decision row 71). A detach whose metadata writes
+  fail answers the error with the blob detached in memory alone: the agent holds a clone detached
+  only once every slice's detach answered with no error, and sends the call again (with no parent,
+  which writes the dirty blob) for a slice that lists no external snapshot.
 - **A snapshot of a volume that still hydrates.** Decision row 26 forbids it, but the blobstore
   refuses it only during a hydrate call; after it the volume is a clone of a read-only snapshot,
   which a hydrate refuses (-EPERM), and the volume cannot be detached (-EINVAL). The CN agent's

@@ -30,8 +30,13 @@ func shortDir(t *testing.T) string {
 }
 
 // startFake starts a fake and a client of it, both closed at the test's end.
+// A test that names no build gets the test build, whose methods many tests
+// of the package call, under either tag.
 func startFake(t *testing.T, opts Options) (*Fake, *tgt.Client) {
 	t.Helper()
+	if opts.Build == BuildDefault {
+		opts.Build = BuildTest
+	}
 	f := New(opts)
 	if err := f.Start(shortDir(t)); err != nil {
 		t.Fatal(err)

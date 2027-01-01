@@ -18,11 +18,11 @@ import (
 // pages are few and fit in its first extent, which holds no side. The agent
 // never creates a store over something that may be one: it adopts the store
 // listed on the disk; else it loads one; it creates one only when the load
-// says the disk holds no valid store (-EILSEQ) and the request says the
-// node never reported its store (SyncupDnRequest.formatted false), since a
-// damaged super block gives the same answer. A store of another name, or of
-// another cluster size, is the store row's error and is never formatted
-// over.
+// says the disk holds no valid store (-EILSEQ, which a store whose create
+// never completed also gives) and the request says the node never reported
+// its store (SyncupDnRequest.formatted false), since a damaged super block
+// gives the same answer. A store of another name, or of another cluster
+// size, is the store row's error and is never formatted over.
 
 // The DN store's metadata sizing: two pages for each side the store can
 // hold, one extent page for each 512 clusters, and the pages of the masks.

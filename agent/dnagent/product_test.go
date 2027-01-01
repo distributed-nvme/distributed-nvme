@@ -6,9 +6,12 @@ import (
 	"context"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/distributed-nvme/distributed-nvme/agent/tgt"
+	"github.com/distributed-nvme/distributed-nvme/common"
 	"github.com/distributed-nvme/distributed-nvme/integtest/tgtfake"
 )
 
@@ -44,8 +47,18 @@ func TestTheTestHookIsAbsentFromTheProductBuild(t *testing.T) {
 		}
 	}
 	// An error bdev made by hand over a side's lvol before its export is
-	// never what the product agent exports.
-	h2 := newHarness(t, harnessOpts{})
+	// never what the product agent exports. The fake is the test build,
+	// which serves bdev_error_create, and answers the product build, which
+	// the product agent accepts.
+	dir2 := shortDir(t)
+	fake2 := tgtfake.New(tgtfake.Options{Role: tgtfake.RoleDN,
+		Build: tgtfake.BuildTest, InfoBuild: tgt.BuildProduct})
+	if err := fake2.Start(dir2); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { fake2.Close() })
+	h2 := newHarness(t, harnessOpts{fake: fake2, media: fake2.Media(),
+		dir: dir2})
 	h2.addSides(1)
 	h2.syncupDn(false, 0)
 	h2.syncupSide(h2.sideReq(1, false, 0, 0), 0)
@@ -62,4 +75,59 @@ func TestTheTestHookIsAbsentFromTheProductBuild(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The product agent refuses the test build of dnv_tgt: started on it, the
+// agent stays starting, a SyncupDn answers the starting code with the
+// reason in its details, and the process gets no call that changes
+// anything; once the product build answers, the start goes on.
+func TestProductAgentRefusesATestBuild(t *testing.T) {
+	dir := shortDir(t)
+	bad := tgtfake.New(tgtfake.Options{Role: tgtfake.RoleDN,
+		Build: tgtfake.BuildTest})
+	if err := bad.Start(dir); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, harnessOpts{fake: bad, media: bad.Media(), dir: dir,
+		noStart: true})
+	h.srv = NewDnAgentServer(h.opts)
+	shorten(h.srv)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.srv.Prepare(ctx)
+	done := make(chan error, 1)
+	go func() { done <- h.srv.Reconcile(ctx) }()
+	want := `answers build "test"; this agent runs on the product build alone`
+	eventually(t, "the refusal", func() bool {
+		reply, _ := h.srv.SyncupDn(context.Background(), h.dnRequest(false))
+		return reply.GetAgentReply().GetCode() == common.ReplyCodeStarting &&
+			strings.Contains(reply.GetAgentReply().GetDetails(), want)
+	})
+	if !h.srv.starting() {
+		t.Error("the agent trusts the test build")
+	}
+	if len(bad.Mutations()) > 0 {
+		t.Errorf("the test build got %v", tgtfake.Methods(bad.Mutations()))
+	}
+	bad.Close()
+	good := tgtfake.New(tgtfake.Options{Role: tgtfake.RoleDN,
+		Build: tgtfake.BuildProduct, Media: bad.Media(),
+		SocketName: bad.Name() + ".sock"})
+	if err := good.Start(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer good.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the start did not end on the product build")
+	}
+	if h.srv.starting() {
+		t.Error("still starting on the product build")
+	}
+	cancel()
+	h.srv.WaitBackground()
 }

@@ -176,6 +176,25 @@ func IsRemoveHostTimeout(err error) bool {
 		strings.Contains(strings.ToLower(e.Message), "timeout")
 }
 
+// MirrorNothingWritten begins the message of every error answer of
+// dnv_mirror_start for a call that wrote nothing (but the RPC's own refusal
+// of its params): a forced start so refused may be tried again at its term.
+const MirrorNothingWritten = "nothing written: "
+
+// StartRefusal is a dnv_mirror_start error's message with
+// MirrorNothingWritten cut, and whether it was there; for an error that is
+// no answer of dnv_tgt, its text and false.
+func StartRefusal(err error) (text string, unwritten bool) {
+	e := asError(err)
+	if e == nil {
+		return err.Error(), false
+	}
+	if rest, ok := strings.CutPrefix(e.Message, MirrorNothingWritten); ok {
+		return rest, true
+	}
+	return e.Message, false
+}
+
 // IsMethodMissing says whether err is the answer to a method this dnv_tgt
 // does not register (CodeMethodNotFound): a module not linked into its build.
 func IsMethodMissing(err error) bool {

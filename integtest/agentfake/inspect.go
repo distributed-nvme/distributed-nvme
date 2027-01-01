@@ -282,14 +282,18 @@ func tableState(
 
 // forcedStartDryRun derives what a forced start of the group from the
 // request's leg and further legs would do, from the members' reads
-// (inspectMembers), with no call to the mirror. Its refusal, which no
+// (inspectMembers); the mirror's dry run, which the cn agent asks, is
+// modelled by the newest given superblock: the given legs it calls healthy
+// are the legs the start keeps (kept_leg_id_list), and it refuses no leg
+// by name. Its refusal, which no
 // override passes, is the first of: the group's mirror runs on the primary,
 // which leaves a mark waiting while it runs; a given leg is no member of
 // the group; a given leg's superblock is not read. Its refusal_list holds,
 // in that order, COPY_TARGET for each given leg that joins the group, and
 // OLDER_LEG for each leg the start leaves out whose superblock is newer
-// (term, then generation) than every given leg's, or that is not read while
-// a given leg's superblock holds itself out and that leg healthy; each is
+// (term, then generation) than every given leg's, or that is not read (a
+// slot of it not read too) while a given leg's superblock holds itself out
+// and that leg healthy; each is
 // marked overridden when the request's override_list names its kind. Every
 // member the start is not given is left out. The inspect lever's Refusal
 // and RefusalList replace the derived ones.
@@ -361,7 +365,8 @@ func (r *cntlrReading) forcedStartDryRun(
 			})
 			continue
 		}
-		if sb != nil {
+		// A slot not read may hold a newer superblock than the one read.
+		if sb != nil && m.GetReadError() == "" {
 			continue
 		}
 		var leftUuid string
@@ -384,6 +389,15 @@ func (r *cntlrReading) forcedStartDryRun(
 						m.GetLegId(), legId),
 				})
 				break
+			}
+		}
+	}
+	if dry.GetRefusal() == "" && newest != nil {
+		for _, legId := range given {
+			if sb := byLeg[legId].GetSuperblock(); sb != nil &&
+				tableState(newest, sb.GetLegUuid()) ==
+					pb.SuperblockMemberState_SUPERBLOCK_MEMBER_STATE_HEALTHY {
+				dry.KeptLegIdList = append(dry.KeptLegIdList, legId)
 			}
 		}
 	}

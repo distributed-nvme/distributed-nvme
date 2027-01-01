@@ -50,14 +50,17 @@ type objectState struct {
 // applied request (the cn agent's term file); Fences each pool's fence on
 // the dn by sp_id (fenceRecord); LostTerms, by cntlr key, the term whose
 // stack a restart of the cn's data plane took; Planes each node's data
-// plane by node key. Absent maps are empty, save Planes, whose absence
-// keeps the planes the fake holds.
+// plane by node key; ForcedTerms, by cntlr key and group id, the largest
+// term the cntlr force-started the group at (the cn agent's made file).
+// Absent maps are empty, save Planes, whose absence keeps the planes the
+// fake holds.
 type stateFile struct {
-	Objects   map[string]*objectState `json:"objects"`
-	Terms     map[string]uint64       `json:"terms,omitempty"`
-	Fences    map[uint64]*fenceRecord `json:"fences,omitempty"`
-	LostTerms map[string]uint64       `json:"lost_terms,omitempty"`
-	Planes    map[string]*dataPlane   `json:"planes,omitempty"`
+	Objects     map[string]*objectState      `json:"objects"`
+	Terms       map[string]uint64            `json:"terms,omitempty"`
+	Fences      map[uint64]*fenceRecord      `json:"fences,omitempty"`
+	LostTerms   map[string]uint64            `json:"lost_terms,omitempty"`
+	Planes      map[string]*dataPlane        `json:"planes,omitempty"`
+	ForcedTerms map[string]map[uint64]uint64 `json:"forced_terms,omitempty"`
 }
 
 // newRequestForKey returns the empty request message an object key stores,
@@ -195,6 +198,13 @@ func (a *Agent) reloadStateLocked(ctx context.Context) {
 		}
 	}
 	a.lostTerms = nonNil(parsed.LostTerms)
+	a.forcedTerms = make(map[string]map[uint64]uint64,
+		len(parsed.ForcedTerms))
+	for key, terms := range parsed.ForcedTerms {
+		if terms != nil {
+			a.forcedTerms[key] = terms
+		}
+	}
 	for _, nodeKey := range []string{DnKey, CnKey} {
 		if plane := parsed.Planes[nodeKey]; plane != nil {
 			a.planes[nodeKey] = plane
@@ -216,11 +226,12 @@ func (a *Agent) saveStateLocked(ctx context.Context) {
 	}
 	path := filepath.Join(a.cfg.Dir, StateFileName)
 	data, err := json.MarshalIndent(&stateFile{
-		Objects:   a.state,
-		Terms:     a.terms,
-		Fences:    a.fences,
-		LostTerms: a.lostTerms,
-		Planes:    a.planes,
+		Objects:     a.state,
+		Terms:       a.terms,
+		Fences:      a.fences,
+		LostTerms:   a.lostTerms,
+		Planes:      a.planes,
+		ForcedTerms: a.forcedTerms,
 	}, "", "  ")
 	if err != nil {
 		slog.ErrorContext(ctx, "state file marshaling failed",
@@ -263,14 +274,15 @@ func (a *Agent) saveStateLocked(ctx context.Context) {
 // what the agent held — re-read from the state file when there is one, as a
 // restarted program loads it — and dropped, it is empty, the state file
 // included, as an agent started on empty local files: no request, no term,
-// no fence and no lost term; the data planes, which the agent's files do
-// not hold, stay.
+// no fence, no lost term and no forced term; the data planes, which the
+// agent's files do not hold, stay.
 func (a *Agent) restartStoreLocked(ctx context.Context, store Store) {
 	if store == DropStore {
 		a.state = make(map[string]*objectState)
 		a.terms = make(map[string]uint64)
 		a.fences = make(map[uint64]*fenceRecord)
 		a.lostTerms = make(map[string]uint64)
+		a.forcedTerms = make(map[string]map[uint64]uint64)
 		a.saveStateLocked(ctx)
 		return
 	}
@@ -306,8 +318,8 @@ func (a *Agent) applyLocked(
 // pruneLocked drops the child objects that disappeared from their parent's
 // pointer list, the way the real agent deletes their local files
 // (the Full sync rule of architecture.md, Common agent rules): a cntlr's
-// term and lost term go with it, and a pool's fence with the last of its
-// sides.
+// term, lost term and forced terms go with it, and a pool's fence with the
+// last of its sides.
 func (a *Agent) pruneLocked(prefix string, keep map[string]bool) {
 	for key := range a.state {
 		if strings.HasPrefix(key, prefix) && !keep[key] {
@@ -316,6 +328,7 @@ func (a *Agent) pruneLocked(prefix string, keep map[string]bool) {
 			delete(a.observed, key)
 			delete(a.terms, key)
 			delete(a.lostTerms, key)
+			delete(a.forcedTerms, key)
 		}
 	}
 	if prefix == sideObjPrefix {

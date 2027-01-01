@@ -142,19 +142,32 @@ func (s *DnAgentServer) wantedFence(
 }
 
 // loadFence reads the pool's record; nil with no error when there is none.
+// An error names the record's file, and for bytes that do not decode also
+// the step by hand that ends the stand-still (DN39).
 func (s *DnAgentServer) loadFence(
 	ctx context.Context,
 	d dnIds,
 	spId uint64,
 ) (*pb.PoolFence, error) {
 	rec := &pb.PoolFence{}
-	err := s.store.Load(ctx, s.nf.LocalFencePath(d.c, d.dn, spId), rec)
+	path := s.nf.LocalFencePath(d.c, d.dn, spId)
+	err := s.store.Load(ctx, path, rec)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
+	// The path leads and the remedy ends the text: the row's cut
+	// (common.CutRowText) keeps a text's head and its end.
+	if errors.Is(err, common.ErrProtoDecode) {
+		// Bytes that do not decode read the same at every pass, and no
+		// request proves the term the record holds: the fence stands
+		// still, and only a person can end that.
+		return nil, fmt.Errorf("the fence record %s of pool %016x does "+
+			"not load: %w; the node admits and removes no host of the "+
+			"pool until the file is moved aside by hand", path, spId, err)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("the fence record of pool %016x does not "+
-			"load: %w", spId, err)
+		return nil, fmt.Errorf("the fence record %s of pool %016x does "+
+			"not load: %w", path, spId, err)
 	}
 	return rec, nil
 }

@@ -3,6 +3,11 @@ package common
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"os"
+	"sync"
+	"syscall"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -29,6 +34,8 @@ type FakeOsClient struct {
 	WriteFileDirectFn func(ctx context.Context, path string, data string) error
 	ReadBlockDirectFn func(ctx context.Context, path string, offset uint64, length uint64) ([]byte, error)
 	OpenExclusiveFn   func(ctx context.Context, path string) error
+	DialTcpFn         func(ctx context.Context, address string, timeout time.Duration) error
+	BindTcpFn         func(ctx context.Context, host string) error
 	ReadProtoFn       func(ctx context.Context, path string, target proto.Message) error
 	WriteProtoFn      func(ctx context.Context, path string, msg proto.Message) error
 }
@@ -101,6 +108,22 @@ func (f *FakeOsClient) OpenExclusive(ctx context.Context, path string) error {
 	return nil
 }
 
+// DialTcp answers nil when unset: an address that answers.
+func (f *FakeOsClient) DialTcp(ctx context.Context, address string, timeout time.Duration) error {
+	if f.DialTcpFn != nil {
+		return f.DialTcpFn(ctx, address, timeout)
+	}
+	return nil
+}
+
+// BindTcp answers nil when unset: an address the machine holds.
+func (f *FakeOsClient) BindTcp(ctx context.Context, host string) error {
+	if f.BindTcpFn != nil {
+		return f.BindTcpFn(ctx, host)
+	}
+	return nil
+}
+
 // errStartDetachedUnset is what an unset StartDetachedFn answers.
 var errStartDetachedUnset = errors.New(
 	"FakeOsClient: StartDetachedFn is not set")
@@ -117,4 +140,105 @@ func (f *FakeOsClient) WriteProto(ctx context.Context, path string, msg proto.Me
 		return f.WriteProtoFn(ctx, path, msg)
 	}
 	return nil
+}
+
+// DialOutcome is how a FakeDialer answers a dial of an address.
+type DialOutcome int
+
+const (
+	// DialAnswers: the dial succeeds (nil).
+	DialAnswers DialOutcome = iota
+	// DialRefused: an error that is syscall.ECONNREFUSED.
+	DialRefused
+	// DialTimesOut: an error wrapping ErrDialTimeout, returned at once.
+	DialTimesOut
+)
+
+// DialCall is one dial a FakeDialer was asked for.
+type DialCall struct {
+	Address string
+	Timeout time.Duration
+}
+
+// FakeDialer is a programmable DialTcp for tests (osclient.md, Test double
+// — `common/osclient_fake.go`): it answers each address with the outcome
+// Set gave it, or the default (DialAnswers unless SetDefault changed it),
+// records every call, opens no socket and never waits. Its Dial has the
+// signature of FakeOsClient.DialTcpFn. It is safe for concurrent use.
+type FakeDialer struct {
+	mu       sync.Mutex
+	outcomes map[string]DialOutcome
+	def      DialOutcome
+	calls    []DialCall
+}
+
+// NewFakeDialer is a FakeDialer whose every address answers.
+func NewFakeDialer() *FakeDialer {
+	return &FakeDialer{outcomes: map[string]DialOutcome{}, def: DialAnswers}
+}
+
+// Set gives address the outcome o.
+func (d *FakeDialer) Set(address string, o DialOutcome) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.outcomes[address] = o
+}
+
+// SetDefault gives every address that Set did not name the outcome o.
+func (d *FakeDialer) SetDefault(o DialOutcome) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.def = o
+}
+
+// Dial records the call, then answers it: ctx's error when ctx is done,
+// else the address's outcome, in the error shapes of LimitedOsClient.DialTcp.
+func (d *FakeDialer) Dial(ctx context.Context, address string, timeout time.Duration) error {
+	d.mu.Lock()
+	d.calls = append(d.calls, DialCall{Address: address, Timeout: timeout})
+	o, ok := d.outcomes[address]
+	if !ok {
+		o = d.def
+	}
+	d.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("dial tcp %s: %w", address, err)
+	}
+	switch o {
+	case DialRefused:
+		return &net.OpError{Op: "dial", Net: "tcp",
+			Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	case DialTimesOut:
+		return fmt.Errorf("dial tcp %s: %w after %s", address,
+			ErrDialTimeout, timeout)
+	}
+	return nil
+}
+
+// Calls is every dial made since the dialer was made or last Reset, in
+// order.
+func (d *FakeDialer) Calls() []DialCall {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]DialCall(nil), d.calls...)
+}
+
+// Count is how many of Calls dialed address.
+func (d *FakeDialer) Count(address string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := 0
+	for _, call := range d.calls {
+		if call.Address == address {
+			n++
+		}
+	}
+	return n
+}
+
+// Reset forgets the calls and keeps the outcomes.
+func (d *FakeDialer) Reset() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = nil
 }

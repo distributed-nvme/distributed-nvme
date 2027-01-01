@@ -149,6 +149,11 @@ func newCheckCmd() *cobra.Command {
 	}
 	addCommonFlags(dn)
 	addDnFlags(dn)
+	// The disk node's check alone: the agent itself takes no such flag,
+	// since it refuses no drive for its write cache.
+	dn.Flags().Bool("ignore-write-cache", false, "pass a disk that reports "+
+		"a volatile write cache with a warning: a power cut can then lose "+
+		"writes a host saw complete")
 	cn := &cobra.Command{
 		Use:   "cn",
 		Short: "check this node for a controller node agent",
@@ -176,9 +181,12 @@ func newCheckCmd() *cobra.Command {
 
 // runCheck runs the node check for role: viper binds the role's flags, and
 // no value is required, since the check reads the node, not a cluster (CM5).
-// It reads the role's dnv_tgt on the role's --tgt-socket, and a disk node's
-// disk as its agent's --disk, --disk-kind and --blk4k name it. It logs at
-// Warn, dnvctl's default level, whatever --log-level says (log.md R6).
+// It reads the role's dnv_tgt on the role's --tgt-socket, a disk node's
+// disk as its agent's --disk, --disk-kind and --blk4k name it, with
+// --ignore-write-cache passing a volatile write cache with a warning, and a
+// controller node's leg source address as its agent's --leg-src-addr names
+// it. It logs at Warn, dnvctl's default level, whatever --log-level says
+// (log.md R6).
 func runCheck(cmd *cobra.Command, role string) error {
 	common.SetLogLevel(slog.LevelWarn)
 	if err := bindViper(cmd); err != nil {
@@ -196,6 +204,10 @@ func runCheck(cmd *cobra.Command, role string) error {
 		opts.Disk = viper.GetString("disk")
 		opts.DiskKind = viper.GetString("disk-kind")
 		opts.Blk4k = viper.GetBool("blk4k")
+		opts.IgnoreWriteCache = viper.GetBool("ignore-write-cache")
+	}
+	if role == nodecheck.RoleCn {
+		opts.LegSrcAddr = strings.TrimSpace(viper.GetString("leg-src-addr"))
 	}
 	return nodecheck.RunCheck(ctx, nodeEnv(), opts,
 		viper.GetString("output"), cmd.OutOrStdout())

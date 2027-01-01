@@ -146,10 +146,18 @@ Little-endian, 4096 bytes, written in one 4 KiB write (the drives write
 | 336 | 3760 | Reserved, zero |
 
 - Generation g goes to slot g mod 2, so the previous superblock is never
-  overwritten by the next.
+  overwritten by the next. A write that is tried again after a failed
+  attempt skips a generation rather than write the slot of the last
+  durable superblock (6.2, 6.5; `mirror/docs/DESIGN_ISSUES.md` 26).
 - A slot is valid if its magic, major version and CRC are right. A leg's
   superblock is its valid slot with the larger key. A leg with no valid
-  slot has no superblock.
+  slot has no superblock. Each slot is read with a read of its own: a slot
+  whose read fails is unread and counts as a slot with no valid superblock,
+  but a leg with an unread slot is refused by every operation that probes
+  it, except a start that marks it out, a forced start from it alone
+  (7.2, 7.4; `DESIGN_ISSUES.md` 25) and `dnv_mirror_read_superblock`,
+  which answers it (13). A given leg the start marks out stays attached:
+  its re-add probes nothing and compares every region (3.4, 9.3).
 - The superblock is the same on every leg it is written to, except the
   leg-UUID field, and except that a removed leg's own copy marks its slot
   removed (section 9.5); in the copies on the other legs that slot is
@@ -194,7 +202,9 @@ the superblock that says so.
   superblock is older than the orderly stop's key. A newer one means
   another lineage has written the leg since the stop (for example a forced
   start from it), so its history is unknown and it gets a full compare
-  (F20).
+  (F20). A leg given to the start with a slot that could not be read (3.2)
+  gets no map either: that slot may hold such a superblock, which a forced
+  start from the leg alone writes to that leg only (`DESIGN_ISSUES.md` 25).
 
 ## 4. In memory
 
@@ -468,7 +478,10 @@ reaches every channel with `spdk_for_each_channel`
 1. Changes queue on the owner and are written one superblock at a time; the
    changes queued meanwhile are merged into the next one.
 2. The new superblock is the last durable one with the change applied, the
-   instance's term and instance, and generation + 1.
+   instance's term and instance, and the next generation: the lowest above
+   every generation this instance has tried whose slot is not the slot of
+   the last durable superblock. Without a failed attempt that is generation
+   + 1; after one it can skip a generation (3.2, 6.5).
 3. It is written to its target legs (6.3) at slot generation mod 2, from
    the owner's own channels, each write with the leg deadline.
 4. When every write has ended:
@@ -521,7 +534,11 @@ this, with partial writes, crashes, fences and returning legs.
 ### 6.5 When a superblock write fails on a leg
 
 - The failed legs that the superblock named healthy are dropped and the
-  superblock is written again, under the same change, with generation + 1.
+  superblock is written again, under the same change, with the next
+  generation (6.2 step 2), never in the slot of the last durable
+  superblock: the failed attempt may have reached no leg, and a retry torn
+  in that slot would leave such a leg with an older superblock than the
+  durable one.
 - An exclusion whose result would be empty is not written: those writes
   fail upward instead (5.2, step 8).
 - For a start or a forced start, any failure fails the start (7.2).
@@ -540,43 +557,76 @@ region size, the term, the lease group, and optionally the data size and
 the array UUID.
 
 1. Open and claim every leg. Every leg must have a 4096-byte block size
-   (3.1) and no valid superblock, unless the call says `wipe`.
+   (3.1) and no valid superblock, unless the call says `wipe`. A leg with a
+   superblock slot that cannot be read (3.2) is refused, `wipe` or not.
 2. Compute the saved-map area, the data offset and the data size (the
    largest whole number of regions that fits on the smallest leg, or the
    size given if it fits).
-3. Write the first superblock, generation 1 (so slot B), with every leg
-   healthy, to every leg. With `wipe`, first write zeros over slot A of
-   every leg: an old array's superblock there may have a larger key than
-   generation 1, would stay the leg's superblock, and every later start
-   would refuse the leg as foreign. All writes must succeed, or the create
-   fails and nothing is registered.
-4. Register the bdev (7.2 step 11). No resync and no first copy: the legs'
-   old contents never matter, because the store above zeroes each cluster
+3. First zero the start of the data area of every leg: one Write Zeroes
+   per leg, all sent at once, of `DNV_MIRROR_CREATE_ZERO_BYTES` (1 MiB) from
+   the data offset, or of the whole data area when it is smaller. A leg that
+   fails it fails the create with -EIO, `zeroing the start of the data area
+   failed on leg <bdev>`, before any superblock slot of any leg is written
+   (the other legs' zeroing may have ended by then). Then write zeros over
+   slot A of every leg: an old array's superblock there may have a larger
+   key than generation 1, would stay the leg's superblock, and every later
+   start would refuse the leg as foreign. Then write the first superblock,
+   generation 1 (so slot B), with every leg healthy, to every leg. All
+   writes must succeed, or the create fails and nothing is registered. The
+   zeroing goes first so that a leg that carries this array's superblock
+   proves the zeroing ended on every leg; a create refused before its writes
+   (step 1, the layout, a lost lease) writes nothing.
+4. Register the bdev (7.2 step 11). No resync and no first copy: the create
+   zeroes the first 1 MiB of the data area, so the layer above reads no old
+   bytes where its own record goes (the store's super block and its first
+   metadata pages; `DESIGN_ISSUES.md` 27), and the rest of the legs' old
+   contents never matters, because the store above zeroes each cluster
    before it first uses it and creates its own metadata region with zeros
-   (`CONTRACTS.md` 1).
+   (`CONTRACTS.md` 1). A start, an add, a replace and a re-add zero nothing:
+   the data exists, or the new leg is filled before it serves a read.
 
 ### 7.2 Start
 
 `dnv_mirror_start` takes the legs (bdev names), the term, the lease group
-and options. Every leg the agent passes is fenced at the term: the worker
-fences each leg at its DN and relays the confirmations, and the agent
-attaches and passes only the legs confirmed at its term (`CONTRACTS.md` 3,
-and 5 item 3).
+and options; among them the array UUID the start expects (`uuid`), the
+floor of the group's last forced start (`min_term`) and `dry_run`. Every
+leg the agent passes is fenced at the term: the worker fences each leg at
+its DN and relays the confirmations, and the agent attaches and passes only
+the legs confirmed at its term (`CONTRACTS.md` 3, and 5 item 3).
 
-1. Open and claim every leg; read both superblock slots of each (one 8 KiB
-   read) on the owner thread.
+1. Open and claim every leg; read its two superblock slots, slot A, then
+   slot B, a 4 KiB read each with the leg deadline, on the owner thread. A
+   slot whose read fails is unread (3.2); a leg is unreadable when both
+   reads fail or a read passes the deadline (no second read then).
 2. If any leg is refused, refuse the whole start and name the leg; the
    agent may try again without it. The mirror never picks which legs to
-   use, so a start stays all or nothing. A leg is refused if it has no
-   valid superblock, another array's UUID, or a superblock that marks its
-   own slot removed, or if two given legs have the same leg UUID. Refuse
-   the start if the term is smaller than the newest term on the legs, or
-   if the lease of its lease group and term is already lost (11.1).
+   use, so a start stays all or nothing. A leg is refused if it cannot be
+   read, has no valid superblock, belongs to another array, or has a
+   superblock that marks its own slot removed, or if two given legs have
+   the same leg UUID. Another array is any array but `uuid` when the call
+   gives one: the first given leg of another array is named whatever the
+   other legs carry; without `uuid` it is any array but the one most given
+   legs carry. Refuse the start if the term is smaller than the newest term
+   on the legs, or if the lease of its lease group and term is already lost
+   (11.1). Once the start knows which legs it would keep healthy (steps 4
+   and 6), refuse, naming it, a leg among them with an unread slot: that
+   slot may hold the leg's newest superblock, which can have excluded a leg
+   the other slot calls healthy (`DESIGN_ISSUES.md` 25). A leg with an
+   unread slot that the start marks out is no bar; it gets no saved map
+   (step 8).
 3. Let S be the superblock with the largest key among the legs. If another
    leg holds a different superblock with the same key, refuse (a fork).
    Refuse a given leg whose UUID is not in S's member table: a former
    member whose own "removed" copy did not land (9.5), or a new leg whose
    add was never durable.
+
+   3a. With `min_term`, refuse the start (naming no leg) when S's term is
+   below it. The agent passes the term of the group's last forced start
+   that acted: that start wrote a superblock of its term to every leg it
+   kept, so S is that old only when no such leg is given, and the legs
+   given are the ones the forced start gave up (`CONTRACTS.md` 5 item 4).
+   This comes after every refusal that names a leg for its superblock and
+   before step 4.
 4. **The rule:** every slot that S marks healthy must be one of the legs
    given (matched by leg UUID). If not, refuse, and name the missing leg
    UUIDs in the error. This is md's rule; F1 in `REQUIREMENTS.md` is why.
@@ -592,11 +642,12 @@ and 5 item 3).
    whole start again. It is never retried with fewer legs; the model shows
    why (`model/README.md`, mutant `start-retry`).
 8. If the start is clean, read the saved maps (3.4). Missed maps become the
-   todo bitmaps of their out legs; an unfinished resync's map becomes the
-   unverified bitmap. That resync resumes with the source recorded at the
-   stop (in the positions block, or else in S) if that slot is still
-   healthy, and otherwise with the lowest healthy slot; a changed source is
-   recorded with a superblock before any region is equalized (8.1).
+   todo bitmaps of their out legs, but never of a given leg with an unread
+   slot (3.4); an unfinished resync's map becomes the unverified bitmap.
+   That resync resumes with the source recorded at the stop (in the
+   positions block, or else in S) if that slot is still healthy, and
+   otherwise with the lowest healthy slot; a changed source is recorded with
+   a superblock before any region is equalized (8.1).
 9. If the start is not clean, set every region unverified and start the
    resync (section 8).
 10. Legs that were given but are not healthy stay open as out. Without a
@@ -610,6 +661,32 @@ and 5 item 3).
     bdev layer asks once at register and keeps the answers
     (`spdk-26.09/lib/bdev/bdev.c:8539-8541`).
 
+Every refusal of steps 1 to 6, the checks of S's layout against the legs,
+and a lost lease or a freeze before step 7 come before any leg is written:
+the message of such an error begins with `nothing written: `. Once step 7
+has submitted a write, no error says so, since a leg may hold the start
+superblock. The agent relies on this to tell a forced start that changed
+nothing from one that may have (`CONTRACTS.md` 5 item 4). The RPC's own
+refusals of its parameters (-32602, section 13) come before anything is
+opened and carry no prefix; the agent's calls never meet them.
+
+**The dry run.** With `dry_run: true` the call decides only. It makes the
+checks of the call's parameters and its name, opens every leg read-only
+with no claim, makes the probe's checks, reads both slots of each leg as
+step 1 does (a read past the deadline is not reset; its leg closes once it
+ends), and runs steps 2 to 6 and the layout checks with the same code as
+the start. It creates no lease object, registers nothing and writes
+nothing, and answers a result that says what the same call without
+`dry_run` would decide (section 13); it answers an error only for the
+RPC's own refusal of its parameters (-32602) or a call the application
+cannot take: one that comes while it shuts down (-ESHUTDOWN), or one
+whose request context the RPC layer cannot allocate (-ENOMEM). An
+allocation failure inside the dry run is a result with a refusal: its
+errno -ENOMEM, and for a leg whose read cannot begin the leg's `read` is
+`open_failed`. It cannot see what only
+the start meets: a leg another writer has claimed, a lost lease, a leg
+removed while it is opened, and the superblock writes themselves.
+
 ### 7.3 After a start
 
 - A leg that was healthy at an unclean stop but is absent at the start is
@@ -622,8 +699,8 @@ and 5 item 3).
 ### 7.4 Forced start
 
 The same call with `force: true`, for the agent or an operator only; dnv
-requires a person to confirm it. It skips step 4; the rest of 7.2 applies,
-with these differences:
+requires a person to confirm it. It skips step 4 and ignores `min_term`
+(step 3a); the rest of 7.2 applies, with these differences:
 
 - Its term must be larger than every term on the given legs; the fresh
   term comes with the request that carries the forced-start mark, which the
@@ -641,6 +718,17 @@ with these differences:
   S, the forced start is refused.
 - It is always unclean: it resyncs and ignores saved maps, since the
   superblocks of the legs left out cannot be checked.
+- It may keep a leg with an unread slot (3.2) healthy only when that leg is
+  the one leg it keeps healthy: a person decided to start from that leg's
+  readable superblock. The dry run shows the leg's `read` as `slot_unread`
+  with the term and generation of the slot it read;
+  `dnv_mirror_read_superblock` names the slot that was not read. Otherwise
+  it refuses the leg, as the start does (step 2).
+- The mirror never retries it with fewer legs. The agent may give it again
+  without a leg it refused as removed from the array or as of another
+  array (properties of the superblocks as read), never without a leg it
+  could not read; the dry run shows each leg so left out
+  (`CONTRACTS.md` 5 item 4).
 
 When a leg left out comes back it gets a full compare, never a catch-up. A
 forced start can lose writes that were acknowledged only on the legs left
@@ -791,7 +879,13 @@ A leg that comes in (add, re-add, replace) is brought to filling first:
 
 ### 9.3 Re-add (catch-up or compare)
 
-`dnv_mirror_readd_leg` takes a former member that is out. Its own
+`dnv_mirror_readd_leg` takes a former member that is out. A leg that is
+not attached is probed: both its superblock slots must be read (one that
+cannot be read refuses the re-add as a leg whose superblock area cannot be
+read, 3.2). An out leg that is still attached (it went out on an IO
+error, or a start given it marked it out) is re-added without a probe; a
+given leg the start marked out with one of its slots unread has no saved
+map (3.4, 7.2 step 8). A probed leg's own
 superblock must be older (by key) than the mirror's durable superblock;
 otherwise another lineage has written the leg (for example a forced start
 from it), and the re-add is refused. The agent then removes the leg and
@@ -828,6 +922,15 @@ version that differs from theirs in a verified region (F15). If the leg
 becomes unreachable, the fill stops, the leg goes back to out, and its todo
 bitmap is kept as its missed map.
 
+A read of a healthy leg that fails fails that leg and the region is read
+from another healthy leg. The last healthy leg is never failed (5.2 step
+8), so when it cannot read a region no source is left: the fill stops
+there and the leg goes back to out, as when the leg becomes unreachable.
+No region is skipped, since that would need a record on disk. The status's
+`fill_stop` (section 13) keeps the last such stop of the instance: the leg
+being filled, the slot whose read failed, the region, the time and a count
+of such stops; the agent backs off before it tries that leg's fill again.
+
 **Promotion.** When the todo bitmap is empty:
 
 1. Raise a copy barrier on every bucket and wait until every write count
@@ -852,7 +955,7 @@ leg that a start would call healthy.
 `dnv_mirror_add_leg` takes a new bdev for an empty slot. Like a re-add
 without a map, but every region of the data bitmap is copied rather than
 compared. The leg must have no valid superblock (or the call says
-`wipe`). Its slot UUID is set in the add superblock. Until that superblock
+`wipe`), and both its superblock slots must be read, `wipe` or not (3.2). Its slot UUID is set in the add superblock. Until that superblock
 is durable the leg is not a member: superblocks written meanwhile show its
 slot empty, and if the add fails, the slot stays empty on disk. The mirror
 keeps the leg open in memory as an out slot that is not a member; the
@@ -902,8 +1005,9 @@ the two never share a leg, and X never gets a later generation (14, rule
 ### 9.6 Replace
 
 `dnv_mirror_replace_leg` takes the old leg X, the new bdev Y and a deadline
-(seconds; 0 for none). It is an add and a remove, as two superblock writes,
-never one swap:
+(seconds; 0 for none). Y is refused as in 9.4: a valid superblock without
+`wipe`, a superblock slot that cannot be read in any case. It is an add and
+a remove, as two superblock writes, never one swap:
 
 1. Add Y as in 9.4. X stays healthy and receives every write meanwhile.
 2. When Y is healthy (the add superblock names X and Y), remove X as in 9.5.
@@ -1004,6 +1108,11 @@ written.
   step of it, so that a mirror still starting cannot escape a freeze of its
   group.
 - Times use the monotonic tick counter (`spdk-26.09/include/spdk/env.h:620`).
+  A hypervisor that pauses a machine and gives the counter back as it stood
+  when the machine resumes (a virtual machine's snapshot or move) stops the
+  lease's time with it: an old primary paused past a takeover holds the
+  rest of its lease once it runs again, and only the disk nodes' fence
+  keeps it off the legs.
 
 ### 11.2 What the gate sees
 
@@ -1157,8 +1266,8 @@ named otherwise.
 
 | Call | Parameters | Result |
 |---|---|---|
-| `dnv_mirror_create` | `name`, `legs` (1 to 3 bdev names), `region_size`, `term`, `lease_group`; optional `uuid`, `size`, `wipe`, `lease_ms`, `deadline_ms`, `rate_mib_s` | the mirror's status |
-| `dnv_mirror_start` | `name`, `legs` (bdev names, all fenced), `term`, `lease_group`; optional `force`, `lease_ms`, `deadline_ms`, `rate_mib_s` | the mirror's status; if refused, an error that lists the missing leg UUIDs |
+| `dnv_mirror_create` | `name`, `legs` (1 to 3 bdev names), `region_size`, `term`, `lease_group`; optional `uuid`, `size`, `wipe`, `lease_ms`, `deadline_ms`, `rate_mib_s` | the mirror's status; -EEXIST naming the leg for a leg that holds a superblock without `wipe`; -EIO `zeroing the start of the data area failed on leg <bdev>` when a leg refuses the zeroing of 7.1 step 3, before any superblock write |
+| `dnv_mirror_start` | `name`, `legs` (bdev names, all fenced), `term`, `lease_group`; optional `force`, `lease_ms`, `deadline_ms`, `rate_mib_s`, `uuid` (the array expected, 7.2 step 2), `min_term` (the floor, 7.2 step 3a), `dry_run` (below) | the mirror's status; if refused, an error that names the leg, or lists the missing leg UUIDs, and begins with `nothing written: ` when no leg was written (7.2); with `dry_run`, what the start would decide (below) |
 | `dnv_mirror_stop` | `name` | orderly stop (section 10) |
 | `dnv_mirror_freeze` | `name`, or `lease_group` and `term` for every mirror of a group | freeze (11.3) |
 | `dnv_mirror_delete` | `name` | closes the legs and unregisters; writes nothing |
@@ -1194,6 +1303,40 @@ freezing its lease group does, and a create or start otherwise ends by
 itself within the leg deadlines. The reply to a forced start carries a
 warning that writes may have been lost (7.4).
 
+`dnv_mirror_start` refuses a `uuid` that is not a UUID with -32602, before
+anything else, and the null UUID with -EINVAL. Its refusals answer: -EIO
+for a leg that cannot be read or has no valid superblock, and for a leg
+with an unread slot that the start would keep healthy; -EINVAL for a leg of
+another array, two legs with one leg UUID, or an inconsistent geometry;
+-ENOENT for a removed leg; -ESTALE for the term; -EEXIST for a fork;
+-EAGAIN for missing healthy legs; -ENODEV for a forced start with no
+healthy leg; -ERANGE for a newest superblock below `min_term`. A refusal
+of the start rule (`dnv_start_decide`) that names a leg ends
+`: leg <bdev>`, except a forced start's term refusal, which names the leg
+and the term it holds. The other refusals that name a leg name it inside
+their text, such as the layout checks (`leg <bdev> has no slot`,
+`leg <bdev> is smaller than the mirror's layout`) and a leg that cannot be
+opened and claimed.
+
+With `dry_run: true` the answer is a result object (7.2, the dry run):
+`dry_run` (true), `name`, `force`, `term`, `would_start`, `refusal` (null,
+or `errno`, the negative errno the start would answer, `verdict`, the
+start rule's verdict or null, `bdev`, the leg it names or null, and
+`message`, the start's message without `nothing written: `), `array_uuid`
+(S's, or null), `newest` (null, or the `bdev` that holds S, its `term` and
+`generation`), `clean`, `legs` (in the order given: `bdev`, `read` (`ok`,
+`slot_unread`, `unread`, `none`, `unsupported`, `fork` for both slots of
+one key, or `open_failed`), `leg_uuid`, `term`, `generation`, and, when the
+start would run, its `slot` in S and its `state`, `healthy` or `out`;
+otherwise null), and `left_out`, the UUIDs of S's healthy slots that are
+not given (a forced start makes them out). Only the RPC's own refusals of
+its parameters (-32602) and a call the application cannot take (-ESHUTDOWN
+while it shuts down, -ENOMEM when the RPC layer cannot allocate the
+request's context) answer an error; the call's other checks (the null
+UUID, a leg that names the mirror, a name in use) and an allocation
+failure inside the dry run (errno -ENOMEM; a leg whose read cannot begin
+reads `open_failed`) are the result's refusal.
+
 The status (`dnv_mirror_get`) holds, per mirror:
 
 - `name`, `uuid`, `state` (`running`, `stopping`, `frozen`), `term`,
@@ -1215,6 +1358,12 @@ The status (`dnv_mirror_get`) holds, per mirror:
 - `resync`: `active`, `source_slot`, `unverified`, `total`;
 - `data_bitmap`: `wanted` and its `token` (9.2), or `given`;
 - `scrub`: `active`, `done`, `total`, `mismatches`, the recorded regions;
+- `fill_stop`: null, or the last fill of the instance that stopped because
+  no healthy leg could be read in a region (9.3): `target` (the bdev of the
+  leg being filled), `source_slot` (the healthy leg whose read failed, -1
+  for none), `region`, `time` (milliseconds since the Unix epoch) and
+  `count` (such stops of the instance); never cleared while the instance
+  runs;
 - `lease`: `group`, `term`, `held` (the flag of 11.2 is not 1), `serving`
   (the flag is 0), both from one read of the flag so that the pair never
   shows a value the flag did not have, `valid_for_ms` (the milliseconds
@@ -1227,11 +1376,12 @@ The status (`dnv_mirror_get`) holds, per mirror:
 `dnv_mirror_read_superblock` reads the two superblock slots (3.1) of any
 bdev, a mirror's leg or not, and writes nothing. It opens the bdev
 read-only and claims nothing, so it also reads a leg that a running mirror
-holds (`spdk-26.09/lib/bdev/bdev.c:8949`); it reads the first 8 KiB through
-an IO channel of the app thread (for a leg reached over NVMe-oF, an IO queue
-pair of the app thread while the read runs) and closes the bdev when the
-read ends. The answer is `{"bdev", "slots"}` with both slots, A then B, each
-with its `slot` (0 or 1) and `valid`:
+holds (`spdk-26.09/lib/bdev/bdev.c:8949`); it reads slot A, then slot B,
+a read of its own each, through an IO channel of the app thread (for a leg
+reached over NVMe-oF, an IO queue pair of the app thread while the reads
+run) and closes the bdev when the reads end. The answer is `{"bdev",
+"slots"}` with both slots, A then B, each with its `slot` (0 or 1), `valid`
+and `unread`:
 
 - a slot that is valid in the sense of 3.2 carries its decoded fields:
   `major`, `minor`, `array_uuid`, `leg_uuid`, the leg's own slot in its
@@ -1249,13 +1399,19 @@ with its `slot` (0 or 1) and `valid`:
   (stored ..., computed ...)`, `major version <n> > 1`, `major version 0`)
   and `unsupported`, true when only the major version is too large. Such a
   slot may hold the leg's newest superblock, so the leg then has no
-  superblock this version can read, as at a start (3.2).
+  superblock this version can read, as at a start (3.2);
+- a slot whose read failed is `{"slot", "valid": false, "reason": "read
+  error", "unsupported": false, "unread": true}`; its bytes are not looked
+  at. Every other slot carries `"unread": false`. An unread slot may hold
+  the leg's newest superblock too (3.2): the other slot is what the leg
+  shows, not what it holds.
 
 The caller picks the leg's superblock from the answer as 3.2 does: the
 valid slot with the larger key, none when a slot is `unsupported`, when
-neither slot is valid, or when both have the same key. Errors: -ENODEV for
-an unknown bdev, -EINVAL for a bdev whose block size does not divide 8 KiB
-or that holds less than 8 KiB, -EIO for a failed read, and -ETIMEDOUT for a
+neither slot is valid, or when both have the same key; an unread slot
+counts as one with no valid superblock. Errors: -ENODEV for an unknown
+bdev, -EINVAL for a bdev whose block size does not divide 4 KiB or that
+holds less than 8 KiB, -EIO when both reads fail, and -ETIMEDOUT for a
 read that has not ended after the built-in leg deadline (3 s, 5.7). Such a
 read is never reset, since the bdev may be a running mirror's leg; the bdev
 closes when it ends. The CN agent reads with this call the superblock of a

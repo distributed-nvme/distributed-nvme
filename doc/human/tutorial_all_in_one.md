@@ -325,7 +325,9 @@ Each must end with a line that starts with `0 failures`, a count of
 warnings after it; fix any `FAIL` line by its `fix:` line
 before you go on. A `WARN` line names something to look at that does not
 stop an agent; [operations](operations.md#check-a-node-before-it-joins)
-says what each means.
+says what each means. The disk node's check warns on `disk write cache`:
+this tutorial's disk is an image file, and the check does not read the
+device under a file.
 
 To see what a `dnv_tgt` holds, this tutorial reads its RPC socket with a
 short Python program: a release ships no client of that socket. The program
@@ -565,14 +567,15 @@ out 2
 
 ## Storage pool
 
-Two legs in each group, the default, one slice, one cntlr, and a first data
-group of two extents on each of its legs. The slice's metadata group, which
-holds the metadata of the slice's store, is sized at the create for the
-data groups the slice may grow to, one extent here, and the call that
-creates the pool takes no size for it.
+Two legs in each group, the default, one slice, one cntlr, a first data
+group of two extents on each of its legs, and room for the slice to grow to
+26 data groups, four by default. The slice's metadata group, which holds
+the metadata of the slice's store, is sized at the create for the data
+groups the slice may grow to, one extent here, and the call that creates
+the pool takes no size for it.
 
 ```
-./dnvctl --gateway-address 127.0.0.1:29527 --cluster c0 --sp sp0 sp create --slice-cnt 1 --cntlr-cnt 1 --init-ext-cnt 2
+./dnvctl --gateway-address 127.0.0.1:29527 --cluster c0 --sp sp0 sp create --slice-cnt 1 --cntlr-cnt 1 --init-ext-cnt 2 --max-data-groups 26
 ```
 
 What happens now: the worker sends each of the four disk nodes its side. A
@@ -619,8 +622,12 @@ device below are virtual: a block a host never wrote reads as zeros and
 takes no space. When the slice's store passes half of its data space, the
 worker adds a data group of the first one's size on its own (auto-grow), as
 long as two disk nodes have free extents and the slice holds fewer data
-groups than it may grow to, four by default; when no data group can be
-added, a write to a new block fails.
+groups than it may grow to, 26 here; when no data group can be added, a
+write to a new block fails. The gateway refuses a volume larger than the
+pool can ever hold, its slices times the data groups a slice may grow to
+times one data group's data size: at the default four data groups this
+pool would hold about 8 GiB, too little for the 50 GiB volume, and at 26
+it holds about 51.8 GiB.
 
 ## Volume and export
 

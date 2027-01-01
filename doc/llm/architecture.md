@@ -33,7 +33,8 @@ dnv can be the data plane of a multi-tenant block storage system, for
 example behind Kubernetes or OpenStack Cinder. It knows no tenants and
 authenticates no user: the layer above authenticates its users and decides
 which storage pools, subsystems and hosts serve each of them. What dnv
-promises that layer, and the caller's steps that can break the promise,
+promises that layer, and what can break the promise, a caller's steps, an
+operator's steps and a known defect of a disk node's store among them,
 are `scope.md`'s: the data of one storage pool is never readable from
 another storage pool, unless that layer exports it there itself, for
 example with a transfer (Transfers). The extents a pool frees can go to the
@@ -105,7 +106,9 @@ through viper (Components: invocation reference), `dnv_tgt` aside:
   `ForceStartGroup`'s loss guard, `GetCntlrInfo` of the pool's primary
   behind `FinishRepair`'s proof that the replace is whole and
   `ConfirmLegWipe`'s proof that the leg is held (Repairs), behind
-  `GetMigration`'s fill (Migrations), behind `InspectStoragePool`'s space
+  `GetMigration`'s fill, `FinishMigration`'s proof that the running mirror
+  holds the copy and the forced `CancelMigration`'s read that it does not
+  run (Migrations), behind `InspectStoragePool`'s space
   (Storage pools) and, of each pool's primary, behind `GetClusterStatus`
   (Clusters), and `GetCnStore` behind `CheckControllerNodeRestore`, the
   restore check (Controller nodes). The worker never calls `Get*Info`: it
@@ -285,7 +288,12 @@ plane exposes, to a host or between nodes, is `BlockSize` bytes.
   further legs, the refusals the operator passes and the `SpRev` revision
   its write committed, which is the term the primary acts on it under:
   `ForceStartGroup` writes it in the transaction that gives the pool's
-  primary a new term (Repairs, ForceStartGroup; Repair, Forced start).
+  primary a new term, and carries every other standing mark of the pool to
+  that term (Repairs, ForceStartGroup; Repair, Forced start). The group's
+  **forced term**, `Group.forced_term`, is the term of its last forced start
+  that acted, which the sp worker records from the primary's report; an
+  ordinary start of the group from legs whose newest superblock is older
+  waits (Repair, Forced start).
 * **lineage confirmation** — `Group.lineage_ok_list`: a person's
   confirmation, written by `ConfirmLegWipe`, of the wipe of a leg the
   mirror's lineage rule holds after a forced start. The primary reports
@@ -382,6 +390,14 @@ plane exposes, to a host or between nodes, is `BlockSize` bytes.
   handover of the cntlr's primary role, from which the cntlr's request
   derives its `release` (Planned handover); `dnv-worker.md` owns it
   (Schema this document owns, RW22).
+* **primary_epoch** — `Cntlr.primary_epoch`: the Unix seconds at which the
+  cntlr was last asked to start serving as the primary, written by the
+  transaction that asks it (its promotion, its pool's create, its new term,
+  its re-enable, or its pool's return to a level that serves); zero on a
+  standby. A settling primary that has not served its term for
+  `cntlr_unhealthy` since is judged unhealthy; `dnv-worker.md` owns it
+  (Schema this document owns, HL10). The worker's alone: the cntlr's
+  request leaves it out.
 * **cntlid slot** — The slot of a cntlr's controller-id range on its
   host-facing subsystems, `Cntlr.cntlid_slot`, taken from the pool's
   `cntlid_slot_list`, so that the cntlrs of a pool never hand a host one
@@ -440,11 +456,16 @@ their values:
   `EtcdMaxRequestBytes` is the `--max-request-bytes` every etcd serving
   dnv must be started with, sized by the worker's writes of every slice of
   a pool at once at the widest shape (`dnv-worker.md`, Constants this
-  document owns); the sp drain's batches, the created flip's transaction
-  and the cntlr transactions that bump the pools a pool's cntlr set links
-  it to are bounded transactions over etcd's default `--max-txn-ops` too
-  (`gateway.md`, Constants this document owns; `dnv-worker.md` SPD13,
-  RW19). `MaxDelGrpPerTxn` is the groups one sp drain batch removes
+  document owns); the sp drain's group and repair batches, the created
+  flip's transaction and the cntlr transactions that bump the pools a
+  pool's cntlr set links it to are bounded transactions over etcd's default
+  `--max-txn-ops` too (`gateway.md`, Constants this document owns;
+  `dnv-worker.md` SPD13, RW19) — the cntlr transactions save for the pools
+  that clone from the pool's transfers, four compares each, which nothing
+  caps, so that past about 410 such pools etcd refuses them (Known
+  limits) — while the sp drain's migration batch, which deletes at most
+  `MaxMigrCntPerSp` migrations, fits that default (`dnv-worker.md`
+  SPD16). `MaxDelGrpPerTxn` is the groups one sp drain batch removes
   (`dnv-worker.md` SPD10), `MaxDelRepPerTxn` the repairs one batch of its
   repair phase removes, `MaxDelBmPerTxn` the clone bitmap chunk keys one
   clone drain batch deletes (`dnv-worker.md` CLD8), and
@@ -569,7 +590,9 @@ Per **side** (one per hosted leg):
   extents in the DN store, never resized; an lvol of its name of another
   size or kind is an error row and is left alone. The agent reports the
   lvol ready (`SideInfo.ready`), and the sp worker sets `Side.provisioned`
-  from it (Side provisioning protocol). Nothing on the side is zeroed
+  from it (Side provisioning protocol). The lvol is made only while the side
+  is not provisioned: the absent lvol of a provisioned side is an error row,
+  never made again (`dnagent.md` DN36). Nothing on the side is zeroed
   (Group on-leg layout says what the stack above writes first).
 * A **leg subsystem** `LegNqn`, only for a provisioned side at a level
   below `SP_LEVEL_NO_SIDE` (SpLevel): one subsystem per leg, its serial the
@@ -698,8 +721,9 @@ removes each object are `cnagent.md`'s (CN9 and the rules it names).
    lease group `LeaseGroupName` and term, the pool's `LeaseConf` and its
    fill cap `fill_rate_mib_s`. The mirror keeps the state of its legs in
    their superblocks (Group on-leg layout). A mirror that does not run is
-   started before it may be created, and a create's wipe overwrites only
-   superblocks of other arrays (`cnagent.md` CN12, CN42). The mirror fails
+   started before it may be created, so that a create's wipe, which
+   overwrites whatever superblock a leg holds, never reaches an array that
+   lives (`cnagent.md` CN12, CN42). The mirror fails
    a leg whose IO does not complete within the leg deadline, resyncs, fills
    and scrubs region by region through the primary, and serves only while its lease holds: a deposed primary's
    mirrors stop serving within one lease of their last leg contact
@@ -719,8 +743,10 @@ removes each object are `cnagent.md`'s (CN9 and the rules it names).
    typed fields (`CntlrInfo.slice_id_to_store_info`): its free clusters,
    from which the sp worker appends data groups, and its metadata pages, of
    which it warns when they run low (Automatic reactions). A write that
-   needs a new cluster of a full store fails at once with Capacity
-   Exceeded; nothing queues it.
+   needs a new cluster of a full store waits in its namespace's gate for a
+   grow, up to the pool's `hold_ms`, while the pool can grow, then fails
+   with Capacity Exceeded, and fails with it at once where the pool cannot
+   grow (step 5, `cnagent.md` CN66).
 4. **Per thin device and slice**: a thin lvol `VolumeLvolName` of the
    td's size over `slice_cnt` in the slice store, which allocates a
    cluster on its first write and zeroes it whole first (zero-on-allocate)
@@ -740,7 +766,13 @@ removes each object are `cnagent.md`'s (CN9 and the rules it names).
    leaves in place. On the primary it carries the pool's lease group and
    term, and it holds an IO that failed below it, and the IO that follows,
    up to the pool's `hold_ms`, before it fails them with a path error
-   (`dataplane.md` DP23). Its mode follows the level and the park: it
+   (`dataplane.md` DP23). The primary's own check, once a second, resumes a
+   gate held on an error and ends the mode a hold's deadline set, once per
+   hold, while the pool's lease is held (`cnagent.md` CN65). While the pool
+   can grow, the gate also holds a write that needs a new cluster of a full
+   store, and the IO that follows, up to the pool's `hold_ms`, until the
+   grow lands, and fails it with Capacity Exceeded at the deadline
+   (`cnagent.md` CN66). Its mode follows the level and the park: it
    passes IO at `SP_LEVEL_READWRITE`, fails writes at `SP_LEVEL_READONLY`
    and `SP_LEVEL_NO_CLONE` ([D11]), and fails every IO of a parked
    namespace (Namespace suspend semantics); from `SP_LEVEL_NO_STORE` down
@@ -850,8 +882,10 @@ primary role over by a planned handover goes through a release first: in
 HOLD its listener stays optimized while its gates queue the hosts' IO and
 the stack below them is released in order; in FLIP, once the new primary
 serves, its listener turns inaccessible and its gates fail the queued IO
-with a path error, so that the hosts retry on the new primary's path and
-no moment has every path inaccessible (Failover). A primary deposed with
+with a path error, so that the hosts retry on the new primary's path, and
+a host that still holds its path to the old primary sees no moment with
+every path inaccessible (Failover; Known limits, a planned handover pauses
+the hosts that follow the discovery log). A primary deposed with
 no release, by a crash or a cut, tears its stack down when it learns it:
 its own watch of its mirrors' lease, or its next request (Failover;
 `cnagent.md` CN54 to CN57, CN34).
@@ -910,8 +944,10 @@ discovery log manages is never dropped (Known limits).
 Every volume dnv exports reports no volatile write cache: a host sends it
 no flush, and a write the host sees acknowledged is durable, on the drives
 of the legs it went to. That rests on the disk nodes' drives: a drive with
-a volatile write cache breaks it, and nothing checks a drive for one (Known
-limits). What a path reports is the target's answer at the host's connect:
+a volatile write cache breaks it. The node check fails a disk that reports
+one, unless it is run with the flag that passes it with a warning, and the
+dn agent logs it and refuses nothing (`dnagent.md` CM5, DN51); a drive that
+reports no cache while it keeps one is not seen (Known limits). What a path reports is the target's answer at the host's connect:
 a subsystem with no namespace answers that it has a volatile write cache,
 and the target works its answer out again only while no controller is
 connected, so the cn agent adds a subsystem's namespaces before its
@@ -943,8 +979,10 @@ size, never configured, and stored in the records (`Group.ext_cnt`,
 `dataplane/mirror/design/DESIGN.md` owns the superblock format.
 
 Nothing on a disk node is zeroed. The mirror's create wipes its superblock
-area on every leg, the slice store's create zeroes its metadata region,
-and the controller node's zero-on-allocate zeroes each new data cluster
+area on every leg and zeroes the start of its data area, where a new
+slice's store puts its super block, so that the store's first load finds
+none there whatever the extents held; the slice store's create zeroes its
+metadata region, and the controller node's zero-on-allocate zeroes each new data cluster
 before a host can read it, so no byte a reused extent holds reaches a host
 ([D15]). A repair's or a migration's new leg gets its data through the
 primary: the mirror's replace fills its data region from the group's
@@ -1190,7 +1228,7 @@ this document relies on:
 | `Slice` | {p} slice {cluster_id} {sp_id} {slice_id} | groups, legs and sides embedded |
 | `ThinDevice` | {p} thin_device {cluster_id} {sp_id} {td_name} | |
 | `Subsystem` | {p} subsystem {cluster_id} {sp_id} {nqn} | namespaces embedded |
-| `Clone` | {p} clone {cluster_id} {sp_id} {clone_name} | its source, its source's geometry and its `hydrate_conf`; it holds no group: the copy lands in the destination volume's own lvols (Clones) |
+| `Clone` | {p} clone {cluster_id} {sp_id} {clone_name} | its source, its source's geometry and its `hydrate_conf`; `deleting`, the latch (Clones), and `parented`, the sp worker's record that the primary started the copy (`dnv-worker.md` CLD15), each never cleared; it holds no group: the copy lands in the destination volume's own lvols (Clones) |
 | `CloneBitmap` | {p} clone_bitmap {cluster_id} {sp_id} {clone_name} {src_slice_idx} {bm_idx} | one chunk of source slice `src_slice_idx`'s bitmap, self-positioned at byte `bm_idx` times `CloneBmChunkBytes` within it (Bitmap push protocol); `src_slice_idx` is below `src_slice_cnt`, itself at most `MaxSliceCntPerSp`, and `bm_idx` is below `MaxCloneBmCnt` |
 | `Transfer` | {p} transfer {cluster_id} {sp_id} {xfer_name} | |
 | `Migration` | {p} migration {cluster_id} {sp_id} {migr_name} | its new leg embedded, with its one side on the destination (`new_leg`), its `state`, which the sp worker alone writes, and `try_to_abort`, which `CancelMigration` sets (Migrations) |
@@ -1387,7 +1425,8 @@ calls to agents (`GetDnSize` and `GetCnSize`, the `Get*Info` behind
 Controller nodes), behind the `force` false proof of `DeleteClone`
 (Clones), behind `FinishRepair`'s proof of the replace, `ForceStartGroup`'s
 loss guard and `ConfirmLegWipe`'s read of the primary's held legs
-(Repairs), and behind `GetMigration`'s reading of the group's mirror
+(Repairs), and behind `GetMigration`'s reading of the group's mirror,
+`FinishMigration`'s proof and `CancelMigration`'s forced proof
 (Migrations), the bitmap reads, the inspect of a group, the status read's
 calls (Clusters), the restore check's `GetCnStore`) must happen **outside**
 the STM, before or after it; when such a call needs `cluster_id`, a plain
@@ -1820,10 +1859,14 @@ rests on (`dnv-worker.md` RW13).
     `MaxMirrorRegionSize`, above the store cluster (the geometry rules
     below), default `DefaultMirrorRegionSize`;
   * the four `lease_conf` timers, in milliseconds — `lease_ms`,
-    `deadline_ms`, `margin_ms` and `hold_ms`: no bounds of their own beside
-    the timer rule (the geometry rules below); defaults `DefaultLeaseMs`,
-    `DefaultDeadlineMs`, `DefaultMarginMs` and `DefaultHoldMs`, which keep
-    it. A pool's timers are fixed at its creation: no RPC changes them;
+    `deadline_ms`, `margin_ms` and `hold_ms`: `lease_ms` from `MinLeaseMs`
+    to `MaxLeaseMs`, `deadline_ms` at least `MinDeadlineMs`, `margin_ms` at
+    most `MaxMarginMs` and `hold_ms` from `MinGateHoldMs` to
+    `MaxGateHoldMs`, the ends and their reasons being `dataplane.md` DP23's,
+    judged with the timer rule (the geometry rules below); defaults
+    `DefaultLeaseMs`, `DefaultDeadlineMs`, `DefaultMarginMs` and
+    `DefaultHoldMs`, which keep it. A pool's timers are fixed at its
+    creation: no RPC changes them;
   * `fill_rate_mib_s`, the cap of a pool's mirror fills and scrubs, in MiB
     per second: no bounds. A cluster's zero is no cap; a pool's zero is the
     proto3 "unset" and takes the cluster's value (Storage pools), so a pool
@@ -1893,7 +1936,11 @@ rests on (`dnv-worker.md` RW13).
   and the store cluster over one slice, which has no stripe, so that each
   slice's lvol is a whole number of stripe units and of clusters
   (`INVALID_ARGUMENT` otherwise, judged in the transaction against the
-  pool's stored geometry; Thin devices).
+  pool's stored geometry; Thin devices). A volume with no origin is also at
+  most what its pool can ever hold (`model.PoolVolumeCeiling`): the slice
+  count times `store_conf.max_data_groups` times the `data_size` of the
+  first data group of the pool's first slice (`INVALID_ARGUMENT` otherwise,
+  judged in the same transaction; Thin devices).
 * `EventThreshold.leg_unhealthy` must be greater than
   `EventThreshold.side_unhealthy` after the defaults above are resolved
   (`INVALID_ARGUMENT` otherwise): the leg repair of Automatic reactions
@@ -2121,12 +2168,18 @@ for pools of one shape, and the records that answer is computed from; the
 one answer for capacity, which the layer above reads (`csi.md` CSI11).
 Errors: `INVALID_ARGUMENT` for a shape no `CreateStoragePool` takes — a
 `leg_cnt` above `MaxLegCntPerGrp`, a `cntlr_cnt` above
-`MaxCntlrCntPerSp`, a `slice_cnt` above `MaxSliceCntPerSp` — judged before
-any read; `NOT_FOUND` cluster; `ABORTED` for a stored conf its validator
-refuses (Common validation) and for a missing `SpGlobal`.
+`MaxCntlrCntPerSp`, a `slice_cnt` above `MaxSliceCntPerSp`, a
+`max_data_groups` above `MaxMaxDataGroups` — judged before any read;
+`NOT_FOUND` cluster; `ABORTED` for a stored conf its validator refuses
+(Common validation) and for a missing `SpGlobal`.
 Defaults: a zero `leg_cnt` takes the legs of the cluster's stored
-`bdev_conf`, a zero `cntlr_cnt` `DefaultCntlrCntPerSp` and a zero
-`slice_cnt` `DefaultSliceCntPerSp`, as `CreateStoragePool` takes them.
+`bdev_conf`, a zero `cntlr_cnt` `DefaultCntlrCntPerSp`, a zero
+`slice_cnt` `DefaultSliceCntPerSp` and a zero `max_data_groups` the
+`max_data_groups` of the cluster's stored `bdev_conf`, as
+`CreateStoragePool` takes them. `max_data_groups` is the most data groups
+a slice of the pools asked about may hold; it sizes the metadata group
+that goes with each first data group, and the answer echoes the value it
+used.
 Action: no STM. A plain `ClusterConf` read derives `cluster_id` and the
 stored conf is judged, since the answer counts disk nodes by its bin ladder,
 turns extents into bytes by its extent size and sizes a pool's groups by
@@ -2144,7 +2197,8 @@ controller node the same with the count of its cntlr pointers — and the
 space answer for the shape, computed from those records
 (`model.ClusterSpaceOf`):
 
-* the counts as resolved, and the pool count;
+* the counts as resolved, `max_data_groups` among them, and the pool
+  count;
 * raw, charged and free bytes of each kind of node: raw is every record's
   `total_ext_cnt`, charged its `total_ext_cnt` less its `free_ext_cnt`, and
   free the `free_ext_cnt` of the nodes a scan can offer, those that hold a
@@ -2175,7 +2229,8 @@ space answer for the shape, computed from those records
 * the largest first data group, in extents, zero when a count limit is
   reached: the smaller of two bounds, each the largest data group size
   whose slice geometry (`model.SliceGeometryOf`, with the cluster's stored
-  `bdev_conf` as the pool's) fits, searched from the smallest data group
+  `bdev_conf` as the pool's, its `max_data_groups` the resolved one)
+  fits, searched from the smallest data group
   that holds data; a slice's metadata group grows with that size. On the
   disk side, every group of the pool at that size, the data group and the
   metadata group, must fit the disk nodes with that many free extents that
@@ -2196,9 +2251,10 @@ the shares treat free space as divisible, while a group takes whole
 extents on one disk node per leg, and every leg of a pool takes a disk
 node of its own, so where a few disk nodes hold most of the free space,
 pools of small groups use the disk nodes up before the space and place
-less than the share; a pool that names its own `max_data_groups` or
-metadata ratio gets a metadata group of another size than the cluster's
-conf gives; and a cntlr charges its controller node the pool's footprint,
+less than the share; a pool whose `max_data_groups` differs from the one
+the answer was asked for, or that names its own metadata ratio, gets a
+metadata group of another size than the answer counts; and a cntlr charges
+its controller node the pool's footprint,
 so a cluster's room is bounded by its controller nodes' budgets (Size →
 extents) as well as by its disk nodes. The read ranges and decodes every
 node record of the cluster and replies an entry per node, and at the debug
@@ -2208,9 +2264,11 @@ occasional poll, not a hot path.
 
 **GetClusterStatus** — the status read: what is wrong in a cluster, a page
 of pools at a time, computed at the read from etcd and the latest reports
-of the pools' primaries. It stores nothing and writes nothing; a pool's
-detail is the inspects'. Every row is judged from typed fields of the
-records and of the primary's report; no status text is parsed.
+of the pools' primaries and of their enabled standbys with no health
+epoch. It stores nothing and writes nothing; a pool's detail is the
+inspects'. Every row is judged from typed fields of the records, of the
+primary's report and of the standbys' reports (`standbyRows`;
+`dnv-worker.md` AR5); no status text is parsed.
 Errors: `INVALID_ARGUMENT` on a bad `count` or token, before the cluster
 read; `NOT_FOUND` cluster; `ABORTED` for a failed read of the cluster's
 conf, of the page's range or of the first page's cluster rows, and for a
@@ -2229,7 +2287,8 @@ worker's own interval (Worker registry); a node whose health epoch is set;
 a node whose revision key is absent, which no worker drives; and a node
 record that does not decode. Each pool of the page is loaded as the sp
 worker loads it, in a snapshot of its own (`dnv-worker.md` MD3), and its
-primary's latest report is read with one `GetCntlrInfo`; no standby and no
+primary's latest report, and each enabled standby's with no health epoch,
+are read with one `GetCntlrInfo` each, at once; no other standby and no
 side is called, so their trouble shows by their health epochs, and their
 inspects give the rest. A pool's rows are:
 
@@ -2267,8 +2326,9 @@ inspects give the rest. A pool's rows are:
   that no failover follows while none of its cntlrs is enabled, or while
   the pool's level is `SP_LEVEL_NO_STORE` or above;
 * a slice's store, from the typed store fields of the primary's report:
-  one with no free cluster, a write to which that needs a new cluster fails
-  at once with Capacity Exceeded, and one whose metadata pages in use reach
+  one with no free cluster, a write to which that needs a new cluster waits
+  for a grow for the pool's gate hold, then fails with Capacity Exceeded,
+  and one whose metadata pages in use reach
   `MdPagesWarnPct` of its total, whatever its grow, since a store's
   metadata region does not grow;
 * a grow of a slice past its mark that the worker cannot run, by the
@@ -2284,7 +2344,19 @@ inspects give the rest. A pool's rows are:
   with no report lists it too; a group with no `grow_epoch`, made by a
   pool's create, is not timed, and a pool at `SP_LEVEL_NO_STORE` or above,
   where WithdrawGrow refuses, lists none;
-* a health epoch of a cntlr; and one row per leg, the legs of the slices'
+* a health epoch of a cntlr;
+* a standby the failover passes over for what it reaches, kind
+  `STATUS_KIND_STANDBY` (`dnv-worker.md` AR5): one row per group every leg
+  of which its latest report lists unreached
+  (`CntlrInfo.unreached_leg_id_list`), and, of the standbys that reach a
+  leg of every group or, where none does, of all, one row for each whose
+  report lists more unreached legs than another's, with both counts; a
+  standby whose call failed, whose reply carries no report, answers unknown
+  object or starting, or whose report says its sweep left a stack gives
+  none. One report stands for the two the worker needs, and the controller
+  nodes' health epochs and the standbys' refusals are not read, so a row
+  can name a standby the failover would still choose;
+* one row per leg, the legs of the slices'
   groups and the new legs of the repairs and the migrations, that merges
   what is wrong with it: its health epoch, its side's, its report row that
   reads `RES_STATUS_ERROR` or carries `RES_REASON_LINEAGE_HELD`, whose
@@ -2322,11 +2394,14 @@ inspects give the rest. A pool's rows are:
   running mirror holds out or failing, or whose group the primary reports
   no mirror of — a copy that runs is not listed;
 * a clone being deleted, its one row standing for its teardown: the read
-  lists none of the primary's rows of its source, and its drain runs ahead
-  of the pass's gates (`dnv-worker.md` CLD7); a clone that waits for its
-  source, whose source row carries `RES_REASON_SOURCE_FAULT`; and a clone
-  whose copy serves while its source has a fault
-  (`CntlrInfo.CloneInfo.degraded`);
+  lists none of the primary's rows of its source, its drain runs ahead of
+  the pass's gates (`dnv-worker.md` CLD7), and its text says when the drain
+  waits for the primary to detach its volume, with the source row's details
+  (`dnv-worker.md` CLD14); a clone the primary does not start, whose source
+  row reads `RES_STATUS_ERROR` with `RES_REASON_CLONE_REFUSED`; a clone that
+  waits for its source, whose source row carries
+  `RES_REASON_SOURCE_FAULT`; and a clone whose copy serves while its source
+  has a fault (`CntlrInfo.CloneInfo.degraded`);
 * a report row that reads `RES_STATUS_ERROR` and that no row above shows:
   a slice's concat or store, a volume's lvol or stripe, a gate, a
   namespace, a subsystem, a transfer's gate, subsystem or namespace, a
@@ -2654,10 +2729,14 @@ and `CnGlobal`, with these differences:
     cntlr, `primary`, other than the restored `Cntlr` record's, a cntlr
     that `cntlr_id_list` does not name being no primary, since the first
     worker hands the restored role out with no demotion first; and a
-    namespace the restored state holds and does not park, by the
-    effective-suspend rule (Namespace suspend semantics) over its
-    `Subsystem`, `Transfer` and `Clone` records, the clones the worker
-    sends a cntlr (`dnv-worker.md` CLD5), that the held request keeps
+    namespace the restored state holds and does not park, by the records
+    reading of the effective-suspend rule (Namespace suspend semantics: a
+    reader of the records alone, which takes every `auto_resume` clone not
+    latched as filling its volume) over its `Subsystem`, `Transfer` and
+    `Clone` records, the clones not
+    `deleting`, since a deleting clone the worker still sends a cntlr
+    (`dnv-worker.md` CLD5) unparks nothing, its latch having cleared its
+    destination's flags already, that the held request keeps
     parked (`parked_ns_id_list`) or does not hold at all (`ns_id_list`),
     deleted since the backup, as at the end of a move to a pool of another
     etcd (Transfer + clone = cross-SP live migration), so that hosts can
@@ -2740,7 +2819,9 @@ default below, as `cntlr_cnt` does); when `init_ext_cnt` is zero; when
 `init_ext_cnt` times `extent_size` overflows a uint64; when the pool's
 geometry cannot be made (`model.SliceGeometryOf`): a data group of
 `init_ext_cnt` extents whose side holds no aligned data after the mirror's
-data offset, or a metadata region that cannot be sized; when
+data offset, or a metadata region that cannot be sized, or a
+`max_growable_size` of more clusters than a store counts
+(`common.CheckStoreClusters`); when
 `cntlid_slot_list` has duplicates, values at or above `CntlidSlotCnt`,
 or fewer entries than `cntlr_cnt`; and for any violation of Common
 validation in `bdev_conf` or `event_threshold`, the `bdev_conf` geometry
@@ -2834,7 +2915,9 @@ Action:
    `settling` true (Terminology and object model) and, as its
    `primary_revision`, the pool's first term, the revision the create
    gives `SpRev` (`model.SpFirstRevision`), so that no primary serves a
-   term of zero; the rest `primary` false with no `primary_revision`; all
+   term of zero, and as its `primary_epoch` the create's clock, read before
+   the STM; the rest `primary` false with no `primary_revision` and no
+   `primary_epoch`; all
    `disabled` false; `cntlid_slot` the next unused entry of
    `cntlid_slot_list` in list order, since cntlid slots requires all cntlr
    slots of one SP distinct; `addr_port` and `nvme_tr_conf` copied from
@@ -2870,8 +2953,9 @@ agents export a side only once it is provisioned, and the primary attaches
 only legs whose sides confirmed the pool's fence, so its stack reports
 `RES_STATUS_PROVISIONING` meanwhile — healthy, not ready, no action
 needed. Nothing on a disk node is zeroed:
-the primary creates each mirror over its legs, which writes the mirror's
-superblock area, creates each slice's store over the slice's concat,
+the primary creates each mirror over its legs, which zeroes the start of
+the mirror's data area and writes its superblock area (Group on-leg
+layout), creates each slice's store over the slice's concat,
 which writes zeros over the store's metadata region, and its store zeroes
 each data cluster as it allocates it. Progress is visible through
 `InspectSide` (`SideInfo.ready`, the side's export and the pool's fence on
@@ -2881,28 +2965,31 @@ the flags and the normal watch fan-out brings the SP up (sp role).
 
 **DeleteStoragePool** — the RPC latches the SP, and the sp worker's drain
 takes it apart (`dnv-worker.md`, The sp drain).
-Errors: `FAILED_PRECONDITION` if any of `td_name_list`, `nqn_list`,
-`clone_name_list`, `xfer_name_list` and `migr_name_list` is non-empty
+Errors: `FAILED_PRECONDITION` if any of the four lists `td_name_list`,
+`nqn_list`, `clone_name_list` and `xfer_name_list` is non-empty
 (user-created objects first; cntlrs, slices, groups, legs and sides were
-created implicitly and are deleted implicitly, and the pool's repairs are
-deleted by the drain too, their new legs' sides with them, Repair). A
+created implicitly and are deleted implicitly, and the pool's repairs and
+migrations are deleted by the drain too, their new legs' sides with them,
+Repair, Migrations — a migration whose group's mirror cannot run never
+ends by itself, so a delete that waited for it would strand the pool). A
 delete of an SP whose
 `deleting` is **already** true returns OK with no writes and no revision
 bump — the drain is running, and a second bump would only invalidate
 every client's token; a stale revision token is still `ABORTED` first
 (`dnv-worker.md` SPD3).
 Action: one STM reads the `SpConf` and the `SpRev` (the token check),
-checks the five lists, puts the `SpConf` with `deleting` true and bumps
+checks the four lists, puts the `SpConf` with `deleting` true and bumps
 `SpRev`; nothing else is written. The SP, its cntlrs, its slices and every
 extent they charge survive the reply. Reply `sp_id`.
 
 The teardown itself is the sp worker's drain (`dnv-worker.md`, The sp
 drain), which the SP's next reaction pass starts and which then carries
 itself from one commit to the next in steps of a constant size — the
-cntlrs first, then the repairs, a batch of one slice's at a time, then one
-slice's groups at a time, then the SP's own keys (`dnv-worker.md` SPD9 to
-SPD12) — because no single transaction could be proven legal for an SP
-whose slices `GrowSlice` grows. What one would
+cntlrs first, then the repairs, a batch of one slice's at a time, then
+every migration in one batch, then one slice's groups at a time, then the
+SP's own keys (`dnv-worker.md` SPD9 to SPD12, SPD15, SPD16) — because no
+single transaction could be proven legal for an SP whose slices
+`GrowSlice` grows. What one would
 guarantee — agreement between the node budgets and the keys that describe
 them — every step keeps by releasing budget in the transaction that
 shrinks the describing key (`dnv-worker.md` SPD13). Agents notice the
@@ -2933,7 +3020,11 @@ leg subsystem on a disk node takes the one range of `DnLegCntlidSlot`
 **UpdateStoragePoolLevel** — Action: an STM sets `SpConf.sp_level` and
 bumps `SpRev`, also when the level is unchanged, so that an operator who
 sends a level again after a partial convergence gets the re-push a bump
-brings; workers propagate it to every side and every cntlr of the SP (the
+brings; a move from `SP_LEVEL_NO_STORE` or above to a level below it also
+writes the pool's primary's `primary_epoch` with the call's clock, as the
+pool asks it to serve again, and clears an `err_epoch` equal to the
+`primary_epoch` it replaces (`dnv-worker.md` HL10), and a pool with no
+primary writes none; workers propagate it to every side and every cntlr of the SP (the
 field rides in both `Syncup*` requests). The levels are ordered, each
 including all restrictions of the levels before it; SpLevel gives their
 meaning and their purpose, staged disaster recovery and maintenance.
@@ -3032,7 +3123,8 @@ group refuses no grow: it is never taken back. The "one grow per pool at a
 time" pending rule (`dnv-worker.md` AR6) binds only the sp worker's own
 auto-grow, which judges "pending" by the store's typed fields in the
 primary's report, and so does its covered rule, which stops a grow once
-the slice's data covers the pool's thin devices; a user-driven `GrowSlice`
+the slice's data covers the pool's thin devices and their snapshots'
+hidden copies; a user-driven `GrowSlice`
 is explicit operator intent, holds no such report and is **not** so gated
 (`gateway.md`, Storage pools and GrowSlice) — a grow stacked over groups
 the store does not count yet, which are ready or a first group, is
@@ -3128,8 +3220,10 @@ stack. Reply `cntlr_id`.
 **UpdateCntlrEnabled** —
 Action: an STM sets `Cntlr.disabled` to the negation of the request's
 `enabled`; an enable of a cntlr that is still `primary` also sets
-`settling` (Terminology and object model: the work of building its stack
-as primary is judged as a promotion's); the STM then rewrites every
+`settling` and writes its `primary_epoch` with the call's clock, clearing
+an `err_epoch` equal to the `primary_epoch` it replaces (Terminology and
+object model: the work of building its stack as primary is judged as a
+promotion's; `dnv-worker.md` HL10); the STM then rewrites every
 `CdcEntry` of the SP by the listing rule of [D18] and bumps `SpRev`. A
 disable takes the cntlr out of the entries at once; an enable lists it at
 once only when it is the primary or its `err_epoch` is zero, and any other
@@ -3139,7 +3233,8 @@ GW6). A disabled cntlr leaves primary eligibility. A disabled primary
 keeps serving until the worker has moved its role (`dnv-worker.md` AR5):
 by a planned handover when it is healthy and reachable, the new primary
 fenced and built before the old one flips its listener inaccessible, so
-that no moment has every path inaccessible, and otherwise by a takeover
+that a host that keeps its path to the old primary sees no moment with
+every path inaccessible, and otherwise by a takeover
 (Planned handover; Failover; `dnv-worker.md` RW22). Disabling the last
 enabled cntlr is allowed: no failover can follow, and the pool's discovery
 entries list no controller node. No warning is given: dnvctl issues no
@@ -3180,7 +3275,22 @@ origin's `created` false (checked after `NOT_FOUND`); `INVALID_ARGUMENT`
 `size` zero without `ori_name`, a `size` that is not a positive whole
 number of the pool's volume quantum (Common validation, a volume's size),
 or a non-zero `size` of a snapshot other than its origin's: a snapshot is
-its origin's lvols as they stand, so it has its origin's size.
+its origin's lvols as they stand, so it has its origin's size; then, for a
+volume with no origin, `INVALID_ARGUMENT` a `size` above the pool's volume
+ceiling, the slice count times `max_data_groups` times the `data_size` of
+the first slice's first data group (`model.PoolVolumeCeiling`), the message
+naming the size, the ceiling and the three numbers; `ABORTED` when that
+slice's key is missing or the slice has no data group (a lost invariant).
+The ceiling's reason: each slice store keeps an array of 8 bytes for each
+cluster of an lvol's size, written or not, in the heap of the primary's
+`dnv_tgt` at the create and at every load (`cnagent.md`, Known limits), so
+a volume no slice could ever hold whole would cost the node memory for
+space that never exists, and every cntlr that takes the pool over would
+meet it again. The bound ties a volume to its pool's ceiling, not to a
+fixed size: a pool created with a large `max_data_groups` admits a large
+volume. A snapshot is not judged against the ceiling: it takes its
+origin's size, judged at the origin's create, so even an origin stored
+above the ceiling may be snapshot.
 Defaults: `ori_name` empty (a fresh device, not a snapshot); when
 `ori_name` is set and `size` is zero, `size` is the origin's size.
 Action: STM: `td_id` from `next_id`, `origin_td_id` the origin's `td_id`
@@ -3269,16 +3379,23 @@ clears. Both are the intended meaning of "not created yet".
 **DeleteThinDevice** — Errors: `FAILED_PRECONDITION` if the `td_id` is
 referenced by any `Namespace.td_id` of any subsystem of the SP (read
 `nqn_list` and every `Subsystem` in the same STM — bounded by
-`MaxSsCntPerSp` times `MaxNsCntPerSs`, cheap) or by any `Clone.dst_td_id`;
-`FAILED_PRECONDITION` if any td of the SP names this td as its
+`MaxSsCntPerSp` times `MaxNsCntPerSs`, cheap) or by the `dst_td_id` of
+any `Clone` whose `deleting` is false; `FAILED_PRECONDITION` if any td of
+the SP names this td as its
 `origin_td_id` and reads `created` false, with details naming the blocking
-snapshots (`msgSnapshotNotCreated`). A converge's sweep runs before its
-build, so an origin leaving `td_list` in the converge that would first take
-its snapshot would lose its lvols before the take, and the snapshot for
-good; the guard is what makes that unreachable. A snapshot with `created`
-true does **not** block, and because the match is on `origin_td_id`, a
-`td_id`, which is never reused, no stale snapshot can block a same-name
-recreate.
+snapshots (`msgSnapshotNotCreated`). A converge builds, then sweeps
+(`cnagent.md` CN9), and a take that waits (`cnagent.md` CN47) is not made
+in its converge, so an origin leaving `td_list` in the converge that would
+first take its snapshot would lose its lvols to that converge's sweep
+before the take, and the snapshot for good; the guard is what makes that
+unreachable. A snapshot with `created` true does **not** block, and
+because the match is on `origin_td_id`, a `td_id`, which is never reused,
+no stale snapshot can block a same-name recreate. The destination of a
+deleting clone does **not** block either: its copy is abandoned already,
+and the delete ends the clone's wait for the primary's detach (Clones;
+`dnv-worker.md` CLD14), which a pool with no primary or a volume opened
+without its source would keep for ever; the volume's lvols and the clone's
+views and source then leave the requests and the sweep removes them.
 
 The snapshot guard's reads — `td_name_list` and every `ThinDevice`, the
 `ListThinDevices` read set, bounded by `MaxTdCntPerSp` — happen in a
@@ -3370,17 +3487,25 @@ names every namespace, and no target makes a namespace of either), or above
 `MaxNsCntPerSs`, an NSID the subsystem a cntlr makes does not hold (its
 NSIDs run from 1 to `MaxNsCntPerSs`, each namespace in the ANA group of its
 index), all judged before any read, `ns_idx` already used in this
-subsystem, or a supplied `dev_uuid` or `dev_nguid` malformed;
-`FAILED_PRECONDITION` for a place (`nqn`, `ns_idx`) a transfer still names
-as its origin, and for a td that a transfer's origin namespace lies on
-(Transfers, The origin is its td's only namespace). Defaults: an empty
-`dev_uuid` is a generated RFC 4122 version 4 uuid, an empty `dev_nguid` a
-generated random NGUID in hex. Callers supply both only when the namespace
-must impersonate an existing one — the transfer and clone flow of Transfer
-+ clone = cross-SP live migration. `suspended` is stored as sent (the
-proto3 default false); true creates the namespace already suspended
-(Namespace suspend semantics), which is how the clone destination
-namespace of Transfer + clone = cross-SP live migration is created.
+subsystem, a supplied `dev_uuid` or `dev_nguid` malformed, or a supplied
+`dev_uuid` or `dev_nguid` that another namespace of the pool carries (letter
+case ignored: every cntlr gives the namespace's gate its uuid, SPDK
+registers no second bdev of one uuid, and two namespaces of one NGUID are
+one device to a host); `FAILED_PRECONDITION` for a place (`nqn`, `ns_idx`)
+a transfer still names as its origin, and for a td that a transfer's
+origin namespace lies on (Transfers, The origin is its td's only
+namespace). Defaults: an empty `dev_uuid` is a generated RFC 4122 version
+4 uuid, an empty `dev_nguid` a generated random NGUID in hex, neither
+compared. Callers supply both only when the namespace must impersonate an
+existing one — the transfer and clone flow of Transfer + clone = cross-SP
+live migration. Across pools the gateway compares nothing, since that flow
+makes the destination pool's namespace with the source's identity; two
+namespaces of one identity on one controller node leave the second without
+its gate, an error row that names the cause (`cnagent.md` CN49).
+`suspended` is stored as sent (the proto3 default false); true creates the
+namespace already suspended (Namespace suspend semantics), which is how the
+clone destination namespace of Transfer + clone = cross-SP live migration
+is created.
 Action: STM: `ns_id` from `next_id`; append to the subsystem a `Namespace`
 with `ns_id`, `ns_idx`, `td_id`, `dev_uuid`, `dev_nguid` and `suspended`
 as requested, bump `SpRev`. Reply `ns_id`. `ns_idx` is the NVMe NSID.
@@ -3389,7 +3514,10 @@ over the td's volume on the primary and with no base on a standby, and the
 namespace over the gate (Primary cntlr). ANA group ids are not stored —
 each namespace is the one member of an ANA group of its own, whose id is
 its `ns_idx`, so a role change sets the listener's ANA state for that
-group alone.
+group alone. Several namespaces may lie on one td: each has a gate of its
+own over the td's volume (`cnagent.md` CN49), and to a host they are
+devices of their own over the same blocks; dnv orders nothing between
+them.
 
 **DeleteNamespace** — Errors: of the NQN rules of Common validation the
 `nqn` gets the length check alone; `NOT_FOUND` nqn or `ns_idx`;
@@ -3501,18 +3629,27 @@ destination with a snapshot not yet `created` (Thin devices) — a slice of
 it taken after the copy began would hold part of the copy, the message
 naming the snapshot. Defaults: `hydrate_conf` per Common validation,
 resolved and stored concrete; `auto_resume` as sent.
-Precondition (not verifiable by the control plane, a documented contract,
-[D3]): the destination td must be **empty** — freshly created and never
-written; a cluster the source does not hold is not copied, so it reads
-the destination's own data, which is zeros only in a volume never
-written. And each slice's share of the source, its size over the
-destination's slice count, must be whole clusters of the destination's
-stores, as an lvol's external parent must be (SPDK's blobstore): of any
-other source the primary makes no slice's lvol, and the volume's rows report
-the refusal. Action: the refusal of an uncreated snapshot walks every td of
-the SP, so a planning snapshot makes it, with every other refusal, and the
-deciding STM runs the refusals of what it reads again and holds the plan
-to the pool's `sp_id` and revision instead (`gateway.md` GW9). It checks
+Precondition (not verifiable by the control plane, [D3]; the primary
+checks it): the destination td must be **empty** — freshly created and
+never written, with no snapshot; a cluster the source does not hold is not
+copied, so it would read the destination's own data. The primary refuses a
+clone whose destination holds data in any slice or has a snapshot: an
+error row on the clone (`RES_REASON_CLONE_REFUSED`), nothing copied, the
+volume built as one with no clone and serving what it holds
+(`cnagent.md` CN14). And the source's size must be the destination's; the
+primary refuses any other, with the same error row on the clone
+(`cnagent.md` CN18). A refused clone's `auto_resume` unparks nothing
+(Namespace suspend semantics): a namespace stored `suspended` stays parked
+while the clone is refused. The clone's forced delete clears that flag
+(`DeleteClone`, below), and the namespace then serves the volume as it is,
+so such a namespace is deleted first. A volume's size splits into whole
+clusters per slice (Thin devices), so a source of its size gives each
+slice's lvol whole clusters
+of external parent, as SPDK's blobstore needs. Action: the refusal of an
+uncreated snapshot walks every td of the SP, so a planning snapshot makes
+it, with every other refusal, and the deciding STM runs the refusals of
+what it reads again and holds the plan to the pool's `sp_id` and revision
+instead (`gateway.md` GW9). It checks
 the `sp_id` for the reason `DeleteThinDevice` does (Thin devices): a pool
 created again under the same name starts its `SpRev` at one, so its
 revision alone could match the plan's, while its tds are ones the plan's
@@ -3536,20 +3673,29 @@ slice's lvol of the destination a clone whose external parent is the
 source's namespace `src_ns_idx`, through a member view of the source for a
 pool of several slices (an lvol made before the clone, empty, is given that
 parent), so the volume serves at once, every cluster the lvol does not hold
-yet read from the source. The hydrator then copies the clusters the source
+yet read from the source. It sets those parents only for a clone whose
+record is not `parented`, and only in a pass that finds every slice's store
+up and no slice refused (Precondition, above); once every slice's lvol is
+an esnap clone of the source, the primary reports the clone `parented`
+(`CntlrInfo.CloneInfo`), and the sp worker writes `Clone.parented`
+(`dnv-worker.md` CLD15), which is never cleared. The hydrator then copies the clusters the source
 holds, `hydrate_conf.batch` clusters a call and `hydrate_conf.pause_ms`
 apart, skipping every cluster the clone's has-data bitmap marks as never
 written (AppendCloneBitmap, below), makes a final check, and detaches the
 lvols from the source under the suspend of every gate of the volume, after
 which the volume needs its source no more and the primary reports the clone
 `detached` (`CntlrInfo.CloneInfo`, with the clusters copied of the clusters
-to copy). Each destination-td namespace that is not effectively suspended
-serves through its gate meanwhile; `auto_resume` is what overrides a stored
-`suspended` true (Namespace suspend semantics). A new primary attaches the
-source again and makes the same clone links, and the hydrator resumes from
-the clusters the lvols already hold, so the copy goes on from where it was
-(Clone metadata durability). Below `SP_LEVEL_NO_CLONE` the hydrator runs; at
-that level and above it does not, and the copy waits.
+to copy). The primary detaches only a clone whose record is `parented`, or
+one being deleted. Each destination-td namespace that is not effectively
+suspended serves through its gate meanwhile; `auto_resume` is what
+overrides a stored `suspended` true (Namespace suspend semantics). A new
+primary attaches the source again before the stores load, so the lvols
+open with their parent, and the hydrator resumes from the clusters the
+lvols already hold, so the copy goes on from where it stopped (Clone metadata
+durability); a slice of a `parented` clone whose lvol has no external
+parent is a detached slice, which no primary gives a parent again. Below
+`SP_LEVEL_NO_CLONE` the hydrator runs; at that level and above it does not,
+and the copy waits.
 
 Admission: `MaxCloneCntPerSp` binds, and nothing on a DN or a CN does.
 
@@ -3574,8 +3720,13 @@ latches and writes nothing beyond the latch (`model.LatchClone`):
 is the clone's `dst_td_id`, and one `SpRev` bump. It does not delete the
 `Clone` key, touch a chunk key or shrink `clone_name_list`: the key and its
 list entry survive until the drain's last transaction, and the resume
-rides the latch so that it and the fan-out exclusion land in one bump
-(`dnv-worker.md` CLD4); `gateway.md`, Clones carries the two phases out.
+rides the latch so that it and the clone's `deleting` flag in the cntlrs'
+requests land in one bump (`dnv-worker.md` CLD4); `gateway.md`, Clones
+carries the two phases out. With `force` the primary then detaches the
+volume from its source without the final check: the volume keeps the
+clusters copied and reads zeros in the others, and the clone's record
+goes once the primary has reported that detach, or once the volume is
+deleted (the teardown, below).
 Reply `clone_id`.
 
 **The worker's latch.** The sp worker latches a clone itself once the
@@ -3587,7 +3738,8 @@ more, and its record keeps its source's transfer from being deleted
 leaves by itself once its copy is whole, its destination's namespaces
 resumed; `DeleteClone` without `force` starts the same latch at once, and
 with `force` stops a clone whose copy is not whole, whose destination then
-holds the clusters copied so far. A `DeleteClone` of a clone the worker
+holds the clusters copied so far and reads zeros in the others once the
+primary has detached it. A `DeleteClone` of a clone the worker
 latched is the no-op above, and of one whose drain removed it
 `NOT_FOUND`, as for every absent object; one whose clone was drained and
 created again under the name between its first read and its deciding STM
@@ -3597,12 +3749,26 @@ included, is of the old clone. A call that needs a live clone —
 copy's clone `deleting` or gone; the copy needs neither then.
 
 The teardown is the sp worker's clone drain (`dnv-worker.md`, The clone
-drain): from the first post-latch fan-out the clone is absent from every
-cntlr's `clone_list` and from the primary's chunk-push plans, so the cn
-agent's sweep (Teardown by sweep) removes what the clone made on the node,
-its source controller, its member views and its has-data files, while the
-worker deletes the chunk keys in batches and then the `Clone` key together
-with its `clone_name_list` entry (`dnv-worker.md` CLD5, CLD9).
+drain): from the first post-latch fan-out the clone stays in every cntlr's
+`clone_list`, flagged `deleting`, and out of the primary's chunk-push
+plans, while the pool holds its destination. The primary stops its
+hydrator, detaches every slice's lvol from the source under the suspend of
+the volume's gates — without the final check for a copy that is not whole
+—, drops the member views and the source controller and reports the clone
+`detached` (`cnagent.md` CN52), at every level that keeps the stores, and
+a new primary attaches the source before its stores load and detaches
+likewise. Only then, or once the clone's volume is deleted,
+does the worker delete the chunk keys in batches and then the `Clone` key
+together with its `clone_name_list` entry, and the cn agent's sweep
+removes the clone's has-data files (Teardown by sweep; `dnv-worker.md`
+CLD5, CLD9, CLD14). The record is what keeps the source's paths, and its
+transfer's admission and existence (Transfers), for as long as the volume
+may read the source. A volume whose lvol opened without its source cannot
+be detached until the source is back and the primary has loaded the store
+again (`cnagent.md` CN52, Known limits); its clone waits for that, as one
+of a pool with no primary or at a level that keeps no store waits for a
+primary or a level that keeps the stores, and the volume's delete ends
+every such wait.
 
 Consequences, all of them following from the `Clone` key and its
 `clone_name_list` entry surviving until the last transaction: `DeleteClone`
@@ -3614,13 +3780,15 @@ holds at `MaxCloneCntPerSp`, that ceiling being the length of
 **unrelated** `CreateClone` on a full SP fails for the whole drain; a
 second `CreateClone` onto the **same** destination td keeps failing
 `FAILED_PRECONDITION`, because that scan walks `clone_name_list`;
-`DeleteThinDevice` of the destination td keeps failing for the same reason
-(Thin devices); and `DeleteStoragePool` keeps refusing while any clone
-drains — its refusal names the first kind of object the pool still holds,
-checking thin devices first, and a draining clone's destination td cannot
-be deleted while the clone exists, so the thin-device refusal is the one a
-caller meets. A top-down teardown is therefore: delete the clone, poll
-`GetClone` until `NOT_FOUND`, then delete the td or the SP.
+`DeleteThinDevice` of a deleting clone's destination td is accepted once
+no namespace lies on it, and ends the wait for the primary's detach: the
+worker drains a clone whose volume is deleted (Thin devices;
+`dnv-worker.md` CLD14); and `DeleteStoragePool` keeps refusing while any
+clone drains — its refusal names the first kind of object the pool still
+holds, checking thin devices first. A top-down teardown is therefore:
+delete the clone; poll `GetClone` until `NOT_FOUND`, deleting the clone's
+volume first where the primary's detach does not come, which lets the
+drain end; then delete the td, unless it is gone already, and the SP.
 
 **GetClone** — STM read.
 
@@ -3811,16 +3979,21 @@ source stays parked after the transfer record disappears. `force` true
 **aborts**: `suspended` is left false, so the next syncup restores normal
 service (the origin's gate given its volume back, its ANA state
 optimized). Errors: `FAILED_PRECONDITION`, with or without `force`, while
-a clone of this cluster copies from the transfer and is not latched, the
-message naming the clone and its pool: the transfer is that clone's
-source, and the clusters its copy has not reached yet would read errors
-with no way back. The worker latches a clone once it has detached, and
-`DeleteClone` latches one at once, with `force` for a copy the operator
-abandons, so an abort runs `DeleteClone` with `force` first, then
+a clone record of this cluster names the transfer as its source,
+`deleting` or not, the message naming the clone and its pool: until the
+primary of the clone's pool has detached the clone's volume from the
+source, the clusters its copy has not reached yet read the source, and
+would read errors with no way back. The record goes only by the clone
+drain, which runs once the primary reports that detach or once the volume
+is deleted (Clones; `dnv-worker.md` CLD14). The worker latches
+a clone once it has detached, and `DeleteClone` latches one at once, with
+`force` for a copy the operator abandons, so an abort runs `DeleteClone`
+with `force` first, polls `GetClone` until `NOT_FOUND`, then runs
 `DeleteTransfer` with `force`. No record links a transfer to its clones,
 so they come from one range over the cluster's clone records before the
 deciding STM, which re-plans when the pool's revision moved since that
-read (`gateway.md` GW9): a clone created since bumped it (Clones). Action:
+read (`gateway.md` GW9): a clone created since bumped it, and so did the
+drain's last transaction of one that went (Clones). Action:
 STM: remove the name from `xfer_name_list`, delete the `Transfer`, set
 `suspended` when finalizing, bump `SpRev`; a missing origin subsystem or
 namespace on the finalize path is skipped, not an error (`gateway.md`
@@ -3847,8 +4020,8 @@ so a re-send of a created migration hears it rather than a refusal of its
 leg or a scan's shortfall, unless that migration filled the pool to
 `MaxMigrCntPerSp`, when the ceiling answers first; `FAILED_PRECONDITION`
 when `sp_level` is at or above `SP_LEVEL_NO_MIRROR`: from there up no
-mirror is built, so a migration would never copy and its cancel would
-never end it; `NOT_FOUND` when `src_side_id` is in no leg of a slice's
+mirror is built, so a migration would never copy and a cancel without
+force would never end it; `NOT_FOUND` when `src_side_id` is in no leg of a slice's
 group — a repair's or a migration's new leg is no leg of its group before
 its finish, so its side is not found (Repairs); `FAILED_PRECONDITION`
 when the group has a repair or a migration, the message naming it: a
@@ -3900,13 +4073,36 @@ state follows those two.
 is `MIGR_STATE_WHOLE`: an aborted one is to be cancelled, which gives its
 new side back, and a copying one is not whole yet, `GetMigration` showing
 the copy; decided from the record before the deciding STM, and again in
-it (`model.FinishMigration`); `ABORTED` when the pool or the migration of
+it (`model.FinishMigration`). With the pool's primary, the primary's
+latest report then proves the finish again, between the planning read and
+the deciding STM: `FAILED_PRECONDITION` when the primary's agent does not
+answer, answers a code or holds no observation; and, when its report lists
+a mirror of the group that is not stopped or being deleted, asking again
+while the report is of a revision below the pool's or that mirror does not
+run (starting, stopping, frozen), and naming both slots when the running
+mirror does not hold the new leg healthy and the old leg in no slot. A
+report with no mirror of the group, or one stopped or being deleted,
+whatever its revision, and a pool with no primary leave the stored state
+to decide. `ABORTED` when the pool or the migration of
 that name at the decision is another one than the first read found, by
-its id (`gateway.md` AG4). There is no forced finish. Reason: the sp
-worker writes `MIGR_STATE_WHOLE` only from a report of the running mirror
-holding the new leg healthy and the old leg in no slot, which is the
-copy's proof, so a finish never frees a copy the mirror still needs; a
-migration that never becomes whole is ended by a cancel. Action: STM: the
+its id, and, once a report was read, when the pool's revision moved since
+the planning read, whatever the token (`gateway.md` AG4). There is no
+forced finish. Reason: the sp worker writes `MIGR_STATE_WHOLE` only from a
+report of the running mirror holding the new leg healthy and the old leg
+in no slot, which is the copy's proof, but the record trails the mirror: a
+forced start from the old leg after the state became WHOLE runs the mirror
+on the leg the finish frees, which a mark may not name (Repairs,
+ForceStartGroup) but a mark written before the migration became whole, a
+start the agent made then, or a record that lost a write can still leave.
+The running mirror's report is the proof the finish acts on, so a finish
+never frees a copy the mirror still needs; a migration that never becomes
+whole is ended by a cancel, a forced one when the group's mirror does not
+run (CancelMigration, below). A finish with no running mirror decides on the
+stored state, and frees the old leg's side: with the new leg and the
+group's other legs lost that side holds the last, stale copy, so a whole
+migration of a group that does not run is not finished (`operations.md`).
+The sp worker's finish ahead of a leg repair makes the same test on the
+report it holds (`dnv-worker.md` AR8). Action: STM: the
 new leg takes the old leg's place in the group's `leg_list`, with its
 `leg_idx`; the old leg's side goes back to its DN (pointer out, extents
 back, capacity key per Capacity index keys, `DnRev`); a forced-start mark
@@ -3934,6 +4130,45 @@ steps: the record trails the mirror, so a cancel judged from the record
 alone could free the only up-to-date copy, on a one-leg pool every write
 acknowledged since the replace. It takes a pool at any level that is not
 being deleted. Reply `migr_id`.
+
+With `force` it ends a `MIGR_STATE_COPYING` migration whose group's
+mirror does not run, where neither `MIGR_STATE_WHOLE` nor
+`MIGR_STATE_ABORTED` can ever be written: the group's healthy leg is away
+for good, the pool has no working primary, or the pool sits at
+`SP_LEVEL_NO_MIRROR` or above. It is two-phase (`gateway.md` AG4): the
+planning read finds the group of the moved side and the pool's primary,
+and, outside any transaction, one `GetCntlrInfo` to the primary decides.
+The cancel goes on when the pool has no primary; when the primary gives no
+reading — its agent does not answer, answers a code other than OK and the
+leftover code, an agent that is starting among them, or holds no
+observation —; or when its report answers a request at or past the pool's
+revision and shows the group's mirror not running: no entry, stopped,
+frozen or being deleted. It is refused, `FAILED_PRECONDITION` with nothing
+written, while the report shows the mirror starting, running or stopping,
+the states in which it runs on its legs, at any revision, the message
+naming the cancel without force; while the report shows it not running
+but answers a request below the pool's revision, the message asking again;
+and while the group's forced-start mark names the new leg, as the
+unforced cancel is, since the end would drop the mark the operator chose
+to start the group from. The deciding STM (`model.ForceCancelMigration`)
+checks the state again and ends the migration as an aborted one ends — the
+new leg's side back to its DN, every mark of the new leg dropped from the
+group, the record and its name deleted, `SpRev` bumped — held to the
+planning read's revision whatever the token: a pool that changed in
+between is `ABORTED` and nothing is written. On a `MIGR_STATE_ABORTED`
+migration it ends it as the unforced cancel does, reading no agent, and a
+`MIGR_STATE_WHOLE` one stays refused: `MIGR_STATE_WHOLE` is written only
+from a report of the running mirror that holds the new leg healthy and the
+old leg in no slot, so the new leg is a member a cancel would free; the
+finish ends it, and the pool's delete drains it. The reply of a forced
+cancel that ended a copying migration carries `loss`: "the new leg may
+hold the only whole copy of the group" and the condition that let it
+through. The read and the write are not atomic: a mirror can start
+between them with no bump of the pool, the window being the read's round
+trip; a mirror that starts then holds the freed leg's slot, which the
+primary's leg step takes out once the request no longer names the leg
+(Migration). The sp worker never forces (`dnv-worker.md` AR8). What the
+forced cancel risks is in Known limits.
 
 **GetMigration** — one read-only snapshot reads the `SpConf`, the
 `Migration`, the group whose leg it moves and the pool's primary; it
@@ -4066,12 +4301,18 @@ name not in `repair_name_list`; `FAILED_PRECONDITION` for a stage other than
 no primary; and, outside any STM, `FAILED_PRECONDITION` unless the primary's
 latest report (`GetCntlrInfo`, which answers from the agent's observation)
 gives the repair's verdict whole (`CntlrInfo.RepairInfo.whole`: the new leg
-healthy in the mirror and the bad leg gone from it), and when the primary's
-agent does not answer (`gateway.md` AG3). A report only ever shows less of a
-copy than the node holds, so its proof is one the caller can trust and its
-refusal one the caller repeats. Action: the STM puts the new leg in the bad
-leg's position in `leg_list` with the bad leg's `leg_idx`, keeping its own
-leg id, side, `uuid` and `err_epoch`; gives the bad leg's side back to its
+healthy in the mirror and the bad leg gone from it), when the primary's
+agent does not answer (`gateway.md` AG3), and when the report's `revision`
+is below the pool's, naming both, as such a report may describe the mirror
+from before the pool's last change; then, in the STM,
+`FAILED_PRECONDITION` when the repair under the name carries another
+`rep_id` than the one the planning snapshot read (`repair id changed`: a
+repair cancelled and made again under the name meanwhile). A report only
+ever shows less of a copy than the node holds, and the pool's revision only
+moves on, so its proof is one the caller can trust and its refusal one the
+caller repeats. Action: the STM puts the new leg in the bad leg's position
+in `leg_list` with the bad leg's `leg_idx`, keeping its own leg id, side,
+`uuid` and `err_epoch`; gives the bad leg's side back to its
 disk node, the group's `ext_cnt` and the pointer, with the node's capacity
 key and `DnRev`; drops a forced-start mark of the group that names the bad
 leg and every lineage confirmation of the bad leg, since the leg leaves the
@@ -4127,22 +4368,37 @@ resolution, deleting gate and token; `FAILED_PRECONDITION` at an `sp_level`
 at or above `SP_LEVEL_NO_MIRROR`, where no mirror is built, so no primary
 could start one; `NOT_FOUND` when `grp_id` is in no group of the pool's
 slices; then, for each leg, `NOT_FOUND` when it is neither in the group's
-`leg_list` nor the new leg of its open repair or migration, and
+`leg_list` nor the new leg of its open repair or migration,
 `FAILED_PRECONDITION` when it is the new leg of an ABORTED repair or
-migration, which the abort took out of the group; `FAILED_PRECONDITION` when
+migration, which the abort took out of the group, and `FAILED_PRECONDITION`
+when it is the bad leg of the group's STARTED repair or the leg its WHOLE
+migration moved, naming the repair or the migration: the finish frees
+either, and a start from it could run the mirror on a leg the finish then
+frees — the record of a STARTED repair cannot tell a whole replace, which
+took the bad leg out of the mirror, from one whose new leg still fills, so
+every STARTED repair's bad leg is refused, and a WHOLE migration's old leg
+has left the mirror; `FAILED_PRECONDITION` when
 the pool has no primary, and when its primary is disabled, the message
 saying to enable it or let its failover run first: the worker moves the
 role off a disabled primary with no threshold wait, a healthy one by a
 planned handover once its term is served (Planned handover), to a term
-past the mark's, at which the mark never acts (`dnv-worker.md` AR5). A request with `cancel` meets the pure
+past the mark's, at which the mark never acts (`dnv-worker.md` AR5); then,
+for every other group of the pool that carries a standing mark, which the
+call carries to its term (Action, below), `FAILED_PRECONDITION` when a leg
+of that mark meets one of the legs' refusals above, naming the group, the
+mark's legs and its term and saying to withdraw the mark or to wait for
+the worker's clear. A request with `cancel` meets the pure
 checks, the resolution, the group's look-up and nothing after them.
 
 **The loss guard.** Between its planning read and its deciding STM, outside
 any STM (`gateway.md` AG1, AG3), a start that is no cancel reads what no
 record holds. The primary's agent runs the dry run of this very start
-(`InspectGrp`): it reads every leg's superblock and judges the start from
-them, so a dry run that refuses — a mirror of the group that runs on the
-primary, a superblock it cannot judge — refuses the call, and so does each
+(`InspectGrp`): it reads every leg's superblock and asks the mirror's own
+dry run of the start, which decides as the start would and writes nothing
+(`cnagent.md` CN31), so a dry run that refuses — a mirror of the group that
+runs on the primary, the mirror's refusal of the start (a fork, the term, a
+given leg it cannot read, no healthy leg among the given ones, a name in
+use) — refuses the call, and so does each
 refusal of its list that the request's overrides do not name: `OLDER_LEG`, a
 leg the start leaves out that holds a newer superblock (a larger term, then
 generation) than every leg the start is given, or that cannot be read and
@@ -4150,7 +4406,12 @@ reads healthy in a superblock that shows a given leg out, so the start may
 lose writes acknowledged on it; `COPY_TARGET`, a given leg that is the new leg
 of the group's open repair or migration, whose copy may not have ended. A
 primary that does not answer refuses the call, `FAILED_PRECONDITION`: its
-silence proves nothing about the legs. Then every other cntlr of the pool must
+silence proves nothing about the legs. Then, at once under one deadline of
+the gateway's agent budget, the gateway reads every other cntlr of the pool
+and asks the primary's dry run of every mark the call carries, with that
+mark's own legs and overrides, so a controller node that does not answer
+costs the call one budget, however many there are (`gateway.md`, Repairs).
+Every other cntlr of the pool must
 prove that it holds no mirror of the group, since a deposed primary that still
 held one would write the legs' superblocks beside the forced start: its agent
 answers code zero, holds an observation of the cntlr and a request at or above
@@ -4159,38 +4420,58 @@ in a state other than none, stopped or deleting; the first that fails is
 `FAILED_PRECONDITION`. A cntlr whose call ends Unavailable or
 `DEADLINE_EXCEEDED` is passed over: its node is down or cut off, and the term
 the start gives the primary fences the legs against it (Failover). Any other
-error of the call refuses.
+error of the call refuses. Last, every carried mark must pass its own dry
+run, judged with its own overrides, and the same proof of the other cntlrs
+for its group; the first that does not refuses the call,
+`FAILED_PRECONDITION`, naming its group, its legs and its term and saying
+to withdraw it or to wait for the worker's clear. Reason: the carry makes a
+mark act at a term it was not judged for. A mark written for a group that
+has since started by itself would, carried with no check, start that group
+by force from the mark's legs and leave its other healthy legs out; its dry
+run refuses it, since its group's mirror runs, so a second forced start in
+the pool waits until the worker has cleared that mark, or the operator
+withdraws it.
 
 The deciding STM checks again the level, the group, the primary and its
 being enabled, and the legs: each one the mark may name, each once, at most
 a mirror's worth, and a new leg of the open repair or migration among them
-only with `COPY_TARGET`. It is held to the planning snapshot's revision,
-token or not: the dry run and the reports judged the primary and the term
-of that snapshot, and a failover since, which bumps the revision, would have
-the STM re-promote a cntlr no dry run judged; a token-less request whose
-pool moved is `ABORTED`, saying to ask again, and one with a token is the
-stale revision of `gateway.md` GW6.
+only with `COPY_TARGET`; and the same of every mark it carries, a carried
+mark that fails refusing the call, `FAILED_PRECONDITION`. It is held to the
+planning snapshot's revision, token or not: the dry runs and the reports
+judged the primary, the term and the carried marks of that snapshot, and a
+failover or a mark's write since, which bumps the revision, would have the
+STM re-promote a cntlr no dry run judged or carry a mark no dry run judged;
+a token-less request whose pool moved is `ABORTED`, saying to ask again,
+and one with a token is the stale revision of `gateway.md` GW6.
 
 Action. Without `cancel`, STM: bump `SpRev` and make the revision it commits
 the primary's `primary_revision`, the pool's new term, the primary marked
-settling, as a new primary is, and its `err_epoch` cleared, so that the new
-term is judged afresh and the failover does not move the role past the
-mark's term before the agent acts on it (`dnv-worker.md` HL2, AR5); write
+settling, as a new primary is, its `err_epoch` cleared and its
+`primary_epoch` written with the call's clock, so that the new term is
+judged afresh, the failover does not move the role past the mark's term
+before the agent acts on it, and the bound of a term not served counts from
+the start (`dnv-worker.md` HL2, AR5, HL10); write
 the group's `forced_start`, the named leg, that revision, the further legs
-and `override_list` as the request names it, replacing a mark that stands.
-The mark rides to every cntlr in its group's record. The primary's agent
-never serves its old term again, so it tears its stack down and acts on the
-mark at the new term (Repair, Forced start). The sp worker
-clears the mark once the primary reports the group's mirror running, started
-with force, at a term at or past the mark's revision (`dnv-worker.md` AR13);
-a finish that takes a named leg out of the group drops the mark too. With
-`cancel`, STM: clear the mark and bump `SpRev`; a group with no mark is
-answered OK with no write and no bump, a token the request carried still
-being checked first (`gateway.md` GW6); a cancel promotes nothing, reads no
-report and takes every level, since a mark that stands acts once the level
-is lowered and must be possible to withdraw where it cannot be written.
-Reply `grp_id`, and `revision`, the mark's revision and the pool's new term,
-zero for a cancel. No confirm flag guards the call: its name, and its help
+and `override_list` as the request names it, replacing a mark that stands;
+and set the revision of every other standing mark of the pool to that
+revision, nothing else of a carried mark changing. Reason for the carry:
+the primary acts on a mark only at the term it names, and every forced
+start gives the pool a new term, so a mark left at its own term would never
+act. The marks ride to every cntlr in their groups' records. The primary's
+agent never serves its old term again, so it tears its stack down and acts
+on every mark at the new term (Repair, Forced start). The sp worker clears a
+mark once the primary reports that its node force-started the group at the
+mark's revision (`CntlrInfo.grp_id_to_forced_term`), whatever the mirror
+does since, and records that term as the group's forced term
+(`dnv-worker.md` AR13); a finish that takes a named leg out of the group
+drops the mark too. With `cancel`, STM: clear the mark and bump `SpRev`; a
+group with no mark is answered OK with no write and no bump, a token the
+request carried still being checked first (`gateway.md` GW6); a cancel
+promotes nothing, reads no report, carries nothing and takes every level,
+since a mark that stands acts once the level is lowered and must be
+possible to withdraw where it cannot be written. Reply `grp_id`,
+`revision`, the mark's revision and the pool's new term, zero for a cancel,
+and `carried_grp_id_list`, the groups whose marks it carried. No confirm flag guards the call: its name, and its help
 in `dnvctl`, say what it destroys, as for the delete calls, and each
 override passes its kind of refusal only when named.
 
@@ -4210,8 +4491,10 @@ removes the leg from the mirror and adds it back with `wipe`, so it copies
 in full from the mirror. Errors: `INVALID_ARGUMENT` for a zero `grp_id`,
 `leg_id` or `forced_term`; the pool's resolution, deleting gate and token;
 `NOT_FOUND` when `grp_id` is in no group of the pool's slices; the leg's
-refusals of `ForceStartGroup` (a leg of the group's `leg_list` or the new
-leg of its open repair or migration, not of an ABORTED one);
+refusals of `ForceStartGroup` that a leg of the group meets (a leg of the
+group's `leg_list` or the new leg of its open repair or migration, not of
+an ABORTED one), the bad leg of a STARTED repair and the leg a WHOLE
+migration moved being confirmed as any other;
 `FAILED_PRECONDITION` for a pool with no primary; and, outside any STM,
 `FAILED_PRECONDITION` unless the primary's latest report lists the leg held
 by exactly the record the request names, and when its agent does not
@@ -4260,8 +4543,9 @@ not answer (`gateway.md` AG3). The gateway reads the group's legs, the new
 leg of its open repair or migration that is not ABORTED, the pool's revision
 and its primary from the records, and, with a leg, the refusals
 `ForceStartGroup`'s planning read would make of that start (a pool being
-deleted, the level, the legs, a disabled primary), keeping the first for
-the dry run; then it asks the primary's agent for its latest report
+deleted, the level, the legs, a disabled primary, a carried mark's leg),
+keeping the first for the dry run; then it asks the primary's agent for
+its latest report
 (`GetCntlrInfo`) and for its read of the group (`InspectGrp`). Reply: the
 cntlr asked; per leg of `leg_list` and the new leg, the agent's read — whether
 the leg is attached, its superblock read or why there is none, its role
@@ -4276,16 +4560,25 @@ of the request the primary holds and the pool's revision, so a reader sees a
 request still on its way, which the start acts on; and, with a leg, the dry
 run (`ForcedStartDryRun`): the refusal the start would meet, in
 `ForceStartGroup`'s order — the gateway's planning refusal, whole and word
-for word the call's, else the agent's own, else the loss guard's read of
-the other cntlrs —, the list of every refusal an override passes that the
+for word the call's, else the agent's own, the mirror's dry run's
+included, else the loss guard's reads of the other cntlrs and of the marks
+the call carries —, the list of every refusal an override passes that the
 checks met, each with its kind, its text cut to the row text cap
-(Live-state reporting) and whether the request's overrides name it, and the
-legs the start leaves out. Nothing is written and no mirror call runs.
-Reasons: the choice of a forced start's legs rests on the legs'
-superblocks, which no row shows, and the dry run runs the start's own
-checks, so what it says is what the start does with the node and the
-request as they are at the read; it recommends no leg, since the choice
-weighs what the operator knows of the outage. Reason for the list: the
+(Live-state reporting) and whether the request's overrides name it, the
+legs the start would keep healthy (`kept_leg_id_list`), the given legs the
+mirror refuses by name, which the start leaves out and goes on without,
+each with the mirror's words (`refused_leg_list`), the legs the start
+leaves out, and the other groups whose standing marks the call would
+carry (`carried_grp_id_list`); the agent's findings stand beside a gateway
+refusal. Nothing is written: the mirror's dry run opens the legs read-only
+and registers nothing. Reasons: the choice of a forced start's legs rests
+on the legs' superblocks, which no row shows, and the dry run runs the
+start's own checks, so what it says is what the start does with the node
+and the request as they are at the read, but for what a dry run cannot see
+(`cnagent.md`, Known limits) and for the term it judges at, a lower bound
+of the start's, which refuses only while the agent's request is behind the
+pool (`applied_revision` below `sp_revision`); it recommends no leg, since
+the choice weighs what the operator knows of the outage. Reason for the list: the
 operator names each override, so one dry run shows every refusal the start
 would meet, not the first alone.
 
@@ -4704,9 +4997,12 @@ zeroes each new cluster before its first use (zero-on-allocate,
 `dataplane.md` DP7), and the only places the nodes read at a fixed offset of
 a side — the mirror's superblock area and, on the metadata group's legs,
 the slice store's metadata region — are written before they are read: a
-mirror's create writes its superblocks over the legs, wiping only
-superblocks of other arrays, and a store's create writes zeros over its
-metadata region ([D15]). This holds for every new side: made with the pool,
+mirror's create writes zeros over the start of its data area, where a new
+slice's first load reads the store's super block, then its superblocks
+over the legs, wiping those of other arrays and of its own create that
+never completed (Group on-leg layout), and a store's create writes zeros
+over its metadata region
+([D15]). This holds for every new side: made with the pool,
 by a grow or an auto-grow, as a repair's new leg, or as a migration's new
 leg.
 
@@ -4720,6 +5016,8 @@ reports `SideInfo.ready` while the lvol stands with that size. The sp worker
 flips `Side.provisioned` true, bumping `SpRev`, from an accepted reply that
 reports the side ready (sp role; `dnv-worker.md` RW18), in the record that
 holds the side: the slice, or the repair or migration whose new leg it is. The
+lvol is made only before the flip: once the side is provisioned an absent
+lvol is an error row and is never made again (`dnagent.md` DN36). The
 flip's fan-out re-syncs the side, which then exports it, and the cntlrs; the
 primary attaches the leg once its side also confirms the pool's fence at the
 pool's term (Failover). While the gate is closed the side's export row reads
@@ -4753,13 +5051,13 @@ with `ResStatus`:
   health epoch is set (Clusters, GetClusterStatus); never by the agent
   itself.
 * `RES_STATUS_MISSING` — the agent has not created it: a build still to
-  come, a resource its pool's level suppresses, or a clone's rows the node
-  keeps missing because it does not read the clone's source as ready. The
-  row's reason marks the two last (`RES_REASON_SP_LEVEL`,
-  `RES_REASON_SOURCE_FAULT`), and the settle of `dnv-worker.md` HL2 waits
-  for neither. A row alone brings no new `Syncup*`: the worker re-sends one
-  on a reply's code, which a verdict sets for what a re-sent `Syncup*` would
-  build or rewrite (`dnagent.md` SH31).
+  come, a resource its pool's level suppresses, or an object that waits on
+  a clone's source the node does not read as ready. The row's reason marks
+  the two last (`RES_REASON_SP_LEVEL`, `RES_REASON_SOURCE_FAULT`), and the
+  settle of `dnv-worker.md` HL2 waits for neither. A row alone brings no
+  new `Syncup*`: the worker re-sends one on a reply's code, which a verdict
+  sets for what a re-sent `Syncup*` would build or rewrite (`dnagent.md`
+  SH31).
 * `RES_STATUS_ERROR` — tried and failed, or there and unable to serve IO;
   `details` says why, or carries the failed call's error, cut to the row
   text cap below — *needs intervention*.
@@ -4774,14 +5072,16 @@ with `ResStatus`:
   or built: a fence whose old controllers are not gone yet, a host removal
   whose controllers are not gone yet, a mirror start that waits for legs, a
   new primary's lease wait, a leg the lineage rule holds, a snapshot take
-  that waits for its barrier, or, with `RES_REASON_SHARED_NQN`, the subsystem
-  row of a shared NQN (below). A poll that outlives the call goes on in a
-  background waiter of the object, and the row stays pending until its
-  result is reported (Common agent rules, Waits inside a converge). It sets
-  no health epoch: on a leg it neither sets nor clears one, and a side or a
-  cntlr whose only row not ok is pending reads as a clean round
-  (`dnv-worker.md` HL2). The object's verdict names a pending row whose wait
-  a converge ends, so the worker sends its `Syncup*` again.
+  that waits for its barrier, with `RES_REASON_SOURCE_FAULT` an object that
+  waits on a clone's source the node does not read as ready (below), or,
+  with `RES_REASON_SHARED_NQN`, the subsystem row of a shared NQN (below).
+  A poll that outlives the call goes on in a background waiter of the
+  object, and the row stays pending until its result is reported (Common
+  agent rules, Waits inside a converge). It sets no health epoch: on a leg
+  it neither sets nor clears one, and a side or a cntlr whose only row not
+  ok is pending reads as a clean round (`dnv-worker.md` HL2). The object's
+  verdict names a pending row whose wait a converge ends, so the worker
+  sends its `Syncup*` again.
 
 **No status text crosses the wire.** Every decision of the control plane
 reads a typed field or a row's status and reason, never a row's `details`:
@@ -4858,13 +5158,16 @@ makes reaches the worker one round later.
 **The rows and the typed fields.** Map keys are the obvious owner ids.
 
 * `DnInfo`: the rows `disk_info` (the disk bdev, and its adapter where the
-  agent has one), `listener_info` (the agent's NVMe/TCP listener),
+  agent has one, as `dnv_tgt` opened them, and the latest probe read of the
+  disk, `RES_STATUS_ERROR` while it failed: `dnagent.md` DN50),
+  `listener_info` (the agent's NVMe/TCP listener),
   `local_store_info` (the agent's local store: `RES_STATUS_ERROR`, with the
   latest refused write's error, from a save the disk refused until a later
   save or probe holds) and `lvstore_info` (the disk node's store), which the
   dn role reads for the node's health (`dnv-worker.md` HL1); the store's
   typed fields beside an OK `lvstore_info` row (`lvstore`, a `StoreInfo`);
-  the node's `dnv_tgt` (`data_plane`: its version, API version and instance);
+  the node's `dnv_tgt` (`data_plane`: its version, API version, instance
+  and build, product or test, `dataplane.md` DP18);
   and the **disk counts** (`disk_counts`), a part that holds numbers and no
   status: the store's data clusters and its free clusters, one cluster being
   one extent, under the names of the record's `total_ext_cnt` and
@@ -4901,14 +5204,21 @@ makes reaches the worker one round later.
   legs differ, and the request it saw end, `done_epoch`), and each slot: the
   leg, the slot's UUID, its state, its fill (catch-up, compare or copy, with
   its progress), the failure that took the leg out with its NVMe status, and
-  what an out leg missed); per slice the store's typed fields
+  what an out leg missed; and the last fill of the instance that stopped
+  for want of a readable source, `fill_stop`: the leg being filled, the
+  healthy leg whose read failed, the region and the count of such stops);
+  per group, on a primary, the largest term at which its node's forced
+  start of the group's mirror acted (`grp_id_to_forced_term`, from the
+  node's made file; `cnagent.md` CN60); per slice the store's typed fields
   (`slice_id_to_store_info`, `StoreInfo`: cluster size, data clusters, free
   clusters, metadata pages in use and in all, the metadata region's size and
   the size the store may grow to); per namespace and per transfer the gate's
   (`GateInfo`: mode, state, and `parked_drained`, the gate failed and drained
   every IO under the held request); per clone its copy's (`CloneInfo`:
   clusters hydrated of the total, `detached`, every lvol of the clone free of
-  its source, and `degraded`, an lvol opened without its source); per repair
+  its source, `degraded`, an lvol opened without its source, and
+  `parented`, every slice's lvol of the clone's volume made an esnap clone
+  of its source, which its detach does not undo); per repair
   the primary's verdict (`rep_id_to_repair_info`, `RepairInfo`: `started`, the
   new leg holds a slot of the mirror; `refusal`, why the primary does not add
   the new leg; `whole`, the new leg healthy and the bad leg gone from the
@@ -4917,17 +5227,26 @@ makes reaches the worker one round later.
   wait or its skip and its listener optimized for every attached namespace not
   parked; `released`, the term of a request in HOLD whose release has ended
   (Failover, Planned handover); `held_leg_list`, the legs the lineage rule
-  holds with the forced-start record each carries; and `stack_left`, a
+  holds with the forced-start record each carries; `stack_left`, a
   standby's sweep left a mirror, a concat, a store, a stripe or a gate with a
   base of the cntlr, so a promotion would serve nothing until the removal goes
-  through. The sp worker reads the typed fields as fields: the legs' health
-  from the primary's mirror slots (`dnv-worker.md` HL2), auto-grow from the
-  store's fields (`dnv-worker.md` AR6), the stages of repairs and migrations
-  from the verdicts and the slots (`dnv-worker.md` AR11), the created flags
-  (sp role), the handover's phases from `released` and `term_served`
-  (`dnv-worker.md` RW22), the scrub from the mirror's `done_epoch`
-  (`dnv-worker.md` AR16), the clone latch from `detached`, and the failover's
-  candidates from `stack_left` (`dnv-worker.md` AR5).
+  through; and `unreached_leg_id_list`, on a cntlr whose request does not
+  make it the primary, the member legs whose listener its agent's dial did
+  not reach (`cnagent.md` CN60). The sp worker reads the typed fields as
+  fields: the legs' health from the primary's mirror slots (`dnv-worker.md`
+  HL2), auto-grow from the store's fields (`dnv-worker.md` AR6), the stages
+  of repairs and migrations from the verdicts and the slots (`dnv-worker.md`
+  AR11), the created flags (sp role), the handover's phases from `released`
+  and `term_served` (`dnv-worker.md` RW22), a term not served from
+  `term_served` (`dnv-worker.md` HL10), the scrub from the mirror's
+  `done_epoch` (`dnv-worker.md` AR16), the clone latch and the clone
+  drain's wait from `detached` (`dnv-worker.md` CLD13, CLD14), the record of
+  a clone's start from `parented` (`dnv-worker.md` CLD15), the
+  clear of a forced-start mark and the group's forced term from
+  `grp_id_to_forced_term` (`dnv-worker.md` AR13), and the failover's
+  candidates from `stack_left` and `unreached_leg_id_list`
+  (`dnv-worker.md` AR5); the status read names a fill's `fill_stop`
+  (`gateway.md` GW20).
 
 `reason` (`ResReason`) is the cause of a row's status where a rule gives
 one; a control-plane decision reads it where the list below says so, and
@@ -4936,10 +5255,11 @@ otherwise it tells the operator:
 * `RES_REASON_NONE` on a row no rule gives a reason.
 * `RES_REASON_SP_LEVEL` on every `RES_STATUS_MISSING` row the pool's level
   suppresses, the cn agent's and a side's export row at `SP_LEVEL_NO_SIDE`
-  and above, and `RES_REASON_SOURCE_FAULT` on a clone's `MISSING` rows while
-  the node does not read the clone's source as ready, a reading of this
-  node and not a fault proven on the source's: the settle of
-  `dnv-worker.md` HL2 reads both rows as built.
+  and above, and `RES_REASON_SOURCE_FAULT` on every row the cn agent writes
+  because a clone's source is not ready, whatever its status (`cnagent.md`
+  CN18), a reading of this node and not a fault proven on the source's: the
+  settle of `dnv-worker.md` HL2 reads such a row, and a suppressed one, as
+  built.
 * `RES_REASON_DIFFERS` on an `OK` row of an object that is there and differs
   without leaving a primary short of its optimized path, as a listener's
   ANA state that differs from the wanted one, the wanted one not optimized;
@@ -4964,13 +5284,27 @@ otherwise it tells the operator:
   the `ERROR` lvol row of a volume not yet created whose lvol name the store
   lists as something other than an empty plain lvol, which the agent does
   not adopt; and `RES_REASON_STORE_LOAD_FAILED` on the `ERROR` store row of a
-  slice whose store the record says is created and whose load fails, over
-  which the agent never creates a store. `dnv-worker.md` HL2 reads the three:
-  the stores live on the pool's legs, so every primary meets the same rows,
-  and a failover or a replacement would move nothing but the host paths.
+  slice whose store the record says is created and whose base holds no
+  valid store (the load answered EILSEQ, ENXIO or EINVAL) or holds a store
+  of another name, over which the agent never creates a store; a load
+  refused for any other cause, or not answered, is an `ERROR` row with no
+  reason, which the verdict names (`cnagent.md` CN13);
+  `RES_REASON_VOLUME_DEGRADED` on the `ERROR` lvol row of a created volume
+  whose lvol is an esnap clone that opened without its source while no
+  clone of the request names the volume: it has no bdev and can never be
+  detached (Clones; `cnagent.md` CN14); and `RES_REASON_CLONE_REFUSED` on
+  the `ERROR` source row of a clone the primary does not start, its
+  destination holding data or its source's size not the volume's (Clones).
+  `dnv-worker.md` HL2 reads the five: the stores live on the pool's legs,
+  and every primary reads the same clone source, so every primary meets the
+  same rows, and a failover or a replacement would move nothing but the
+  host paths.
 * `RES_REASON_NO_SPACE` on the `OK` store row of a store with no free
-  cluster: a write that allocates fails with Capacity Exceeded at once, and
-  auto-grow adds data groups before that (`dnv-worker.md` AR6);
+  cluster: a write that allocates waits in its namespace's gate for a grow,
+  up to the pool's gate hold, while the pool can grow, and fails with
+  Capacity Exceeded at once where it cannot (`cnagent.md` CN66); auto-grow
+  adds data groups before that (`dnv-worker.md` AR6), and the row needs no
+  reaction of its own;
   `RES_REASON_MD_PAGES_LOW` on the `OK` store row whose metadata pages in use
   reach the warning mark of its total: the snapshots and volumes the store
   can still hold run short, since its metadata region does not grow (Known
@@ -4982,6 +5316,10 @@ otherwise it tells the operator:
 * `RES_REASON_LINEAGE_HELD` on the `PENDING` row of a leg the lineage rule
   holds (Repairs, ConfirmLegWipe): the worker repairs no such leg
   (`dnv-worker.md` AR8).
+* `RES_REASON_BELOW_FORCED_TERM` on the `PENDING` mirror row of a group
+  whose ordinary start waits because every given leg's newest superblock
+  is older than the group's last forced start (Repair, Forced start): the
+  status read lists it as a group row (`gateway.md` GW20).
 * `RES_REASON_DATA_PLANE_RESTARTED` on a primary's `ERROR` rows after its
   node's `dnv_tgt` restarted under the term it built its stack under: the
   cntlr keeps the standby shape until a request at a higher term comes, and
@@ -5421,7 +5759,9 @@ the same way (`dnv-worker.md` RW16).
 The **demotion hold** hands a cntlr the fan-out makes a standby — after a
 failover, a takeover or a planned handover — its demotion first, and
 holds every side request and every other cntlr request until each demoted
-cntlr has reported it applied, or for `DemotionHoldTimeout` at most; a
+cntlr has reported it applied, or for `DemotionHoldTimeout` at most, and
+for a planned handover's old primary, whose demotion carries its release
+in HOLD, for `HandoverReleaseTimeout` at most; a
 cntlr replacement of the primary deletes the old cntlr, so nothing reports
 for it and its hold runs to the bound, so that the old CN's teardown
 usually comes before the sides fence it (`dnv-worker.md` RW22). The
@@ -5569,8 +5909,11 @@ The reactions:
   carries its term served; one that has not reported it within
   `FenceRoundIntervals` `cntlr_interval`s is taken over (Planned handover).
   A primary whose every error row is of the shared state of the pool's
-  stores — a volume a store lost, or a store that does not load — moves no
-  role, since every primary meets the same rows on the same legs
+  stores and of a clone's source — a volume a store lost, a volume not
+  adopted or degraded, a clone the primary refuses to start, or a store
+  that is not valid (a created slice whose base holds no valid store, or a
+  store of another name) — moves no role, since every primary meets the
+  same rows on the same legs and the same clone source
   (`dnv-worker.md` HL2). A primary with no candidate whose report, at its
   term or past it, says it lost that term — `RES_REASON_DATA_PLANE_RESTARTED`
   after its node's data plane restarted, or `RES_REASON_LEASE_LOST` once
@@ -5587,8 +5930,9 @@ The reactions:
   metadata region does not grow: a store whose metadata pages in use reach
   the warning mark gets a warning row (`RES_REASON_MD_PAGES_LOW`) and a log
   record, and no grow (Known limits). Auto-grow is best-effort, so a pool
-  can fill, and a full store fails writes that allocate with Capacity
-  Exceeded at once (Known limits).
+  can fill: a write that allocates in a full store waits in its gate for the
+  grow, up to the pool's gate hold, and fails with Capacity Exceeded when
+  the hold ends first or the slice cannot grow (Known limits).
 * **Cntlr replacement** (`dnv-worker.md` AR7): a cntlr that stays unhealthy
   — a non-primary one, or the primary of an SP with no failover candidate
   — is replaced on a fresh CN by an internal `ReplaceCntlr`, one
@@ -5609,17 +5953,23 @@ The reactions:
   while the group's `operator_in_charge` flag is clear (Repairs), no
   forced-start mark stands on it, the lineage rule does not hold the leg,
   the group's mirror runs on the primary by a report of the pass's revision
-  or later, another leg of the group is healthy in it, and the group has no
-  repair. A group with a migration gets its migration ended first in its
-  safe direction: finished once WHOLE, cancelled while it copies, deleted
-  once ABORTED, through the same writes as the gateway's `FinishMigration`
-  and `CancelMigration` (Migrations); while the migration's own new leg
-  replaces the bad leg, or its abort runs, the repair waits. The next pass
-  repairs the leg. The worker then drives its own repair: it finishes it
-  once the primary's report shows the replace whole; it tries to abort it
-  while it is CREATED when its bad leg reads healthy again, or when its new
-  leg or another leg of the group stays unhealthy on the same clocks; and it
-  cancels it once ABORTED. Each of those steps, like the create, is the
+  or later, the leg's slot in that mirror does not fill, another leg of the
+  group is healthy in it, and the group has no repair. A group with a
+  migration gets its migration ended first in its safe direction: finished
+  once WHOLE and, while its mirror runs, proven whole again by the
+  primary's current report, cancelled while it copies, deleted once
+  ABORTED, through the same writes as the gateway's `FinishMigration` and
+  `CancelMigration`
+  (Migrations); while the migration's own new leg replaces the bad leg, or
+  its abort runs, the repair waits. The next pass repairs the leg. The
+  worker then drives its own repair: it finishes it once the primary's
+  report of the pass's revision or later shows the replace whole; it tries
+  to abort it while it is CREATED when its bad leg reads healthy again, when
+  its new leg stays unhealthy on the same clocks, or when another leg of the
+  group does while no other leg is healthy to copy from, and while it is
+  STARTED when the mirror has dropped its new leg and that leg stays
+  unhealthy on those clocks; and it cancels it once ABORTED. Each of those
+  steps, like the create, is the
   pass's one action. A group with an operator's repair is left to it, since
   a group has one repair at a time (Repairs); a pass that would otherwise
   create a worker's repair for the group logs the wait. A leg the lineage
@@ -5843,8 +6193,9 @@ which case it is in:
 
 When the primary is to stop serving while healthy and reachable — an
 operator disables it (`UpdateCntlrEnabled`; Cntlrs), to move its role or
-to replace the cntlr — the role moves with no moment at which every path
-is inaccessible (`dnv-worker.md` AR5, RW22):
+to replace the cntlr — the role moves so that a host that keeps its path
+to the old primary sees no moment with every path inaccessible
+(`dnv-worker.md` AR5, RW22):
 
 1. **The served term first.** The worker starts the handover only once the
    primary's report carries `term_served` at its term, and logs that it
@@ -5855,7 +6206,10 @@ is inaccessible (`dnv-worker.md` AR5, RW22):
    mirrors at a release and no orderly stop is lost.
 2. **HOLD.** `model.HandOver` commits the failover's transaction with the
    old primary's `Cntlr.release_phase` `HOLD_SENT`, so its standby request
-   carries the release HOLD at the new term. Its agent keeps its listener
+   carries the release HOLD at the new term. The transaction refuses an old
+   primary whose record carries an `err_epoch` by then, which the next pass
+   takes over, and one an operator enabled again by then, which keeps the
+   role (`dnv-worker.md` AR5). The old primary's agent keeps its listener
    optimized, suspends every gate with a queue and a deadline, the gate's
    own bound, whose action fails the queue with the ANA Inaccessible path
    status, and releases every layer below the gates on the stack of the
@@ -5863,7 +6217,13 @@ is inaccessible (`dnv-worker.md` AR5, RW22):
    clones torn down, the concats deleted, the mirrors stopped in order, the
    legs detached. Only then does it write the new term to its term file and
    report `released` at the new term. The demotion hold waits for that
-   report, or its bound.
+   report, or for `HandoverReleaseTimeout` at most, which stays below the
+   gates' deadline and leaves the rest of it to the fence round and the
+   promotion: a round that ends promptly lets the promotion follow before
+   the gates give the queued IO up, and one that runs to its bound can
+   outlast it, the gates then failing the queued IO with the path status
+   (`dnv-worker.md` RW24). A release that takes longer is cut off by the
+   fence round, and the new primary starts unclean.
 3. **The fence round and the promotion,** as for a takeover. The new
    primary's mirrors start clean, so it skips the lease wait when the
    round confirmed every leg (new_primary step 5) and serves at once,
@@ -5925,22 +6285,31 @@ something that may exist:
   pending. A superblock read that fails or does not answer counts as "carries
   one", so the group waits, never as "none".
 * **Create only over nothing.** Only when neither holds is the mirror
-  created (`dnv_mirror_create` with `wipe`), which overwrites superblocks of
-  other arrays only, the leftovers of deleted pools on reused extents. A
-  create that never completed is recognised and made again: the record says
+  created (`dnv_mirror_create` with `wipe`), which overwrites whatever
+  superblock a leg holds: there, superblocks of other arrays only, the
+  leftovers of deleted pools on reused extents. A create that never
+  completed is recognised and made again, over its own first-generation
+  superblocks: the record says
   not created, every leg of the group is attached and read, every
   superblock of this array found is the first generation without the
   orderly-stop mark, and at least one leg carries none or another array's.
-  The agent records each create in its `made-` record before it builds on
-  it or reports it, so it never creates the same mirror twice.
+  Every create, also one made again, zeroes the start of the mirror's data
+  area on every leg before its first superblock, where the slice store puts
+  its super block (Group on-leg layout); a create made again loses nothing,
+  since the mirror registers its bdev only once every leg carries its
+  first superblock. The agent records each create in its `made-` record
+  before it builds on it or reports it, so it never creates the same
+  mirror twice.
 * **The metadata group first.** The metadata group's mirror holds the
   slice store's metadata region and is the concat's first member, so it is
   started first; the store is then adopted or loaded from the concat, and
   created only on a slice whose store neither the record
   (`Slice.store_created`) nor the `made-` record shows created, when the
-  load says no valid store is there; a created slice whose store does not
-  load is an error row (`RES_REASON_STORE_LOAD_FAILED`), never a new
-  store.
+  load says no valid store is there; a created slice whose base holds no
+  valid store is an error row (`RES_REASON_STORE_LOAD_FAILED`), never a new
+  store. A store whose create never completed holds nothing (no lvol can
+  be made before the create's last write, which gives the store its uuid
+  and name) and reads as no valid store, so it is created again.
 * **The forced start.** Only an operator's forced start overrides the
   start rule (Repair, Forced start).
 * **Members afterwards.** In a running mirror the agent takes back a leg
@@ -6026,10 +6395,19 @@ bad leg the same way (Repair).
 4. **WHOLE.** The sp worker moves the record to `MIGR_STATE_WHOLE` once the
    primary's report shows the group's mirror running with the new leg
    healthy and no slot holding the moved leg (`dnv-worker.md` AR11).
-5. **Finish.** `FinishMigration` takes only a WHOLE migration: the new leg
-   takes the moved leg's place in the group's `leg_list`, with its
-   `leg_idx`, and the moved leg's side goes back to its disk node, whose
-   agent then removes it (Teardown by sweep).
+5. **Finish.** `FinishMigration` takes only a WHOLE migration, and, while
+   the group's mirror runs on the primary, only once the primary's report
+   at or past the pool's revision still shows the new leg healthy and the
+   moved leg in no slot (Migrations): the new leg takes the moved leg's
+   place in the group's `leg_list`, with its `leg_idx`, and the moved leg's
+   side goes back to its disk node, whose agent then removes it (Teardown
+   by sweep). Until the finish the moved leg is in no slot of the running
+   mirror, so its health epoch is set (`dnv-worker.md` HL2), and after
+   `leg_unhealthy` the sp worker's repair of it finishes the migration
+   first (`dnv-worker.md` AR8). A role change before the finish does not
+   stop the group: the new primary's start leaves the moved leg out, its
+   own copy saying it was removed, and runs on the others (`cnagent.md`
+   CN12).
 
 **Cancel.** `CancelMigration` on a COPYING migration sets its abort flag:
 the primary takes the new leg out of the mirror while its fill runs, and a
@@ -6040,6 +6418,24 @@ holding the new leg in no slot; `CancelMigration` on an ABORTED migration,
 or the sp worker's pass, then deletes the record and frees the new leg's
 side. Reason for the two steps: the record trails the mirror, so a cancel
 judged from the record alone could free the only up-to-date copy.
+
+**Forced cancel.** When the group's mirror does not run, a COPYING
+migration ends only by `CancelMigration` with `force`, whose proof is the
+primary's report, or by the pool's delete (Migrations). The request then
+no longer names the new leg: with no mirror of the group on the node, the
+primary's sweep detaches the leg's controller, and a later start is given
+the request's legs alone, the mirror's rule deciding from the newest
+superblock among them (`dataplane.md`). A new leg whose copy had not ended
+is in no slot of any superblock, and nothing is left to do. One that had
+become healthy and is still called so makes the start refuse, the healthy
+leg missing, and the group starts only by a forced start that leaves the
+freed leg out — the loss the cancel's reply states. One that had become
+healthy and then failed is held out by the newest superblock: the start
+sets its slot out, with its leg UUID and no bdev, and the primary's leg
+step removes that slot by its UUID (`cnagent.md` CN43); a mirror that
+started between the gateway's read and its write holds the
+freed leg's bdev, and the leg step's rules for a slot of a leg the
+request names nowhere apply.
 
 The migration needs no fence of its own and no hand-off between disk
 nodes: the new leg is a leg of the pool like any other, fenced by the
@@ -6085,10 +6481,13 @@ and the model refuses such a create at the levels where reactions stop and
 while the group's `operator_in_charge` flag is set
 (`CreateRepairLevelGate`; Repairs). An operator's repair is refused only
 at the levels that build no mirror for the new leg to join, since an
-operator's own call is no reaction. A worker's repair whose new leg fails
-is aborted, and once ABORTED it is cancelled and the group's next repair
-created in one transaction, whose plan keeps the failed new leg's disk
-node out (`CancelAndCreateRepair`; `dnv-worker.md` AR8). The operator
+operator's own call is no reaction. A worker's repair whose new leg fails,
+before its copy or during it, the mirror dropping the new leg and keeping
+the bad one, is aborted by the worker, and once ABORTED it is cancelled
+and the group's next repair created in one transaction, whose plan keeps
+the failed new leg's disk node out (`CancelAndCreateRepair`;
+`dnv-worker.md` AR8), so the group gets its leg back with no operator's
+call. The operator
 drives a worker's repair with the gateway's calls, which address a repair
 by a name that may carry the prefix, and takes a group over from the
 worker with the group's flag, as Repairs says.
@@ -6180,9 +6579,14 @@ sides-first hold waits for a new leg's side as for any side of the pool.
 and health epoch, gives the bad leg's side back to its disk node, deletes
 the repair's record and clears the group's `rep_name`; a forced-start mark
 that names the bad leg and every lineage confirmation of it leave the
-group with it (Repairs). Reason: once the replace is whole the bad leg
-holds nothing the mirror needs, and a mark that names a leg the group no
-longer holds could never act.
+group with it (Repairs). The proof is the primary's report of an
+observation made at the pool's revision or later, which the gateway checks
+before the call and the worker before its own finish, and the call pins
+the `rep_id` its caller read. Reason: once the replace is whole the bad
+leg holds nothing the mirror needs, and a mark that names a leg the group
+no longer holds could never act; a report from before the pool's last
+change, or of a repair made again under the name since, may show a whole
+replace that is not the record's.
 
 **Cancel.** `CancelRepair` gives the new leg's side back to its disk node,
 with every lineage confirmation of the new leg, and deletes the record.
@@ -6196,8 +6600,10 @@ leaves out held. The operator chooses the legs with `InspectGroup`, which
 shows the group's mirror as the primary reports it, every leg's superblock
 as the primary reads it — its array, its term and generation, the orderly
 stop, the forced-start record, the member table — and, from the legs the
-call names, the dry run: the legs the start would leave out and the
-refusals it meets (Repairs). `ForceStartGroup` writes the group's
+call names, the dry run, which asks the mirror's own dry run of the start:
+the legs the start would keep, the legs it would leave out, those the
+mirror refuses by name, the refusals it meets, and the other groups whose
+standing marks the call would carry (Repairs). `ForceStartGroup` writes the group's
 forced-start mark — the named leg, the further legs (`extra_leg_id_list`),
 the overrides the operator passes (`override_list`) and the revision its
 write commits — and in the same transaction makes the pool's primary its
@@ -6205,9 +6611,14 @@ primary again under that revision, a new term ([D20]), settling, its
 health epoch cleared, so that the new term is judged afresh. A mark is
 refused at the levels that build no mirror, on a pool with no primary or a
 disabled one, for a leg that is neither a leg of the group's `leg_list`
-nor the new leg of its open repair or migration, and for such a new leg, a
-copy target that holds only what its fill reached, without
-`FORCED_START_OVERRIDE_COPY_TARGET`. The loss guard is the gateway's
+nor the new leg of its open repair or migration, for the bad leg of the
+group's STARTED repair and the leg its WHOLE migration moved, which the
+finish frees, and for such a new leg, a copy target that holds only what
+its fill reached, without `FORCED_START_OVERRIDE_COPY_TARGET`. The write
+carries every other standing mark of the pool to its term, since a mark
+acts only at the term it names, and a carried mark is judged as a new one
+is, its legs, its dry run and the other cntlrs' reports for its group, so
+that it is refused while its group's mirror runs. The loss guard is the gateway's
 (Repairs, ForceStartGroup): the primary's dry run must name no refusal
 that no override passes, every refusal it lists must be passed by name —
 `FORCED_START_OVERRIDE_OLDER_LEG` for a left-out leg whose superblock is
@@ -6225,20 +6636,46 @@ passes a left-out leg with newer data.
 The primary acts on a mark once, at the term the mark names: only from a
 request whose term is the mark's revision, and it records the attempt
 before the start, so a second attempt at the same group and term is never
-made ([D21]). The mirror's forced start takes the given legs that the
-newest superblock calls healthy, marks every other leg out, records the
-force in every later superblock, and resyncs
-(`dataplane/mirror/design/DESIGN.md`). The sp worker clears the mark once
-the primary's report shows the group's mirror running, forced, at a term
-at or past the mark's revision (`dnv-worker.md` AR13), and its clear raises
-`SpRev`, so every cntlr is handed the group without the mark. A finish
+made once a call may have written; a refusal of the mirror that wrote
+nothing drops the attempt, and the next converge of the term tries again
+([D21]; `cnagent.md` CN42). The mirror's forced start takes the given legs
+that the newest superblock calls healthy, marks every other leg out,
+records the force in every later superblock, and resyncs
+(`dataplane/mirror/design/DESIGN.md`). The primary's agent records a
+forced start that acted in its made file and reports, by group, the
+largest term it force-started the group at
+(`CntlrInfo.grp_id_to_forced_term`; Live-state reporting). The sp worker
+clears the mark once that report names the mark's revision for the group
+(`dnv-worker.md` AR13), whatever the mirror does since, and records the
+term as the group's forced term (`Group.forced_term`), which only rises;
+each write raises `SpRev`, so every cntlr is handed the group as written.
+Every ordinary start of the group then passes that term as a floor: the
+mirror refuses an ordinary start whose newest superblock among the given
+legs is older, and the agent reports the group's mirror row pending with
+`RES_REASON_BELOW_FORCED_TERM`, which the status read lists. Reason for the
+floor: a forced start's record lives only in the superblocks written after
+it, on the legs it kept, and the start rule reads nothing but the given
+legs, so an ordinary start given only the legs the forced start left out
+would serve the lineage the operator gave up, and the kept legs, when they
+returned, would be overwritten as stale. Every leg the forced start kept
+carries a superblock of that term or newer, so a start given one of them is
+not affected; a start given only legs the forced start left out waits for
+one, or for another forced start. The floor is written only from a report
+of the node that ran the forced start, so a primary lost before one such
+report leaves no floor (Known limits). Reason for the worker and not the
+mark's write: a mark that was refused, withdrawn or left behind the term
+proves no start, and a floor written for it would name a term no
+superblock carries. A finish
 clears a mark that names the leg it takes out of the group, and an abort is
 refused while the mark names the new leg it takes out. The operator
 withdraws a mark with `ForceStartGroup` and `cancel`, at any level, which
-promotes nothing. Reasons: a mark that stayed would start the mirror again
-from the named legs at the group's next fault, from legs that may be stale
-by then; and the term the mark is acted at is new, so neither an old
-primary nor a cntlr of an older term can act on it.
+promotes nothing. Reasons: a mark that stayed would hold the group's
+repairs and scrubs (`dnv-worker.md` AR8, AR16), and the next forced start
+of the pool would carry it to its term and start the mirror again from the
+named legs, which may be stale by then, a start its dry run refuses only
+while the group's mirror runs (Repairs, ForceStartGroup); and the term the
+mark is acted at is new, so neither an old primary nor a cntlr of an older
+term can act on it.
 
 **The lineage hold.** When the mirror refuses a leg's re-add as stale, the
 primary reads the leg's superblock before it removes the leg and adds it
@@ -6289,13 +6726,21 @@ counts the regions whose legs differ and records the first of them, the
 worker logs the count once per change, and the status read shows it
 (Clusters, GetClusterStatus); the report carries the mismatching regions of
 the scrubbed group alone, the others' counts only, so that the widest report
-stays within `GrpcMaxMsgSize`. A read error during a scrub takes that leg
-out as any read error does; the primary re-adds it, copying the regions it
+stays within `GrpcMaxMsgSize`. The count includes regions whose legs differ
+only in space the store never wrote: the mirror compares whole regions of
+its data bitmap, a region is in the bitmap once one store cluster in it is
+in use (`cnagent.md` CN46), and the legs are equal only in the clusters the
+store has given out, each zeroed through the mirror as it is given, since a
+disk node zeroes nothing and a discard leaves the legs undefined ([D15]);
+so a count above zero is no sign of damage by itself. A read error during
+a scrub takes that leg out as any read error does; the primary re-adds it,
+copying the regions it
 missed, the failed one among them, and a leg whose errors go on is replaced
 by leg repair (Known limits). Reason: the mirror puts nothing back in place,
 so without a scrub a region one leg holds wrongly is found only when a read
 meets it, possibly once the other copy is gone. A zero turns the scrub off.
-A slow leg reads healthy: nothing measures a leg's speed below its deadline.
+A slow leg with IO reads healthy: nothing measures a leg's speed below its
+deadline (Known limits).
 
 ### Transfer + clone = cross-SP live migration
 
@@ -6383,25 +6828,31 @@ Setup for moving a subsystem and namespace from sp1 to sp2:
   the sp2 namespace's `suspended` goes false, the clone's chunk keys are
   drained, and `GetClone` answers `NOT_FOUND` once the drain ends. A
   `DeleteClone` on sp2 without `force` latches it at once once its primary
-  reports it detached. The operator then runs `DeleteTransfer` with `force`
-  false on sp1, which retires the source (`suspended` true) and is refused
-  while a clone of this cluster copies from the transfer and is not
-  latched, naming the clone. `CreateTransfer` refuses the sp2 namespace
-  while the clone's record lives (Transfers), so moving the volume on to a
-  third SP waits for `GetClone` to answer `NOT_FOUND`.
+  reports it detached. The operator waits for `GetClone` on sp2 to answer
+  `NOT_FOUND`, then runs `DeleteTransfer` with `force` false on sp1, which
+  retires the source (`suspended` true) and is refused while a clone
+  record of this cluster names the transfer, naming the clone.
+  `CreateTransfer` refuses the sp2 namespace while the clone's record
+  lives (Transfers), so moving the volume on to a third SP waits for that
+  `NOT_FOUND` too.
 * To abort instead: **first retire the sp2 namespace** with
   `DeleteNamespace` — not merely suspend it, because the clone's latch
   sets `suspended` false on the destination td's namespaces (Clones), which
   would resume it optimized over the partial copy and hand the host a
   second, divergent path; then `DeleteClone` with `force` true on sp2,
-  which latches the clone with no proof, and `DeleteTransfer` with `force`
-  true on sp1. sp1 resumes serving; the sp2 td and its partial bytes
-  remain until deleted, and `DeleteClone` only latches (Clones), so
-  deleting that td means polling `GetClone` to `NOT_FOUND` first: the
-  destination-td guard walks `clone_name_list`, which the drain shrinks in
-  its last transaction (`dnv-worker.md` CLD9). **Aborting after hosts flip
+  which latches the clone with no proof; sp2's primary detaches the volume
+  from the source, which keeps the clusters copied and reads zeros in the
+  others, and the drain removes the clone's record (Clones); poll
+  `GetClone` on sp2 until `NOT_FOUND`, then `DeleteTransfer` with `force`
+  true on sp1, which is refused while the record stands. sp1 resumes
+  serving; the sp2 td and its partial bytes remain until deleted. Where the
+  wait does not end — no primary of sp2 answers, or its volume opened
+  without its source — `DeleteThinDevice` of the sp2 td ends it, the
+  destination-td guard reading no deleting clone (Thin devices), so sp1's
+  origin does not stay parked behind a dead pool. **Aborting after hosts flip
   to sp2 discards every write served through sp2**: with `auto_resume` the
-  sp2 namespace became the serving path at `CreateClone`, its writes live
+  sp2 namespace became the serving path once sp2's primary started the
+  copy, shortly after `CreateClone`, its writes live
   only on the abandoned sp2 td, and sp1 resumes from its retained copy,
   which stopped receiving writes at `CreateTransfer` with `auto_suspend` —
   so an abort is lossless only while nothing has written through sp2.
@@ -6499,9 +6950,21 @@ only costs a copy.
 
 A namespace is **effectively suspended** on a cntlr when its record says
 `suspended`, or when it is the origin of a transfer with `auto_suspend`;
-either way it is not when a clone with `auto_resume` fills its volume,
-until that clone leaves the request at its latch. An effectively suspended
-namespace is kept **parked**: the cntlr's listener reports it ANA
+either way it is not when its volume is the destination of a clone with
+`auto_resume` whose copy started — its record `parented`, or every slice's
+lvol on the primary an esnap clone of its source — and that the primary
+does not refuse (Clones, Precondition), until that clone's latch: the
+request carries a latched clone, flagged `deleting`, until the clone drain
+removes its record once the primary has reported its volume detached, or
+until that volume is deleted (Clones; `dnv-worker.md` CLD5, CLD14), but a
+deleting clone unparks nothing, its latch having cleared the destination's
+flags already. A reader of the records alone (the gateway's restore check,
+the agent's `GetCnStore`) takes every `auto_resume` clone not latched as
+filling its volume, `parented` unread: a start the primary's listings show
+before the record carries it, and a refusal, are the destination's own
+listings, which no record carries. The primary's park, the one hosts meet,
+only ever parks more than that reader's (`cnagent.md` CN41). An effectively
+suspended namespace is kept **parked**: the cntlr's listener reports it ANA
 inaccessible, its gate fails every IO, and the primary drains it, so that
 no write the gate took before the park is still in flight, and reports it
 parked and drained (`CntlrInfo.GateInfo.parked_drained`) at the request's
@@ -6702,12 +7165,22 @@ as a gateway answers, before the id step. Then, in this order:
    every syncup until etcd's revision reaches the agent's (`dnv-worker.md`
    RW5); a cleared one accepts the restored revision. The startup
    reconcile of a cleared store converges nothing, since the store holds
-   no file: the agent rebuilds from the restored desired state, adopting
-   what its `dnv_tgt` still holds under the names the restored state
-   gives, when the workers of step 5 send their syncups (`dnv-worker.md`
-   RW4, RW5). The cleared stores hold no fence record and no term any
-   more, so the disk nodes and the controller nodes take the restored
-   state's fences and terms as new.
+   no file: the agent rebuilds from the restored desired state when the
+   workers of step 5 send their syncups (`dnv-worker.md` RW4, RW5). A disk
+   node's agent adopts what its `dnv_tgt` still holds under the names the
+   restored state gives, and, its fence records cleared, takes the
+   restored state's fences as new (`dnagent.md` DN45). A controller node's
+   cleared store holds no term file, so at the first syncup of each cntlr
+   that is the primary the term step finds the stack on the node with no
+   term file and tears it down by the deposed teardown, which loses the
+   lease of the pool's group at that term on the node; the build that
+   follows is deposed (`cnagent.md` CN35, CN57, CN34). Every pool whose
+   primary held a stack so goes down once the workers start and serves
+   again only after a failover or a re-promotion under a new term
+   (`dnv-worker.md` AR5), with the pause and the compare of the legs of a
+   crash takeover (Known limits, A crash takeover pauses the hosts' IO;
+   `cnagent.md`, Known limits). The rest of the controller node's objects,
+   the host-facing subsystems and the released gates, are adopted.
 5. Start the workers and the cdc, let clients call the gateways again, and
    take a new backup: a later restore of a backup from before this id step
    would take the counters back below the ids handed out since, and its own
@@ -6725,9 +7198,9 @@ A restore loses or breaks what changed after the backup:
   back to its old layout and breaks: its slice stores span groups the
   restored record lacks, or its records name legs whose sides their disk
   nodes have freed.
-* A pool whose primary moved after the backup — by a failover, a handover,
+* A pool whose term moved after the backup — by a failover, a handover,
   a cntlr replacement, a forced start or a promotion after a data-plane
-  restart — moves back to the restored primary under the restored term,
+  restart — goes back to the restored primary under the restored term,
   while the mirrors' superblocks carry the newer term. The first worker
   holds no demotion for the newer primary and hands every side the
   restored primary's fence at once, which the disk nodes, their fence
@@ -6744,7 +7217,8 @@ A restore loses or breaks what changed after the backup:
   or a namespace over a volume that is gone.
 * An object deleted after the backup comes back. One whose parts a node
   has freed reads as an error until it is deleted again: a side whose lvol
-  is gone, a volume with `RES_REASON_VOLUME_LOST`. One whose parts are
+  is gone (its side row's `sideLvolMissing`, `dnagent.md` DN36), a volume
+  with `RES_REASON_VOLUME_LOST`. One whose parts are
   still there comes back working: a namespace or a subsystem over a volume
   that still exists is exported to its hosts again. The operator deletes
   each such object again.
@@ -7187,8 +7661,10 @@ document and the component documents cite it by its id.
   written (Has-data bitmap math), and once the clone is detached every
   other cluster reads what the destination's own volume holds there —
   zeros only in a volume never written. The control plane cannot verify
-  it cheaply; it is a documented contract, satisfied trivially by creating
-  the td right before `CreateClone`.
+  it; the primary does, from its stores' listings, and refuses a clone
+  whose destination holds a cluster or has a snapshot, starting no copy
+  (Clones). The contract is satisfied trivially by creating the td right
+  before `CreateClone`.
 * **[D5] Location copies in capacity values.** `DnConf.location` and
   `CnConf.location` are authoritative; a node's capacity key's value
   carries a copy of its location, so that allocator scans stay read-only
@@ -7272,12 +7748,18 @@ document and the component documents cite it by its id.
   mirror's fill copies a new leg from the group's healthy legs, the copy
   running through the primary (Repair), so every copy below a store
   carries each cluster the store has written. A forced start from an
-  older copy breaks that condition for its group (Known limits). Root on a
+  older copy breaks that condition for its group (Known limits). A damaged
+  mask of a disk node's store, which a clean load takes as read, can give
+  a new side an extent that a side of another pool holds, and so breaks
+  it too (`dataplane.md`, Known limits). Root on a
   node can read those bytes from the raw leg or disk, as it can read
   anything on its node, and the promise does not cover that (Known
   limits). Zeroing serves only the places where the design assumes zeros:
-  a mirror's create writes its superblock area, and a slice store's create
-  writes zeros over its metadata region; a disk node never zeroes a side
+  a mirror's create writes its superblock area and zeros over the start of
+  its data area, where the slice store's first load reads its super block
+  (so a new slice's store is never taken from what reused extents hold),
+  and a slice store's create writes zeros over its metadata region; a disk
+  node never zeroes a side
   (`dataplane.md` DP7). Reason: zeroing a side would write every extent of
   every new side, and no reader of a leg reads a block it has not written
   through the stack, so the zero-on-allocate of the store above serves
@@ -7288,8 +7770,8 @@ document and the component documents cite it by its id.
   `RES_STATUS_PROVISIONING` — *healthy, not ready, no action needed* —
   which **never** sets `err_epoch`; `ERROR` means *needs intervention*,
   which is why a side the record holds `provisioned` and the node does not
-  hold (data loss on a lost or foreign disk) stays `ERROR` and feeds
-  Automatic reactions rather than looking transitional.
+  hold (data loss on a lost or foreign disk) stays `ERROR` (`dnagent.md`
+  DN36) and feeds Automatic reactions rather than looking transitional.
 * **[D17] Worker membership by heartbeat, grace windows and sha256 tickets;
   no lease.** A worker refreshes its registration key (`WorkerReg`, Key
   table) every vote interval; observers judge liveness by their own
@@ -7394,9 +7876,13 @@ document and the component documents cite it by its id.
   flag of the dialer (`--gateway-address`, `--etcd-endpoints`,
   `--cdc-addresses`), or, for a host's cdc, the host's own settings; a
   clone's `src_tr_conf_list` is the one address a call changes (Clones).
-  The gRPC dials and the node plugin's connects bind no source address and
-  no interface, so on a machine on two networks the routing table picks
-  the network, and since Linux takes a packet for any local address on any
+  A controller node's leg and clone-source connections, and its agent's
+  test dials, bind the address its cn agent's `--leg-src-addr` names
+  when it names one (`cnagent.md` CN-CM1), and the routing table
+  still picks the interface; every other dial binds none. The gRPC
+  dials and the node plugin's connects bind no source address and no
+  interface, so on a machine on two networks the routing table picks the
+  network, and since Linux takes a packet for any local address on any
   interface, a listener bound to a back address answers a packet that
   arrives on the host interface: such a machine filters its input by
   interface, and forwards nothing from the host network to the back
@@ -7451,11 +7937,13 @@ document and the component documents cite it by its id.
   no side before its store is reported and creates its store only on a
   node never formatted; a primary starts a group's mirror whenever the
   record says it is created or one of its legs carries the group's
-  superblock, and wipes, at a create, only superblocks of other arrays; a
+  superblock, and so wipes, at a create, only superblocks of other arrays
+  or of its own create that never completed; a
   slice's store is loaded, and created only where the record and the
   agent's own note of what it made say it never has been; a snapshot
   volume's namespace is attached only once the record says the snapshot is
-  created; and a forced start is tried once (Repair, Forced start).
+  created; and a forced start is tried once per group and term once its
+  call may have written (Repair, Forced start).
   Reasons: a
   report reaches etcd after the object exists, so an agent can have made
   an object whose mark is not yet stored, and a crash can come anywhere
@@ -7476,10 +7964,16 @@ document and the component documents cite it by its id.
   primary acts on — it fails the new leg only while it fills, and keeps a
   new leg the replace has made whole — and the record and the new leg's
   side go only once a report answering a request that carries the flag
-  shows the running mirror holding the new leg in no slot. Reasons: one
-  mechanism serves a repair and a migration, and the copy runs through the
-  primary, which holds every write, so no write of the hosts can bypass
-  it; the record trails the mirror, so a cancel judged from the record
+  shows the running mirror holding the new leg in no slot, save two ends
+  that wait for no such report: the operator's forced cancel of a migration
+  whose group's mirror does not run, which frees the new leg when the pool
+  has no primary, when the primary gives no reading, or when it reports the
+  mirror not running, and takes the risk Known limits states (Migrations,
+  CancelMigration); and the drain of a pool being deleted, which deletes
+  its repairs and migrations once its cntlrs are gone (`dnv-worker.md`
+  SPD15, SPD16). Reasons: one mechanism serves a repair and a migration,
+  and the copy runs through the primary, which holds every write, so no
+  write of the hosts can bypass it; the record trails the mirror, so a cancel judged from the record
   alone could free the only up-to-date copy after a replace that completed
   before the worker wrote its end; and the primary gives a repair's
   verdict only while the group's mirror runs, so a primary that has just
@@ -7525,8 +8019,9 @@ document and the component documents cite it by its id.
   handover has ended. A handover whose old primary stops answering ends
   once the new primary serves and the old cntlr has gone unanswered for
   `cntlr_unhealthy`, at a level where the worker's reactions run. Reasons:
-  no moment has every path of the pool inaccessible, so a host that
-  follows ANA states sees a pause, never an error; the mirrors stopped in
+  a host that keeps its path to the old primary sees no moment with every
+  path of the pool inaccessible, and so a pause, never an error; the
+  mirrors stopped in
   order let the new primary start them clean and skip the lease wait
   ([D27]); the stored phase lets a worker that takes the pool over mid-way
   send the same release again, never none; a primary that never reports
@@ -7536,7 +8031,10 @@ document and the component documents cite it by its id.
   not answer once the new one serves has nothing left to hold, while its
   phase would keep its record and its controller node. Costs: a handover
   takes the old primary's release, the fence round and the new primary's
-  build, during which the hosts' IO queues; an old primary whose node
+  build, during which the hosts' IO queues; a host that follows the
+  discovery log drops the old primary's path at the disable and waits on
+  inaccessible paths until the new primary serves (Known limits); an old
+  primary whose node
   stops answering mid-way keeps its phase for `cntlr_unhealthy`, and for
   as long as the pool's level stops the worker's reactions; and one that
   answers but never reports its release, or the end of its FLIP, keeps it
@@ -7651,6 +8149,20 @@ document and only pointed to here.
   request grows with the slices and clones it writes; the widest, a
   write of every slice of a pool at the widest shape, sizes
   `EtcdMaxRequestBytes` (`dnv-worker.md`, Constants this document owns).
+* **The cntlr-set transactions grow with the pools that clone from the
+  pool's transfers.** `CreateCntlr`, `DeleteCntlr` and the worker's cntlr
+  replacement (`model.ReplaceCntlr`) bump, in their own transaction, the
+  `SpRev` of every pool that holds a clone of one of the pool's transfers
+  (Cntlrs; `gateway.md` GW21), each such pool read by its id-to-name
+  record, its `SpConf` and its rev key, which is written too: four
+  compares a pool. Their counts at the pool's widest shape hold one such
+  pool per transfer (`gateway.md`, Constants this document owns), and
+  nothing caps how many pools clone from one transfer: about 410 such pools
+  fit `EtcdMaxTxnOps` beside a pool at its widest shape, about 500 beside a
+  small one, and past that etcd refuses each of the three transactions on
+  every try, so a dead cntlr of that pool is not replaced, and no cntlr of
+  it is created or deleted, until enough of those clones end. A known
+  issue.
 * **One subsystem per leg, store metadata on one thread, and a scale no
   run measures.** Every leg is a subsystem of its own on its disk node, so
   the subsystems of a disk node machine, the queue pairs and the memory
@@ -7775,9 +8287,10 @@ document and only pointed to here.
   steady-state concurrency, and a poll inside a converge stops within the
   call and hands its rest to a background waiter of its object, which
   holds no lock while it waits.
-* **A store that does not load stays down.** A created slice whose store
-  load fails reads `RES_STATUS_ERROR` with `RES_REASON_STORE_LOAD_FAILED` on
-  every primary that tries it, and no agent ever creates a store over it
+* **A store that does not load stays down.** A created slice whose base
+  holds no valid store reads `RES_STATUS_ERROR` with
+  `RES_REASON_STORE_LOAD_FAILED` on every primary that tries it, and no
+  agent ever creates a store over it
   ([D21]), so the pool's volumes on that slice stay down while every
   failover and replacement meets it again, which only `dnv-worker.md` AR5's
   and AR7's second refusals bound; a disk node whose store does not load
@@ -7822,11 +8335,15 @@ document and only pointed to here.
   volume reports no volatile write cache, so a host flushes nothing, and a
   write the volume acknowledges is durable only where every drive under
   its legs writes durably at its completion and writes a 4 KiB block whole
-  (The write cache). Nothing checks a drive's volatile write
-  cache, its 4 KiB atomicity or its Write Zeroes, an `aio` disk carries no
-  check of the device under its file, and the requirements on hosts are
-  published and not checked: a drive or a host outside the requirements is
-  accepted silently (`scope.md`). Not built.
+  (The write cache). The node check reads a drive's volatile write cache as
+  the kernel or the drive's controller reports it and fails one, unless a
+  flag passes it with a warning (`dnagent.md` CM5); a drive that reports
+  wrongly, a cache switched to write through by hand, and the device under
+  an `aio` disk's file are not seen. Nothing checks a drive's 4 KiB
+  atomicity or its Write Zeroes, and the requirements on hosts are
+  published and not checked: a drive outside the other requirements, one
+  that reports no write cache while it keeps one, and a host outside its
+  requirements are accepted silently (`scope.md`). Not built.
 * **An unclean start compares every region that holds data.** A mirror
   keeps no durable record of the regions its writes in flight touch, so a
   start after a crash, every crash takeover's among them, has every region
@@ -7835,7 +8352,8 @@ document and only pointed to here.
   takes hours (`dataplane/mirror/design/DESIGN.md`). Not built: a durable
   activity log in the mirror.
 * **A leg's IO error takes the whole leg out, and a scrub repairs
-  nothing.** The mirror fails a leg at a read or write error and puts
+  nothing.** The mirror fails a leg at a read or write error while another
+  leg of its group is healthy, and puts
   nothing back in place, so one bad region of a leg leaves its group a copy
   short until the primary re-adds the leg, which copies the regions the leg
   missed, the failed one among them (`cnagent.md` CN43), and a leg whose
@@ -7843,6 +8361,19 @@ document and only pointed to here.
   counts and records the regions whose legs differ and changes none of them
   (The scrub). Not built: a repair in place of a read error, and a repair
   of what a scrub finds.
+* **An unreadable block on a group's last healthy leg is held, never
+  returned as a media error.** The mirror never fails its group's last
+  healthy leg (`dataplane/mirror/design/DESIGN.md`), so a read error there
+  goes up to the namespace's gate, which holds the namespace's IO on it;
+  the agent's gate watch resumes that hold once per hold and a converge
+  once per check round (`cnagent.md` CN65, Known limits), a read that
+  fails again holds the gate again, and the gate's age cap on a held IO
+  (`dataplane/gate/design/DESIGN.md`), or the hold's deadline where no
+  converge resumes the hold first, fails it with a path status, which the
+  host retries. No row names the block
+  until a fill copies from that leg; the fill then stops at it, its row
+  naming the region (`cnagent.md` CN43), so the group gets no second copy
+  back while the block stays unreadable.
 * **A transfer without `auto_suspend` exports a volume that can still
   change.** A transfer exports its origin's volume read-only to the hosts
   it admits (Transfers), and only `auto_suspend` parks the origin's
@@ -7873,16 +8404,19 @@ document and only pointed to here.
   written, the copy skips it and the detached clone reads zeros there,
   with no error. Reason: a source of another cluster can sit in another
   etcd, and a page carries nothing of its read.
-* **A clone whose source does not give each slice whole clusters never
-  serves.** `CreateClone`'s precondition asks that each slice's share of
-  the source, its size over the destination's slice count, be whole
-  clusters of the destination's stores (Clones). The gateway does not read
-  the source's size and does not check it, so it accepts such a clone; the
-  primary makes no slice's lvol, the volume's rows report the refusal, and
-  the clone's namespace never exports, until the clone is deleted. Reason:
-  a source of another cluster can sit in another etcd, so its size is the
-  operator's to give; a transfer of the same cluster could be read, and is
-  not.
+* **A clone whose source has another size than its volume is refused
+  late.** `CreateClone`'s precondition asks that the source's size be the
+  destination's (Clones). The gateway does not read the source's size and
+  does not check it, so it accepts such a clone; the primary refuses it
+  once the source's namespace is attached: an `ERROR` row on the clone
+  (`RES_REASON_CLONE_REFUSED`), nothing copied, the volume built empty,
+  until the clone is deleted with `force`. Reason: a source of another
+  cluster can sit in another etcd, so its size is the operator's to give; a
+  transfer of the same cluster could be read, and is not.
+* **A clone deleted with force whose source vanishes before the detach can
+  leave its volume unusable** (`cnagent.md`, Known limits; CN52). The clone
+  then stays in deletion (`dnv-worker.md` CLD14) until the operator deletes
+  the volume, which ends the wait (Thin devices).
 * **QoS is not enforced** (Controller node, common): `CreateCluster`
   refuses a `qos_ratio` that is not all zero (Common validation), and the
   cn agent keeps the ratio its syncup carries and enforces nothing.
@@ -7902,6 +8436,32 @@ document and only pointed to here.
   reads what another volume wrote there later; and a volume created since
   is lost, which its row reports (`RES_REASON_VOLUME_LOST`). Neither mix of
   bytes reads as an error (Repair, Forced start).
+* **A forced start whose primary is lost before it reports the start leaves
+  no floor.** The group's forced term is written from the primary's report
+  of its own made file (Repair, Forced start): when the node that ran the
+  forced start loses the primary role before one report of it is read, no
+  later primary reports the term, the group's `forced_term` stays below it
+  and its mark behind the pool's term, so an ordinary start given only the
+  legs that forced start left out is refused by no floor, and the kept
+  legs, when they return, are re-added under the older lineage. The mark is
+  carried by the next forced start of the pool or withdrawn
+  (`dnv-worker.md`, Known limits).
+* **A group whose forced start's legs are all away waits, though older
+  legs are attached.** Every ordinary start passes the group's forced term
+  as its floor (Repair, Forced start), so while every leg the last forced
+  start kept is away, the mirror refuses a start from the legs that are
+  there, the group's mirror row reads `PENDING` with
+  `RES_REASON_BELOW_FORCED_TERM`, and the group, its pool with it, waits
+  until such a leg returns or an operator forces a start again from the
+  legs that are there, a new forced start with its own loss. Reason: a
+  start from the left-out legs would serve the older lineage and later
+  copy it over the forced start's legs.
+* **A group whose other legs are lost during a started repair cannot be
+  started from the repair's bad leg.** A forced-start mark may not name the
+  bad leg of a STARTED repair (Repairs, ForceStartGroup), since the record
+  cannot tell a whole replace from one whose new leg still fills, and a
+  repair ends only under a running mirror; such a group waits for a leg
+  that a mark may name to return.
 * **A leg whose superblock cannot be read stays held with no way to
   confirm it.** The primary holds a leg whose re-add the mirror refuses as
   stale when it cannot read the leg's superblock, and lists it held with
@@ -7941,14 +8501,20 @@ document and only pointed to here.
   find no DN candidates, a slice at `max_data_groups` data groups takes no
   more (GrowSlice; `dnv-worker.md` AR6 and Known limits), and nothing
   reserves space ahead — so a pool's data space can run out before a grow
-  lands. A slice store with no free cluster fails a write that needs a new
-  cluster at once with Capacity Exceeded, queueing nothing, while the
-  clusters already allocated keep serving, and its row reads
-  `RES_REASON_NO_SPACE`. A `low_water_mark_pct` above a hundred percent
-  switches auto-grow off (Common validation). A grow also waits, and no
-  later grow of the slice runs, while its new group is not ready (a disk
-  node that does not report the new side ready): the worker takes the
-  group back only when that disk node carries a health epoch
+  lands. A write that needs a new cluster of a full store waits in its
+  namespace's gate, with every IO of the namespace, for the pool's gate hold
+  at most while the pool can still grow, and fails with Capacity Exceeded
+  when the hold ends first (a Linux host sends it again up to five times, so
+  a grow of up to about six gate holds is covered); where no slice can grow
+  any more the write fails at once, and where a store is stuck while other
+  slices can still grow (`cnagent.md` CN66) the first such write fails after
+  about a second and the later ones at once. The clusters already allocated
+  keep serving, and the store's row reads `RES_REASON_NO_SPACE`. A
+  `low_water_mark_pct` above a hundred percent switches auto-grow off
+  (Common validation). A grow also waits, and no later grow of the slice
+  runs, while its new group is not ready (a disk node that does not report
+  the new side ready): the worker takes the group back only when that disk
+  node carries a health epoch
   (`dnv-worker.md` AR6), the status read lists the wait past
   `side_unhealthy` (Clusters), and an operator's `WithdrawGrow` takes it
   back.
@@ -7963,7 +8529,22 @@ document and only pointed to here.
   its old bytes until the origin or the snapshot volume is deleted; and a
   discard of a cluster a clone has not copied yet is not remembered: the
   cluster reads the source's bytes once the copy reaches it (Clone metadata
-  durability).
+  durability). A cluster the store frees is unmapped below it, and the
+  mirror sends the unmap to its healthy and filling legs with no result it
+  defines (`dataplane/mirror/design/DESIGN.md`), but a disk node's disk
+  takes it only as a `pcie` drive with the command or an `aio` image file
+  made with fallocate, never as a block device through the kernel
+  (`dnagent.md` DN28), and a side's lvol is made and deleted clearing
+  nothing (`dnagent.md` DN36): space freed in a pool
+  can stay in use on a thin disk below it.
+* **A snapshot's delete holds its volume's IO for the merge.** The delete
+  of a snapshot whose hidden snapshot one volume's lvol still reads has
+  the hidden snapshots' collection (`cnagent.md` CN48) delete that hidden
+  snapshot, and the slice store fold its metadata into that lvol, one
+  metadata write after another, with the lvol's IO frozen inside the store
+  until the fold ends: no gate holds that IO and no deadline bounds the
+  wait, which for a large volume is thousands of metadata writes through
+  the mirror. A known issue.
 * **Controller node budgets cap a cluster's group space.** Every cntlr of
   a pool, a standby as much as the primary, charges its controller node
   the full size of the groups of the pool's slices (Terminology and object
@@ -7986,7 +8567,7 @@ document and only pointed to here.
 * **An object the record calls made is never made again by message.** A
   volume the record calls created whose lvol a slice store does not hold
   reads `RES_STATUS_ERROR` with `RES_REASON_VOLUME_LOST` on every converge,
-  and a created slice whose store does not load reads
+  and a created slice whose base holds no valid store reads
   `RES_REASON_STORE_LOAD_FAILED`, since no agent creates over what may
   exist ([D21]); each is an operator-intervention event, next to the
   missing store checker above, and what it costs in failovers and
@@ -7994,15 +8575,25 @@ document and only pointed to here.
 * **A restore takes a pool's term back.** A term is a revision ([D20]),
   and a restore takes the cluster's revisions back to the backup's, so the
   promotions after it write terms that promotions before it wrote, and
-  terms below the ones a pool's primary moved to after the backup. The
+  terms below the ones a pool's term moved to after the backup. The
   restore's steps delete every agent's local files (etcd backup and
-  restore), with them every kept term and fence record, so the agents take
-  the restored terms as new. The mirrors' superblocks keep the newer term,
-  and a mirror refuses a start under a term below the newest on its legs
-  (`dataplane/mirror/design/DESIGN.md`), so a pool whose primary moved
-  after the backup starts no group until a promotion of the pool commits at
-  a revision past that term. The restore's steps raise no revision. A known
-  issue.
+  restore), with them every kept term and fence record: the disk nodes take
+  the restored fences as new, and each controller node, holding no term
+  file, tears down the stack of each primary on it at the first syncup of
+  its cntlr and loses that term's lease (`cnagent.md` CN35, CN57), so every
+  pool whose primary held a stack serves again only after a failover or a
+  re-promotion under a new term (`dnv-worker.md` AR5). The mirrors'
+  superblocks keep the newer term, and a mirror refuses a start under a
+  term below the newest on its legs
+  (`dataplane/mirror/design/DESIGN.md`), so a pool whose term moved after
+  the backup starts no group until a promotion of the pool commits at a
+  revision past that term. The restore's steps raise no revision. The
+  restore check (Controller nodes, CheckControllerNodeRestore) does not
+  give such a pool MAY_BREAK when its primary is the same cntlr as at the
+  backup, after a forced start, a new term in place or a failover there
+  and back: `breakReasons` compares the primary flag of the agent's stored
+  summary of the cntlr (`StoredCntlr`) with the restored record's, and the
+  summary carries no term, so the pool reads OLDER. A known issue.
 * **A crash takeover pauses the hosts' IO** (`dataplane.md`, Known
   limits; [D27]). A known issue.
 * **A disk node that does not confirm its fence keeps its leg out.** The
@@ -8037,7 +8628,12 @@ document and only pointed to here.
   IO while no path serves fails it (`scope.md` entry "A host whose kernel
   fails IO while no path serves can fail IO at a takeover"). A known issue.
 * **A planned handover whose old primary releases slowly waits the lease
-  and compares the legs** (`dnv-worker.md`, Known limits). A known issue.
+  and compares the legs** (`dnv-worker.md`, Known limits). Accepted: the
+  wait for the release ends before the old gates' deadline (`dnv-worker.md`
+  RW22), so that the fence round and the promotion fit inside it when the
+  round ends promptly; a round that runs to its bound can outlast it, and
+  the gates then fail the queued IO with a path status, which the hosts
+  retry on the new primary (`dnv-worker.md` RW24).
 * **A host whose only path leads to a deposed primary waits.** Once the old
   primary's lease ends, its gates fail every IO with a path status
   ([D27]), so a host whose only path leads there — a pool of one cntlr, or
@@ -8045,6 +8641,19 @@ document and only pointed to here.
   waits until it holds a path to the new primary, or, in a pool with no
   other candidate, until the same cntlr serves again under the new term
   the worker gives it (Failover, The fence watch).
+* **A path status under an optimized listener makes hosts retry in a
+  loop** (`dataplane/gate/design/DESIGN.md`). A gate that fails IO with a
+  path status while its listener reads optimized makes a host send the IO
+  again at once, in a loop, for as long as it lasts: the longest case is a
+  takeover whose old primary still answers, from its lease's end until the
+  new primary is optimized. It costs processor time on the host and on the
+  old primary, and no error.
+* **A host's reset during a hold costs every host of the namespace a
+  retry** (`dataplane/gate/design/DESIGN.md`). A host that resets or
+  disconnects its controller during a hold makes the target reset the gate
+  after ten seconds, and the held IO of every host of the namespace then
+  completes aborted, which a host tries again in place and counts against
+  its retry limit.
 * **A stale discovery view keeps a withdrawn path.** A cdc twin that has
   lost etcd keeps serving its last known records (dnv-cdc; `cdc.md` DS10),
   a failed-over primary's address among them. So does a twin whose watch
@@ -8230,8 +8839,9 @@ document and only pointed to here.
   store loaded meanwhile opens the clone with no source, which serves
   nothing until the source is back. A clone whose copy the current primary
   has reported detached is latched by the worker's next pass that reads the
-  report and passes the pass's gates (`dnv-worker.md` CLD13), and the
-  drain takes the source away from the volume. What is left is a copy no
+  report and passes the pass's gates (`dnv-worker.md` CLD13), and its
+  drain takes the record that names the source away (`dnv-worker.md`
+  CLD14). What is left is a copy no
   such pass read detached — the role moved or the CN restarted before it,
   or a gate of the pass held it — whose new build needs the source again.
 * **Read-only reaches a CN only with its converge.** A CN that has not yet
@@ -8245,19 +8855,54 @@ document and only pointed to here.
   skipped.
 * **An operator's open repair keeps the worker from repairing its group**
   (`dnv-worker.md`, Known limits).
+* **An operator's repair takes only a leg with a health epoch.**
+  `CreateRepair` refuses a bad leg whose `err_epoch` is zero, in the
+  gateway's planning read and in its deciding STM (Repairs), and reads no
+  report: the epoch is the sp worker's, written from the primary's report
+  of the leg (`dnv-worker.md` HL2). A leg the primary
+  already reports failed is therefore repaired by hand only once the
+  worker has written its epoch; until then a migration moves it, which
+  fills the new leg from the group's healthy legs as a repair does
+  (Migrations). Accepted.
 * **A new leg the primary never reports keeps its repair CREATED**
   (`dnv-worker.md`, Known limits).
 * **A copy that never ends, or never starts, keeps its repair, or its
   migration, open**, as a replace whose data bitmap is never answered
   does, or one whose new leg the primary's wipe guard keeps out
   (`cnagent.md` and `dnv-worker.md`, Known limits): no clock bounds a
-  replace, and an operator's cancel ends it.
+  replace, and an operator's cancel ends it, with force when the group's
+  mirror does not run (Migrations).
+* **A forced cancel of a migration frees its new leg with no word from the
+  mirror.** `CancelMigration` with `force` ends a migration that copies
+  when the pool has no primary, when the primary gives no reading, or when
+  the primary's report at or past the pool's revision shows the group's
+  mirror not running (Migrations); it reads the mirror's state, never its
+  superblocks. When the copy had ended before the mirror stopped, the
+  newest superblock calls the freed leg healthy, and it held every write
+  since: a start from the group's other legs then refuses, the healthy leg
+  missing, and the group starts only by a forced start that leaves the
+  freed leg out (override `OLDER_LEG`), which is where the writes since
+  are lost (Migration; Repairs, ForceStartGroup). No path starts such a
+  group without that forced start, whose dry run names the leg left out,
+  and the cancel's reply states the risk. Accepted: the forced cancel is
+  the one way out of a migration whose mirror cannot run while the pool is
+  kept.
 * **A reaction pass reads the pool from etcd every interval**
   (`dnv-worker.md`, Known limits).
 * **A slow leg reads healthy.** The mirror fails a leg whose IO goes
   unanswered past the pool's leg deadline (`dataplane.md` DP23), and
   nothing measures a leg's speed below it, so a leg that answers slowly
-  slows its group's writes and reads healthy (The scrub).
+  slows its group's writes and reads healthy (The scrub). A leg with
+  little or no IO is the exception: its contact, the send of its newest IO
+  that succeeded, then comes from the lease poll's probes, which go out
+  one at a time once the contact is a quarter lease old, so when every
+  probe takes about half the lease or more, at a pool's default timers
+  close to the deadline, a lease poll can find the contact a lease old
+  before the next probe answers. That poll then fails the leg
+  (`LEG_FAIL_REASON_LEASE`) while another healthy leg is left, and, when
+  it is the last, loses the pool's lease, so the primary is deposed
+  (`dataplane/mirror/docs/DESIGN_ISSUES.md` issue 21; `dataplane.md`,
+  Known limits).
 * **A node deleted with `force` keeps the leftovers.** A forced
   `DeleteDiskNode` or `DeleteControllerNode` asks no agent, and the stop of
   a deleted node's revision worker sends no last syncup (`dnv-worker.md`

@@ -2003,6 +2003,118 @@ bs_super_max_used_cluster_mask_len(const struct spdk_bs_super_block *super)
 	return super->used_blobid_mask_start - super->used_cluster_mask_start;
 }
 
+static uint64_t bs_md_mask_pages(uint64_t bits, uint32_t md_page_size);
+
+/*
+ * The layout a super block names, checked before a load, a grow or a dump divides by,
+ * multiplies with or allocates from its fields: the regions in the order spdk_bs_init() lays
+ * them out (super block, used-page mask, used-cluster mask with its room, used-blobid mask,
+ * md pages), each mask long enough for what it tracks, the md pages inside the store, and every
+ * page number within 32 bits. Each rule holds for every layout spdk_bs_init() and the grows
+ * write: a length is checked as "at least", never "equal", so that a store this code wrote
+ * always passes. The defaults of a field written as 0 are computed here as
+ * bs_super_set_defaults_if_unset() and bs_parse_super() apply them later; nothing is changed.
+ * Returns -EILSEQ, the answer for a super block that names no usable store.
+ */
+static int
+bs_super_check_layout(const struct spdk_bs_super_block *super, const struct spdk_bs_dev *dev)
+{
+	uint64_t page_size, io_unit_size, size, cluster_size, clusters;
+	uint64_t cluster_mask_limit, md_end;
+
+	page_size = super->md_page_size != 0 ? super->md_page_size : SPDK_BS_PAGE_SIZE;
+	io_unit_size = super->io_unit_size != 0 ? super->io_unit_size : SPDK_BS_PAGE_SIZE;
+	size = super->size != 0 ? super->size : dev->blockcnt * dev->blocklen;
+	cluster_size = super->cluster_size;
+
+	/* A divisor of the size and of the per-cluster fields, and a multiple of a block */
+	if (cluster_size == 0 || cluster_size % SPDK_BS_PAGE_SIZE != 0 ||
+	    cluster_size < dev->blocklen) {
+		SPDK_NOTICELOG("Super block layout: cluster_size %" PRIu64 " is not a non-zero multiple "
+			       "of %u of at least the block length %" PRIu32 "\n",
+			       cluster_size, SPDK_BS_PAGE_SIZE, dev->blocklen);
+		return -EILSEQ;
+	}
+
+	/* An md page holds a 4 KiB page structure, and pages_per_cluster is a divisor */
+	if (page_size < SPDK_BS_PAGE_SIZE || page_size > cluster_size) {
+		SPDK_NOTICELOG("Super block layout: md_page_size %" PRIu64 " is not between %u and the "
+			       "cluster size %" PRIu64 "\n", page_size, SPDK_BS_PAGE_SIZE, cluster_size);
+		return -EILSEQ;
+	}
+
+	/* io_units_per_cluster is a divisor */
+	if (io_unit_size > cluster_size) {
+		SPDK_NOTICELOG("Super block layout: io_unit_size %" PRIu64 " is more than the cluster "
+			       "size %" PRIu64 "\n", io_unit_size, cluster_size);
+		return -EILSEQ;
+	}
+
+	/* The cluster bit arrays count in 32 bits */
+	clusters = size / cluster_size;
+	if (clusters == 0 || clusters > UINT32_MAX) {
+		SPDK_NOTICELOG("Super block layout: size %" PRIu64 " makes %" PRIu64 " clusters of %"
+			       PRIu64 ", not between 1 and %" PRIu32 "\n",
+			       size, clusters, cluster_size, UINT32_MAX);
+		return -EILSEQ;
+	}
+
+	if (super->md_len == 0) {
+		SPDK_NOTICELOG("Super block layout: md_len is 0\n");
+		return -EILSEQ;
+	}
+
+	/* The used-page mask: after the super block, md_len bits, before the used-cluster mask */
+	if (super->used_page_mask_start == 0 ||
+	    super->used_page_mask_len < bs_md_mask_pages(super->md_len, page_size) ||
+	    (uint64_t)super->used_page_mask_start + super->used_page_mask_len >
+	    super->used_cluster_mask_start) {
+		SPDK_NOTICELOG("Super block layout: used_page_mask_start %" PRIu32 ", used_page_mask_len %"
+			       PRIu32 " do not hold %" PRIu32 " md pages before used_cluster_mask_start %"
+			       PRIu32 "\n", super->used_page_mask_start, super->used_page_mask_len,
+			       super->md_len, super->used_cluster_mask_start);
+		return -EILSEQ;
+	}
+
+	/* The used-cluster mask: a bit per cluster, inside its room (up to the used-blobid mask,
+	 * or the md pages when a version 2 super block has none) */
+	cluster_mask_limit = super->used_blobid_mask_len != 0 ? super->used_blobid_mask_start :
+			     super->md_start;
+	if (super->used_cluster_mask_len < bs_md_mask_pages(clusters, page_size) ||
+	    (uint64_t)super->used_cluster_mask_start + super->used_cluster_mask_len >
+	    cluster_mask_limit) {
+		SPDK_NOTICELOG("Super block layout: used_cluster_mask_start %" PRIu32
+			       ", used_cluster_mask_len %" PRIu32 " do not hold %" PRIu64
+			       " clusters before page %" PRIu64 "\n", super->used_cluster_mask_start,
+			       super->used_cluster_mask_len, clusters, cluster_mask_limit);
+		return -EILSEQ;
+	}
+
+	/* The used-blobid mask: md_len bits, before the md pages */
+	if (super->used_blobid_mask_len != 0 &&
+	    (super->used_blobid_mask_len < bs_md_mask_pages(super->md_len, page_size) ||
+	     (uint64_t)super->used_blobid_mask_start + super->used_blobid_mask_len >
+	     super->md_start)) {
+		SPDK_NOTICELOG("Super block layout: used_blobid_mask_start %" PRIu32
+			       ", used_blobid_mask_len %" PRIu32 " do not hold %" PRIu32
+			       " md pages before md_start %" PRIu32 "\n", super->used_blobid_mask_start,
+			       super->used_blobid_mask_len, super->md_len, super->md_start);
+		return -EILSEQ;
+	}
+
+	/* The md pages: 32-bit page numbers, inside the store's clusters */
+	md_end = (uint64_t)super->md_start + super->md_len;
+	if (md_end > UINT32_MAX ||
+	    spdk_divide_round_up(md_end, cluster_size / page_size) > clusters) {
+		SPDK_NOTICELOG("Super block layout: md_start %" PRIu32 ", md_len %" PRIu32
+			       " end past the store's %" PRIu64 " clusters or page %" PRIu32 "\n",
+			       super->md_start, super->md_len, clusters, UINT32_MAX);
+		return -EILSEQ;
+	}
+
+	return 0;
+}
+
 static int
 bs_super_validate(struct spdk_bs_super_block *super, struct spdk_blob_store *bs)
 {
@@ -2041,7 +2153,7 @@ bs_super_validate(struct spdk_bs_super_block *super, struct spdk_blob_store *bs)
 		return -EILSEQ;
 	}
 
-	return 0;
+	return bs_super_check_layout(super, bs->dev);
 }
 
 static void bs_mark_dirty(spdk_bs_sequence_t *seq, struct spdk_blob_store *bs,
@@ -4268,6 +4380,17 @@ bs_dev_destroy(void *io_device)
 	RB_FOREACH_SAFE(blob, spdk_blob_tree, &bs->open_blobs, blob_tmp) {
 		RB_REMOVE(spdk_blob_tree, &bs->open_blobs, blob);
 		spdk_bit_array_clear(bs->open_blobids, blob->id);
+		/*
+		 * Blobs are open here only after a load whose blob iteration failed: an unload and a
+		 * destroy refuse while one is open. A clone holds its snapshot open through its
+		 * back_bs_dev, whose destroy closes the snapshot: that close would start md I/O on
+		 * bs->md_channel, released by now, for a snapshot that this loop frees too, maybe
+		 * first. Free such a device without the close. A zeroes or an external snapshot
+		 * device is destroyed with its blob.
+		 */
+		if (blob->back_bs_dev != NULL && blob_bs_dev_free_unclosed(blob->back_bs_dev)) {
+			blob->back_bs_dev = NULL;
+		}
 		blob_free(blob);
 	}
 
@@ -4662,7 +4785,7 @@ bs_write_used_clusters(spdk_bs_sequence_t *seq, void *arg, spdk_bs_sequence_cpl 
 	uint64_t	mask_size, lba, lba_count;
 
 	/* Write out the used clusters mask */
-	mask_size = ctx->super->used_cluster_mask_len * ctx->bs->md_page_size;
+	mask_size = (uint64_t)ctx->super->used_cluster_mask_len * ctx->bs->md_page_size;
 	ctx->mask = spdk_zmalloc(mask_size, 0x1000, NULL,
 				 SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
 	if (!ctx->mask) {
@@ -4695,7 +4818,7 @@ bs_write_used_md(spdk_bs_sequence_t *seq, void *arg, spdk_bs_sequence_cpl cb_fn)
 	struct spdk_bs_load_ctx	*ctx = arg;
 	uint64_t	mask_size, lba, lba_count;
 
-	mask_size = ctx->super->used_page_mask_len * ctx->bs->md_page_size;
+	mask_size = (uint64_t)ctx->super->used_page_mask_len * ctx->bs->md_page_size;
 	ctx->mask = spdk_zmalloc(mask_size, 0x1000, NULL,
 				 SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
 	if (!ctx->mask) {
@@ -4728,7 +4851,7 @@ bs_write_used_blobids(spdk_bs_sequence_t *seq, void *arg, spdk_bs_sequence_cpl c
 		return;
 	}
 
-	mask_size = ctx->super->used_blobid_mask_len * ctx->bs->md_page_size;
+	mask_size = (uint64_t)ctx->super->used_blobid_mask_len * ctx->bs->md_page_size;
 	ctx->mask = spdk_zmalloc(mask_size, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY,
 				 SPDK_MALLOC_DMA);
 	if (!ctx->mask) {
@@ -5050,6 +5173,7 @@ static void
 bs_load_iter(void *arg, struct spdk_blob *blob, int bserrno)
 {
 	struct spdk_bs_load_ctx *ctx = arg;
+	struct spdk_blob_store *bs = ctx->bs;
 	const void *value;
 	size_t len;
 	int rc = 0;
@@ -5096,6 +5220,14 @@ bs_load_iter(void *arg, struct spdk_blob *blob, int bserrno)
 
 	spdk_free(ctx->super);
 	bs_sequence_finish(ctx->seq, bserrno);
+	/* The caller of a failed load gets no handle: free the store as bs_load_ctx_fail() does.
+	 * bs_dev_destroy() then frees every blob left open without closing it (among them the
+	 * blob the iteration holds and each snapshot a clone holds through its back device) and
+	 * destroys the device. The used-cluster array belongs to bs->used_clusters by now
+	 * (bs_load_complete()). */
+	if (bserrno != 0) {
+		bs_free(bs);
+	}
 	free(ctx);
 }
 
@@ -5144,16 +5276,21 @@ bs_load_used_blobids_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 		return;
 	}
 
-	/* The type must be correct */
-	assert(ctx->mask->type == SPDK_MD_MASK_TYPE_USED_BLOBIDS);
-
-	/* The length of the mask (in bits) must not be greater than
-	 * the length of the buffer (converted to bits) */
-	assert(ctx->mask->length <= (ctx->super->used_blobid_mask_len * ctx->super->md_page_size * 8));
-
-	/* The length of the mask must be exactly equal to the size
+	/* The type must be correct, and the length of the mask must be exactly equal to the size
 	 * (in pages) of the metadata region */
-	assert(ctx->mask->length == ctx->super->md_len);
+	if (ctx->mask->type != SPDK_MD_MASK_TYPE_USED_BLOBIDS ||
+	    ctx->mask->length != ctx->super->md_len) {
+		SPDK_NOTICELOG("Used blobid mask: type %" PRIu8 ", length %" PRIu32
+			       "; md_len %" PRIu32 "\n",
+			       ctx->mask->type, ctx->mask->length, ctx->super->md_len);
+		bs_load_ctx_fail(ctx, -EILSEQ);
+		return;
+	}
+
+	/* The length of the mask (in bits) is not greater than the length of the buffer (converted
+	 * to bits): bs_super_check_layout() made the buffer hold md_len bits */
+	assert(ctx->mask->length <= ((uint64_t)ctx->super->used_blobid_mask_len *
+				     ctx->super->md_page_size * 8));
 
 	rc = spdk_bit_array_resize(&ctx->bs->used_blobids, ctx->mask->length);
 	if (rc < 0) {
@@ -5181,19 +5318,29 @@ bs_load_used_clusters_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	}
 
 	/* The type must be correct */
-	assert(ctx->mask->type == SPDK_MD_MASK_TYPE_USED_CLUSTERS);
-	/* The length of the mask (in bits) must not be greater than the length of the buffer (converted to bits) */
-	assert(ctx->mask->length <= ((uint64_t)ctx->super->used_cluster_mask_len *
-				     ctx->super->md_page_size * 8));
+	if (ctx->mask->type != SPDK_MD_MASK_TYPE_USED_CLUSTERS) {
+		SPDK_NOTICELOG("Used cluster mask: type %" PRIu8 "\n", ctx->mask->type);
+		bs_load_ctx_fail(ctx, -EILSEQ);
+		return;
+	}
 	/*
 	 * The length of the mask must be equal to or larger than the total number of clusters. It may be
 	 * larger than the total number of clusters due to a failure spdk_bs_grow.
 	 */
-	assert(ctx->mask->length >= ctx->bs->total_clusters);
 	if (ctx->mask->length > ctx->bs->total_clusters) {
 		SPDK_WARNLOG("Shrink the used_custers mask length to total_clusters");
 		ctx->mask->length = ctx->bs->total_clusters;
 	}
+	if (ctx->mask->length < ctx->bs->total_clusters) {
+		SPDK_NOTICELOG("Used cluster mask: length %" PRIu32 " is less than the store's %"
+			       PRIu64 " clusters\n", ctx->mask->length, ctx->bs->total_clusters);
+		bs_load_ctx_fail(ctx, -EILSEQ);
+		return;
+	}
+	/* The length of the mask (in bits) is not greater than the length of the buffer (converted
+	 * to bits): bs_super_check_layout() made the buffer hold total_clusters bits */
+	assert(ctx->mask->length <= ((uint64_t)ctx->super->used_cluster_mask_len *
+				     ctx->super->md_page_size * 8));
 
 	rc = spdk_bit_array_resize(&ctx->used_clusters, ctx->mask->length);
 	if (rc < 0) {
@@ -5208,7 +5355,7 @@ bs_load_used_clusters_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	spdk_free(ctx->mask);
 
 	/* Read the used blobids mask */
-	mask_size = ctx->super->used_blobid_mask_len * ctx->super->md_page_size;
+	mask_size = (uint64_t)ctx->super->used_blobid_mask_len * ctx->super->md_page_size;
 	ctx->mask = spdk_zmalloc(mask_size, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY,
 				 SPDK_MALLOC_DMA);
 	if (!ctx->mask) {
@@ -5233,18 +5380,20 @@ bs_load_used_pages_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 		return;
 	}
 
-	/* The type must be correct */
-	assert(ctx->mask->type == SPDK_MD_MASK_TYPE_USED_PAGES);
-	/* The length of the mask (in bits) must not be greater than the length of the buffer (converted to bits) */
-	assert(ctx->mask->length <= (ctx->super->used_page_mask_len * ctx->super->md_page_size *
-				     8));
-	/* The length of the mask must be exactly equal to the size (in pages) of the metadata region */
-	if (ctx->mask->length != ctx->super->md_len) {
-		SPDK_ERRLOG("mismatched md_len in used_pages mask: "
-			    "mask->length=%" PRIu32 " super->md_len=%" PRIu32 "\n",
-			    ctx->mask->length, ctx->super->md_len);
-		assert(false);
+	/* The type must be correct, and the length of the mask must be exactly equal to the size
+	 * (in pages) of the metadata region */
+	if (ctx->mask->type != SPDK_MD_MASK_TYPE_USED_PAGES ||
+	    ctx->mask->length != ctx->super->md_len) {
+		SPDK_NOTICELOG("Used page mask: type %" PRIu8 ", length %" PRIu32
+			       "; md_len %" PRIu32 "\n",
+			       ctx->mask->type, ctx->mask->length, ctx->super->md_len);
+		bs_load_ctx_fail(ctx, -EILSEQ);
+		return;
 	}
+	/* The length of the mask (in bits) is not greater than the length of the buffer (converted
+	 * to bits): bs_super_check_layout() made the buffer hold md_len bits */
+	assert(ctx->mask->length <= ((uint64_t)ctx->super->used_page_mask_len *
+				     ctx->super->md_page_size * 8));
 
 	rc = spdk_bit_array_resize(&ctx->bs->used_md_pages, ctx->mask->length);
 	if (rc < 0) {
@@ -5256,7 +5405,7 @@ bs_load_used_pages_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	spdk_free(ctx->mask);
 
 	/* Read the used clusters mask */
-	mask_size = ctx->super->used_cluster_mask_len * ctx->super->md_page_size;
+	mask_size = (uint64_t)ctx->super->used_cluster_mask_len * ctx->super->md_page_size;
 	ctx->mask = spdk_zmalloc(mask_size, 0x1000, NULL, SPDK_ENV_NUMA_ID_ANY,
 				 SPDK_MALLOC_DMA);
 	if (!ctx->mask) {
@@ -5275,7 +5424,7 @@ bs_load_read_used_pages(struct spdk_bs_load_ctx *ctx)
 	uint64_t lba, lba_count, mask_size;
 
 	/* Read the used pages mask */
-	mask_size = ctx->super->used_page_mask_len * ctx->super->md_page_size;
+	mask_size = (uint64_t)ctx->super->used_page_mask_len * ctx->super->md_page_size;
 	ctx->mask = spdk_zmalloc(mask_size, 0x1000, NULL,
 				 SPDK_ENV_NUMA_ID_ANY, SPDK_MALLOC_DMA);
 	if (!ctx->mask) {
@@ -7482,6 +7631,15 @@ bs_dump_super_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int bserrno)
 	fprintf(ctx->fp, "Used Blob ID Mask Length: %" PRIu32 "\n", ctx->super->used_blobid_mask_len);
 	fprintf(ctx->fp, "Metadata Start: %" PRIu32 "\n", ctx->super->md_start);
 	fprintf(ctx->fp, "Metadata Length: %" PRIu32 "\n", ctx->super->md_len);
+
+	/* bs_parse_super() divides by and allocates from these fields */
+	rc = bs_super_check_layout(ctx->super, ctx->bs->dev);
+	if (rc != 0) {
+		/* No bit pool owns the used-cluster array yet (bs_load_complete()) */
+		spdk_bit_array_free(&ctx->used_clusters);
+		bs_dump_finish(seq, ctx, rc);
+		return;
+	}
 
 	ctx->cur_page = 0;
 	ctx->page = spdk_zmalloc(ctx->super->md_page_size, 0,
@@ -13028,11 +13186,12 @@ bs_load_grow_used_clusters_read_cpl(spdk_bs_sequence_t *seq, void *cb_arg, int b
 		return;
 	}
 
-	/* The type must be correct */
-	assert(ctx->mask->type == SPDK_MD_MASK_TYPE_USED_CLUSTERS);
-	/* The length of the mask (in bits) must not be greater than the length of the buffer (converted to bits) */
-	assert(ctx->mask->length <= ((uint64_t)ctx->super->used_cluster_mask_len *
-				     ctx->super->md_page_size * 8));
+	/* The type must be correct; the length is set below, before anything is written */
+	if (ctx->mask->type != SPDK_MD_MASK_TYPE_USED_CLUSTERS) {
+		SPDK_NOTICELOG("Used cluster mask: type %" PRIu8 "\n", ctx->mask->type);
+		bs_load_ctx_fail(ctx, -EILSEQ);
+		return;
+	}
 	dev_size = ctx->bs->dev->blockcnt * ctx->bs->dev->blocklen;
 	total_clusters = dev_size / ctx->super->cluster_size;
 	ctx->mask->length = total_clusters;

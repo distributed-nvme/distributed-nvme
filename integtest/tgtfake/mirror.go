@@ -23,8 +23,12 @@ import (
 // RPCs, their checks, their error codes and texts follow
 // dataplane/mirror/module/dnv_mirror_rpc.c and the dnv_api_* functions of
 // dnv_mirror_core.c and dnv_mirror_fill.c; the start rule is a port of
-// dnv_start_decide (dnv_mirror_format.c), and dnv_mirror_read_superblock
-// answers as dnv_mirror_sbjson.c writes.
+// dnv_start_decide (dnv_mirror_format.c), its dry run (dry_run) of
+// dnv_api_start_dry_run, which reads the legs' slots with no descriptor and
+// writes nothing, and dnv_mirror_read_superblock answers as
+// dnv_mirror_sbjson.c writes. A leg's two superblock slots are read with a
+// read each, as the module reads them, so that one failed read leaves one
+// slot unread.
 //
 // What lands on the media. Each leg's Medium holds the leg's two superblock
 // slots and the saved-map record of an orderly stop under mirrorSBKey, and
@@ -32,10 +36,14 @@ import (
 // legs as their data regions are, so that a store written through the
 // mirror (Fake.mediumOf) is found again by a start from any healthy leg, on
 // this fake or after a restart. A copy that fills a leg gives it the array's
-// data. A create, with wipe or without, writes only the superblock slots:
-// the data region stays, and the new array takes the data of its lowest leg
-// that holds any (a new Medium when none does); an add or replace with wipe
-// clears only the new leg's slots. A superblock goes to each leg it names
+// data. A create, with wipe or without, first zeroes the start of the data
+// area of every leg (a Write Zeroes each, which an error bdev under a leg
+// fails as dnv_tgt's does, and then no superblock slot is written): each
+// leg that takes it gets the
+// new array's data region, a new Medium, and what the old one held cannot be
+// read again, as no store's record can be read past a head of zeros. Then
+// it zeroes slot A and writes generation 1 to slot B. An add or replace with
+// wipe clears only the new leg's slots. A superblock goes to each leg it names
 // healthy and counts once every such write landed; a leg whose write fails
 // is excluded with the next one, and when no leg of the healthy set can be
 // written the lease is lost, as the anchor rule and the lease check of the
@@ -48,13 +56,21 @@ import (
 // real mirror ends here at once, unless HoldMirrorProgress holds it: a fill
 // once its regions are known (a catch-up at once, a copy or compare when the
 // data bitmap of its token arrives), the resync of an unclean start when the
-// token-0 bitmap arrives, a scrub when it starts. The lease check runs at
+// token-0 bitmap arrives, a scrub when it starts. A fill's IO on its leg is
+// one abstract IO at its end, a write, or a read for a compare, which an
+// error bdev under the leg fails as it fails the module's copy, stopping the
+// fill with the reason fill_io. The lease check runs at
 // each call of the dnv_mirror and dnv_gate families (mirrorTick): every
 // healthy leg is probed with an abstract read, a leg that fails it is
 // excluded, and a healthy leg that cannot be excluded (the last one) or that
 // lost its descriptor loses the lease at once, where a real mirror waits for
 // the lease to run out. The lease's expiry is a lease after the last contact
-// the check saw.
+// the check saw. A create's zeroing is an abstract Write Zeroes (ioZero): an
+// error bdev under a leg fails it with a write failure armed only where its
+// base has no Write Zeroes of its own (an aio bdev made without fallocate),
+// whose zeros SPDK's bdev layer writes through the error bdev; over a base
+// that has it (an NVMe, lvol or mirror bdev, an aio bdev made with
+// fallocate) the error bdev passes it on and fails none, as on dnv_tgt.
 
 // The constants of the mirror module (dnv_mirror_format.h,
 // dnv_mirror_internal.h).
@@ -109,6 +125,7 @@ const (
 	mirrorFailProbe       = "probe"
 	mirrorFailForcedOut   = "forced_out"
 	mirrorFailAbsentStart = "absent_at_start"
+	mirrorFailFillIO      = "fill_io"
 )
 
 // mirrorMember is an entry of a superblock's member table; uuid "" is the
@@ -228,17 +245,22 @@ func mirrorSBSame(a, b *mirrorSB) bool {
 }
 
 // mirrorSBSlot is one superblock slot of a leg: a valid superblock, or the
-// reason it is not (bad empty: zeros, "no magic").
+// reason it is not (bad empty: zeros, "no magic"). unread marks a slot as a
+// read found it: its read failed, and what it holds is not known.
 type mirrorSBSlot struct {
 	sb          *mirrorSB
 	bad         string
 	unsupported bool
+	unread      bool
 }
 
 // check is the slot decoded as dnv_sb_check does: the superblock, or the
-// reason and the errno (EINVAL, ENOTSUP for a larger major version).
+// reason and the errno (EINVAL, ENOTSUP for a larger major version); an
+// unread slot is "read error", EIO, as dnv_sb_pick_slots zeroes it.
 func (sl mirrorSBSlot) check() (*mirrorSB, string, syscall.Errno) {
 	switch {
+	case sl.unread:
+		return nil, "read error", syscall.EIO
 	case sl.sb != nil:
 		return sl.sb, "", 0
 	case sl.unsupported:
@@ -390,6 +412,14 @@ type mirror struct {
 	replace *mirrorReplace
 
 	sbWrites, sbFailures uint64
+
+	// fillStop is the last fill of the instance that stopped for want of a
+	// readable source (StopMirrorFill), nil while none did.
+	fillStop *mirrorFillStopJSON
+
+	// listedState is the state dnv_mirror_get lists instead of state, ""
+	// for none (SetMirrorListedState).
+	listedState string
 }
 
 // mirrorReplace is a replace between its add and its remove; its deadline
@@ -588,16 +618,19 @@ func (f *Fake) mirrorBegin(name, group string, term uint64) (*mirrorLease, error
 }
 
 // mirrorProbe is a leg opened and claimed for a mirror, and its two
-// superblock slots read, as dnv_leg_probe does.
+// superblock slots read, each with a read of its own, as dnv_leg_probe does:
+// readErr when both reads failed, slotUnread when one did (the leg's
+// superblock is then the other slot's).
 type mirrorProbe struct {
-	name      string
-	d         *desc
-	numBlocks uint64
-	readErr   syscall.Errno
-	area      *mirrorSBArea
-	sb        *mirrorSB
-	pickErr   syscall.Errno
-	removed   bool
+	name       string
+	d          *desc
+	numBlocks  uint64
+	readErr    syscall.Errno
+	slotUnread bool
+	area       *mirrorSBArea
+	sb         *mirrorSB
+	pickErr    syscall.Errno
+	removed    bool
 }
 
 // mirrorProbeLeg opens bdev name for writing and claims it read_many_write_one
@@ -632,14 +665,35 @@ func (f *Fake) mirrorProbeLeg(mname, name string, onRemove func(f *Fake, d *desc
 		return nil, syscall.ENOSPC
 	}
 	p.d, p.numBlocks = d, b.numBlocks
-	med, err := f.mediumOf(name, ioRead)
-	if err != nil {
+	area, unread := f.mirrorReadArea(name)
+	if unread == 3 {
 		p.readErr = syscall.EIO
 		return p, 0
 	}
-	p.area = mirrorAreaOf(med, false)
+	p.area, p.slotUnread = area, unread != 0
 	p.sb, p.pickErr = p.area.pick()
 	return p, 0
+}
+
+// mirrorReadArea reads the two superblock slots of bdev name, A then B, with
+// a read each, so that one armed read error fails one slot: the area as the
+// reads found it (a slot whose read failed is unread) and the mask of the
+// unread slots, 3 when both failed.
+func (f *Fake) mirrorReadArea(name string) (*mirrorSBArea, uint8) {
+	out := &mirrorSBArea{}
+	var unread uint8
+	for i := range out.slots {
+		med, err := f.mediumOf(name, ioRead)
+		if err != nil {
+			unread |= 1 << i
+			out.slots[i] = mirrorSBSlot{unread: true}
+			continue
+		}
+		if a := mirrorAreaOf(med, false); a != nil {
+			out.slots[i], out.maps = a.slots[i], a.maps
+		}
+	}
+	return out, unread
 }
 
 // mirrorErrno is the errno of an error answer of the model, EIO for any
@@ -834,6 +888,10 @@ func dnvMirrorCreate(f *Fake, params json.RawMessage) (any, error) {
 			return fail(errnof(syscall.EIO, "cannot read the superblock area of leg %s: %s", pr.name,
 				strerror(pr.readErr)))
 		}
+		if pr.slotUnread {
+			return fail(errnof(syscall.EIO, "cannot read the superblock area of leg %s: a superblock "+
+				"slot could not be read", pr.name))
+		}
 		if !p.Wipe && pr.pickErr != syscall.ENOENT {
 			return fail(errnof(syscall.EEXIST, "leg %s holds a dnv_mirror superblock; pass wipe to "+
 				"overwrite it", pr.name))
@@ -854,13 +912,38 @@ func dnvMirrorCreate(f *Fake, params json.RawMessage) (any, error) {
 		m.install(i, pr, newUUID())
 		m.legs[i].state, m.legs[i].inSB = tgt.LegHealthy, true
 	}
-	// Slot A of every leg is zeroed first, so that an old superblock there
-	// is never taken for the leg's own; then generation 1 goes to slot B.
+	// The create's first write zeroes the start of the data area of every
+	// leg (one Write Zeroes each, all sent): a leg that takes it holds the
+	// array's new, empty data region. A leg that fails it fails the create,
+	// named by the lowest slot, before any superblock slot is written. An
+	// error bdev under a leg fails it only where its base has no Write
+	// Zeroes of its own (ioZero).
+	m.data = NewMedium("dnv_mirror " + m.uuid)
+	var zeroFailed uint8
+	for i := range probes {
+		med, err := f.mediumOf(m.legs[i].bdev, ioZero)
+		if err != nil {
+			zeroFailed |= 1 << i
+			continue
+		}
+		med.Put(mirrorDataKey, m.data)
+	}
+	if zeroFailed != 0 {
+		return f.mirrorAbort(m, errnof(syscall.EIO, "zeroing the start of the data area failed on leg %s",
+			m.legs[firstSlot(zeroFailed)].bdev))
+	}
+	// Then slot A of every leg is zeroed (one write each, all sent), so that
+	// an old superblock there is never taken for the leg's own; then
+	// generation 1 goes to slot B.
+	var slotAFailed uint8
 	for i := range probes {
 		if !f.mirrorWriteSlot(m.legs[i].bdev, 0, mirrorSBSlot{}) {
-			return f.mirrorAbort(m, errnof(syscall.EIO, "zeroing superblock slot A failed on leg %s",
-				m.legs[i].bdev))
+			slotAFailed |= 1 << i
 		}
+	}
+	if slotAFailed != 0 {
+		return f.mirrorAbort(m, errnof(syscall.EIO, "zeroing superblock slot A failed on leg %s",
+			m.legs[firstSlot(slotAFailed)].bdev))
 	}
 	sb := mirrorSB{major: mirrorMajor, arrayUUID: m.uuid, term: m.term, instance: m.instance,
 		generation: 1, blockSize: mirrorBlockSize, regionBlocks: m.regionBlocks,
@@ -877,25 +960,6 @@ func dnvMirrorCreate(f *Fake, params json.RawMessage) (any, error) {
 			m.legs[firstSlot(failed)].bdev))
 	}
 	m.durable = sb
-	// The array's data: a create writes only the superblock slots, so the
-	// data region the lowest leg holds stays, and every leg shares it; a new
-	// one when no leg holds any.
-	for i := range probes {
-		if med, err := f.mediumOf(m.legs[i].bdev, ioRead); err == nil {
-			if d, ok := mediumItem[*Medium](med, mirrorDataKey); ok && d != nil {
-				m.data = d
-				break
-			}
-		}
-	}
-	if m.data == nil {
-		m.data = NewMedium("dnv_mirror " + m.uuid)
-	}
-	for i := range probes {
-		if med, err := f.mediumOf(m.legs[i].bdev, ioWrite); err == nil {
-			med.Put(mirrorDataKey, m.data)
-		}
-	}
 	if err := f.mirrorRun(m, "create"); err != nil {
 		return nil, err
 	}
@@ -1110,7 +1174,7 @@ func (f *Fake) mirrorBacking(m *mirror, op ioOp) (*Medium, error) {
 		if op == ioRead {
 			reason = "read_error"
 		}
-		if !f.mirrorExclude(m, s, reason) && op == ioWrite {
+		if !f.mirrorExclude(m, s, reason) && op != ioRead {
 			// The last healthy leg is never failed: the write fails up.
 			m.noOrderly = true
 		}
@@ -1144,7 +1208,7 @@ func (f *Fake) mirrorCommit(m *mirror, change func(sb *mirrorSB)) bool {
 			}
 		}
 		next.legUUID, next.term, next.instance = "", m.term, m.instance
-		m.lastGen++
+		m.lastGen = mirrorNextGen(m.lastGen, m.durable.generation)
 		next.generation = m.lastGen
 		next.resyncSource = mirrorNoSource
 		if m.resyncActive && m.resyncSource >= 0 {
@@ -1171,6 +1235,19 @@ func (f *Fake) mirrorCommit(m *mirror, change func(sb *mirrorSB)) bool {
 			return false
 		}
 	}
+}
+
+// mirrorNextGen is dnv_sbw_next_gen: the generation of the writer's next
+// superblock, the lowest above last whose slot (generation mod 2) is not the
+// slot of the last durable one, so that a write retried after a failed
+// attempt never lands on the durable superblock; with no failed attempt
+// the generations are consecutive.
+func mirrorNextGen(last, durable uint64) uint64 {
+	g := last + 1
+	if g%2 == durable%2 {
+		g++
+	}
+	return g
 }
 
 // legOut makes slot s an out leg that went out in this instance: its missed
@@ -1350,7 +1427,8 @@ func (f *Fake) mirrorAdvance(m *mirror, force bool) {
 		return
 	}
 	for s := range m.legs {
-		if fl := m.legs[s].fill; fl != nil && !fl.waitBitmap && m.state == tgt.MirrorRunning {
+		if fl := m.legs[s].fill; fl != nil && !fl.waitBitmap && m.state == tgt.MirrorRunning &&
+			f.mirrorFillIO(m, s) {
 			f.mirrorPromote(m, s)
 		}
 	}
@@ -1360,6 +1438,33 @@ func (f *Fake) mirrorAdvance(m *mirror, force bool) {
 	if m.scrubActive {
 		m.endScrub()
 	}
+}
+
+// mirrorFillIO resolves the IO the fill of slot s does on its leg before it
+// ends, one abstract IO for all its regions: a write, as the module's copy
+// and catch-up write each region to the filling leg, or a read for a
+// compare, which reads the leg first; none for a fill with no region. When
+// it fails the fill stops with the reason fill_io, as the module's
+// rop_target_failed (dnv_mirror_fill.c) stops it, and a replace's new leg is
+// dropped. It answers whether the fill goes on to its end.
+func (f *Fake) mirrorFillIO(m *mirror, s int) bool {
+	leg := &m.legs[s]
+	if leg.fill.total == leg.fill.done {
+		return true
+	}
+	op := ioWrite
+	if leg.fill.mode == tgt.FillCompare {
+		op = ioRead
+	}
+	if _, err := f.mediumOf(leg.bdev, op); err == nil {
+		return true
+	}
+	if rp := m.replace; rp != nil && rp.y == s {
+		f.mirrorDropNew(m, s)
+	} else {
+		f.mirrorStopFill(m, s, mirrorFailFillIO)
+	}
+	return false
 }
 
 // endResync ends the resync: every region verified.
@@ -1500,31 +1605,32 @@ func (m *mirror) bdevInfo() map[string]any {
 
 // The status object of dnv_mirror_get, in the order the module writes it.
 type mirrorStatusJSON struct {
-	Name              string             `json:"name"`
-	UUID              string             `json:"uuid"`
-	State             string             `json:"state"`
-	Term              uint64             `json:"term"`
-	Instance          string             `json:"instance"`
-	Generation        uint64             `json:"generation"`
-	DurableGeneration uint64             `json:"durable_generation"`
-	RegionSize        uint64             `json:"region_size"`
-	RegionCount       uint64             `json:"region_count"`
-	BlockSize         uint32             `json:"block_size"`
-	Size              uint64             `json:"size"`
-	DataOffset        uint64             `json:"data_offset"`
-	Forced            bool               `json:"forced"`
-	CleanStart        bool               `json:"clean_start"`
-	NoOrderly         bool               `json:"no_orderly"`
-	SbStuck           bool               `json:"sb_stuck"`
-	Legs              []mirrorLegJSON    `json:"legs"`
-	Resync            mirrorResyncJSON   `json:"resync"`
-	DataBitmap        mirrorBitmapJSON   `json:"data_bitmap"`
-	Scrub             mirrorScrubJSON    `json:"scrub"`
-	Lease             mirrorLeaseJSON    `json:"lease"`
-	Counters          mirrorCountersJSON `json:"counters"`
-	DeadlineMs        uint32             `json:"deadline_ms"`
-	RateMibS          uint64             `json:"rate_mib_s"`
-	Warning           string             `json:"warning,omitempty"`
+	Name              string              `json:"name"`
+	UUID              string              `json:"uuid"`
+	State             string              `json:"state"`
+	Term              uint64              `json:"term"`
+	Instance          string              `json:"instance"`
+	Generation        uint64              `json:"generation"`
+	DurableGeneration uint64              `json:"durable_generation"`
+	RegionSize        uint64              `json:"region_size"`
+	RegionCount       uint64              `json:"region_count"`
+	BlockSize         uint32              `json:"block_size"`
+	Size              uint64              `json:"size"`
+	DataOffset        uint64              `json:"data_offset"`
+	Forced            bool                `json:"forced"`
+	CleanStart        bool                `json:"clean_start"`
+	NoOrderly         bool                `json:"no_orderly"`
+	SbStuck           bool                `json:"sb_stuck"`
+	Legs              []mirrorLegJSON     `json:"legs"`
+	Resync            mirrorResyncJSON    `json:"resync"`
+	DataBitmap        mirrorBitmapJSON    `json:"data_bitmap"`
+	Scrub             mirrorScrubJSON     `json:"scrub"`
+	FillStop          *mirrorFillStopJSON `json:"fill_stop"`
+	Lease             mirrorLeaseJSON     `json:"lease"`
+	Counters          mirrorCountersJSON  `json:"counters"`
+	DeadlineMs        uint32              `json:"deadline_ms"`
+	RateMibS          uint64              `json:"rate_mib_s"`
+	Warning           string              `json:"warning,omitempty"`
 }
 
 type mirrorLegJSON struct {
@@ -1574,6 +1680,14 @@ type mirrorScrubJSON struct {
 	Total      uint64   `json:"total"`
 	Mismatches uint64   `json:"mismatches"`
 	Regions    []uint64 `json:"regions"`
+}
+
+type mirrorFillStopJSON struct {
+	Target     string `json:"target"`
+	SourceSlot int    `json:"source_slot"`
+	Region     uint64 `json:"region"`
+	Time       uint64 `json:"time"`
+	Count      uint64 `json:"count"`
 }
 
 type mirrorLeaseJSON struct {
@@ -1629,6 +1743,9 @@ func (m *mirror) status() mirrorStatusJSON {
 		BlockSize: mirrorBlockSize, Size: m.dataBlocks * mirrorBlockSize,
 		DataOffset: m.dataOffsetBlocks * mirrorBlockSize, Forced: m.forced, CleanStart: m.cleanStart,
 		NoOrderly: m.noOrderly, Legs: []mirrorLegJSON{}, DeadlineMs: m.deadline, RateMibS: m.rateMibS}
+	if m.listedState != "" {
+		st.State = m.listedState
+	}
 	sinceMs := func(t time.Time) *int64 {
 		v := int64(now.Sub(t) / time.Millisecond)
 		if v < 0 {
@@ -1692,8 +1809,34 @@ func (m *mirror) status() mirrorStatusJSON {
 	st.Scrub = mirrorScrubJSON{Active: m.scrubActive, Done: m.scrubDone, Total: m.scrubTotal,
 		Mismatches: m.scrubMismats, Regions: append([]uint64{}, m.scrubRegions...)}
 	st.Lease = lease
+	if m.fillStop != nil {
+		fs := *m.fillStop
+		st.FillStop = &fs
+	}
 	st.Counters = mirrorCountersJSON{SbWrites: m.sbWrites, SbFailures: m.sbFailures}
 	return st
+}
+
+// mirrorStartReq is a start's params past the RPC's checks: the uuid
+// canonical, "" when none was given.
+type mirrorStartReq struct {
+	mirrorParams
+	legs    []string
+	force   bool
+	uuid    string
+	minTerm uint64
+}
+
+// mirrorUnwritten is DNV_START_UNWRITTEN: the start of the message of every
+// error answer of a start that wrote nothing.
+const mirrorUnwritten = "nothing written: "
+
+// mirrorNothingWritten is err with mirrorUnwritten before its message.
+func mirrorNothingWritten(err error) error {
+	if e, ok := err.(*rpcErr); ok {
+		return &rpcErr{code: e.code, msg: mirrorUnwritten + e.msg}
+	}
+	return err
 }
 
 func dnvMirrorStart(f *Fake, params json.RawMessage) (any, error) {
@@ -1701,7 +1844,10 @@ func dnvMirrorStart(f *Fake, params json.RawMessage) (any, error) {
 	f.dnvTick()
 	var p struct {
 		mirrorParams
-		Force bool `json:"force"`
+		Force   bool    `json:"force"`
+		UUID    *string `json:"uuid"`
+		MinTerm uint64  `json:"min_term"`
+		DryRun  bool    `json:"dry_run"`
 	}
 	if !decodeParams(params, &p, "name", "legs", "term", "lease_group") || len(p.Legs) > mirrorMaxSlots {
 		return nil, mirrorDecodeFailed(method)
@@ -1712,51 +1858,84 @@ func dnvMirrorStart(f *Fake, params json.RawMessage) (any, error) {
 	}
 	if err := firstErr(mirrorCheckStr(method, "name", p.Name),
 		mirrorCheckStr(method, "lease_group", p.LeaseGroup),
-		mirrorCheckLegs(method, legs, 1, mirrorMaxSlots), mirrorCheckLegsAPI(p.Name, legs)); err != nil {
+		mirrorCheckLegs(method, legs, 1, mirrorMaxSlots)); err != nil {
 		return nil, err
 	}
-	l, err := f.mirrorBegin(p.Name, p.LeaseGroup, p.Term)
+	req := mirrorStartReq{mirrorParams: p.mirrorParams, legs: legs, force: p.Force, minTerm: p.MinTerm}
+	if p.UUID != nil {
+		u, ok := canonUUID(*p.UUID)
+		if !ok {
+			return nil, errCodef(codeInvalidParams, "%s: 'uuid' is not a UUID: %s", method, *p.UUID)
+		}
+		req.uuid = u
+	}
+	if p.DryRun {
+		return f.mirrorStartDryRun(req), nil
+	}
+	st, err := f.mirrorStart(req)
 	if err != nil {
 		return nil, err
 	}
-	m := mirrorNew(p.Name, p.Term, l, p.LeaseMs, p.DeadlineMs, p.RateMibS)
+	return st, nil
+}
+
+// mirrorStartCheck is dnv_start_check_req, the checks of a start's params
+// that need no leg, the start's and its dry run's.
+func mirrorStartCheck(req mirrorStartReq) error {
+	if err := mirrorCheckLegsAPI(req.Name, req.legs); err != nil {
+		return err
+	}
+	if req.uuid == nullUUID {
+		return errnof(syscall.EINVAL, "uuid must not be the null uuid")
+	}
+	return nil
+}
+
+// mirrorStart is dnv_api_start: every error before the start superblock's
+// write says that nothing was written.
+func (f *Fake) mirrorStart(req mirrorStartReq) (*mirrorStatusJSON, error) {
+	if err := mirrorStartCheck(req); err != nil {
+		return nil, mirrorNothingWritten(err)
+	}
+	l, err := f.mirrorBegin(req.Name, req.LeaseGroup, req.Term)
+	if err != nil {
+		return nil, mirrorNothingWritten(err)
+	}
+	m := mirrorNew(req.Name, req.Term, l, req.LeaseMs, req.DeadlineMs, req.RateMibS)
+	legs := req.legs
 	probes, err := f.mirrorProbeAll(m, legs)
 	if err != nil {
-		return nil, err
+		return nil, mirrorNothingWritten(err)
 	}
-	fail := func(err error) (any, error) {
+	fail := func(err error) (*mirrorStatusJSON, error) {
 		for _, pr := range probes {
 			pr.d.close()
 		}
-		return nil, err
+		return nil, mirrorNothingWritten(err)
 	}
 	in := make([]mirrorStartLeg, len(probes))
 	for i, pr := range probes {
-		in[i] = mirrorStartLeg{readErr: pr.readErr != 0, pickErr: pr.pickErr, sb: pr.sb}
+		in[i] = mirrorStartLeg{readErr: pr.readErr != 0, slotUnread: pr.slotUnread, pickErr: pr.pickErr,
+			sb: pr.sb}
 	}
-	res, e := mirrorDecide(in, m.term, m.instance, p.Force)
+	sin := mirrorStartIn{term: m.term, instance: m.instance, force: req.force, uuid: req.uuid,
+		minTerm: req.minTerm}
+	res, e := mirrorDecide(in, sin)
 	if e != 0 {
-		return fail(mirrorRefusal(res, e, legs, in, m.term, p.Force))
+		return fail(mirrorRefusal(res, e, legs, in, sin))
+	}
+	blocks := make([]uint64, len(probes))
+	for i, pr := range probes {
+		blocks[i] = pr.numBlocks
+	}
+	if _, err := mirrorLayoutCheck(res, blocks, legs); err != nil {
+		return fail(err)
 	}
 	S := &res.S
-	if S.blockSize != mirrorBlockSize || S.regionBlocks == 0 || S.regionBlocks > math.MaxUint32 ||
-		S.dataBlocks == 0 || S.dataBlocks%S.regionBlocks != 0 {
-		return fail(errnof(syscall.EINVAL, "start refused: the superblock's geometry is invalid"))
-	}
 	m.setLayout(mirrorLayout{regionBlocks: S.regionBlocks, regionCount: S.dataBlocks / S.regionBlocks,
 		dataBlocks: S.dataBlocks, mapAreaBytes: S.mapAreaBytes, dataOffsetBlocks: S.dataOffsetBlocks})
-	if mirrorSBAreaBlocks+mirrorMapAreaBlocks(m.regionCount)-1 >= m.dataOffsetBlocks {
-		return fail(errnof(syscall.EINVAL, "start refused: the data offset leaves no room for the "+
-			"saved-map area"))
-	}
-	for _, pr := range probes {
-		if pr.numBlocks < m.dataOffsetBlocks+m.dataBlocks {
-			return fail(errnof(syscall.EINVAL, "start refused: leg %s is smaller than the mirror's layout",
-				pr.name))
-		}
-	}
-	m.uuid, m.forced = S.arrayUUID, p.Force
-	m.cleanStart = res.clean && !p.Force
+	m.uuid, m.forced = S.arrayUUID, req.force
+	m.cleanStart = res.clean && !req.force
 	nsb := &res.startSB
 	now := uint64(time.Now().UnixMilli())
 	for s := range m.legs {
@@ -1767,7 +1946,7 @@ func dnvMirrorStart(f *Fake, params json.RawMessage) (any, error) {
 			leg.uuid, leg.state, leg.inSB = mb.uuid, tgt.LegHealthy, true
 		case mirrorMemberOut:
 			reason := mirrorFailAbsentStart
-			if p.Force && nsb.forced.leftOut&(1<<s) != 0 {
+			if req.force && nsb.forced.leftOut&(1<<s) != 0 {
 				reason = mirrorFailForcedOut
 			}
 			leg.uuid, leg.state, leg.inSB = mb.uuid, tgt.LegOut, true
@@ -1780,7 +1959,7 @@ func dnvMirrorStart(f *Fake, params json.RawMessage) (any, error) {
 		m.install(res.legSlot[i], pr, m.legs[res.legSlot[i]].uuid)
 	}
 	warning := ""
-	if p.Force {
+	if req.force {
 		var lost []string
 		for s := range nsb.members {
 			if nsb.forced.leftOut&(1<<s) != 0 {
@@ -1800,8 +1979,9 @@ func dnvMirrorStart(f *Fake, params json.RawMessage) (any, error) {
 	// which is never retried with fewer legs.
 	m.lastGen = nsb.generation
 	if failed := f.mirrorWriteSB(m, nsb, res.healthy); failed != 0 {
-		return f.mirrorAbort(m, errnof(syscall.EIO, "start failed: the start superblock could not be "+
+		_, err := f.mirrorAbort(m, errnof(syscall.EIO, "start failed: the start superblock could not be "+
 			"written to leg %s; the whole start may be retried", m.legs[firstSlot(failed)].bdev))
+		return nil, err
 	}
 	m.durable = *nsb
 	m.durable.legUUID = ""
@@ -1837,7 +2017,181 @@ func dnvMirrorStart(f *Fake, params json.RawMessage) (any, error) {
 	}
 	st := m.status()
 	st.Warning = warning
-	return st, nil
+	return &st, nil
+}
+
+// mirrorLayoutCheck is dnv_start_layout_check, made after the start rule by
+// the start and its dry run: S's geometry, the room for the saved-map area
+// before the data, each given leg's size; the index of the leg it names (-1
+// for none) and the refusal, EINVAL.
+func mirrorLayoutCheck(res *mirrorDecision, blocks []uint64, names []string) (int, error) {
+	S := &res.S
+	if S.blockSize != mirrorBlockSize || S.regionBlocks == 0 || S.regionBlocks > math.MaxUint32 ||
+		S.dataBlocks == 0 || S.dataBlocks%S.regionBlocks != 0 {
+		return -1, errnof(syscall.EINVAL, "start refused: the superblock's geometry is invalid")
+	}
+	if mirrorSBAreaBlocks+mirrorMapAreaBlocks(S.dataBlocks/S.regionBlocks)-1 >= S.dataOffsetBlocks {
+		return -1, errnof(syscall.EINVAL, "start refused: the data offset leaves no room for the "+
+			"saved-map area")
+	}
+	for i, n := range blocks {
+		if n < S.dataOffsetBlocks+S.dataBlocks {
+			return i, errnof(syscall.EINVAL, "start refused: leg %s is smaller than the mirror's layout",
+				names[i])
+		}
+	}
+	return -1, nil
+}
+
+// The dry run's answer (rpc_start_dry_cb): what the start would decide.
+type mirrorDryRunJSON struct {
+	DryRun     bool               `json:"dry_run"`
+	Name       string             `json:"name"`
+	Force      bool               `json:"force"`
+	Term       uint64             `json:"term"`
+	WouldStart bool               `json:"would_start"`
+	Refusal    *mirrorDryRefusal  `json:"refusal"`
+	ArrayUUID  *string            `json:"array_uuid"`
+	Newest     *mirrorDryNewest   `json:"newest"`
+	Clean      bool               `json:"clean"`
+	Legs       []mirrorDryLegJSON `json:"legs"`
+	LeftOut    []string           `json:"left_out"`
+}
+
+type mirrorDryRefusal struct {
+	Errno   int     `json:"errno"`
+	Verdict *string `json:"verdict"`
+	Bdev    *string `json:"bdev"`
+	Message string  `json:"message"`
+}
+
+type mirrorDryNewest struct {
+	Bdev       string `json:"bdev"`
+	Term       uint64 `json:"term"`
+	Generation uint64 `json:"generation"`
+}
+
+type mirrorDryLegJSON struct {
+	Bdev       string  `json:"bdev"`
+	Read       string  `json:"read"`
+	LegUUID    *string `json:"leg_uuid"`
+	Term       uint64  `json:"term"`
+	Generation uint64  `json:"generation"`
+	Slot       *int    `json:"slot"`
+	State      *string `json:"state"`
+}
+
+// mirrorStartDryRun is dnv_api_start_dry_run: the start's checks of its
+// params and its name, each leg opened read-only with no claim (nothing
+// here: the fake reads its media) and checked as a probe checks it, both
+// slots read, then the start rule (with no instance) and the layout check.
+// It makes no lease object, registers nothing and writes nothing; every
+// refusal is in the result, with the message the start would answer
+// without its prefix.
+func (f *Fake) mirrorStartDryRun(req mirrorStartReq) mirrorDryRunJSON {
+	out := mirrorDryRunJSON{DryRun: true, Name: req.Name, Force: req.force, Term: req.Term,
+		Legs: []mirrorDryLegJSON{}, LeftOut: []string{}}
+	refuse := func(err error, verdict string, bad int) mirrorDryRunJSON {
+		e, _ := err.(*rpcErr)
+		r := &mirrorDryRefusal{Errno: e.code, Message: e.msg}
+		if verdict != "" {
+			r.Verdict = tgt.Ptr(verdict)
+		}
+		if bad >= 0 && bad < len(req.legs) {
+			r.Bdev = tgt.Ptr(req.legs[bad])
+		}
+		out.WouldStart, out.Refusal = false, r
+		return out
+	}
+	if err := mirrorStartCheck(req); err != nil {
+		return refuse(err, "", -1)
+	}
+	var pre error
+	if f.mirrors().byName[req.Name] != nil || f.nameTaken(req.Name) {
+		pre = errnof(syscall.EEXIST, "a bdev or mirror named %s already exists", req.Name)
+	}
+	in := make([]mirrorStartLeg, len(req.legs))
+	blocks := make([]uint64, len(req.legs))
+	openErr := make([]syscall.Errno, len(req.legs))
+	for i, name := range req.legs {
+		lj := mirrorDryLegJSON{Bdev: name}
+		b := f.lookupBdev(name)
+		switch {
+		case b == nil || b.removing:
+			openErr[i] = syscall.ENODEV
+		case b.blockSize != mirrorBlockSize:
+			openErr[i] = syscall.EINVAL
+		case b.numBlocks < mirrorProbeBytes/mirrorBlockSize:
+			openErr[i] = syscall.ENOSPC
+		}
+		if openErr[i] != 0 {
+			lj.Read = "open_failed"
+			out.Legs = append(out.Legs, lj)
+			continue
+		}
+		blocks[i] = b.numBlocks
+		area, unread := f.mirrorReadArea(name)
+		l := &in[i]
+		if unread == 3 {
+			l.readErr = true
+		} else {
+			l.slotUnread = unread != 0
+			l.sb, l.pickErr = area.pick()
+		}
+		switch {
+		case l.readErr:
+			lj.Read = "unread"
+		case l.slotUnread:
+			lj.Read = "slot_unread"
+		case l.pickErr == 0:
+			lj.Read = "ok"
+		case l.pickErr == syscall.ENOTSUP:
+			lj.Read = "unsupported"
+		case l.pickErr == syscall.EEXIST:
+			lj.Read = "fork"
+		default:
+			lj.Read = "none"
+		}
+		if !l.readErr && l.pickErr == 0 {
+			lj.LegUUID = tgt.Ptr(orNull(l.sb.legUUID))
+			lj.Term, lj.Generation = l.sb.term, l.sb.generation
+		}
+		out.Legs = append(out.Legs, lj)
+	}
+	if pre != nil {
+		return refuse(pre, "", -1)
+	}
+	for i, e := range openErr {
+		if e != 0 {
+			return refuse(errnof(e, "cannot open and claim leg %s: %s", req.legs[i], strerror(e)), "", i)
+		}
+	}
+	sin := mirrorStartIn{term: req.Term, force: req.force, uuid: req.uuid, minTerm: req.minTerm}
+	res, e := mirrorDecide(in, sin)
+	if res.sLeg >= 0 {
+		out.ArrayUUID = tgt.Ptr(orNull(res.S.arrayUUID))
+		out.Newest = &mirrorDryNewest{Bdev: req.legs[res.sLeg], Term: res.S.term,
+			Generation: res.S.generation}
+	}
+	if e == 0 || res.verdict == verdictMissing {
+		out.LeftOut = append(out.LeftOut, res.missing...)
+	}
+	if e != 0 {
+		return refuse(mirrorRefusal(res, e, req.legs, in, sin), mirrorVerdictText[res.verdict], res.badLeg)
+	}
+	if bad, err := mirrorLayoutCheck(res, blocks, req.legs); err != nil {
+		return refuse(err, "", bad)
+	}
+	out.WouldStart, out.Clean = true, res.clean
+	for i := range out.Legs {
+		slot := res.legSlot[i]
+		state := "out"
+		if res.healthy&(1<<slot) != 0 {
+			state = "healthy"
+		}
+		out.Legs[i].Slot, out.Legs[i].State = tgt.Ptr(slot), tgt.Ptr(state)
+	}
+	return out
 }
 
 // startResync sets every region unverified and starts the resync.
@@ -1856,7 +2210,8 @@ func (m *mirror) startResync() {
 
 // mirrorLoadMaps applies the saved maps of a clean start, as
 // dnv_start_after_sb and dnv_start_maps_done do: the missed maps of the out
-// legs whose own superblocks are older than the orderly stop, and an
+// legs whose own superblocks are older than the orderly stop, except a given
+// leg with an unread slot (that slot may hold a newer one), and an
 // unfinished resync. It answers false when the resync must start over.
 func (f *Fake) mirrorLoadMaps(m *mirror, res *mirrorDecision, probes []*mirrorProbe, in []mirrorStartLeg) bool {
 	S := &res.S
@@ -1879,7 +2234,7 @@ func (f *Fake) mirrorLoadMaps(m *mirror, res *mirrorDecision, probes []*mirrorPr
 		for i := range in {
 			if res.legSlot[i] == s {
 				own := in[i].sb
-				newer = own.term > S.saved.term ||
+				newer = in[i].slotUnread || own.term > S.saved.term ||
 					own.term == S.saved.term && own.generation >= S.saved.generation
 			}
 		}
@@ -1901,11 +2256,24 @@ func (f *Fake) mirrorLoadMaps(m *mirror, res *mirrorDecision, probes []*mirrorPr
 	return true
 }
 
-// mirrorStartLeg is one leg given to a start, its slots read.
+// mirrorStartLeg is one leg given to a start, its slots read: readErr when
+// both reads failed, slotUnread when one did.
 type mirrorStartLeg struct {
-	readErr bool
-	pickErr syscall.Errno
-	sb      *mirrorSB
+	readErr    bool
+	slotUnread bool
+	pickErr    syscall.Errno
+	sb         *mirrorSB
+}
+
+// mirrorStartIn is the rest of the start rule's input (struct
+// dnv_start_input): the start's term and new instance, force, the array the
+// caller names ("" none) and the floor of an ordinary start (0 none).
+type mirrorStartIn struct {
+	term     uint64
+	instance string
+	force    bool
+	uuid     string
+	minTerm  uint64
 }
 
 // The verdicts of the start rule (dnv_mirror_format.h, enum
@@ -1921,6 +2289,8 @@ const (
 	verdictMissing
 	verdictNoHealthy
 	verdictGeometry
+	verdictSlotUnread
+	verdictFloor
 )
 
 // mirrorVerdictText is dnv_start_verdict_str.
@@ -1935,6 +2305,9 @@ var mirrorVerdictText = map[int]string{
 	verdictMissing:   "healthy legs missing",
 	verdictNoHealthy: "no given leg is healthy in the newest superblock",
 	verdictGeometry:  "superblock geometry or member table is inconsistent",
+	verdictSlotUnread: "leg has a superblock slot that could not be read; only a forced start from this " +
+		"leg alone may use it",
+	verdictFloor: "the newest superblock among the given legs is older than the group's last forced start",
 }
 
 // mirrorVerdictErrno is dnv_start_verdict_errno.
@@ -1942,6 +2315,7 @@ var mirrorVerdictErrno = map[int]syscall.Errno{
 	verdictUnreadable: syscall.EIO, verdictForeign: syscall.EINVAL, verdictDuplicate: syscall.EINVAL,
 	verdictGeometry: syscall.EINVAL, verdictRemoved: syscall.ENOENT, verdictTerm: syscall.ESTALE,
 	verdictFork: syscall.EEXIST, verdictMissing: syscall.EAGAIN, verdictNoHealthy: syscall.ENODEV,
+	verdictSlotUnread: syscall.EIO, verdictFloor: syscall.ERANGE,
 }
 
 // mirrorDecision is the start rule's outcome (struct dnv_start_result).
@@ -1958,9 +2332,10 @@ type mirrorDecision struct {
 }
 
 // mirrorDecide is dnv_start_decide: the start rule over the given legs, for
-// a start at term whose instance is instance.
-func mirrorDecide(legs []mirrorStartLeg, term uint64, instance string, force bool) (*mirrorDecision,
-	syscall.Errno) {
+// the start in. res.missing holds the healthy slots of S not given: the
+// legs missing of a refusal, or those a forced start leaves out.
+func mirrorDecide(legs []mirrorStartLeg, in mirrorStartIn) (*mirrorDecision, syscall.Errno) {
+	term, instance, force := in.term, in.instance, in.force
 	res := &mirrorDecision{badLeg: -1, sLeg: -1, legSlot: make([]int, len(legs))}
 	refuse := func(v, bad int) (*mirrorDecision, syscall.Errno) {
 		res.verdict, res.badLeg = v, bad
@@ -1976,25 +2351,29 @@ func mirrorDecide(legs []mirrorStartLeg, term uint64, instance string, force boo
 			return refuse(verdictUnreadable, i)
 		}
 	}
-	// The array the given legs belong to: the UUID most legs carry, on a tie
-	// the one with the larger key.
-	ref := 0
-	count := func(i int) int {
-		n := 0
-		for _, o := range legs {
-			if o.sb.arrayUUID == legs[i].sb.arrayUUID {
-				n++
+	// The array the given legs belong to: the one the caller names, else
+	// the UUID most legs carry, on a tie the one with the larger key.
+	array := in.uuid
+	if array == "" {
+		ref := 0
+		count := func(i int) int {
+			n := 0
+			for _, o := range legs {
+				if o.sb.arrayUUID == legs[i].sb.arrayUUID {
+					n++
+				}
+			}
+			return n
+		}
+		for i := 1; i < len(legs); i++ {
+			if c, b := count(i), count(ref); c > b || c == b && legs[i].sb.keyCmp(legs[ref].sb) > 0 {
+				ref = i
 			}
 		}
-		return n
-	}
-	for i := 1; i < len(legs); i++ {
-		if c, b := count(i), count(ref); c > b || c == b && legs[i].sb.keyCmp(legs[ref].sb) > 0 {
-			ref = i
-		}
+		array = legs[ref].sb.arrayUUID
 	}
 	for i, l := range legs {
-		if l.sb.arrayUUID != legs[ref].sb.arrayUUID {
+		if l.sb.arrayUUID != array {
 			return refuse(verdictForeign, i)
 		}
 	}
@@ -2052,6 +2431,11 @@ func mirrorDecide(legs []mirrorStartLeg, term uint64, instance string, force boo
 		res.legSlot[i] = slot
 		given |= 1 << slot
 	}
+	// The floor of an ordinary start: the group's last forced start kept
+	// legs that each hold a superblock of its term or newer.
+	if !force && in.minTerm != 0 && S.term < in.minTerm {
+		return refuse(verdictFloor, -1)
+	}
 	healthyS := S.healthyMask()
 	var healthy, leftOut uint8
 	if !force {
@@ -2073,6 +2457,20 @@ func mirrorDecide(legs []mirrorStartLeg, term uint64, instance string, force boo
 			return refuse(verdictNoHealthy, -1)
 		}
 		leftOut = healthyS &^ given
+		for s := range S.members {
+			if leftOut&(1<<s) != 0 {
+				res.missing = append(res.missing, S.members[s].uuid)
+			}
+		}
+	}
+	// A leg kept healthy needs both its slots read: its unread slot may hold
+	// its newest superblock. Only a forced start that keeps it healthy alone
+	// may use it.
+	for i, l := range legs {
+		slot := res.legSlot[i]
+		if l.slotUnread && healthy&(1<<slot) != 0 && !(force && healthy == 1<<slot) {
+			return refuse(verdictSlotUnread, i)
+		}
 	}
 	if !force && S.flags&mirrorFlagOrderlyStop != 0 {
 		res.clean = true
@@ -2147,17 +2545,20 @@ func mirrorSBSane(sb *mirrorSB) bool {
 	return true
 }
 
-// mirrorRefusal is a refused start's answer, as dnv_start_refused writes
-// it.
+// mirrorRefusal is a refused start's answer, as dnv_start_refusal writes it
+// (without the prefix of a start that wrote nothing).
 func mirrorRefusal(res *mirrorDecision, e syscall.Errno, names []string, in []mirrorStartLeg,
-	term uint64, force bool) error {
+	sin mirrorStartIn) error {
 	switch {
 	case res.verdict == verdictMissing:
 		return errnof(e, "start refused: healthy legs missing: %s", strings.Join(res.missing, ","))
-	case res.verdict == verdictTerm && force && res.badLeg >= 0:
+	case res.verdict == verdictTerm && sin.force && res.badLeg >= 0:
 		return errnof(e, "start refused: a forced start needs a fresh term, larger than every term on its "+
 			"legs (and taken from etcd, larger than any term ever used): term %d given, leg %s holds "+
-			"term %d", term, names[res.badLeg], in[res.badLeg].sb.term)
+			"term %d", sin.term, names[res.badLeg], in[res.badLeg].sb.term)
+	case res.verdict == verdictFloor:
+		return errnof(e, "start refused: the newest superblock among the given legs is of term %d, below "+
+			"the group's forced-start term %d", res.S.term, sin.minTerm)
 	case res.badLeg >= 0:
 		return errnof(e, "start refused: %s: leg %s", mirrorVerdictText[res.verdict], names[res.badLeg])
 	}
@@ -2219,7 +2620,7 @@ func (f *Fake) mirrorStopOrderly(m *mirror) {
 		if h == 0 {
 			return
 		}
-		gen := m.lastGen + 1
+		gen := mirrorNextGen(m.lastGen, m.durable.generation)
 		next := m.durable
 		next.legUUID, next.term, next.instance, next.generation = "", m.term, m.instance, gen
 		next.flags |= mirrorFlagOrderlyStop | mirrorFlagSavedMaps
@@ -2458,6 +2859,9 @@ func (f *Fake) mirrorNewLeg(m *mirror, s int, name string, wipe bool) error {
 	case p.readErr != 0:
 		return discard(errnof(syscall.EIO, "cannot read the superblock area of %s: %s", name,
 			strerror(p.readErr)))
+	case p.slotUnread:
+		return discard(errnof(syscall.EIO, "cannot read the superblock area of %s: a superblock slot "+
+			"could not be read", name))
 	case p.numBlocks < m.dataOffsetBlocks+m.dataBlocks:
 		return discard(errnof(syscall.ENOSPC, "bdev %s is too small: %d blocks, %d needed", name,
 			p.numBlocks, m.dataOffsetBlocks+m.dataBlocks))
@@ -2568,6 +2972,9 @@ func dnvMirrorReaddLeg(f *Fake, params json.RawMessage) (any, error) {
 	case p.readErr != 0:
 		return discard(errnof(syscall.EIO, "cannot read the superblock area of %s: %s", bdevName,
 			strerror(p.readErr)))
+	case p.slotUnread:
+		return discard(errnof(syscall.EIO, "cannot read the superblock area of %s: a superblock slot "+
+			"could not be read", bdevName))
 	case p.numBlocks < m.dataOffsetBlocks+m.dataBlocks:
 		return discard(errnof(syscall.ENOSPC, "bdev %s is too small: %d blocks, %d needed", bdevName,
 			p.numBlocks, m.dataOffsetBlocks+m.dataBlocks))
@@ -2983,6 +3390,7 @@ type mirrorBadSlotJSON struct {
 	Valid       bool   `json:"valid"`
 	Reason      string `json:"reason"`
 	Unsupported bool   `json:"unsupported"`
+	Unread      bool   `json:"unread"`
 }
 
 type mirrorSlotJSON struct {
@@ -3010,6 +3418,7 @@ type mirrorSlotJSON struct {
 	Members          []mirrorMemberJSON `json:"members"`
 	ForcedStart      mirrorForcedJSON   `json:"forced_start"`
 	Saved            mirrorSavedJSON    `json:"saved"`
+	Unread           bool               `json:"unread"`
 }
 
 type mirrorMemberJSON struct {
@@ -3058,7 +3467,7 @@ func orNull(s string) string {
 func (sl mirrorSBSlot) json(i int) any {
 	sb, why, e := sl.check()
 	if sb == nil {
-		return mirrorBadSlotJSON{Slot: i, Reason: why, Unsupported: e == syscall.ENOTSUP}
+		return mirrorBadSlotJSON{Slot: i, Reason: why, Unsupported: e == syscall.ENOTSUP, Unread: sl.unread}
 	}
 	out := mirrorSlotJSON{Slot: i, Valid: true, Major: sb.major, Minor: sb.minor, ArrayUUID: orNull(sb.arrayUUID),
 		LegUUID: orNull(sb.legUUID), Term: sb.term, Instance: orNull(sb.instance), Generation: sb.generation,
@@ -3103,18 +3512,14 @@ func dnvMirrorReadSuperblock(f *Fake, params json.RawMessage) (any, error) {
 	if b == nil || b.removing {
 		return nil, errnof(syscall.ENODEV, "no bdev named %s", p.Bdev)
 	}
-	if b.blockSize == 0 || mirrorProbeBytes%b.blockSize != 0 ||
+	if b.blockSize == 0 || mirrorSBBytes%b.blockSize != 0 ||
 		b.numBlocks < uint64(mirrorProbeBytes/b.blockSize) {
 		return nil, errnof(syscall.EINVAL, "%s (%d blocks of %d bytes) cannot hold the two %d-byte "+
 			"superblock slots", p.Bdev, b.numBlocks, b.blockSize, mirrorSBBytes)
 	}
-	med, err := f.mediumOf(p.Bdev, ioRead)
-	if err != nil {
-		return nil, errnof(syscall.EIO, "the read of the superblock slots of %s failed", p.Bdev)
-	}
-	a := mirrorAreaOf(med, false)
-	if a == nil {
-		a = &mirrorSBArea{}
+	a, unread := f.mirrorReadArea(p.Bdev)
+	if unread == 3 {
+		return nil, errnof(syscall.EIO, "the reads of both superblock slots of %s failed", p.Bdev)
 	}
 	return mirrorSuperblocksJSON{Bdev: p.Bdev, Slots: []any{a.slots[0].json(0), a.slots[1].json(1)}}, nil
 }
@@ -3144,6 +3549,21 @@ func mirrorProgressForget(k weak.Pointer[Fake]) {
 	mirrorProgress.Unlock()
 }
 
+// SetMirrorListedState makes dnv_mirror_get list mirror name in state (one
+// a transition of the mirror shows, such as stopping) instead of its own;
+// "" lists its own again. Nothing else of the mirror changes: its IO, its
+// lease, its legs and every other answer stay as they are.
+func (f *Fake) SetMirrorListedState(name, state string) error {
+	return f.lever("SetMirrorListedState", true, func() error {
+		m, err := f.mirrorFind(name)
+		if err != nil {
+			return err
+		}
+		m.listedState = state
+		return nil
+	})
+}
+
 // FinishMirrorWork ends the work of mirror name that can end: every fill
 // whose regions are known (a copy or compare once its data bitmap came),
 // the resync, the scrub.
@@ -3169,9 +3589,11 @@ func (f *Fake) LoseMirrorLease(group string, term uint64) error {
 }
 
 // FailMirrorLeg plays an IO error of leg (its UUID or bdev name) of mirror
-// name: a healthy leg is excluded and goes out, a filling one stops its
-// fill; the last healthy leg is never failed, and the write fails up, which
-// leaves the mirror without an orderly stop.
+// name: a healthy leg is excluded and goes out with the reason write_error;
+// a filling one stops its fill with the reason fill_io, as a fill whose own
+// IO on the leg fails does (a replace's new leg is dropped); the last
+// healthy leg is never failed, and the write fails up, which leaves the
+// mirror without an orderly stop.
 func (f *Fake) FailMirrorLeg(name, leg string) error {
 	return f.lever("FailMirrorLeg", true, func() error {
 		m, err := f.mirrorFind(name)
@@ -3191,8 +3613,40 @@ func (f *Fake) FailMirrorLeg(name, leg string) error {
 			if rp := m.replace; rp != nil && rp.y == s {
 				f.mirrorDropNew(m, s)
 			} else {
-				f.mirrorStopFill(m, s, mirrorFailWrite)
+				f.mirrorStopFill(m, s, mirrorFailFillIO)
 			}
+		}
+		return nil
+	})
+}
+
+// StopMirrorFill plays a fill of leg (its UUID or bdev name) of mirror name
+// that stops at region because no healthy leg could read it, as the
+// mirror's fill does when its last source fails a read there: the leg goes
+// out with the failure fill_io (a replace's new leg is dropped), and the
+// status's fill_stop names the leg, sourceSlot (the healthy leg whose read
+// failed, -1 for none) and the region, its count one more than the last.
+// The mirror's other legs stay as they are.
+func (f *Fake) StopMirrorFill(name, leg string, sourceSlot int, region uint64) error {
+	return f.lever("StopMirrorFill", true, func() error {
+		m, err := f.mirrorFind(name)
+		if err != nil {
+			return err
+		}
+		s := m.findLeg(leg)
+		if s < 0 || m.legs[s].state != tgt.LegFilling {
+			return errnof(syscall.EINVAL, "mirror %s has no filling leg %s", m.name, leg)
+		}
+		count := uint64(1)
+		if m.fillStop != nil {
+			count = m.fillStop.Count + 1
+		}
+		m.fillStop = &mirrorFillStopJSON{Target: m.legs[s].bdev, SourceSlot: sourceSlot, Region: region,
+			Time: uint64(time.Now().UnixMilli()), Count: count}
+		if rp := m.replace; rp != nil && rp.y == s {
+			f.mirrorDropNew(m, s)
+		} else {
+			f.mirrorStopFill(m, s, mirrorFailFillIO)
 		}
 		return nil
 	})

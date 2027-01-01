@@ -17,7 +17,7 @@ import (
 )
 
 // The whole-worker scenario cases of the two drains (dnv-worker.md, The sp
-// drain, SPD1 to SPD15, and The clone drain, CLD1 to CLD12). A pool that is
+// drain, SPD1 to SPD16, and The clone drain, CLD1 to CLD12). A pool that is
 // drained is planted without its thin device and subsystem, as
 // DeleteStoragePool latches only a pool that holds none (SPD4).
 
@@ -147,11 +147,13 @@ func TestScenPoolDrainDoesNotWaitForAgents(t *testing.T) {
 }
 
 // TestScenPoolDrainTakesRepairsThenTheSlice pins SPD8's order over SPD15's
-// phases on a whole worker: a pool whose data group holds a repair, its
-// fresh new leg on dn 3, is latched before the worker starts; the drain
-// takes the cntlrs, then the repair, then the slice, one step each, and ends
-// in one `sp drained` with no failed step. Every node's budget is back, dn
-// 3's side included (SPD13).
+// and SPD16's phases on a whole worker: a pool whose data group holds a
+// repair, its fresh new leg on dn 3, and whose meta group holds a COPYING
+// migration of its leg on dn 1, its new leg on dn 3 too, is latched before
+// the worker starts; the drain takes the cntlrs, then the repair, then the
+// migration, then the slice, one step each, and ends in one `sp drained`
+// with no failed step. Every node's budget is back, dn 3's two sides
+// included (SPD13).
 func TestScenPoolDrainTakesRepairsThenTheSlice(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -163,6 +165,12 @@ func TestScenPoolDrainTakesRepairsThenTheSlice(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("PutRepair: %v", err)
 	}
+	if _, err := plant.PutMigr(ctx, h.cli, c.cl, c.sp.Ref, plant.MigrSpec{
+		Name: "migr0", SrcSide: 8, DstDn: 3, Provisioned: true,
+		State: pb.MigrState_MIGR_STATE_COPYING,
+	}); err != nil {
+		t.Fatalf("PutMigr: %v", err)
+	}
 	c.latchStd(t)
 	w := h.startWorker(t, "w1")
 	c.waitDrained(t, 20*time.Second)
@@ -172,9 +180,18 @@ func TestScenPoolDrainTakesRepairsThenTheSlice(t *testing.T) {
 	for _, rec := range h.records(w, msgSpDrainStep) {
 		phases = append(phases, rec.str("phase"))
 	}
-	want := []string{drainPhaseCntlrs, drainPhaseRepairs, drainPhaseSlice}
+	want := []string{
+		drainPhaseCntlrs, drainPhaseRepairs, drainPhaseMigrations,
+		drainPhaseSlice,
+	}
 	if !slices.Equal(phases, want) {
 		t.Errorf("the drain's steps ran %v, want %v", phases, want)
+	}
+	found, err := h.cli.Get(ctx,
+		model.MigrationKey(c.cl.Id, stdSpId, "migr0"), &pb.Migration{})
+	if err != nil || found {
+		t.Errorf("the migration's key after the drain: found %t, %v", found,
+			err)
 	}
 }
 
@@ -213,7 +230,8 @@ func TestScenPoolDrainFinalStepLogsItsEndOnce(t *testing.T) {
 
 // TestScenCloneDrainPushToADeletedChunkIsHarmless pins CLD5 and BM6: a push
 // of a clone's chunk from the plan the primary drove before the clone's
-// latch can find its chunk key already deleted by the drain's batch; that
+// latch can find its chunk key already deleted by the drain's batch, which
+// runs once the primary's report shows the clone detached (CLD14); that
 // push ends with `bitmap push failed`, the clone drains to its end all the
 // same, no push of it follows, and the pool converges with the clone gone.
 // The case holds the first push at the primary's fake, and then the primary's
@@ -288,6 +306,11 @@ func TestScenCloneDrainPushToADeletedChunkIsHarmless(t *testing.T) {
 	if _, err := plant.SetCloneDeleting(ctx, h.cli, c.cl, c.sp.Ref, "c0"); err != nil {
 		t.Fatalf("SetCloneDeleting: %v", err)
 	}
+	// The drain waits for the primary's report of the detach (CLD14), which
+	// its rounds carry while its syncups hang.
+	setLever(t, primary, primaryKey, func(o *agentfake.Object) {
+		o.Clones = map[uint64]agentfake.CloneLever{clone.Id: {Detached: true}}
+	})
 	h.waitRecord(t, 20*time.Second, w, msgCloneDrainDone, nil)
 	keys, _, err := h.cli.RangeKeys(ctx, model.CloneBitmapPrefix(c.cl.Id, stdSpId, "c0"))
 	if err != nil || len(keys) != 0 {
@@ -409,8 +432,9 @@ func TestScenPoolDrainAcrossATakeover(t *testing.T) {
 // agents: a clone whose primary reports it not detached, its hydration
 // partial, stays live through several passes; once the report shows it
 // detached the coordinator latches it, once — the destination's namespace
-// resumed, the clone out of the primary's next syncup — and the clone drain
-// removes its record, with no call of the gateway.
+// resumed — and the clone drain, its detach already reported (CLD14),
+// removes its record, with no call of the gateway, which takes the clone out
+// of the primary's syncups.
 func TestScenWholeCloneLatchesAndDrainsItself(t *testing.T) {
 	t.Parallel()
 	h := newWorkerHarness(t, harnessOpts{})

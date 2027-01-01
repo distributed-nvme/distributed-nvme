@@ -1,6 +1,7 @@
 package cnagent
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"syscall"
@@ -410,6 +411,85 @@ func TestHostsideNamespaceConflicts(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A bdev of another name that carries the namespace's uuid (SPDK registers
+// no second bdev of one uuid): the gate's row is a failed step's ERROR that
+// names the bdev, the verdict names it, and no dnv_gate_create is sent; once
+// that bdev is gone the next pass makes the gate. A create that answers
+// EEXIST because the bdev came after the pass's listing names it too.
+func TestHostsideGateUuidInUse(t *testing.T) {
+	const text = "another bdev of this node carries the uuid"
+	dupFile := func(t *testing.T, h *harness) {
+		t.Helper()
+		h.fake.Media().AddFile("/hsdup", 8<<20, common.BlockSize)
+	}
+	wantRow := func(t *testing.T, p *pass, also string) {
+		t.Helper()
+		hostsideWant(t, p, "gate", testNs, pb.ResStatus_RES_STATUS_ERROR, text)
+		e := hostsideRow(p, "gate", testNs)
+		if !e.failed || !strings.Contains(e.details, "hsdup") ||
+			!strings.Contains(e.details, also) {
+			t.Fatalf("gate row %+v, want a failed step's row naming hsdup "+
+				"and %q", e, also)
+		}
+		p.nameFailedSteps()
+		if d := p.sweep.Reply().GetDetails(); !strings.Contains(d, text) {
+			t.Errorf("the verdict %q does not name the gate's row", d)
+		}
+	}
+	for _, primary := range []bool{true, false} {
+		t.Run(fmt.Sprintf("primary %v", primary), func(t *testing.T) {
+			h := newHarness(t, harnessOpts{})
+			dupFile(t, h)
+			if _, err := h.client.BdevAioCreate(h.ctx, tgt.BdevAioCreateParams{
+				Name: "hsdup", Filename: "/hsdup",
+				UUID: strings.ToUpper(hostsideUuid)}); err != nil {
+				t.Fatal(err)
+			}
+			req := cntlrReq(2, 5, primary)
+			h.fake.ResetCalls()
+			p := hostsidePass(h, req)
+			if ready := p.hostSide(primary); len(ready) != 0 {
+				t.Errorf("ready %v", ready)
+			}
+			wantRow(t, p, hostsideUuid)
+			for _, c := range h.fake.Calls() {
+				if c.Method == tgt.MethodDnvGateCreate {
+					t.Fatalf("a gate create over a uuid in use: %s", c.Params)
+				}
+			}
+
+			if err := h.client.BdevAioDelete(h.ctx, "hsdup"); err != nil {
+				t.Fatal(err)
+			}
+			p = hostsidePass(h, req)
+			if ready := p.hostSide(primary); len(ready) != 1 {
+				t.Fatalf("ready %v once the bdev is gone", ready)
+			}
+			if row := p.finish().GetNsIdToGate()[testNs]; row.GetStatus() !=
+				pb.ResStatus_RES_STATUS_OK {
+				t.Errorf("gate row %v once the bdev is gone", row)
+			}
+			if g := hostsideGateStatus(t, h, hostsideGate(h)); g == nil ||
+				!sameHex(g.UUID, hostsideUuid) {
+				t.Errorf("gate %+v", g)
+			}
+		})
+	}
+	t.Run("after the listing", func(t *testing.T) {
+		h := newHarness(t, harnessOpts{})
+		dupFile(t, h)
+		p := hostsidePass(h, cntlrReq(2, 5, true))
+		if _, err := h.client.BdevAioCreate(h.ctx, tgt.BdevAioCreateParams{
+			Name: "hsdup", Filename: "/hsdup", UUID: hostsideUuid}); err != nil {
+			t.Fatal(err)
+		}
+		if ready := p.hostSide(true); len(ready) != 0 {
+			t.Errorf("ready %v", ready)
+		}
+		wantRow(t, p, "File exists")
+	})
 }
 
 // On the primary each gate follows the pool's lease group at the request's
@@ -873,7 +953,9 @@ func TestHostsideDeleteSubsystemAndNamespaces(t *testing.T) {
 
 // The effective park: a namespace is parked by its suspended flag or by a
 // transfer with auto_suspend that names it, and a clone with auto_resume
-// into its volume makes it serve whatever the other two say.
+// into its volume makes it serve whatever the other two say, unless the
+// clone is latched for deletion: the request keeps such a clone until its
+// record goes (CN52), and it unparks nothing.
 func TestHostsideEffectivePark(t *testing.T) {
 	ns := func(req *pb.SyncupCntlrRequest) *pb.Namespace {
 		return req.GetNqnToSubsystem()[testNqn].GetNsList()[0]
@@ -903,6 +985,11 @@ func TestHostsideEffectivePark(t *testing.T) {
 		{"an auto_resume clone over a transfer's", false, xfer(true, 1),
 			clone(true), false},
 		{"a clone without auto_resume", true, nil, clone(false), true},
+		{"an auto_resume clone latched for deletion", true, nil, func() *pb.Clone {
+			c := clone(true)
+			c.Deleting = true
+			return c
+		}(), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := cntlrReq(1, 1, true)
@@ -918,4 +1005,364 @@ func TestHostsideEffectivePark(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The namespaces of the tests of a reused index: X (testNs, the harness's
+// identity), which a request drops, and Y (reuseNsY, an identity of its
+// own), which the next request gives X's index.
+const (
+	reuseIdx   = 3
+	reuseNsY   = 0x53
+	reuseUuidY = "8d9e4f3c-5b6a-4c7d-8e9f-0a1b2c3d4e5f"
+)
+
+// reuseReq is the harness request with its namespace at index reuseIdx: X,
+// or Y with y.
+func reuseReq(rev, term uint64, primary, y bool) *pb.SyncupCntlrRequest {
+	req := cntlrReq(rev, term, primary)
+	if primary {
+		fenceAll(req)
+	}
+	ns := req.NqnToSubsystem[testNqn].NsList[0]
+	ns.NsIdx = reuseIdx
+	if y {
+		ns.NsId, ns.DevUuid = reuseNsY, reuseUuidY
+		ns.DevNguid = strings.ReplaceAll(reuseUuidY, "-", "")
+	}
+	return req
+}
+
+// reuseGates are the gates of X and Y.
+func reuseGates(h *harness) (x, y string) {
+	return h.s.nf.GateName(testCluster, testCn, testSp, testNs),
+		h.s.nf.GateName(testCluster, testCn, testSp, reuseNsY)
+}
+
+// reuseOver is the bdev namespace reuseIdx of the harness subsystem lies
+// over, "" when there is none.
+func reuseOver(t *testing.T, h *harness) string {
+	t.Helper()
+	sub, err := h.client.GetSubsystem(h.ctx, testNqn)
+	if err != nil || sub == nil {
+		t.Fatalf("subsystem %+v %v", sub, err)
+	}
+	for _, ns := range sub.Namespaces {
+		if ns.Nsid == reuseIdx {
+			return ns.BdevName
+		}
+	}
+	return ""
+}
+
+// reuseSeq is the sequence number of the first mutating call of method
+// that names nsid reuseIdx, 0 when there is none.
+func reuseSeq(h *harness, method string) int {
+	for _, c := range h.fake.Mutations() {
+		if c.Method == method && strings.Contains(string(c.Params),
+			fmt.Sprintf(`"nsid":%d`, reuseIdx)) {
+			return c.Seq
+		}
+	}
+	return 0
+}
+
+// reuseCutPolls sends req in a goroutine of its own and, once step 4 polls
+// the release of gate x (a transition that does not end), moves the clock
+// by the pass's polls' bound, which ends that poll and every later one of
+// the pass; then it runs mid, if any, and waits for the reply.
+func reuseCutPolls(t *testing.T, h *harness, req *pb.SyncupCntlrRequest,
+	x string, mid func()) *pb.SyncupCntlrReply {
+	t.Helper()
+	type answer struct {
+		r   *pb.SyncupCntlrReply
+		err error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		r, err := h.s.SyncupCntlr(h.ctx, req)
+		done <- answer{r, err}
+	}()
+	lcEventually(t, "step 4 polls the release of "+x, func() bool {
+		n := 0
+		for _, c := range h.fake.Calls() {
+			if c.Method == tgt.MethodDnvGateGet &&
+				strings.Contains(string(c.Params), x) {
+				n++
+			}
+		}
+		return n >= 3
+	})
+	h.clock.advance(common.InCallPollBound)
+	if mid != nil {
+		mid()
+	}
+	select {
+	case a := <-done:
+		if a.err != nil {
+			t.Fatalf("SyncupCntlr: %v", a.err)
+		}
+		return a.r
+	case <-time.After(20 * time.Second):
+		t.Fatal("the syncup does not end")
+	}
+	return nil
+}
+
+// reuseBuilt fails the test unless reply is clean, namespace reuseIdx lies
+// over Y's gate, Y's namespace row is OK and X's gate is gone.
+func reuseBuilt(t *testing.T, h *harness, r *pb.SyncupCntlrReply) {
+	t.Helper()
+	x, y := reuseGates(h)
+	if code(r) != 0 {
+		t.Fatalf("reply %v", r.GetAgentReply())
+	}
+	if got := reuseOver(t, h); got != y {
+		t.Fatalf("nsid %d over %q, want Y's gate %s", reuseIdx, got, y)
+	}
+	ctaStatus(t, "Y's namespace", r.GetCntlrInfo().GetNsIdToNamespace()[reuseNsY],
+		pb.ResStatus_RES_STATUS_OK, pb.ResReason_RES_REASON_NONE)
+	if g := ctaGate(t, h, x); g != nil {
+		t.Fatalf("X's gate stays: %+v", g)
+	}
+}
+
+// A request that gives namespace X's index to a new namespace Y is built in
+// one pass, on a primary and on a standby: step 4 removes X's gate, which
+// the syncup dropped, by the sweep's rules (its namespace removed before
+// Y's is added), and Y's namespace stands over Y's gate.
+func TestHostsideReusedIndex(t *testing.T) {
+	const term = 5
+	for _, primary := range []bool{true, false} {
+		t.Run(fmt.Sprintf("primary %v", primary), func(t *testing.T) {
+			var h *harness
+			if primary {
+				h = ctaNew(t, term).harness
+				ctaUp(t, h, reuseReq(2, term, true, false))
+			} else {
+				h = ctaHarness(t)
+				if r := ctaSyncup(t, h, reuseReq(2, term, false, false)); code(r) != 0 {
+					t.Fatalf("X's reply %v", r.GetAgentReply())
+				}
+			}
+			x, _ := reuseGates(h)
+			if got := reuseOver(t, h); got != x {
+				t.Fatalf("nsid %d over %q, want X's gate %s", reuseIdx, got, x)
+			}
+			h.fake.ResetCalls()
+			r := ctaSyncup(t, h, reuseReq(3, term, primary, true))
+			reuseBuilt(t, h, r)
+			rm := reuseSeq(h, tgt.MethodNvmfSubsystemRemoveNs)
+			add := reuseSeq(h, tgt.MethodNvmfSubsystemAddNs)
+			if rm == 0 || add == 0 || rm > add {
+				t.Fatalf("remove_ns of nsid %d at %d, add_ns at %d: %v",
+					reuseIdx, rm, add, ctaMuts(h))
+			}
+		})
+	}
+}
+
+// A reused index whose old gate cannot go in the pass: Y's namespace row is
+// PENDING and X's gate a leftover, and Y is built once X's gate goes. (i)
+// X's gate holds IO (a suspend draining an IO in flight): nothing of X is
+// removed; the IO ended and the request sent again, Y is built. (ii) After
+// the agent's restart (no prompt set) X waits for its grace, and a pass
+// after common.OrphanGrace builds Y. (iii) X's IO ends between step 4 and
+// step 15 of one pass: the sweep removes X's gate, the reply is clean with
+// Y's row PENDING, the next read names Y's row, and a pass builds Y.
+func TestHostsideReusedIndexWaits(t *testing.T) {
+	wantWaits := func(t *testing.T, h *harness, r *pb.SyncupCntlrReply,
+		wantCode uint32) {
+		t.Helper()
+		x, _ := reuseGates(h)
+		if code(r) != wantCode {
+			t.Fatalf("reply %v, want code %d", r.GetAgentReply(), wantCode)
+		}
+		row := r.GetCntlrInfo().GetNsIdToNamespace()[reuseNsY]
+		if row.GetStatus() != pb.ResStatus_RES_STATUS_PENDING ||
+			!strings.Contains(row.GetDetails(), x) ||
+			!strings.Contains(row.GetDetails(), "its removal waits") {
+			t.Fatalf("Y's namespace row %v, want PENDING naming %s", row, x)
+		}
+	}
+	t.Run("the old gate holds IO", func(t *testing.T) {
+		h := ctaHarness(t)
+		ctaSyncup(t, h, reuseReq(2, 5, false, false))
+		x, _ := reuseGates(h)
+		ctaBase(t, h, x)
+		end := rdBusyGate(t, h, x, tgt.GateActionResume)
+		h.fake.ResetCalls()
+		r := reuseCutPolls(t, h, reuseReq(3, 5, false, true), x, nil)
+		wantWaits(t, h, r, common.ReplyCodeLeftover)
+		if !strings.Contains(r.GetAgentReply().GetDetails(), x) {
+			t.Errorf("the verdict %q does not name X's gate",
+				r.GetAgentReply().GetDetails())
+		}
+		if got := reuseOver(t, h); got != x || ctaGate(t, h, x) == nil {
+			t.Fatalf("nsid %d over %q: X removed while its gate holds IO",
+				reuseIdx, got)
+		}
+		for _, c := range h.fake.Mutations() {
+			if c.Method == tgt.MethodNvmfSubsystemRemoveNs ||
+				c.Method == tgt.MethodDnvGateDelete {
+				t.Fatalf("X touched: %s %s", c.Method, c.Params)
+			}
+		}
+		end()
+		reuseBuilt(t, h, ctaSyncup(t, h, reuseReq(3, 5, false, true)))
+	})
+	t.Run("the old gate's grace", func(t *testing.T) {
+		h := ctaHarness(t)
+		ctaSyncup(t, h, reuseReq(2, 5, false, false))
+		x, _ := reuseGates(h)
+		// Y's request is held while a listing of its pass does not answer:
+		// the pass removes nothing, X's gate stays, and Y's row waits.
+		h.fake.AddFault(tgtfake.Fault{Method: tgt.MethodBdevGetBdevs,
+			Times: 1, Code: -int(syscall.EIO),
+			Match: func(params json.RawMessage) bool {
+				return !strings.Contains(string(params), `"name"`)
+			}})
+		h.fake.ResetCalls()
+		r := h.syncupCntlr(reuseReq(3, 5, false, true))
+		if row := r.GetCntlrInfo().GetNsIdToNamespace()[reuseNsY]; row.GetStatus() !=
+			pb.ResStatus_RES_STATUS_PENDING {
+			t.Fatalf("Y's namespace row %v with a listing unanswered", row)
+		}
+		if got := reuseOver(t, h); got != x || ctaGate(t, h, x) == nil {
+			t.Fatalf("nsid %d over %q: X removed with a listing unanswered",
+				reuseIdx, got)
+		}
+		for _, c := range h.fake.Mutations() {
+			if c.Method == tgt.MethodNvmfSubsystemRemoveNs ||
+				c.Method == tgt.MethodDnvGateDelete {
+				t.Fatalf("X touched: %s %s", c.Method, c.Params)
+			}
+		}
+		// The agent restarts holding Y's request: its prompt set is gone, and
+		// X's gate waits for its grace from the new process's first sighting.
+		h.stop()
+		h = newHarness(t, harnessOpts{dir: h.dir, reuse: h.fake, noStart: true})
+		ctaClock(h)
+		h.start()
+		r = ctaSyncup(t, h, reuseReq(3, 5, false, true))
+		wantWaits(t, h, r, common.ReplyCodeLeftover)
+		if got := reuseOver(t, h); got != x || ctaGate(t, h, x) == nil {
+			t.Fatalf("nsid %d over %q: X removed within its grace",
+				reuseIdx, got)
+		}
+		h.clock.advance(common.OrphanGrace)
+		reuseBuilt(t, h, ctaSyncup(t, h, reuseReq(3, 5, false, true)))
+	})
+	t.Run("the old gate's IO ends within the pass", func(t *testing.T) {
+		h := ctaHarness(t)
+		ctaSyncup(t, h, reuseReq(2, 5, false, false))
+		x, _ := reuseGates(h)
+		ctaBase(t, h, x)
+		end := rdBusyGate(t, h, x, tgt.GateActionResume)
+		// The first listener read of the pass is step 4's, after the
+		// namespaces: it is held while the IO ends.
+		hold := tgtfake.NewHold()
+		t.Cleanup(hold.Release)
+		h.fake.AddFault(tgtfake.Fault{
+			Method: tgt.MethodNvmfSubsystemGetListeners, Times: 1, Hold: hold})
+		h.fake.ResetCalls()
+		r := reuseCutPolls(t, h, reuseReq(3, 5, false, true), x, func() {
+			select {
+			case <-hold.Reached():
+			case <-time.After(10 * time.Second):
+				t.Fatal("step 4 never read the listeners")
+			}
+			end()
+			hold.Release()
+		})
+		wantWaits(t, h, r, 0)
+		if got := reuseOver(t, h); got != "" || ctaGate(t, h, x) != nil {
+			t.Fatalf("nsid %d over %q, X's gate %v: the sweep kept X",
+				reuseIdx, got, ctaGate(t, h, x))
+		}
+		_, v := ctaRead(t, h)
+		if v.GetCode() == 0 ||
+			!strings.Contains(v.GetDetails(), nsResName(testNqn, reuseIdx)) {
+			t.Fatalf("the read %v does not name Y's namespace", v)
+		}
+		reuseBuilt(t, h, ctaSyncup(t, h, reuseReq(3, 5, false, true)))
+	})
+}
+
+// A namespace Y that carries the identity of namespace X, which the same
+// request drops (the gateway accepts X's identity once X is deleted), while
+// X's gate still carries the uuid (SPDK registers no second bdev of one
+// uuid): Y's gate row is PENDING, not a failed step's ERROR, and Y is built
+// once X's gate goes. (i) At X's index while X's gate holds IO: the reply's
+// code is that of X's leftover and nothing of X is removed; the IO ended
+// and the request sent again, Y is built. (ii) At another index while X's
+// gate is idle: step 15 removes X's gate, the reply is clean with Y's gate
+// row PENDING, the next read names Y's gate, and a pass builds Y.
+func TestHostsideReusedIdentityWaits(t *testing.T) {
+	// sameId is the request of Y at index idx with X's identity.
+	sameId := func(idx uint32) *pb.SyncupCntlrRequest {
+		req := reuseReq(3, 5, false, false)
+		ns := req.NqnToSubsystem[testNqn].NsList[0]
+		ns.NsId, ns.NsIdx = reuseNsY, idx
+		return req
+	}
+	wantPending := func(t *testing.T, h *harness, r *pb.SyncupCntlrReply,
+		wantCode uint32) {
+		t.Helper()
+		x, _ := reuseGates(h)
+		if code(r) != wantCode {
+			t.Fatalf("reply %v, want code %d", r.GetAgentReply(), wantCode)
+		}
+		row := r.GetCntlrInfo().GetNsIdToGate()[reuseNsY]
+		if row.GetStatus() != pb.ResStatus_RES_STATUS_PENDING ||
+			!strings.Contains(row.GetDetails(), x) ||
+			!strings.Contains(row.GetDetails(), "its removal waits") {
+			t.Fatalf("Y's gate row %v, want PENDING naming %s", row, x)
+		}
+	}
+	t.Run("at X's index while X's gate holds IO", func(t *testing.T) {
+		h := ctaHarness(t)
+		ctaSyncup(t, h, reuseReq(2, 5, false, false))
+		x, _ := reuseGates(h)
+		ctaBase(t, h, x)
+		end := rdBusyGate(t, h, x, tgt.GateActionResume)
+		h.fake.ResetCalls()
+		r := reuseCutPolls(t, h, sameId(reuseIdx), x, nil)
+		wantPending(t, h, r, common.ReplyCodeLeftover)
+		if got := reuseOver(t, h); got != x || ctaGate(t, h, x) == nil {
+			t.Fatalf("nsid %d over %q: X removed while its gate holds IO",
+				reuseIdx, got)
+		}
+		for _, c := range h.fake.Mutations() {
+			if c.Method == tgt.MethodNvmfSubsystemRemoveNs ||
+				c.Method == tgt.MethodDnvGateDelete {
+				t.Fatalf("X touched: %s %s", c.Method, c.Params)
+			}
+		}
+		end()
+		reuseBuilt(t, h, ctaSyncup(t, h, sameId(reuseIdx)))
+	})
+	t.Run("at another index while X's gate is idle", func(t *testing.T) {
+		h := ctaHarness(t)
+		ctaSyncup(t, h, reuseReq(2, 5, false, false))
+		x, y := reuseGates(h)
+		r := ctaSyncup(t, h, sameId(reuseIdx+1))
+		wantPending(t, h, r, 0)
+		if g := ctaGate(t, h, x); g != nil {
+			t.Fatalf("the sweep kept X's gate: %+v", g)
+		}
+		_, v := ctaRead(t, h)
+		if v.GetCode() == 0 || !strings.Contains(v.GetDetails(), y) {
+			t.Fatalf("the read %v does not name Y's gate", v)
+		}
+		r = ctaSyncup(t, h, sameId(reuseIdx+1))
+		if code(r) != 0 {
+			t.Fatalf("reply %v", r.GetAgentReply())
+		}
+		ctaStatus(t, "Y's namespace",
+			r.GetCntlrInfo().GetNsIdToNamespace()[reuseNsY],
+			pb.ResStatus_RES_STATUS_OK, pb.ResReason_RES_REASON_NONE)
+		if g := ctaGate(t, h, y); g == nil || !sameHex(g.UUID, hostsideUuid) {
+			t.Fatalf("Y's gate %+v, want X's uuid %s", g, hostsideUuid)
+		}
+	})
 }

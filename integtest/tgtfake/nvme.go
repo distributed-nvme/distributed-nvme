@@ -48,9 +48,9 @@ import (
 // same multipath_opts as the first path; else the attach is -EINVAL and the
 // new controller is detached.
 //
-// Simplified: nothing of fast_io_fail_timeout_sec or of IO queueing exists,
-// a PCIe drive is not locked against another fake of its Media, and the
-// attach answers at once.
+// Simplified: nothing of fast_io_fail_timeout_sec, of
+// fabrics_connect_timeout_us or of IO queueing exists, a PCIe drive is not
+// locked against another fake of its Media, and the attach answers at once.
 
 // The initiator's constants, as module/bdev/nvme and lib/nvme define them,
 // and the controller data of an SPDK target (lib/nvmf/ctrlr.c) and of the
@@ -381,7 +381,7 @@ func (p *nvmePath) medium(f *Fake, nsid uint32, op ioOp) (*Medium, error) {
 		return nil, errno(syscall.EIO)
 	}
 	if p.pcie() {
-		if f.nvmeDrive(p.trids[0].traddr) != p.drive {
+		if f.nvmeDrive(p.trids[0].traddr) != p.drive || op == ioRead && p.drive.readsFail() {
 			return nil, errno(syscall.EIO)
 		}
 		return p.drive.Medium(), nil

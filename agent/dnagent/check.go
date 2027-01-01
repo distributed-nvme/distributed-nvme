@@ -65,31 +65,14 @@ func (s *DnAgentServer) GetDnInfo(
 }
 
 // diskIoStat (DN47) reads the disk bdev's counters at the call, holding no
-// lock.
+// lock (agent.ReadBdevIoStat).
 func (s *DnAgentServer) diskIoStat(
 	ctx context.Context,
 	st *dnState,
 ) *pb.BdevIoStat {
 	req := st.req.Load()
 	name := s.idsOf(req.GetClusterId(), req.GetDnId()).diskBdev()
-	out := &pb.BdevIoStat{BdevName: name}
-	stat, err := s.tgt.BdevGetIostat(ctx, name)
-	if err != nil {
-		out.ReadError = agent.CutIoStatError(err.Error())
-		return out
-	}
-	for _, b := range stat.Bdevs {
-		if b.Name != name {
-			continue
-		}
-		out.BytesRead, out.NumReadOps = b.BytesRead, b.NumReadOps
-		out.BytesWritten, out.NumWriteOps = b.BytesWritten, b.NumWriteOps
-		out.BytesUnmapped, out.NumUnmapOps = b.BytesUnmapped, b.NumUnmapOps
-		out.TickRate = stat.TickRate
-		return out
-	}
-	out.ReadError = agent.CutIoStatError("bdev_get_iostat lists no " + name)
-	return out
+	return agent.ReadBdevIoStat(ctx, s.tgt, name)
 }
 
 // GetSideInfo answers from the side's latest observation.

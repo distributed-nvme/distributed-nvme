@@ -430,6 +430,15 @@ struct spdk_io_channel *spdk_lvol_get_io_channel(struct spdk_lvol *lvol);
 /**
  * Load lvolstore from the given blobstore device.
  *
+ * Besides the errors of the blobstore's load (-EILSEQ for a device without a valid blobstore,
+ * -ENXIO for a blobstore of another bstype), cb_fn gets -EILSEQ when the blobstore names no super
+ * blob or the super blob has no uuid: a create of the lvolstore that never completed, which holds
+ * no lvol. It gets -ENODEV when the super blob does not open, whatever the open's errno, or does
+ * not close; -EINVAL for a uuid of the wrong length or one that does not parse, and for a name
+ * that is absent or too long; -EEXIST when a loaded lvolstore has the name. A load that fails
+ * after the blobstore loaded abandons the blobstore before it unloads it, so that it writes
+ * nothing to the device.
+ *
  * \param bs_dev Pointer to the blobstore device.
  * \param cb_fn Completion callback.
  * \param cb_arg Completion callback custom arguments.

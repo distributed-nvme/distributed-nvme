@@ -3,7 +3,8 @@
 """Unit tests of dnvlab.goagents against an in-process gRPC server that plays the two agent
 services by method path (no Go agent, no SPDK): calls, errors and check streams; the rows of a
 reply; the replies read back into the record (formatted, provisioned, the relayed fences,
-created flags, leg states and roles, the forced-start mark, lineage entries, clone detach);
+created flags, leg states and roles, the forced-start mark, lineage entries, a clone's
+parented and detach);
 and the procedures (sync_dn, sync_cn, fence_round, wait_cntlr, clone chunks, has-data, the
 inspect)."""
 
@@ -52,9 +53,12 @@ class FakeAgents:
         self.slot = {}              # leg id -> slot state of the running mirrors
         self.chunks = {}            # (cn, sp, cntlr, clone) -> {(slice, bm): bytes}
         self.detached = set()
+        self.parented = set()       # clone ids the primary reports parented
         self.check_rounds = 0
         self.served_after = 0       # CheckCntlr rounds before term_served
         self.forced = False
+        self.forced_term = {}       # grp id -> the term the primary reports it force-started at
+        self.stopped = False        # no mirror listed (stopped, deleted, or not started)
         self.impl = {}
         self.server = grpc.server(futures.ThreadPoolExecutor(max_workers=16))
         handlers = {}
@@ -135,6 +139,10 @@ class FakeAgents:
             info.slice_id_to_store[sid].CopyFrom(S.ResInfo(res_name='store', status=OK))
             info.slice_id_to_store_info[sid].CopyFrom(S.StoreInfo(total_data_clusters=10))
             for g in list(s.meta_grp_list) + list(s.data_grp_list):
+                if g.grp_id in self.forced_term:
+                    info.grp_id_to_forced_term[g.grp_id] = self.forced_term[g.grp_id]
+                if self.stopped:
+                    continue
                 mi = info.grp_id_to_mirror_info[g.grp_id]
                 mi.state = RUNNING
                 mi.term = req.term
@@ -152,6 +160,7 @@ class FakeAgents:
                     S.ResInfo(res_name='lvol', status=OK))
         for c in req.clone_list:
             info.clone_id_to_clone_info[c.clone_id].detached = c.clone_id in self.detached
+            info.clone_id_to_clone_info[c.clone_id].parented = c.clone_id in self.parented
         info.term_served = req.term
         return info
 
@@ -520,12 +529,59 @@ class Cn(Base):
         self.assertNotIn(new.id, [lg.id for lg in self.g.legs])
 
     def test_forced_mark_dropped(self):
-        self.r.confirm_forced_start(self.p, self.g, [self.g.legs[0].id])
+        """A mark is dropped once the primary reports the forced start at its term
+        (CntlrInfo.grp_id_to_forced_term), whatever the mirror's forced flag says and whether or
+        not the mirror runs; never from the flag alone, nor from another term."""
+        term = self.r.confirm_forced_start(self.p, self.g, [self.g.legs[0].id])
         ga.sync_cntlr(self.w, self.p, 'cn_a')
         self.assertIsNotNone(self.g.force)          # not forced yet
         self.fa.forced = True
         ga.sync_cntlr(self.w, self.p, 'cn_a')
+        self.assertIsNotNone(self.g.force)          # the flag alone: no report of the start
+        self.fa.forced_term[self.g.id] = term - 1
+        ga.sync_cntlr(self.w, self.p, 'cn_a')
+        self.assertIsNotNone(self.g.force)          # an earlier forced start's term
+        self.fa.forced = False
+        self.fa.forced_term[self.g.id] = term
+        ga.sync_cntlr(self.w, self.p, 'cn_a')
+        self.assertIsNone(self.g.force)             # reported, the mirror not forced
+
+    def test_forced_mark_dropped_with_no_mirror(self):
+        term = self.r.confirm_forced_start(self.p, self.g, [self.g.legs[0].id])
+        self.fa.stopped = True
+        self.fa.forced_term[self.g.id] = term
+        ga.sync_cntlr(self.w, self.p, 'cn_a')
         self.assertIsNone(self.g.force)
+
+    def test_forced_term_recorded(self):
+        """The group's forced_term is raised from the primary's report, mark or not, never
+        lowered, never above the pool's term, and handed to the next request."""
+        relay = ga.relay_of(self.w)
+        self.r.promote(self.p, 'cn_a')
+        self.r.promote(self.p, 'cn_a')
+        self.assertEqual(self.g.forced_term, 0)
+        self.fa.forced_term[self.g.id] = self.p.term + 1
+        ga.sync_cntlr(self.w, self.p, 'cn_a')
+        self.assertEqual(self.g.forced_term, 0)     # no forced start of this pool gave it
+        self.fa.forced_term[self.g.id] = self.p.term
+        self.fa.stopped = True
+        ga.sync_cntlr(self.w, self.p, 'cn_a')
+        self.assertEqual(self.g.forced_term, self.p.term)
+        top = self.p.term
+        self.fa.forced_term[self.g.id] = top - 1
+        ga.sync_cntlr(self.w, self.p, 'cn_a')
+        self.assertEqual(self.g.forced_term, top)   # never lowered
+        del self.fa.forced_term[self.g.id]
+        ga.sync_cntlr(self.w, self.p, 'cn_a')
+        self.assertEqual(self.g.forced_term, top)
+        req = pbconv.syncup_cntlr(self.r, self.p, 'cn_a', relay)
+        grp = req.id_to_slice[names.hex16(self.p.slices[0].id)].data_grp_list[0]
+        self.assertEqual(grp.forced_term, top)
+        b = self.r.cntlr(self.p, 'cn_b')
+        rev = self.r.revision
+        self.fa.forced_term[self.g.id] = top + 5
+        ga.sync_cntlr(self.w, self.p, b)            # a standby's report writes nothing
+        self.assertEqual((self.g.forced_term, self.r.revision), (top, rev))
 
     def test_lineage_entry_dropped(self):
         lid = self.g.legs[1].id
@@ -629,6 +685,40 @@ class Clones(Base):
         self.assertEqual(len([1 for n, _q in self.fa.calls if n == 'PushCloneBitmap']), pushes)
         self.assertTrue(self.r.volume_created(self.r.volume(self.dst, c.id)))
         self.assertTrue(self.r.is_clone_destination(self.dst, c.id))
+        self.fa.detached.add(c.id)
+        ga.sync_cn(self.w, 'cn_b')
+        self.assertFalse(self.r.is_clone_destination(self.dst, c.id))
+
+    def test_parented_from_the_report(self):
+        """The scripted worker marks a clone parented once the primary's report shows it (one
+        record change), never for a clone latched for deletion; the next request carries it."""
+        c = self.r.add_clone(self.dst, 'c1', self.src, self.x.id, {'0': [[0, 3]]})
+        ga.sync_cn(self.w, 'cn_b')
+        self.assertFalse(self.r.volume(self.dst, c.id).clone['parented'])
+        self.fa.parented.add(c.id)
+        rev = self.dst.revision
+        ga.sync_cn(self.w, 'cn_b')
+        self.assertTrue(self.r.volume(self.dst, c.id).clone['parented'])
+        self.assertEqual(self.dst.revision, rev + 1)
+        sent = [q for n, q in self.fa.calls if n == 'SyncupCntlr' and q.cntlr.primary]
+        self.assertTrue(sent[-1].clone_list[0].parented)
+        d = self.r.add_clone(self.dst, 'c2', self.src, self.x.id, {'0': [[0, 3]]})
+        self.r.latch_clone(self.dst, d.id)
+        self.fa.parented.add(d.id)
+        ga.sync_cn(self.w, 'cn_b')
+        self.assertFalse(self.r.volume(self.dst, d.id).clone['parented'])
+        self.assertTrue(self.r.is_clone_destination(self.dst, d.id))
+
+    def test_deleting_clone_gets_no_chunk(self):
+        """A clone latched for deletion is in the requests, deleting, and in no chunk push
+        plan; the report of its detach drops it."""
+        c = self.r.add_clone(self.dst, 'c1', self.src, self.x.id, {'0': [[0, 3]]})
+        self.r.latch_clone(self.dst, c.id)
+        ga.sync_cn(self.w, 'cn_b')
+        self.assertEqual(len([1 for n, _q in self.fa.calls if n == 'PushCloneBitmap']), 0)
+        sent = [q for n, q in self.fa.calls if n == 'SyncupCntlr' and q.cntlr.primary]
+        self.assertEqual([(y.clone_id, y.deleting) for y in sent[-1].clone_list],
+                         [(c.id, True)])
         self.fa.detached.add(c.id)
         ga.sync_cn(self.w, 'cn_b')
         self.assertFalse(self.r.is_clone_destination(self.dst, c.id))

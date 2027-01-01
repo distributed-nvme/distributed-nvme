@@ -301,17 +301,20 @@ func (s *Server) CreateTransfer(
 // namespace back to the optimized state (the abort path of architecture.md,
 // Transfer + clone = cross-SP live migration).
 //
-// Either way the call is refused while a clone of this cluster copies from
-// the transfer and is not latched, its `deleting` unset (FAILED_PRECONDITION,
-// naming the clone): the transfer is that clone's source, and the clusters
-// its copy has not reached yet would read errors with no way back. The worker
-// latches a clone once its copy is whole, and DeleteClone latches one at
-// once, with force for a copy the operator abandons, so the abort deletes
-// the clone first. No record links a transfer to its clones, so they come
-// from one range over the cluster's clone records before the deciding STM
-// (transferClone), and the STM re-plans when the pool's revision moved since
-// the planning read (GW9): a clone created since bumped it (CreateClone's
-// bumpCloneSrcPool).
+// Either way the call is refused while a clone record of this cluster names
+// the transfer as its source, `deleting` or not (FAILED_PRECONDITION, naming
+// the clone): until the primary of the clone's pool has detached the
+// clone's volume from the source, the clusters its copy has not reached yet
+// read the source, and they would read errors with no way back. The worker
+// removes a clone's record only after the primary reports that detach, or
+// once the clone's volume is deleted (dnv-worker.md CLD14), so
+// the abort deletes the clone first (DeleteClone, with force for a copy the
+// operator abandons) and waits until GetClone answers NOT_FOUND. No record
+// links a transfer to its clones, so they come from one range over the
+// cluster's clone records before the deciding STM (transferClone), and the
+// STM re-plans when the pool's revision moved since the planning read (GW9):
+// a clone created since bumped it (CreateClone's bumpCloneSrcPool), and so
+// did the drain's final step of one that went (model.FinishCloneDelete).
 //
 // A missing origin subsystem or ns_idx on the finalize path is skipped, not an
 // error (GW16): the transfer is being deleted either way, and the RPC must not
@@ -398,7 +401,7 @@ type xferDeletePlan struct {
 // planDeleteTransfer is DeleteTransfer's planning read: the pool opened as
 // the STM opens it and the transfer resolved, so a deleting pool, a stale
 // token and an unknown transfer are refused first; then the refusal of a
-// clone that copies from the transfer and is not latched (transferClone).
+// clone record that names the transfer as its source (transferClone).
 func planDeleteTransfer(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -434,7 +437,8 @@ func planDeleteTransfer(
 		return xferDeletePlan{}, errPrecondition(
 			"transfer %q is the source of clone %q of %s, "+
 				"which is not detached: delete the clone first "+
-				"(DeleteClone, with force to abandon its copy)",
+				"(DeleteClone, with force to abandon its copy) and wait "+
+				"until GetClone answers NOT_FOUND",
 			req.GetXferName(), clone.name, poolLabel(ctx, cli, cid,
 				clone.spId))
 	}
@@ -443,8 +447,11 @@ func planDeleteTransfer(
 
 // transferClone is the first clone of the cluster cid, by one range over
 // its clone records, that copies from the transfer xferId of the pool spId
-// (cloneXferOf) and is not latched, its `deleting` unset; false when none
-// does.
+// (cloneXferOf), `deleting` or not; false when none does. A clone record
+// goes only by the worker's drain, which runs once the primary reports the
+// clone's volume detached from its source or once its pool does not hold
+// that volume (dnv-worker.md CLD14), so a record that names the transfer is
+// a clone that may still read it.
 func transferClone(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -458,8 +465,7 @@ func transferClone(
 	}
 	for _, found := range clones {
 		srcId, srcXfer, ok := cloneXferOf(cid, found.clone)
-		if ok && srcId == spId && srcXfer == xferId &&
-			!found.clone.GetDeleting() {
+		if ok && srcId == spId && srcXfer == xferId {
 			return found, true, nil
 		}
 	}

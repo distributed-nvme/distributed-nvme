@@ -1,8 +1,12 @@
 package dnagent
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/distributed-nvme/distributed-nvme/agent/tgt"
@@ -284,5 +288,80 @@ func TestLostFilesUnconnectedTakeTheFence(t *testing.T) {
 	}
 	if m := h.mutationsSince(mark); len(m) > 0 {
 		t.Errorf("the adoption changed %v", m)
+	}
+}
+
+// A fence record whose bytes do not decode stops the pool's fence on the
+// disk node: a SyncupSide of a new term admits no host and removes none,
+// writes nothing over the file, and its export row reads error with a text
+// that names the file and the step by hand; a read gives the same row. Once
+// the file is gone, the next SyncupSide begins the fence.
+func TestFenceRecordThatDoesNotDecode(t *testing.T) {
+	h := newHarness(t, harnessOpts{})
+	h.ready(1, 1)
+	path := h.srv.nf.LocalFencePath(testCluster, h.dn, testSp)
+	bad := []byte("not a fence record")
+	h.writeStoreFile(filepathBase(path), bad)
+	mark := h.callMark()
+	reply := h.syncupSide(h.sideReq(1, true, 0, 2), common.ReplyCodeLeftover)
+	_, err := h.srv.loadFence(context.Background(), h.ids(), testSp)
+	if err == nil {
+		t.Fatal("the record loads")
+	}
+	const remedy = "; the node admits and removes no host of the pool " +
+		"until the file is moved aside by hand"
+	text := err.Error()
+	if !errors.Is(err, common.ErrProtoDecode) ||
+		!strings.Contains(text, path) || !strings.HasSuffix(text, remedy) {
+		t.Errorf("the load's error: %v", err)
+	}
+	// The row holds the load's error cut to the row text cap: the
+	// harness's store lies under TMPDIR, of any length, so the row is
+	// held to the cut text, and the cut to keeping the file's path whole
+	// at the disk node unit's store folder and the remedy whole at the end.
+	row := reply.GetSideInfo().GetExportInfo()
+	if row.GetStatus() != pb.ResStatus_RES_STATUS_ERROR ||
+		row.GetDetails() != common.CutRowText(text) {
+		t.Errorf("the export row: %v", row)
+	}
+	shipped := common.NewNameFmt("/var/lib/dnv-dn-0").LocalFencePath(
+		testCluster, h.dn, testSp)
+	cut := common.CutRowText(strings.Replace(text, path, shipped, 1))
+	if !strings.Contains(cut, shipped) || !strings.HasSuffix(cut, remedy) {
+		t.Errorf("the row at the disk node unit's store folder: %s", cut)
+	}
+	for _, m := range h.mutationsSince(mark) {
+		if m == tgt.MethodNvmfSubsystemAddHost ||
+			m == tgt.MethodNvmfSubsystemRemoveHost {
+			t.Errorf("the fence went on with an unreadable record: %v",
+				h.mutationsSince(mark))
+			break
+		}
+	}
+	if !slices.Equal(hostsOf(h.sub(1)), []string{hostNqn(1)}) {
+		t.Errorf("hosts %v", hostsOf(h.sub(1)))
+	}
+	if data, err := os.ReadFile(path); err != nil ||
+		!bytes.Equal(data, bad) {
+		t.Errorf("the record's file changed: %q %v", data, err)
+	}
+	read := h.readSide(1).GetSideInfo().GetExportInfo()
+	if read.GetStatus() != row.GetStatus() ||
+		read.GetDetails() != row.GetDetails() {
+		t.Errorf("the read's export row %v, the converge's %v", read, row)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	mark = h.callMark()
+	h.syncupSide(h.sideReq(1, true, 0, 2), 0)
+	if m := h.mutationsSince(mark); !slices.Contains(m,
+		tgt.MethodNvmfSubsystemRemoveHost) ||
+		!slices.Contains(m, tgt.MethodNvmfSubsystemAddHost) {
+		t.Errorf("the fence was not begun: %v", m)
+	}
+	if rec := h.fenceRec(); rec.GetTerm() != 2 || !rec.GetConfirmed() ||
+		!slices.Equal(hostsOf(h.sub(1)), []string{hostNqn(2)}) {
+		t.Errorf("record %v, hosts %v", rec, hostsOf(h.sub(1)))
 	}
 }

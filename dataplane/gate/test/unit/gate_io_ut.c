@@ -2,8 +2,8 @@
  * Copyright (c) 2026 dnv authors
  *
  * Unit test of the IO side of dnv_gate (gate/design/DESIGN.md 11, rows 1 to
- * 10, 5a, 5b and 5c): module/dnv_gate.c, dnv_gate_io.c and dnv_gate_rpc.c,
- * #included, on SPDK's simulated threads:
+ * 10, 5a, 5b, 5c, 24 and 27): module/dnv_gate.c, dnv_gate_io.c and
+ * dnv_gate_rpc.c, #included, on SPDK's simulated threads:
  *
  *   thread 0      the app thread (the gate thread): the module's calls, the
  *                 gate poller, walk ends;
@@ -1176,6 +1176,345 @@ test_age_cap(void)
 	io_teardown();
 }
 
+/* Set the gate's hold on no-space, with a hold deadline when ms is not 0
+ * and a queue limit when limit is not 0. */
+static void
+ns_opts(bool on, uint32_t ms, uint32_t limit)
+{
+	struct dnv_gate_opts o = { .has_hold_on_no_space = true, .hold_on_no_space = on,
+		       .has_hold_deadline_ms = ms != 0, .hold_deadline_ms = ms,
+		       .has_queue_limit = limit != 0, .queue_limit = limit
+	};
+	struct ut_res r = {};
+
+	set_thread(0);
+	dnv_gate_set_options("g0", &o, ut_cb, &r);
+	poll_threads();
+	CU_ASSERT(r.done == 1 && r.rc == 0);
+}
+
+/* Row 24: the hold on no-space. */
+static void
+test_no_space_hold(void)
+{
+	struct spdk_bdev_io *b[8];
+	struct ut_res r;
+	uint64_t deadline;
+	int i;
+
+	/* Off (the default): no-space passes up, hold on error on or not. */
+	io_setup(true);
+	CU_ASSERT(!g_g->hold_on_no_space && !gch(1)->pub.hold_on_no_space);
+	b[0] = ut_io(1, SPDK_BDEV_IO_TYPE_WRITE, 0, 1);
+	b[1] = ut_io(2, SPDK_BDEV_IO_TYPE_WRITE, 1, 1);
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_NVME_ERROR, 0, SPDK_NVME_SC_CAPACITY_EXCEEDED);
+	fio_complete(fio_of(b[1]), SPDK_BDEV_IO_STATUS_AIO_ERROR, -ENOSPC, 0);
+	CU_ASSERT(host_st(b[0]) == ST_CAP);
+	CU_ASSERT(host_of(b[1])->status == SPDK_BDEV_IO_STATUS_AIO_ERROR);
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds_no_space) == 0);
+	free_ios(b, 2);
+
+	/* On: a write that answers 0/0x81 holds the gate, reason no_space,
+	 * fail status 0/0x81; it and a later read of another thread queue. */
+	ns_opts(true, 0, 0);
+	CU_ASSERT(g_g->hold_on_no_space && gch(2)->pub.hold_on_no_space);
+	b[0] = ut_io(1, SPDK_BDEV_IO_TYPE_WRITE, 10, 2);
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_NVME_ERROR, 0, SPDK_NVME_SC_CAPACITY_EXCEEDED);
+	CU_ASSERT(!host_done(b[0]) && gch(1)->self_hold);
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_HELD && g_g->hold.active);
+	CU_ASSERT(g_g->hold.reason == DNV_GATE_REASON_NO_SPACE);
+	CU_ASSERT(g_g->hold.action == DNV_GATE_ACTION_FAIL && g_g->hold.fail_st == ST_CAP);
+	CU_ASSERT(g_g->hold.error.valid && g_g->hold.error.sct == 0 &&
+		  g_g->hold.error.sc == SPDK_NVME_SC_CAPACITY_EXCEEDED);
+	CU_ASSERT(g_g->hold.error.offset_blocks == 10 && g_g->hold.error.num_blocks == 2);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds_no_space) == 1);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds) == 0);
+	CU_ASSERT(gch(2)->pub.admit == DNV_GATE_ADMIT_QUEUE && gch(2)->pub.over_st == ST_CAP);
+	b[1] = ut_io(2, SPDK_BDEV_IO_TYPE_READ, 20, 1);
+	CU_ASSERT(!host_done(b[1]) && fio_of(b[1]) == NULL);
+	CU_ASSERT(dnv_gate_queued(g_g) == 2);
+	/* The resume sends the write to the base before the read. */
+	g_nlog = 0;
+	CU_ASSERT(ut_resume("g0", NULL, -1, &r) == 0);
+	CU_ASSERT(r.ans.replayed == 2);
+	CU_ASSERT(g_nlog == 2 && g_log[0] == b[0] && g_log[1] == b[1]);
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE && !g_g->hold.active && !gch(1)->self_hold);
+	CU_ASSERT(fio_ok_all() == 2);
+	CU_ASSERT(host_of(b[0])->status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(host_of(b[1])->status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	free_ios(b, 2);
+
+	/* AIO -ENOSPC the same; no resume: at the deadline both fail with
+	 * 0/0x81, the gate is active in its mode, set by no deadline, on its
+	 * base, and a new write reaches the base. */
+	ns_opts(true, 100, 0);
+	b[0] = ut_io(1, SPDK_BDEV_IO_TYPE_WRITE, 30, 1);
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_AIO_ERROR, -ENOSPC, 0);
+	CU_ASSERT(!host_done(b[0]));
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_HELD && g_g->hold.reason == DNV_GATE_REASON_NO_SPACE);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds_no_space) == 2);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds) == 0);
+	b[1] = ut_io(3, SPDK_BDEV_IO_TYPE_READ, 40, 1);
+	CU_ASSERT(!host_done(b[1]));
+	ut_wait_ms(110);
+	CU_ASSERT(host_st(b[0]) == ST_CAP && host_st(b[1]) == ST_CAP);
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE && !g_g->hold.active);
+	CU_ASSERT(g_g->mode == DNV_GATE_MODE_PASS && !g_g->mode_by_deadline);
+	CU_ASSERT(g_g->base != NULL && g_b0->opens == 1 && g_b0->claim != NULL);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.failed_deadline) == 2);
+	CU_ASSERT(!gch(1)->self_hold && gch(1)->pub.admit == DNV_GATE_ADMIT_PASS);
+	b[2] = ut_io(1, SPDK_BDEV_IO_TYPE_WRITE, 50, 1);
+	SPDK_CU_ASSERT_FATAL(fio_of(b[2]) != NULL);
+	fio_ok(fio_of(b[2]));
+	CU_ASSERT(host_of(b[2])->status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	free_ios(b, 3);
+
+	/* An IO in flight that fails with FAILED during a hold on no-space turns
+	 * it into a hold on error, its deadline kept: at it the queue fails with
+	 * 3/hold_sc and the mode is fail_all by the deadline. */
+	b[0] = ut_io(1, SPDK_BDEV_IO_TYPE_WRITE, 60, 1);
+	b[1] = ut_io(2, SPDK_BDEV_IO_TYPE_WRITE, 61, 1);
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_NVME_ERROR, 0, SPDK_NVME_SC_CAPACITY_EXCEEDED);
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_HELD && g_g->hold.reason == DNV_GATE_REASON_NO_SPACE);
+	deadline = g_g->hold.deadline;
+	ut_wait_ms(50);
+	fio_complete(fio_of(b[1]), SPDK_BDEV_IO_STATUS_FAILED, 0, 0);
+	CU_ASSERT(!host_done(b[1]));
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_HELD && g_g->hold.reason == DNV_GATE_REASON_ERROR);
+	CU_ASSERT(g_g->hold.fail_st == ST_ANA && g_g->hold.deadline == deadline);
+	CU_ASSERT(g_g->hold.error.valid && g_g->hold.error.count == 1 &&
+		  g_g->hold.error.status == SPDK_BDEV_IO_STATUS_FAILED);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds) == 1);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds_no_space) == 3);
+	CU_ASSERT(gch(3)->pub.over_st == ST_ANA);
+	ut_wait_ms(60);
+	CU_ASSERT(host_st(b[0]) == ST_ANA && host_st(b[1]) == ST_ANA);
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE && g_g->mode == DNV_GATE_MODE_FAIL_ALL &&
+		  g_g->mode_by_deadline);
+	CU_ASSERT(ut_set_mode("g0", DNV_GATE_MODE_PASS, 0) == 0);
+	free_ios(b, 2);
+
+	/* A 0/0x81 during a hold on error queues; the hold stays one on error. */
+	b[0] = ut_io(1, SPDK_BDEV_IO_TYPE_WRITE, 70, 1);
+	b[1] = ut_io(2, SPDK_BDEV_IO_TYPE_WRITE, 71, 1);
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_FAILED, 0, 0);
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_HELD && g_g->hold.reason == DNV_GATE_REASON_ERROR);
+	fio_complete(fio_of(b[1]), SPDK_BDEV_IO_STATUS_NVME_ERROR, 0, SPDK_NVME_SC_CAPACITY_EXCEEDED);
+	CU_ASSERT(!host_done(b[1]));
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_HELD && g_g->hold.reason == DNV_GATE_REASON_ERROR);
+	CU_ASSERT(g_g->hold.fail_st == ST_ANA && g_g->hold.error.count == 2);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds) == 2);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds_no_space) == 3);
+	CU_ASSERT(ut_resume("g0", NULL, -1, &r) == 0);
+	CU_ASSERT(r.ans.replayed == 2);
+	CU_ASSERT(fio_ok_all() == 2);
+	free_ios(b, 2);
+
+	/* set_mode fail_writes while a write is at the base, which then answers
+	 * 0/0x81: the mode's status, no hold. */
+	b[0] = ut_io(1, SPDK_BDEV_IO_TYPE_WRITE, 80, 1);
+	CU_ASSERT(ut_set_mode("g0", DNV_GATE_MODE_FAIL_WRITES, ST_IDE) == 0);
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_NVME_ERROR, 0, SPDK_NVME_SC_CAPACITY_EXCEEDED);
+	CU_ASSERT(host_st(b[0]) == ST_IDE);
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds_no_space) == 3);
+	CU_ASSERT(ut_set_mode("g0", DNV_GATE_MODE_PASS, 0) == 0);
+	free_ios(b, 1);
+
+	/* Off again: 0/0x81 passes up at once. */
+	ns_opts(false, 0, 0);
+	b[0] = ut_io(2, SPDK_BDEV_IO_TYPE_WRITE, 90, 1);
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_NVME_ERROR, 0, SPDK_NVME_SC_CAPACITY_EXCEEDED);
+	CU_ASSERT(host_st(b[0]) == ST_CAP);
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds_no_space) == 3);
+	free_ios(b, 1);
+	io_teardown();
+
+	/* After a release (hold_ok clear) a 0/0x81 gets the base's status. */
+	io_setup(true);
+	ns_opts(true, 0, 0);
+	b[0] = ut_io(1, SPDK_BDEV_IO_TYPE_WRITE, 0, 1);
+	CU_ASSERT(ut_suspend("g0", 100, DNV_GATE_ACTION_FAIL, ST_ANA, &r) == 1);
+	ut_wait_ms(110);
+	CU_ASSERT(r.done == 1 && r.rc == -ETIMEDOUT);
+	CU_ASSERT(g_g->state == DNV_GATE_RELEASING);
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_NVME_ERROR, 0, SPDK_NVME_SC_CAPACITY_EXCEEDED);
+	CU_ASSERT(host_st(b[0]) == ST_CAP);
+	CU_ASSERT(!gch(1)->self_hold && dnv_gate_queued(g_g) == 0);
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_NO_BASE);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds_no_space) == 0);
+	free_ios(b, 1);
+	io_teardown();
+
+	/* Over the queue limit during a hold on no-space: 0/0x81 at once. A
+	 * resume whose replayed write answers 0/0x81 again after R3 visited its
+	 * channel, the resume still running: held on no-space again. The age
+	 * cap still fails that write 3/0x02 20 s after its arrival. */
+	io_setup(true);
+	ns_opts(true, 19000, 2);
+	b[0] = ut_io(1, SPDK_BDEV_IO_TYPE_WRITE, 0, 1);
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_NVME_ERROR, 0, SPDK_NVME_SC_CAPACITY_EXCEEDED);
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_HELD && g_g->hold.reason == DNV_GATE_REASON_NO_SPACE);
+	b[1] = ut_io(2, SPDK_BDEV_IO_TYPE_WRITE, 1, 1);
+	b[2] = ut_io(3, SPDK_BDEV_IO_TYPE_WRITE, 2, 1);
+	CU_ASSERT(!host_done(b[1]));
+	CU_ASSERT(host_st(b[2]) == ST_CAP);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.overflowed) == 1);
+	ut_wait_ms(15000);
+	CU_ASSERT(!host_done(b[0]) && !host_done(b[1]));
+	memset(&r, 0, sizeof(r));
+	set_thread(0);
+	dnv_gate_resume("g0", NULL, -1, ut_cb, &r);
+	for (i = 0; i < 100 && (gch(1)->replaying || gch(1)->r1_gen == 0 || fio_of(b[0]) == NULL);
+	     i++) {
+		poll_thread_times(0, 1);
+		poll_thread_times(1, 1);
+		poll_thread_times(2, 1);
+		poll_thread_times(3, 1);
+	}
+	CU_ASSERT(!gch(1)->replaying && fio_of(b[0]) != NULL);
+	CU_ASSERT(r.done == 0 && g_g->state == DNV_GATE_RESUMING);
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_NVME_ERROR, 0, SPDK_NVME_SC_CAPACITY_EXCEEDED);
+	CU_ASSERT(!host_done(b[0]));
+	poll_threads();
+	CU_ASSERT(r.done == 1 && r.rc == 0);
+	CU_ASSERT(g_g->state == DNV_GATE_HELD && g_g->hold.reason == DNV_GATE_REASON_NO_SPACE);
+	CU_ASSERT(g_g->hold.fail_st == ST_CAP);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds_no_space) == 2);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds) == 0);
+	SPDK_CU_ASSERT_FATAL(fio_of(b[1]) != NULL);
+	fio_ok(fio_of(b[1]));
+	CU_ASSERT(host_of(b[1])->status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	ut_wait_ms(4800);
+	CU_ASSERT(!host_done(b[0]));
+	ut_wait_ms(300);
+	CU_ASSERT(host_st(b[0]) == ST_ANA);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.failed_age) == 1);
+	CU_ASSERT(ut_resume("g0", NULL, -1, &r) == 0);
+	CU_ASSERT(r.ans.replayed == 0);
+	free_ios(b, 3);
+	io_teardown();
+}
+
+/* Row 27: a base error whose hold message cannot be allocated. The IO
+ * queues and its channel holds; the channel keeps the message and its age
+ * poller sends it again once memory is back, while the channel holds IO. */
+static void
+test_hold_message_retry(void)
+{
+	struct spdk_bdev_io *b[4];
+	struct ut_res r;
+	int i;
+
+	io_setup(true);
+	b[0] = ut_io(1, SPDK_BDEV_IO_TYPE_WRITE, 100, 8);
+	b[1] = ut_io(2, SPDK_BDEV_IO_TYPE_WRITE, 200, 8);
+	g_dnv_gate_ut_alloc_fail = INT_MAX;
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_FAILED, 0, 0);
+	CU_ASSERT(!host_done(b[0]) && gch(1)->self_hold && dnv_gate_queued(g_g) == 1);
+	CU_ASSERT(gch(1)->hold_unsent);
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE && !g_g->hold.active);
+	/* Later IO of that channel queue behind it; another channel passes. */
+	b[2] = ut_io(1, SPDK_BDEV_IO_TYPE_READ, 0, 1);
+	CU_ASSERT(!host_done(b[2]) && fio_of(b[2]) == NULL);
+	/* Still no memory: the age poller's tries fail, the message stays. */
+	ut_wait_ms(200);
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE && gch(1)->hold_unsent);
+	CU_ASSERT(!host_done(b[0]) && !host_done(b[2]));
+	/* Memory back: within one period of the age poller the gate holds,
+	 * with the error the channel kept. */
+	g_dnv_gate_ut_alloc_fail = 0;
+	ut_wait_ms(100);
+	CU_ASSERT(g_g->state == DNV_GATE_HELD && g_g->hold.reason == DNV_GATE_REASON_ERROR);
+	CU_ASSERT(!gch(1)->hold_unsent);
+	CU_ASSERT(g_g->hold.error.valid && g_g->hold.error.offset_blocks == 100 &&
+		  g_g->hold.error.num_blocks == 8 && g_g->hold.error.count == 1);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds) == 1);
+	fio_ok(fio_of(b[1]));
+	CU_ASSERT(host_of(b[1])->status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	/* The resume replays the failed IO, then the later one. */
+	g_nlog = 0;
+	CU_ASSERT(ut_resume("g0", NULL, -1, &r) == 0);
+	CU_ASSERT(r.ans.replayed == 2);
+	CU_ASSERT(g_nlog == 2 && g_log[0] == b[0] && g_log[1] == b[2]);
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE && !gch(1)->self_hold);
+	CU_ASSERT(fio_ok_all() == 2);
+	CU_ASSERT(host_of(b[0])->status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(host_of(b[2])->status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	free_ios(b, 3);
+
+	/* A no-space answer the same: a hold on no-space once memory is back. */
+	ns_opts(true, 0, 0);
+	b[0] = ut_io(3, SPDK_BDEV_IO_TYPE_WRITE, 10, 1);
+	g_dnv_gate_ut_alloc_fail = INT_MAX;
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_NVME_ERROR, 0, SPDK_NVME_SC_CAPACITY_EXCEEDED);
+	CU_ASSERT(!host_done(b[0]) && gch(3)->hold_unsent && gch(3)->unsent_no_space);
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE);
+	g_dnv_gate_ut_alloc_fail = 0;
+	ut_wait_ms(100);
+	CU_ASSERT(g_g->state == DNV_GATE_HELD && g_g->hold.reason == DNV_GATE_REASON_NO_SPACE);
+	CU_ASSERT(g_g->hold.fail_st == ST_CAP && dnv_gate_cnt_get(&g_g->cnt.holds_no_space) == 1);
+	CU_ASSERT(ut_resume("g0", NULL, -1, &r) == 0);
+	CU_ASSERT(r.ans.replayed == 1);
+	CU_ASSERT(fio_ok_all() == 1);
+	CU_ASSERT(host_of(b[0])->status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	ns_opts(false, 0, 0);
+	free_ios(b, 1);
+
+	/* A message still unsent when a resume's R1 collects its channel's
+	 * queue is dropped there, while the IO it was for waits in the replay:
+	 * the replay sends that IO, and no hold follows the resume. */
+	b[0] = ut_io(2, SPDK_BDEV_IO_TYPE_WRITE, 0, 1);
+	b[1] = ut_io(1, SPDK_BDEV_IO_TYPE_WRITE, 1, 1);
+	fio_complete(fio_of(b[0]), SPDK_BDEV_IO_STATUS_FAILED, 0, 0);
+	poll_threads();
+	CU_ASSERT(g_g->state == DNV_GATE_HELD && !gch(2)->hold_unsent);
+	g_dnv_gate_ut_alloc_fail = INT_MAX;
+	fio_complete(fio_of(b[1]), SPDK_BDEV_IO_STATUS_FAILED, 0, 0);
+	CU_ASSERT(!host_done(b[1]) && gch(1)->hold_unsent);
+	g_dnv_gate_ut_alloc_fail = 0;
+	memset(&r, 0, sizeof(r));
+	set_thread(0);
+	dnv_gate_resume("g0", NULL, -1, ut_cb, &r);
+	g_dnv_gate_ut_alloc_fail = INT_MAX;
+	/* Step the threads until R1 has visited thread 1. */
+	for (i = 0; i < 100 && !gch(1)->replaying; i++) {
+		poll_thread_times(0, 1);
+		poll_thread_times(1, 1);
+		poll_thread_times(2, 1);
+		poll_thread_times(3, 1);
+	}
+	CU_ASSERT(gch(1)->replaying && gch(1)->nheld == 1 && !gch(1)->hold_unsent);
+	CU_ASSERT(r.done == 0 && g_g->state == DNV_GATE_RESUMING);
+	poll_threads();
+	CU_ASSERT(r.done == 1 && r.rc == 0);
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE && !gch(1)->hold_unsent);
+	g_dnv_gate_ut_alloc_fail = 0;
+	ut_wait_ms(200);
+	CU_ASSERT(g_g->state == DNV_GATE_ACTIVE && !g_g->hold.active);
+	CU_ASSERT(dnv_gate_cnt_get(&g_g->cnt.holds) == 2);
+	CU_ASSERT(fio_ok_all() == 2);
+	CU_ASSERT(host_of(b[0])->status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(host_of(b[1])->status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	free_ios(b, 2);
+	io_teardown();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1197,6 +1536,8 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_reset);
 	CU_ADD_TEST(suite, test_queue_limit);
 	CU_ADD_TEST(suite, test_age_cap);
+	CU_ADD_TEST(suite, test_no_space_hold);
+	CU_ADD_TEST(suite, test_hold_message_retry);
 
 	allocate_threads(UT_NTHREADS);
 	set_thread(0);

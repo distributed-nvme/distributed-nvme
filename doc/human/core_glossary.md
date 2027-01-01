@@ -60,7 +60,7 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 **side** — The part of a leg that lives on a disk node: a run of the node's extents in the node's store, exported over NVMe/TCP to the pool's primary alone.
 
-**mirror** — dnv's RAID1 over the legs of one group, which the primary runs. A write completes once every healthy leg holds it. The mirror fails a leg whose IO fails or does not answer within the leg deadline, two seconds by default, and copies onto a leg what it missed. It tracks, copies and compares its legs in regions, 8 MiB by default. At the start of each leg the mirror keeps its superblock: which legs hold the newest data, under which term, and whether the mirror stopped in order.
+**mirror** — dnv's RAID1 over the legs of one group, which the primary runs. A write completes once every healthy leg holds it. The mirror fails a leg whose IO fails or does not answer within the leg deadline, two seconds by default, never the group's last healthy leg, and copies onto a leg what it missed. It tracks, copies and compares its legs in regions, 8 MiB by default. At the start of each leg the mirror keeps its superblock: which legs hold the newest data, under which term, and whether the mirror stopped in order.
 
 **store** — SPDK's logical volume store, the space manager that holds volumes on a device in clusters, units of a fixed size. A disk node's store holds the node's sides, and its clusters are the cluster's extents. A slice's store, on the primary, holds the slice's volumes as thin volumes, its records in the slice's metadata group and its clusters, 1 MiB by default, in the data groups. The records of a slice's store have a fixed room, sized when the pool is created, which bounds the volumes and snapshots of a slice.
 
@@ -94,11 +94,11 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 **check round** — The question the worker asks an agent at a fixed interval, two seconds by default, about one disk node, side, controller node or cntlr. The agent answers with the revision it holds, whether the node is clean, and the real state when it changed. From the answers the worker decides what is healthy and whether to send the syncup again.
 
-**row** — One line of an agent's report about one object of a node: a status, a short text and the time the status last changed. The status is ok, missing, error, provisioning or pending. The worker reads the rows to judge health, and only an error row, or no answer at all, makes it set a health epoch. A pending row means a step still waits, for example a fence or a lease wait.
+**row** — One line of an agent's report about one object of a node: a status, a short text and the time the status last changed. The status is ok, missing, error, provisioning or pending. The worker reads the rows to judge health, and only an error row, no answer at all, or a primary that has not served its term within the cntlr threshold since it was last asked to start serving, makes it set a health epoch. A pending row means a step still waits, for example a fence or a lease wait.
 
 ## Health and reactions
 
-**health epoch** — The time at which the worker first saw a node, a cntlr, a leg or a side unhealthy, written `err_epoch` in the records. It is zero while that node, cntlr, leg or side is healthy.
+**health epoch** — The time at which the worker first saw a node, a cntlr, a leg or a side unhealthy, written `err_epoch` in the records. It is zero while that node, cntlr, leg or side is healthy. A primary that has not served its term in time gets instead the time it was last asked to start serving: its promotion, a new term, its re-enable, or the pool's return to a level that serves. So the role can move one cntlr threshold after that time.
 
 **event thresholds** — How long a cntlr, a side or a leg must stay unhealthy before the worker reacts. A storage pool has one for its primary, four seconds by default, one for any cntlr, one for a side and one for a leg.
 
@@ -108,11 +108,11 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 **fence** — A disk node's record, for each pool, of the one host that may reach the pool's legs on that node: the primary of the newest term the node has received. To take a new fence, the disk node takes every other host off the pool's legs, waits until their connections are gone, lets in the new primary's host and only then confirms the fence. It never confirms on a timeout.
 
-**lease** — How long a primary's mirrors keep serving after their last successful IO to a leg, four seconds by default. A primary cut off from its legs, by a fence or by the network, stops serving within one lease, and its gates then fail every IO with a path error. A new primary waits one lease and a margin, three seconds by default, before it serves, unless every leg of the pool confirmed its fence and every mirror of the pool stopped in order before, as a planned handover leaves them when the old primary's release ends within the worker's three-second wait for it.
+**lease** — How long a primary's mirrors keep serving after their last successful IO to a leg, four seconds by default. A primary cut off from its legs, by a fence or by the network, stops serving within one lease, and its gates then fail every IO with a path error. A new primary waits one lease and a margin, three seconds by default, before it serves, unless every leg of the pool confirmed its fence and every mirror of the pool stopped in order before, as a planned handover leaves them when the old primary's release ends within the worker's fifteen-second wait for it.
 
 **failover** — The move of a pool's primary role to a standby, which the worker starts when the primary is disabled or has been unhealthy for too long. It gives the pool a new term, fences every side of the pool to the new primary, and builds the new primary's stack from the confirmed legs up. A takeover, of a primary that is unhealthy, gives the old primary no say; a planned handover, of a healthy primary that an operator disables, holds then flips.
 
-**planned handover** — The failover of a healthy primary: the old primary holds the hosts' IO in its gates while it stops its stack in order, the new primary is fenced, built and set optimized, and then the old primary sets its paths inaccessible and fails the held IO with a path error, so the hosts send it again on the new path. A host that keeps its path to the old primary sees no moment with every path inaccessible. A host that follows the discovery log drops that path soon after the disable, which takes the old primary out of the discovery records, and its IO then waits until the new primary serves. The worker waits three seconds at most for the old primary's release; a slower release is cut off by the fence, and the new primary then waits one lease and the margin.
+**planned handover** — The failover of a healthy primary: the old primary holds the hosts' IO in its gates while it stops its stack in order, the new primary is fenced, built and set optimized, and then the old primary sets its paths inaccessible and fails the held IO with a path error, so the hosts send it again on the new path. A host that keeps its path to the old primary sees no moment with every path inaccessible. A host that follows the discovery log drops that path soon after the disable, which takes the old primary out of the discovery records, and its IO then waits until the new primary serves. The worker waits fifteen seconds at most for the old primary's release; a slower release is cut off by the fence, and the new primary then waits one lease and the margin.
 
 **demotion** — The syncup that tells the old primary it is a standby. In a takeover it tears down the stack it built under the old term at once; in a planned handover it first holds the hosts' IO and stops its stack in order. Either way it ends with only the subsystems and the namespaces, inaccessible, with gates that fail every IO with a path error.
 
@@ -122,7 +122,7 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 **leg repair** — The reaction for a leg that has been unhealthy for too long: the worker puts a new leg on another disk node, and the primary's mirror replaces the bad leg with it, copying the data from the healthy legs. The bad leg's side is freed once the copy is whole.
 
-**auto-grow** — The reaction that adds a data group to a slice when the slice's store is filling up. A write that needs a new cluster of a full store fails at once with Capacity Exceeded.
+**auto-grow** — The reaction that adds a data group to a slice when the slice's store is filling up. A write that needs a new cluster of a full store waits in its gate for the grow, up to the pool's gate hold, while the pool can still grow, and fails with Capacity Exceeded when the hold ends first or the slice cannot grow any more.
 
 **scrub** — The worker's regular compare of each group's legs, every 30 days by default, one group of a pool at a time. It counts and reports the regions whose legs differ, and changes none.
 
@@ -132,7 +132,7 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 ## Creating, moving and deleting
 
-**provisioned** — The mark the worker sets on a side once its disk node reports the side's space ready. Only a provisioned side is exported, and the primary uses no leg before its side is provisioned. Nothing on a side is zeroed: the mirror writes its superblocks first, and zero-on-allocate keeps the old bytes of the disk from every host.
+**provisioned** — The mark the worker sets on a side once its disk node reports the side's space ready. Only a provisioned side is exported, and the primary uses no leg before its side is provisioned. The disk node zeroes nothing on a side: the mirror's create writes zeros over the first megabyte of its data area, where a new store's record goes, and then its superblocks, and zero-on-allocate keeps the old bytes of the disk from every host.
 
 **migration** — The move of one leg to another disk node while the group serves. An operator starts it: a new leg is created on the other disk node, and the primary's mirror replaces the old leg with it, copying the data through the primary. The operator finishes it once the copy is whole, and the old side is freed.
 

@@ -375,8 +375,10 @@ func spPlanFootprint(plans []spGrpPlan) uint64 {
 // spGeometry is the geometry of every slice of a pool whose stored conf
 // would be bdev, on the cluster's extents (model.SliceGeometryOf), with a
 // first data group of initExtCnt extents. A refusal is the request's: its
-// data group holds no aligned data, or its metadata region cannot be sized,
-// INVALID_ARGUMENT (architecture.md, Storage pools).
+// data group holds no aligned data, its metadata region cannot be sized, or
+// its slices' stores would grow to more clusters than a store counts
+// (common.CheckStoreClusters), INVALID_ARGUMENT (architecture.md, Storage
+// pools).
 func spGeometry(
 	initExtCnt uint64,
 	extentSize uint64,
@@ -441,6 +443,16 @@ func pickSpDns(
 func firstTerm(primary bool) uint64 {
 	if primary {
 		return model.SpFirstRevision
+	}
+	return 0
+}
+
+// firstEpoch is the primary_epoch a cntlr CreateStoragePool builds takes:
+// the create's clock now for the first primary, from which a first term it
+// does not serve is bounded (dnv-worker.md HL10); none for a standby.
+func firstEpoch(primary bool, now uint64) uint64 {
+	if primary {
+		return now
 	}
 	return 0
 }
@@ -691,6 +703,9 @@ func (s *Server) CreateStoragePool(
 		if err != nil {
 			return err
 		}
+		// The first primary's primary_epoch (dnv-worker.md HL10): the
+		// create asks it to start serving the pool's first term.
+		createdAt := uint64(time.Now().Unix())
 		return s.cli.RunSTM(ctx, func(stm etcdutil.STM) error {
 			spId = 0
 			cid, cc, err := resolveCluster(stm, req.GetClusterName())
@@ -868,8 +883,10 @@ func (s *Server) CreateStoragePool(
 					Disabled:   false,
 					ErrEpoch:   0,
 					// The pool's first term is the revision this create
-					// gives SpRev (firstTerm).
+					// gives SpRev (firstTerm), asked of the first primary
+					// at createdAt.
 					PrimaryRevision: firstTerm(idx == 0),
+					PrimaryEpoch:    firstEpoch(idx == 0, createdAt),
 					// dnv-worker.md HL2: the first primary is created
 					// settling, so AR5 judges it by primary_unhealthy alone
 					// only once it has reported its stack built and clean
@@ -926,12 +943,16 @@ func (s *Server) CreateStoragePool(
 // whose teardown has begun refuses every other change, and refusing the RPC
 // that starts the teardown would strand it.
 //
-// The five name lists are the whole precondition: cntlrs, slices, groups, legs
-// and sides were created implicitly by CreateStoragePool and are deleted
-// implicitly by the drain, while thin devices, subsystems, clones, transfers
-// and migrations are objects a user made and must remove first. Nothing
-// cascades: by that precondition a deletable SP has no children a user owns, so
-// the "other resources" the drain removes are only the SP's own bookkeeping.
+// The four name lists are the whole precondition: cntlrs, slices, groups,
+// legs and sides were created implicitly by CreateStoragePool and are
+// deleted implicitly by the drain, while thin devices, subsystems, clones
+// and transfers are objects a user made and must remove first. A migration,
+// like a repair, is deleted by the drain, its new leg's side with it
+// (dnv-worker.md SPD16): a migration whose group's mirror cannot run never
+// becomes WHOLE or ABORTED, so refusing the delete for it would strand the
+// pool. Nothing cascades: by that precondition a deletable SP has no
+// children a user owns, so the "other resources" the drain removes are only
+// the SP's own bookkeeping and its open leg changes.
 //
 // Why a latch and not a one-shot teardown (architecture.md, Storage pools,
 // DeleteStoragePool; dnv-worker.md, The sp drain): that transaction's size
@@ -989,7 +1010,6 @@ func (s *Server) DeleteStoragePool(
 			{"subsystems", len(sc.Conf.GetNqnList())},
 			{"clones", len(sc.Conf.GetCloneNameList())},
 			{"transfers", len(sc.Conf.GetXferNameList())},
-			{"migrations", len(sc.Conf.GetMigrNameList())},
 		}
 		for _, item := range held {
 			if item.cnt != 0 {
@@ -1180,6 +1200,13 @@ func (s *Server) UpdateStoragePoolCntlidSlotList(
 // It is written and bumped unconditionally even when the level is unchanged:
 // this RPC is not among GW6's no-writes, and an operator resending a level
 // after a partial convergence wants exactly the re-push a bump produces.
+//
+// A move from a level at or above SP_LEVEL_NO_STORE, where no primary builds
+// a store, to one below it asks the primary to start serving again: the same
+// transaction writes the primary's primary_epoch with the call's clock, from
+// which a term it does not serve is bounded (dnv-worker.md HL10), and clears
+// an err_epoch dated at the primary_epoch it replaces (restartBound). A move
+// among the levels that serve writes none, and a pool with no primary none.
 func (s *Server) UpdateStoragePoolLevel(
 	ctx context.Context,
 	req *pb.UpdateStoragePoolLevelRequest,
@@ -1196,12 +1223,17 @@ func (s *Server) UpdateStoragePoolLevel(
 		return nil, err
 	}
 	var spId uint64
+	now := uint64(time.Now().Unix())
 	err := s.cli.RunSTM(ctx, func(stm etcdutil.STM) error {
 		spId = 0
 		sc, err := openSp(stm, req.GetClusterName(), req.GetSpName(),
 			req.GetSpRev())
 		if err != nil {
 			return err
+		}
+		if sc.Conf.GetSpLevel() >= pb.SpLevel_SP_LEVEL_NO_STORE &&
+			req.GetSpLevel() < pb.SpLevel_SP_LEVEL_NO_STORE {
+			restartPrimaryEpoch(stm, sc, now)
 		}
 		sc.Conf.SpLevel = req.GetSpLevel()
 		stm.Put(model.SpConfKey(sc.Cid, req.GetSpName()), sc.Conf)
@@ -1212,6 +1244,39 @@ func (s *Server) UpdateStoragePoolLevel(
 		return nil, mapStmErr(err)
 	}
 	return &pb.UpdateStoragePoolLevelReply{SpId: spId}, nil
+}
+
+// restartPrimaryEpoch writes the primary_epoch of the pool's primary, read in
+// the caller's transaction, with now (restartBound): the pool asks it to
+// start serving again (UpdateStoragePoolLevel). A pool with no primary
+// writes nothing.
+func restartPrimaryEpoch(stm etcdutil.STM, sc *spScope, now uint64) {
+	for _, cntlrId := range sc.Conf.GetCntlrIdList() {
+		key := model.CntlrKey(sc.Cid, sc.SpId(), cntlrId)
+		cntlr := &pb.Cntlr{}
+		if !stm.Get(key, cntlr) || !cntlr.GetPrimary() {
+			continue
+		}
+		restartBound(cntlr, now)
+		stm.Put(key, cntlr)
+		return
+	}
+}
+
+// restartBound starts a primary's bound of a term not served again at now
+// (dnv-worker.md HL10): it writes the primary_epoch, and clears an err_epoch
+// equal to the primary_epoch it replaces, which is the verdict of that
+// epoch's term not served. Such a verdict stands while nothing moves the
+// role (a disabled primary, a primary with no candidate), and left as it is
+// it would let AR5 or AR7 act at the next pass, before the bound counted
+// from now; a forced start and a new term clear it the same way. Any other
+// err_epoch is a verdict the worker keeps or clears by its own rounds.
+func restartBound(cntlr *pb.Cntlr, now uint64) {
+	if epoch := cntlr.GetErrEpoch(); epoch != 0 &&
+		epoch == cntlr.GetPrimaryEpoch() {
+		cntlr.ErrEpoch = 0
+	}
+	cntlr.PrimaryEpoch = now
 }
 
 // FindStoragePoolNames is the FindStoragePoolNames of architecture.md, Storage

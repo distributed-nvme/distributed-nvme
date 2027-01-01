@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"path"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/distributed-nvme/distributed-nvme/agent"
@@ -42,18 +44,22 @@ type Env struct {
 }
 
 // CheckOptions are what a node check is asked for: the role; the disk node
-// agent's --disk, --disk-kind and --blk4k; the role's dnv_tgt socket
-// (--tgt-socket; "" for DefaultTgtSocket); the program the role's unit
-// starts ("" for DefaultTgtBinary); and the directory of the node's
-// settings files of dnv_tgt ("" for DefaultEtcDir).
+// agent's --disk, --disk-kind and --blk4k; the controller node agent's
+// --leg-src-addr ("" for none); the role's dnv_tgt socket (--tgt-socket;
+// "" for DefaultTgtSocket); the program the role's unit starts ("" for
+// DefaultTgtBinary); the directory of the node's settings files of dnv_tgt
+// ("" for DefaultEtcDir); and, on a disk node, --ignore-write-cache, which
+// passes a disk that reports a volatile write cache with a warning.
 type CheckOptions struct {
-	Role      string
-	Disk      string
-	DiskKind  string
-	Blk4k     bool
-	TgtSocket string
-	TgtBinary string
-	EtcDir    string
+	Role             string
+	Disk             string
+	DiskKind         string
+	Blk4k            bool
+	LegSrcAddr       string
+	TgtSocket        string
+	TgtBinary        string
+	EtcDir           string
+	IgnoreWriteCache bool
 }
 
 // withDefaults is opts with every value left empty given its default: the
@@ -137,9 +143,10 @@ func RunCheck(
 // Check reads the node for the role opts names (dnagent.md CM5): the role's
 // settings file and the running process's command line against it, the
 // hugepages, the core mask, the memlock limit, the program, the process on
-// the role's socket (agent.CheckDataPlane), the transport caps, and on a
-// disk node the IOMMU and the vfio-pci binding of a pcie disk and the
-// disk's block size. Every call to dnv_tgt is a read. It returns an error,
+// the role's socket (agent.CheckDataPlane), the transport caps, on a
+// controller node given a leg source address that address, and on a disk
+// node the IOMMU and the vfio-pci binding of a pcie disk, the disk's block
+// size and its volatile write cache. Every call to dnv_tgt is a read. It returns an error,
 // and no report, only when it cannot run: not root, or a role it does not
 // know. A read that fails is a result, never the check's error.
 func Check(ctx context.Context, env Env, opts CheckOptions) (*Report, error) {
@@ -164,12 +171,16 @@ func Check(ctx context.Context, env Env, opts CheckOptions) (*Report, error) {
 	c.rep.add(c.binaryRow(ctx))
 	c.rep.add(c.processRow())
 	c.rep.add(c.capsRow())
+	if opts.Role == RoleCn && opts.LegSrcAddr != "" {
+		c.rep.add(c.legSrcRow(ctx))
+	}
 	if opts.Role == RoleDn {
 		if opts.DiskKind == DiskKindPcie {
 			c.rep.add(c.iommuRow(ctx))
 			c.rep.add(c.vfioRow(ctx))
 		}
 		c.rep.add(c.blockRow(ctx))
+		c.rep.add(c.wcacheRow(ctx))
 	}
 	return c.rep, nil
 }
@@ -362,9 +373,11 @@ const (
 	binaryName    = "dnv_tgt binary"
 	processName   = "dnv_tgt process"
 	capsName      = "transport caps"
+	legSrcName    = "leg source address"
 	iommuName     = "IOMMU"
 	vfioName      = "vfio-pci binding"
 	blockName     = "disk block size"
+	wcacheName    = "disk write cache"
 )
 
 // settingsRow is the role's settings file, which the role's unit starts
@@ -794,9 +807,10 @@ func (c *checker) binaryRow(ctx context.Context) Result {
 
 // processRow is the role's process on its socket (dataplane.md DP18, DP19):
 // it answers dnv_tgt_get_info with an API version the agent is built for
-// and carries the role's settings, as the agent requires before it trusts
-// it (agent.CheckDataPlane). Its version is the version of the program it
-// runs.
+// and a build the agent of this binary runs on (agent.BuildRefusal), and
+// carries the role's settings, as the agent requires before it trusts it
+// (agent.CheckDataPlane). Its version is the version of the program it
+// runs, and its detail names its build.
 func (c *checker) processRow() Result {
 	res := Result{Name: processName}
 	sock, unit := c.opts.TgtSocket, c.unit()
@@ -814,6 +828,10 @@ func (c *checker) processRow() Result {
 	case c.refusal != "" && !tgt.APIVersionSupported(c.info.APIVersion):
 		res.Level, res.Detail = LevelFail, c.refusal
 		res.Fix = "install the dnv_tgt and the dnv-agent of one release"
+	case c.refusal != "" && agent.BuildRefusal(c.info) != "":
+		res.Level, res.Detail = LevelFail, c.refusal
+		res.Fix = "install the product build of dnv_tgt, the file a " +
+			"release ships, and restart " + unit
 	case c.refusal != "":
 		res.Level, res.Detail = LevelFail, c.refusal
 		res.Fix = "start it with the role's start-up config, " +
@@ -821,10 +839,10 @@ func (c *checker) processRow() Result {
 			" ships it, on the role's socket"
 	default:
 		res.Level = LevelOk
-		res.Detail = fmt.Sprintf("dnv_tgt %s (api_version %d, %s), "+
-			"instance %s, pid %d, on %s: the %s role's settings",
+		res.Detail = fmt.Sprintf("dnv_tgt %s (api_version %d, %s, %s "+
+			"build), instance %s, pid %d, on %s: the %s role's settings",
 			c.info.Version, c.info.APIVersion, c.info.SpdkVersion,
-			c.info.Instance, c.info.Pid, sock, c.opts.Role)
+			c.info.Build, c.info.Instance, c.info.Pid, sock, c.opts.Role)
 	}
 	return res
 }
@@ -936,6 +954,41 @@ func (c *checker) capsRow() Result {
 			"%d, and %d to a clone's source, within the controller node "+
 			"role's %d", detail, cores, plural(int(cores), "core"), legIo,
 			caps[RoleDn], cloneIo, caps[RoleCn])
+	}
+	return res
+}
+
+// legSrcRow is the controller node agent's leg source address: an address
+// of this machine when the kernel lets a TCP socket bind to it, which
+// leaves no socket and sends no packet (OsClient.BindTcp).
+func (c *checker) legSrcRow(ctx context.Context) Result {
+	res := Result{Name: legSrcName}
+	addr := c.opts.LegSrcAddr
+	if ip := net.ParseIP(addr); ip == nil || ip.IsUnspecified() {
+		res.Level = LevelFail
+		res.Detail = fmt.Sprintf("--leg-src-addr %q is no IPv4 or IPv6 "+
+			"address", addr)
+		res.Fix = "give --leg-src-addr an address of this machine, or " +
+			"leave it out"
+		return res
+	}
+	cctx, cancel := agent.CmdCtx(ctx)
+	err := c.env.Oc.BindTcp(cctx, addr)
+	cancel()
+	switch {
+	case err == nil:
+		res.Level = LevelOk
+		res.Detail = addr + ": an address of this machine; the node's " +
+			"connections to the legs and to clone sources leave from it"
+	case errors.Is(err, syscall.EADDRNOTAVAIL):
+		res.Level = LevelFail
+		res.Detail = addr + " is no address of this machine: " + err.Error()
+		res.Fix = "assign it to an interface, or give --leg-src-addr an " +
+			"address the machine holds"
+	default:
+		res.Level, res.Detail = LevelWarn, "not read: "+err.Error()
+		res.Fix = "list the machine's addresses with `ip -brief address` " +
+			"and compare"
 	}
 	return res
 }

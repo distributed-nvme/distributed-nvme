@@ -53,6 +53,17 @@ func TestVolumeGroups(t *testing.T) {
 				tc.wantGroups)
 		}
 	}
+	// A volume one cluster above what a store counts is out of range,
+	// whatever data groups would cover it (common.CheckStoreClusters).
+	for _, cluster := range []uint64{testMiB, 32 * testMiB} {
+		size := (common.MaxStoreClusters + 1) * cluster
+		if ext, groups, err := volumeGroups(size, testGiB, 64*testMiB,
+			cluster); err == nil {
+			t.Errorf("a volume of %d clusters of %d bytes: %d extents, %d "+
+				"groups, want an error", uint64(common.MaxStoreClusters)+1,
+				cluster, ext, groups)
+		}
+	}
 }
 
 // TestVolumeGroupsCoverTheVolume holds every volume, over sizes and
@@ -105,6 +116,46 @@ func TestVolumeGroupsCoverTheVolume(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestVolumeGroupsNeverPassTheBound holds volumeGroups to the bound the
+// capacity read asks with (csi.md CSI11): over sizes, extent sizes and
+// regions, a region as large as the extent among them, no volume's pool
+// gets more than maxVolumeGroups data groups, and some volume reaches it.
+func TestVolumeGroupsNeverPassTheBound(t *testing.T) {
+	sizes := []uint64{testMiB, 7 * testMiB, 63 * testMiB, 64 * testMiB,
+		65 * testMiB, 127 * testMiB, 129 * testMiB, 511 * testMiB,
+		513 * testMiB, testGiB, testGiB + testMiB, 3 * testGiB,
+		10 * testGiB, 100*testGiB + testMiB, 1 << 40}
+	extents := []uint64{64 * testMiB, 128 * testMiB, 256 * testMiB,
+		512 * testMiB, testGiB}
+	reached := false
+	for _, extent := range extents {
+		for _, region := range []uint64{2 * testMiB, 8 * testMiB,
+			16 * testMiB, 64 * testMiB, extent} {
+			if region > common.MaxMirrorRegionSize {
+				continue
+			}
+			for _, size := range sizes {
+				_, groups, err := volumeGroups(size, extent, region, testMiB)
+				if err != nil {
+					t.Errorf("volumeGroups(%d, extent %d, region %d): %v",
+						size, extent, region, err)
+					continue
+				}
+				if groups > maxVolumeGroups {
+					t.Errorf("volumeGroups(%d, extent %d, region %d): %d "+
+						"data groups, above maxVolumeGroups %d", size,
+						extent, region, groups, maxVolumeGroups)
+				}
+				reached = reached || groups == maxVolumeGroups
+			}
+		}
+	}
+	if !reached {
+		t.Error("no volume of the table reaches maxVolumeGroups: the " +
+			"table does not test the bound")
 	}
 }
 

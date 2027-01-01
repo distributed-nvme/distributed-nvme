@@ -153,6 +153,8 @@ class PretendWorld:
         self.holds = set()
         self.reached_ev = threading.Event()
         self.bdevs = {'lvs/c3-0000000000000001'}
+        self.signals = []           # (SIGSTOP or SIGCONT, node, the holds then)
+        self.closers = []
 
     def agent_log_path(self, node):
         return self.path
@@ -180,6 +182,15 @@ class PretendWorld:
         if not self.reached_ev.wait(timeout):
             raise common.TestFail('%s: the agent did not reach %s' % (node, event))
         return 0.0
+
+    def pause(self, node):
+        self.signals.append(('SIGSTOP', node, sorted(self.holds)))
+
+    def resume(self, node):
+        self.signals.append(('SIGCONT', node, sorted(self.holds)))
+
+    def on_close(self, fn, desc=None):
+        self.closers.append(fn)
 
     def sock(self, node):
         """A pretend dnv_tgt RPC socket: bdev_get_bdevs {name} answered from self.bdevs (-19
@@ -337,11 +348,54 @@ class InFlight(unittest.TestCase):
         with self.assertRaises(common.TestFail):
             campaign.wait_gone(self.w, 'cn_a', alias)
 
+    def test_a_stall_around_the_kill(self):
+        """A stall stops its nodes at the hold of its event, before the hold is let go (the call
+        not sent yet), and lets them go right after the kill; landed() names them; the close's
+        SIGCONT then finds none stopped."""
+        alias = 'lvs/c3-0000000000000001'
+        with mock.patch.object(campaign.faults, 'kill', side_effect=self.fake_kill):
+            k = campaign.InFlightKill(self.w, 'cn_a', 'bdev_lvol_delete', 0.0, gone=alias,
+                                      kind='delete_kill', sp=1,
+                                      stall=('gates_attached', ['dn1', 'dn2']))
+            self.assertEqual(self.w.holds, {'gates_attached'})
+            self.assertEqual(self.w.signals, [])
+            self.w.reached_ev.set()
+            self.w.bdevs.discard(alias)
+            k.wait('x')
+        self.assertEqual([x[:2] for x in self.kills], [('cn_a', 'delete_kill')])
+        self.assertEqual(self.w.signals, [('SIGSTOP', 'dn1', ['gates_attached']),
+                                          ('SIGSTOP', 'dn2', ['gates_attached']),
+                                          ('SIGCONT', 'dn1', []), ('SIGCONT', 'dn2', [])])
+        self.assertEqual(self.w.holds, set())
+        self.assertEqual([e['event'] for e in self.w.worker_timeline], ['stall', 'stall_end'])
+        out = k.landed('x')
+        self.assertEqual((out['stall']['at'], out['stall']['nodes']),
+                         ('gates_attached', ['dn1', 'dn2']))
+        self.assertGreaterEqual(out['stall']['seconds'], 0.0)
+        self.assertEqual([fn() for fn in self.w.closers], [[]])
+        self.assertEqual(len(self.w.signals), 4)
+
+    def test_a_stall_closed_before_its_hold(self):
+        """close() before the hold is reached: the hold let go, no node stopped, then or
+        later."""
+        alias = 'lvs/c3-0000000000000001'
+        with mock.patch.object(campaign.faults, 'kill', side_effect=self.fake_kill):
+            k = campaign.InFlightKill(self.w, 'cn_a', 'bdev_lvol_delete', 0.0, gone=alias,
+                                      stall=('gates_attached', ['dn1']))
+            k.close()
+            self.assertEqual(self.w.holds, set())
+            self.w.reached_ev.set()
+            k._t.join(5.0)
+        self.assertFalse(k._t.is_alive())
+        self.assertEqual((self.kills, self.w.signals), ([], []))
+
     def test_one_trigger(self):
         with self.assertRaises(ValueError):
             campaign.InFlightKill(self.w, 'cn_a', 'm', 0.1)
         with self.assertRaises(ValueError):
             campaign.InFlightKill(self.w, 'cn_a', 'm', 0.1, hold='e', gone='b')
+        with self.assertRaises(ValueError):
+            campaign.InFlightKill(self.w, 'cn_a', 'm', 0.1, hold='e', stall=('e', ['dn1']))
 
 
 class Tail(unittest.TestCase):

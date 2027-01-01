@@ -448,6 +448,22 @@ func (c *recordingClient) GetThinDeviceBitmap(
 	return &pb.GetThinDeviceBitmapReply{}, nil
 }
 
+func (c *recordingClient) CancelMigration(
+	ctx context.Context, in *pb.CancelMigrationRequest,
+	_ ...grpc.CallOption,
+) (*pb.CancelMigrationReply, error) {
+	c.req = in
+	return &pb.CancelMigrationReply{MigrId: 1}, nil
+}
+
+func (c *recordingClient) GetClusterCapacity(
+	ctx context.Context, in *pb.GetClusterCapacityRequest,
+	_ ...grpc.CallOption,
+) (*pb.GetClusterCapacityReply, error) {
+	c.req = in
+	return &pb.GetClusterCapacityReply{}, nil
+}
+
 func (c *recordingClient) UpdateGroupOperatorInCharge(
 	ctx context.Context, in *pb.UpdateGroupOperatorInChargeRequest,
 	_ ...grpc.CallOption,
@@ -541,6 +557,53 @@ func TestDeleteNodeRequests(t *testing.T) {
 			Fields().ByName("force")).Bool() {
 			t.Errorf("a bare %s sent force", name)
 		}
+	}
+}
+
+// TestCancelMigrRequest pins the request cancel-migr builds: the name and
+// the token as typed, and force sent only when typed.
+func TestCancelMigrRequest(t *testing.T) {
+	forced := runArgv(t, "cancel-migr", "--sp", "sp0", "--rev", "7",
+		"--name", "m2", "--force").(*pb.CancelMigrationRequest)
+	want := &pb.CancelMigrationRequest{
+		ClusterName: defaultCluster,
+		SpName:      "sp0",
+		SpRev:       &pb.SpRev{Revision: 7},
+		MigrName:    "m2",
+		Force:       true,
+	}
+	if !proto.Equal(forced, want) {
+		t.Errorf("cancel-migr --force request:\n got %v\nwant %v", forced,
+			want)
+	}
+	bare := runArgv(t, "cancel-migr", "--sp", "sp0",
+		"--name", "m2").(*pb.CancelMigrationRequest)
+	if bare.GetForce() {
+		t.Errorf("a bare cancel-migr sent force")
+	}
+}
+
+// TestGetClusterCapacityRequest pins the request get-cluster-capacity
+// builds: the shape's counts and max_data_groups as typed, and a zero
+// max_data_groups, the cluster's, when the flag is left out.
+func TestGetClusterCapacityRequest(t *testing.T) {
+	got := runArgv(t, "get-cluster-capacity", "--leg-cnt", "2",
+		"--cntlr-cnt", "1", "--slice-cnt", "1",
+		"--max-data-groups", "16").(*pb.GetClusterCapacityRequest)
+	want := &pb.GetClusterCapacityRequest{
+		ClusterName:   defaultCluster,
+		LegCnt:        2,
+		CntlrCnt:      1,
+		SliceCnt:      1,
+		MaxDataGroups: 16,
+	}
+	if !proto.Equal(got, want) {
+		t.Errorf("get-cluster-capacity request:\n got %v\nwant %v", got, want)
+	}
+	bare := runArgv(t, "get-cluster-capacity").(*pb.GetClusterCapacityRequest)
+	if bare.GetMaxDataGroups() != 0 {
+		t.Errorf("a bare get-cluster-capacity sent max_data_groups %d",
+			bare.GetMaxDataGroups())
 	}
 }
 

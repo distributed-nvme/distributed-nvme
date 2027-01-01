@@ -83,10 +83,10 @@ func (e *opsEnv) drainCloneChunkCnt() int {
 // transaction whose size is the clone's shape.
 //
 // The SpRev half is the batch's other contract: a batch changes nothing a side
-// or a cntlr is sent, the latch having taken the clone, with its chunks, out of
-// every cntlr's request (CLD5) and no side's request carrying a clone's
-// chunks, so a bump would re-send the SP's whole desired state once per batch
-// for deletes no agent reads. The key's mod_revision is compared as well as
+// or a cntlr is sent, no request carrying a clone's chunks and the latch
+// having taken the clone out of the primary's chunk-push plans (CLD5), so a
+// bump would re-send the SP's whole desired state once per batch for deletes
+// no agent reads. The key's mod_revision is compared as well as
 // its value, so a put of the same revision fails here too.
 func TestDrainCloneBm(t *testing.T) {
 	env := newOpsEnv(t)
@@ -867,6 +867,129 @@ func TestLatchCopiedCloneRefusals(t *testing.T) {
 			env.get(SubsystemKey(env.cid, opsSpId, opsNqn), ss)
 			if !ss.GetNsList()[0].GetSuspended() {
 				t.Errorf("a refusal resumed a namespace")
+			}
+		})
+	}
+}
+
+// TestSetCloneParented is CLD15's op: one STM that sets a live clone's
+// `parented`, puts the record and bumps SpRev once, reporting the revision
+// it committed; run again on the parented clone it writes and bumps nothing
+// and reports false, and so it does on a deleting clone.
+func TestSetCloneParented(t *testing.T) {
+	env := newOpsEnv(t)
+	env.putDrainClone(false, [][2]uint32{{0, 0}})
+	revBefore := env.spRev()
+
+	wrote, revision, err := SetCloneParented(env.ctx, env.cli, env.cid,
+		opsSpId, opsSpName, drainCloneName, drainCloneId)
+	if err != nil {
+		t.Fatalf("SetCloneParented: %v", err)
+	}
+	if !wrote || revision != revBefore+1 {
+		t.Fatalf("SetCloneParented = (%v, %d), want (true, %d)",
+			wrote, revision, revBefore+1)
+	}
+	if got := env.spRev(); got != revBefore+1 {
+		t.Errorf("sp_rev %d after the write, want %d", got, revBefore+1)
+	}
+	clone := env.clone(drainCloneName)
+	if !clone.GetParented() || clone.GetDeleting() {
+		t.Errorf("clone after the write: parented %v, deleting %v; want "+
+			"true, false", clone.GetParented(), clone.GetDeleting())
+	}
+	if got := env.drainCloneChunkCnt(); got != 1 {
+		t.Errorf("the write removed chunk keys: %d left, want 1", got)
+	}
+
+	cloneMod := env.modRev(CloneKey(env.cid, opsSpId, drainCloneName))
+	wrote, revision, err = SetCloneParented(env.ctx, env.cli, env.cid,
+		opsSpId, opsSpName, drainCloneName, drainCloneId)
+	if err != nil || wrote || revision != 0 {
+		t.Fatalf("SetCloneParented on a parented clone = (%v, %d, %v), "+
+			"want (false, 0, nil)", wrote, revision, err)
+	}
+	if got := env.spRev(); got != revBefore+1 {
+		t.Errorf("a repeat write bumped sp_rev to %d", got)
+	}
+	if got := env.modRev(CloneKey(env.cid, opsSpId, drainCloneName)); got !=
+		cloneMod {
+		t.Errorf("a repeat write wrote the clone")
+	}
+
+	t.Run("a deleting clone", func(t *testing.T) {
+		env := newOpsEnv(t)
+		env.putDrainClone(true, nil)
+		revBefore := env.spRev()
+		cloneMod := env.modRev(CloneKey(env.cid, opsSpId, drainCloneName))
+		wrote, revision, err := SetCloneParented(env.ctx, env.cli, env.cid,
+			opsSpId, opsSpName, drainCloneName, drainCloneId)
+		if err != nil || wrote || revision != 0 {
+			t.Fatalf("SetCloneParented on a deleting clone = (%v, %d, %v), "+
+				"want (false, 0, nil)", wrote, revision, err)
+		}
+		if got := env.spRev(); got != revBefore {
+			t.Errorf("sp_rev %d, want %d", got, revBefore)
+		}
+		if got := env.modRev(CloneKey(env.cid, opsSpId, drainCloneName)); got !=
+			cloneMod || env.clone(drainCloneName).GetParented() {
+			t.Errorf("the deleting clone was written")
+		}
+	})
+}
+
+// TestSetCloneParentedRefusals is CLD15's load: an SP gone, changed or
+// deleting, and a clone gone or carrying another id are refused with the
+// op's name, and nothing is written.
+func TestSetCloneParentedRefusals(t *testing.T) {
+	guards := []struct {
+		name   string
+		break_ func(env *opsEnv)
+		reason string
+	}{
+		{"sp not found", func(env *opsEnv) {
+			env.delKey(SpConfKey(env.cid, opsSpName))
+		}, "sp not found"},
+		{"sp id changed", func(env *opsEnv) {
+			conf := env.spConf()
+			conf.SpId = opsSpId + 1
+			mustPut(env.t, env.cli, SpConfKey(env.cid, opsSpName), conf)
+		}, "sp id changed"},
+		{"sp deleting", func(env *opsEnv) {
+			env.setDeleting()
+		}, "sp deleting"},
+		{"clone not found", func(env *opsEnv) {
+			env.delKey(CloneKey(env.cid, opsSpId, drainCloneName))
+		}, "clone not found"},
+		{"clone id changed", func(env *opsEnv) {
+			clone := env.clone(drainCloneName)
+			clone.CloneId = drainCloneId + 1
+			mustPut(env.t, env.cli,
+				CloneKey(env.cid, opsSpId, drainCloneName), clone)
+		}, "clone id changed"},
+	}
+	for _, guard := range guards {
+		t.Run(guard.name, func(t *testing.T) {
+			env := newOpsEnv(t)
+			env.putDrainClone(false, nil)
+			revBefore := env.spRev()
+			guard.break_(env)
+			wrote, revision, err := SetCloneParented(env.ctx, env.cli,
+				env.cid, opsSpId, opsSpName, drainCloneName, drainCloneId)
+			precondition := wantPrecondition(t, err, opSetCloneParented)
+			if precondition.Reason != guard.reason {
+				t.Errorf("Reason: got %q, want %q",
+					precondition.Reason, guard.reason)
+			}
+			if wrote || revision != 0 {
+				t.Errorf("a refusal reported (%v, %d)", wrote, revision)
+			}
+			if got := env.spRev(); got != revBefore {
+				t.Errorf("a refusal bumped sp_rev to %d", got)
+			}
+			if env.exists(CloneKey(env.cid, opsSpId, drainCloneName)) &&
+				env.clone(drainCloneName).GetParented() {
+				t.Errorf("a refusal set the clone parented")
 			}
 		})
 	}

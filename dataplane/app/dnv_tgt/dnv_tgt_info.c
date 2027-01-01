@@ -2,21 +2,23 @@
  * Copyright (c) 2026 dnv authors
  *
  * dnv_tgt_get_info: the product RPC by which an agent checks the API version
- * of the dnv_tgt it talks to and tells a restart of that process by its
- * instance (docs/DECISIONS.md row 145). It needs nothing of dnvtest, so that
- * every dnv_tgt carries it.
+ * and the build of the dnv_tgt it talks to and tells a restart of that
+ * process by its instance (docs/DECISIONS.md row 145). It needs nothing of
+ * dnvtest, so that every dnv_tgt carries it.
  *
  *  dnv_tgt_get_info (no parameters; at start-up and at run time)
  *    -> {"version": dnv's version, "git describe --tags --always --dirty" of
  *         the repository when dnv_tgt was built ("unknown" without it),
- *        "api_version": 1,
+ *        "api_version": 2,
  *        "spdk_version": SPDK's version string (SPDK_VERSION_STRING of
  *         spdk/version.h, such as "SPDK v26.09"),
  *        "instance": a random RFC 4122 UUID in lower case, made once when the
  *         process starts,
  *        "pid": the process id,
  *        "start_time": when the process started, whole seconds since the
- *         Unix epoch}
+ *         Unix epoch,
+ *        "build": "product" in the product build, "test" in the test build
+ *         (dnv_tgt_build(), dnv_tgt.c)}
  *    Any params, even an empty object, are refused with -32602, as
  *    spdk_get_version refuses them.
  *
@@ -34,13 +36,15 @@
 #include "spdk/uuid.h"
 #include "spdk/version.h"
 
+#include "dnv_tgt.h"
+
 /* DNV_TGT_VERSION, when the build defines it, is dnv's version as a C
  * string literal. */
 #ifndef DNV_TGT_VERSION
 #define DNV_TGT_VERSION "unknown"
 #endif
 
-#define DNV_TGT_API_VERSION 1
+#define DNV_TGT_API_VERSION 2
 
 static char g_dnv_tgt_instance[SPDK_UUID_STRING_LEN];
 static int64_t g_dnv_tgt_start_time;
@@ -74,6 +78,7 @@ rpc_dnv_tgt_get_info(struct spdk_jsonrpc_request *request, const struct spdk_jso
 	spdk_json_write_named_string(w, "instance", g_dnv_tgt_instance);
 	spdk_json_write_named_int32(w, "pid", (int32_t)getpid());
 	spdk_json_write_named_int64(w, "start_time", g_dnv_tgt_start_time);
+	spdk_json_write_named_string(w, "build", dnv_tgt_build());
 	spdk_json_write_object_end(w);
 	spdk_jsonrpc_end_result(request, w);
 }

@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -22,16 +24,19 @@ import (
 
 // OsClient defines high-level primitives for executing OS commands, listing
 // directories, reading a path's modification time or a block device's
-// number, performing disk file I/O, and handling Protobuf binary
-// serialization with context support.
+// number, testing whether an address answers a TCP connect or whether the
+// machine holds an address, performing disk file I/O, and handling Protobuf
+// binary serialization with context support.
 //
 // All OS command execution, directory listing, modification-time read,
-// device-number read and disk file I/O in production code goes through an
-// OsClient; os/exec and os.ReadFile/os.WriteFile are never called, and no
-// directory is read and no path is stat'ed directly outside this file
-// (osclient.md, Scope and placement). The connections of the gRPC and etcd
-// clients carry dnv's own calls and are outside this rule. That is what
-// makes the logging rules of log.md R8's items for the OS client
+// device-number read, TCP connect made to test whether an address answers,
+// TCP bind made to test whether the machine holds an address and disk file
+// I/O in production code goes through an OsClient; os/exec and
+// os.ReadFile/os.WriteFile are never called, no directory is read, no path
+// is stat'ed and no such connection or bind is made directly outside this
+// file (osclient.md, Scope and placement). The connections of the gRPC and
+// etcd clients carry dnv's own calls and are outside this rule. That is
+// what makes the logging rules of log.md R8's items for the OS client
 // enforceable, and every consumer unit-testable through FakeOsClient.
 //
 // The raw helper ReadBlockDirectAt is the body of ReadBlockDirect
@@ -131,6 +136,21 @@ type OsClient interface {
 	// OpenExclusive).
 	OpenExclusive(ctx context.Context, path string) (err error)
 
+	// DialTcp opens a TCP connection to address ("host:port") in the
+	// caller's own process, waiting at most timeout for the peer to answer,
+	// closes it at once and sends no byte. An address that did not answer
+	// within timeout, while ctx was still live, is an error wrapping
+	// ErrDialTimeout; a dial that ctx ended wraps ctx's error; a refusal,
+	// and every other failure, wraps neither (osclient.md, DialTcp).
+	DialTcp(ctx context.Context, address string, timeout time.Duration) (err error)
+
+	// BindTcp opens a TCP socket in the caller's own process, binds it to
+	// the IP literal host with port 0 and closes it at once. The socket
+	// never listens and never connects. The kernel refuses an address the
+	// machine does not hold with EADDRNOTAVAIL, which the error wraps
+	// (osclient.md, BindTcp).
+	BindTcp(ctx context.Context, host string) (err error)
+
 	// ReadProto loads a raw Protobuf binary file from disk and deserializes
 	// it into a target message struct (target must be a non-nil pointer,
 	// e.g. &pb.SyncupDnRequest{}). An error of the decode wraps
@@ -153,6 +173,11 @@ var ErrCommandNotFound = exec.ErrNotFound
 // that failed.
 var ErrProtoDecode = errors.New("does not decode")
 
+// ErrDialTimeout is what a DialTcp error wraps when the address did not
+// answer within the timeout: the one outcome its caller decides by
+// (osclient.md, DialTcp), told apart without reading the error's text.
+var ErrDialTimeout = errors.New("timed out")
+
 // UnmarshalProto decodes raw into target as ReadProto does, an error of the
 // decode wrapping ErrProtoDecode. Every ReadProto of LimitedOsClient
 // decodes through it, and so do the agents' fake nodes and the store's
@@ -171,8 +196,11 @@ const commandLocale = "LC_ALL=C"
 // LimitedOsClient is the concrete OsClient. It caps the total number of
 // in-flight operations (all methods combined) at the limit given to
 // NewLimitedOsClient, and logs every operation per log.md / osclient.md.
+// Its one other value is the dial source of SetDialSource, set once before
+// the client is shared.
 type LimitedOsClient struct {
-	sem *semaphore.Weighted
+	sem     *semaphore.Weighted
+	dialSrc atomic.Pointer[net.TCPAddr]
 }
 
 var _ OsClient = (*LimitedOsClient)(nil)
@@ -189,6 +217,50 @@ func NewLimitedOsClient(limit int64) *LimitedOsClient {
 // acquire takes one of the client's slots, as every operation does first.
 func (c *LimitedOsClient) acquire(ctx context.Context) error {
 	return c.sem.Acquire(ctx, 1)
+}
+
+// SetDialSource gives every later DialTcp its local address: an IPv4 or
+// IPv6 literal, or "" for none. A process calls it once, before it shares
+// the client (osclient.md, DialTcp). A value that is no IP literal, or the
+// unspecified address, is refused and leaves the source as it was.
+func (c *LimitedOsClient) SetDialSource(addr string) error {
+	if addr == "" {
+		c.dialSrc.Store(nil)
+		return nil
+	}
+	ip := net.ParseIP(addr)
+	if ip == nil || ip.IsUnspecified() {
+		return fmt.Errorf("dial source %q is no IPv4 or IPv6 address", addr)
+	}
+	c.dialSrc.Store(&net.TCPAddr{IP: ip})
+	return nil
+}
+
+// DialSource is the dial source in its canonical text, "" for none.
+func (c *LimitedOsClient) DialSource() string {
+	if src := c.dialSrc.Load(); src != nil {
+		return src.IP.String()
+	}
+	return ""
+}
+
+// dialLocalAddr is the local address a dial to address binds: the dial
+// source when the destination's host is an IP literal of the source's
+// family, else nil, and the kernel picks the address.
+func (c *LimitedOsClient) dialLocalAddr(address string) *net.TCPAddr {
+	src := c.dialSrc.Load()
+	if src == nil {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || (ip.To4() != nil) != (src.IP.To4() != nil) {
+		return nil
+	}
+	return src
 }
 
 func appendErr(attrs []any, err error) []any {
@@ -622,6 +694,123 @@ func (c *LimitedOsClient) OpenExclusive(ctx context.Context, path string) error 
 		slog.Log(ctx, level, "os open exclusive", appendErr(attrs, err)...)
 	}
 	return err
+}
+
+func (c *LimitedOsClient) DialTcp(
+	ctx context.Context,
+	address string,
+	timeout time.Duration,
+) error {
+	if err := c.acquire(ctx); err != nil {
+		return err
+	}
+	defer c.sem.Release(1)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	local := c.dialLocalAddr(address)
+	start := time.Now()
+	err := dialTcp(ctx, address, timeout, local)
+	took := time.Since(start)
+	if level := ReadLevel(err); LogEnabled(ctx, level) {
+		source := ""
+		if local != nil {
+			source = local.IP.String()
+		}
+		attrs := []any{
+			slog.String("address", address),
+			slog.String("source", source),
+			slog.Int64("timeout_ms", timeout.Milliseconds()),
+			slog.Int64("duration_ms", took.Milliseconds()),
+		}
+		slog.Log(ctx, level, "os dial", appendErr(attrs, err)...)
+	}
+	return err
+}
+
+// dialTcp is DialTcp without the slot and the record (osclient.md,
+// DialTcp). A connection that opened is closed at once with a plain close,
+// a FIN, and no byte is sent. A dial that ctx ended is ctx's, whatever the
+// dialer says, so a caller that went away never reads an address as dead;
+// one whose own timeout ended it wraps ErrDialTimeout.
+func dialTcp(
+	ctx context.Context,
+	address string,
+	timeout time.Duration,
+	local *net.TCPAddr,
+) error {
+	dialer := net.Dialer{Timeout: timeout}
+	// LocalAddr is an interface, and a nil *net.TCPAddr stored in it is no
+	// nil interface: it is set only when the dial binds a source.
+	if local != nil {
+		dialer.LocalAddr = local
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", address)
+	if err == nil {
+		conn.Close()
+		return nil
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("dial tcp %s: %w", address, ctx.Err())
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return fmt.Errorf("dial tcp %s: %w after %s", address,
+			ErrDialTimeout, timeout)
+	}
+	return err
+}
+
+func (c *LimitedOsClient) BindTcp(ctx context.Context, host string) error {
+	if err := c.acquire(ctx); err != nil {
+		return err
+	}
+	defer c.sem.Release(1)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := bindTcp(host)
+	if level := ReadLevel(err); LogEnabled(ctx, level) {
+		attrs := []any{slog.String("address", host)}
+		slog.Log(ctx, level, "os bind", appendErr(attrs, err)...)
+	}
+	return err
+}
+
+// bindTcp is BindTcp without the slot and the record (osclient.md,
+// BindTcp): a host that is no IP literal is refused before any system
+// call; else a TCP socket of the host's family is bound to it with port 0
+// and closed, so the kernel picks a port and nothing is left behind. The
+// socket never listens and never connects, so no packet leaves.
+func bindTcp(host string) error {
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("bind tcp %s: not an IP address", host)
+	}
+	family := syscall.AF_INET6
+	var sa syscall.Sockaddr
+	if ip4 := ip.To4(); ip4 != nil {
+		family = syscall.AF_INET
+		sa4 := &syscall.SockaddrInet4{}
+		copy(sa4.Addr[:], ip4)
+		sa = sa4
+	} else {
+		sa6 := &syscall.SockaddrInet6{}
+		copy(sa6.Addr[:], ip.To16())
+		sa = sa6
+	}
+	fd, err := syscall.Socket(family,
+		syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("bind tcp %s: %w", host,
+			os.NewSyscallError("socket", err))
+	}
+	defer syscall.Close(fd)
+	if err := syscall.Bind(fd, sa); err != nil {
+		return fmt.Errorf("bind tcp %s: %w", host,
+			os.NewSyscallError("bind", err))
+	}
+	return nil
 }
 
 // rawOpen is the open(2) behind ReadBlockDirectAt. It is package state so a

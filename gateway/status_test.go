@@ -947,6 +947,285 @@ func TestStatusForcedStartWithNoWorker(t *testing.T) {
 		"no step the pool's other rows name runs")
 }
 
+// TestStatusForcedStartMarkTerms pins the forced-start mark's two texts
+// against the pool's term, the primary's primary_revision: a mark behind it
+// does not act and the next forced start of the pool carries it; a mark at
+// it acts once its legs are attached and is cleared once the primary
+// reports the start.
+func TestStatusForcedStartMarkTerms(t *testing.T) {
+	for _, tc := range []struct {
+		label     string
+		term      uint64
+		fragments []string
+		not       string
+	}{
+		{"behind the pool's term", 5, []string{
+			"stands at term 3, behind the pool's term 5", "does not act",
+			"the next forced start of a group of this pool carries it",
+			"withdraw it"}, "clears it"},
+		{"at the pool's term", 3, []string{
+			"stands at term 3", "the primary acts on it once its legs are " +
+				"attached", "the worker clears it once the primary reports " +
+				"the start"}, "behind"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			env := newStEnv(t)
+			cn, fake := env.addCn("cn")
+			pool := env.newPool("p0", cn, stDns(env))
+			pool.cntlrs[stCntlr].PrimaryRevision = tc.term
+			pool.slices[stSlice].DataGrpList[0].ForcedStart =
+				&pb.ForcedStart{LegId: stLeg, Revision: 3}
+			fake.setInfo(nil, nil, nil, stHealthyInfo())
+			env.put(pool)
+			rows := stRowsOf(env.status(0, ""), "p0")
+			row := stOne(t, rows, pb.StatusKind_STATUS_KIND_GROUP, tc.label,
+				tc.fragments...)
+			if strings.Contains(row.GetText(), tc.not) {
+				t.Errorf("row %q holds %q", row.GetText(), tc.not)
+			}
+		})
+	}
+}
+
+// TestStatusBelowForcedTerm pins the group row of a mirror whose start waits
+// for a leg of the group's last forced start (RES_REASON_BELOW_FORCED_TERM):
+// one row of the group, the row's status and reason, the larger of the
+// group's forced term and the primary's own, and what the operator may do.
+func TestStatusBelowForcedTerm(t *testing.T) {
+	env := newStEnv(t)
+	cn, fake := env.addCn("cn")
+	pool := env.newPool("p0", cn, stDns(env))
+	pool.slices[stSlice].DataGrpList[0].ForcedTerm = 7
+	info := stHealthyInfo()
+	info.GrpIdToMirror[stDataGrp] = &pb.ResInfo{
+		Status:  pb.ResStatus_RES_STATUS_PENDING,
+		Reason:  pb.ResReason_RES_REASON_BELOW_FORCED_TERM,
+		Details: "start refused: the newest superblock is of term 6",
+	}
+	info.GrpIdToForcedTerm = map[uint64]uint64{stDataGrp: 9}
+	delete(info.GrpIdToMirrorInfo, stDataGrp)
+	fake.setInfo(nil, nil, nil, info)
+	env.put(pool)
+	rows := stRowsOf(env.status(0, ""), "p0")
+	row := stOne(t, rows, pb.StatusKind_STATUS_KIND_GROUP, "below the term",
+		"older than the group's last forced start (term 9)",
+		"waits for a leg that start kept", "bring such a leg back",
+		"force a start from the legs that are there")
+	stWantStatus(t, row, pb.ResStatus_RES_STATUS_PENDING)
+	if row.GetReason() != pb.ResReason_RES_REASON_BELOW_FORCED_TERM ||
+		row.GetGrpId() != stDataGrp {
+		t.Errorf("row %v: want the reason and group %d", row, stDataGrp)
+	}
+	if len(rows) != 1 {
+		t.Errorf("%d rows, want the one: %v", len(rows), rows)
+	}
+}
+
+// TestStatusFillStop pins the group row of a fill that stopped for want of
+// a readable source (MirrorInfo.fill_stop): it names the leg being filled,
+// the unreadable leg and the region while the filled leg, a leg of the
+// group's list or the new leg of its repair or migration, waits on the
+// stop: its slot out or failing with the failure fill_io, filling again
+// with that failure or none, or for a new leg no slot but a removed one;
+// it names no source leg when the report names none (0). It goes once that
+// leg is healthy, and stays away when the leg is out, failing or filling
+// for another failure (the mirror keeps the record for its instance, so a
+// leg healed since and out again names it still), or is a leg of the list
+// in no slot; it is never there for a leg the group no longer fills: one
+// the report names 0 (the agent's id of a leg its request no longer
+// holds), or one neither of its list nor of an open repair or migration.
+func TestStatusFillStop(t *testing.T) {
+	const repLeg = 60
+	const (
+		noOwner = iota
+		repStarted
+		repAborted
+		migrCopying
+	)
+	none := pb.MirrorSlotState_MIRROR_SLOT_STATE_EMPTY
+	out := pb.MirrorSlotState_MIRROR_SLOT_STATE_OUT
+	failing := pb.MirrorSlotState_MIRROR_SLOT_STATE_FAILING
+	filling := pb.MirrorSlotState_MIRROR_SLOT_STATE_FILLING
+	removed := pb.MirrorSlotState_MIRROR_SLOT_STATE_REMOVED
+	healthy := pb.MirrorSlotState_MIRROR_SLOT_STATE_HEALTHY
+	noFail := pb.LegFailReason_LEG_FAIL_REASON_NONE
+	fillIO := pb.LegFailReason_LEG_FAIL_REASON_FILL_IO
+	deadline := pb.LegFailReason_LEG_FAIL_REASON_DEADLINE
+	stopped := func(legId uint64) []string {
+		return []string{fmt.Sprintf("the fill of leg %d stopped at region 5",
+			legId)}
+	}
+	for _, tc := range []struct {
+		label  string
+		target uint64
+		source uint64
+		// state and failure are the target's slot; none puts it in no
+		// slot.
+		state   pb.MirrorSlotState
+		failure pb.LegFailReason
+		// owner is the repair or migration whose new leg repLeg is.
+		owner int
+		want  []string
+	}{
+		{"the leg out with the failure fill_io", stLeg2, stLeg, out, fillIO,
+			noOwner, []string{
+				fmt.Sprintf("the fill of leg %d stopped at region 5", stLeg2),
+				fmt.Sprintf("region 5: leg %d, the group's last healthy "+
+					"leg, could not be read there", stLeg),
+				"no second copy", "tries again with a growing wait",
+			}},
+		{"no source leg named", stLeg2, 0, out, fillIO, noOwner, []string{
+			fmt.Sprintf("the fill of leg %d stopped at region 5: the "+
+				"group's last healthy leg could not be read there", stLeg2),
+		}},
+		{"the leg failing with the failure fill_io", stLeg2, stLeg, failing,
+			fillIO, noOwner, stopped(stLeg2)},
+		{"the leg filling again after the wait", stLeg2, stLeg, filling,
+			fillIO, noOwner, stopped(stLeg2)},
+		{"the leg healthy again", stLeg2, stLeg, healthy, fillIO, noOwner,
+			nil},
+		{"the leg healed, then out with the failure deadline", stLeg2, stLeg,
+			out, deadline, noOwner, nil},
+		{"the leg healed, then failing with the failure deadline", stLeg2,
+			stLeg, failing, deadline, noOwner, nil},
+		{"the leg healed, then filling after the failure deadline", stLeg2,
+			stLeg, filling, deadline, noOwner, nil},
+		{"a leg of the list in no slot", stLeg2, stLeg, none, noFail,
+			noOwner, nil},
+		{"a started repair's new leg the replace dropped", repLeg, stLeg,
+			none, noFail, repStarted, stopped(repLeg)},
+		{"a started repair's new leg being dropped", repLeg, stLeg,
+			removed, fillIO, repStarted, stopped(repLeg)},
+		{"a started repair's new leg filling again", repLeg, stLeg, filling,
+			noFail, repStarted, stopped(repLeg)},
+		{"a started repair's new leg out with the failure deadline", repLeg,
+			stLeg, out, deadline, repStarted, nil},
+		{"a copying migration's new leg in no slot", repLeg, stLeg,
+			none, noFail, migrCopying, stopped(repLeg)},
+		{"a leg the request no longer names", 0, stLeg, none, noFail,
+			noOwner, nil},
+		{"an aborted repair's new leg", repLeg, stLeg, none, noFail,
+			repAborted, nil},
+		{"a leg the group does not fill", repLeg, stLeg, none, noFail,
+			noOwner, nil},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			env := newStEnv(t)
+			cn, fake := env.addCn("cn")
+			pool := env.newPool("p0", cn, stDns(env))
+			switch tc.owner {
+			case repStarted, repAborted:
+				stage := pb.RepStage_REP_STAGE_STARTED
+				if tc.owner == repAborted {
+					stage = pb.RepStage_REP_STAGE_ABORTED
+				}
+				env.addDn("dn-new:9000", 64)
+				pool.repairs["r1"] = &pb.Repair{
+					RepId: 50, RepStage: stage,
+					GrpId: stDataGrp, SliceId: stSlice,
+					BadLegIdList: []uint64{stLeg2},
+					NewLegList:   []*pb.Leg{stLegOf(repLeg, 2, "dn-new:9000")},
+				}
+				pool.slices[stSlice].DataGrpList[0].RepName = "r1"
+			case migrCopying:
+				env.addDn("dn-new:9000", 64)
+				pool.migrs["m1"] = &pb.Migration{
+					MigrId: 71, SrcSideId: stSide + 2, DstSideId: repLeg + 1,
+					NewLeg: stLegOf(repLeg, 2, "dn-new:9000"),
+					State:  pb.MigrState_MIGR_STATE_COPYING,
+				}
+			}
+			info := stHealthyInfo()
+			mirror := info.GrpIdToMirrorInfo[stDataGrp]
+			slot := &pb.MirrorInfo_Slot{Slot: 2, LegId: tc.target,
+				State: tc.state}
+			if tc.failure != noFail {
+				slot.Failure = &pb.MirrorInfo_Failure{Reason: tc.failure}
+			}
+			switch {
+			case tc.target == stLeg2 && tc.state == none:
+				mirror.SlotList = mirror.SlotList[:1]
+			case tc.target == stLeg2:
+				slot.Slot = 1
+				mirror.SlotList[1] = slot
+			case tc.state != none:
+				mirror.SlotList = append(mirror.SlotList, slot)
+			}
+			mirror.FillStop = &pb.MirrorInfo_FillStop{
+				TargetLegId: tc.target, SourceLegId: tc.source, Region: 5,
+				Count: 2,
+			}
+			fake.setInfo(nil, nil, nil, info)
+			env.put(pool)
+			rows := stRowsOf(env.status(0, ""), "p0")
+			var found *pb.StatusRow
+			for _, row := range stKinds(rows,
+				pb.StatusKind_STATUS_KIND_GROUP) {
+				if strings.Contains(row.GetText(), "fill of leg") {
+					found = row
+				}
+			}
+			if tc.want == nil {
+				if found != nil {
+					t.Fatalf("row %v, want no fill row", found)
+				}
+				return
+			}
+			if found == nil {
+				t.Fatalf("no fill row among %v", rows)
+			}
+			for _, fragment := range tc.want {
+				if !strings.Contains(found.GetText(), fragment) {
+					t.Errorf("text %q holds no %q", found.GetText(),
+						fragment)
+				}
+			}
+			if strings.Contains(found.GetText(), "leg 0") {
+				t.Errorf("text %q names leg 0", found.GetText())
+			}
+			if found.GetLegId() != tc.target ||
+				found.GetGrpId() != stDataGrp {
+				t.Errorf("row %v: want leg %d of group %d", found,
+					tc.target, stDataGrp)
+			}
+		})
+	}
+}
+
+// TestStatusWholeMigrationsOldLeg pins the leg row of the leg a WHOLE
+// migration moved, whose health epoch the worker set when the mirror took
+// it out: it says why the epoch is set and what ends it.
+func TestStatusWholeMigrationsOldLeg(t *testing.T) {
+	const newLeg, newSide = 72, 73
+	env := newStEnv(t)
+	cn, fake := env.addCn("cn")
+	dns := stDns(env)
+	env.addDn("dn-dst:9000", 64)
+	pool := env.newPool("p0", cn, dns)
+	pool.slices[stSlice].DataGrpList[0].LegList[1].ErrEpoch =
+		uint64(time.Now().Unix()) - 60
+	pool.migrs["m1"] = &pb.Migration{
+		MigrId: 71, SrcSideId: stLeg2 + 1, DstSideId: newSide,
+		NewLeg: &pb.Leg{LegId: newLeg, LegIdx: 2,
+			SideList: []*pb.Side{{SideId: newSide,
+				AddrPort: "dn-dst:9000"}}},
+		State: pb.MigrState_MIGR_STATE_WHOLE,
+	}
+	info := stHealthyInfo()
+	info.LegIdToLeg[newLeg] = stOkRow()
+	info.GrpIdToMirrorInfo[stDataGrp] = stMirror(stLeg, newLeg)
+	fake.setInfo(nil, nil, nil, info)
+	env.put(pool)
+	rows := stKinds(stRowsOf(env.status(0, ""), "p0"),
+		pb.StatusKind_STATUS_KIND_HEALTH)
+	row := stOne(t, rows, pb.StatusKind_STATUS_KIND_HEALTH, "the old leg",
+		`it left the mirror when migration "m1" became whole`,
+		"migr finish ends it", "once the leg is due for repair")
+	if row.GetLegId() != stLeg2 {
+		t.Errorf("row %v: want leg %d", row, stLeg2)
+	}
+}
+
 // TestStatusMigration pins the migration rows: a WHOLE one, which waits for
 // its finish, and in a pool with no revision key for the key, which the
 // finish reads first; an ABORTED one, which waits for its delete; one whose
@@ -1103,22 +1382,121 @@ func TestStatusClone(t *testing.T) {
 // TestStatusDeletingCloneRowsAreItsDrains pins that a clone being deleted
 // gives its one CLONE row and none of the primary's rows of it, though its
 // source row reads ERROR, since they are its teardown's, which the CLONE row
-// stands for.
+// stands for. Its text says what the drain waits for (dnv-worker.md CLD14):
+// while the pool holds its volume and the primary's report does not show it
+// detached, the primary's detach, with the source row's details when that
+// row is not OK; once the report shows the detach, or once the volume is
+// gone, the drain's work.
 func TestStatusDeletingCloneRowsAreItsDrains(t *testing.T) {
-	env := newStEnv(t)
-	cn, fake := env.addCn("cn")
-	pool := env.newPool("p0", cn, stDns(env))
-	pool.clones["c1"] = &pb.Clone{CloneId: 80, Deleting: true}
-	info := stHealthyInfo()
-	info.CloneIdToSource = map[uint64]*pb.ResInfo{80: {
-		Status: pb.ResStatus_RES_STATUS_ERROR, Details: "teardown"}}
-	fake.setInfo(nil, nil, nil, info)
-	env.put(pool)
-	rows := stRowsOf(env.status(0, ""), "p0")
-	stOne(t, rows, pb.StatusKind_STATUS_KIND_CLONE, "the deleting clone",
-		"being deleted")
-	if len(rows) != 1 {
-		t.Errorf("%d rows, want the clone's: %v", len(rows), rows)
+	const waits = "being deleted: it waits for the primary to detach its " +
+		"volume from the source"
+	const drains = "being deleted: the worker's drain takes its records away"
+	for _, tc := range []struct {
+		label    string
+		source   *pb.ResInfo
+		detached bool
+		noTd     bool
+		text     string
+	}{
+		{"a source row in error", &pb.ResInfo{
+			Status: pb.ResStatus_RES_STATUS_ERROR, Details: "teardown"},
+			false, false, waits + ": teardown"},
+		{"a source row that waits", &pb.ResInfo{
+			Status:  pb.ResStatus_RES_STATUS_MISSING,
+			Reason:  pb.ResReason_RES_REASON_SOURCE_FAULT,
+			Details: "forced detach waits: lvol is degraded"},
+			false, false, waits + ": forced detach waits: lvol is degraded"},
+		{"a source row OK", stOkRow(), false, false, waits},
+		{"detached", &pb.ResInfo{
+			Status: pb.ResStatus_RES_STATUS_ERROR, Details: "teardown"},
+			true, false, drains},
+		{"its volume gone", &pb.ResInfo{
+			Status: pb.ResStatus_RES_STATUS_ERROR, Details: "teardown"},
+			false, true, drains},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			env := newStEnv(t)
+			cn, fake := env.addCn("cn")
+			pool := env.newPool("p0", cn, stDns(env))
+			if !tc.noTd {
+				pool.tds["dst"] = &pb.ThinDevice{TdId: 90, Size: 1 << 30}
+			}
+			pool.clones["c1"] = &pb.Clone{
+				CloneId: 80, DstTdId: 90, Deleting: true,
+			}
+			info := stHealthyInfo()
+			info.CloneIdToSource = map[uint64]*pb.ResInfo{80: tc.source}
+			info.CloneIdToCloneInfo = map[uint64]*pb.CntlrInfo_CloneInfo{
+				80: {Hydrated: 3, Total: 8, Detached: tc.detached}}
+			fake.setInfo(nil, nil, nil, info)
+			env.put(pool)
+			rows := stRowsOf(env.status(0, ""), "p0")
+			row := stOne(t, rows, pb.StatusKind_STATUS_KIND_CLONE,
+				"the deleting clone", "being deleted")
+			if row.GetText() != tc.text {
+				t.Errorf("text %q, want %q", row.GetText(), tc.text)
+			}
+			if len(rows) != 1 {
+				t.Errorf("%d rows, want the clone's: %v", len(rows), rows)
+			}
+		})
+	}
+}
+
+// TestStatusRefusedCloneRow pins the row of a clone the primary does not
+// start: its source row ERROR with RES_REASON_CLONE_REFUSED gives one CLONE
+// row, its status and reason the source row's and its text `not started: `
+// and the row's details, and no ROW of the source row besides it. The same
+// text with no reason is a plain error row of the source.
+func TestStatusRefusedCloneRow(t *testing.T) {
+	const why = "destination holds data: slice 0: lvol dnv-1-2 holds 3 " +
+		"clusters: the clone is not started"
+	for _, tc := range []struct {
+		label  string
+		reason pb.ResReason
+		kind   pb.StatusKind
+	}{
+		{"refused", pb.ResReason_RES_REASON_CLONE_REFUSED,
+			pb.StatusKind_STATUS_KIND_CLONE},
+		{"no reason", pb.ResReason_RES_REASON_NONE,
+			pb.StatusKind_STATUS_KIND_ROW},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			env := newStEnv(t)
+			cn, fake := env.addCn("cn")
+			pool := env.newPool("p0", cn, stDns(env))
+			pool.tds["dst"] = &pb.ThinDevice{TdId: 90, Size: 1 << 30}
+			pool.clones["c1"] = &pb.Clone{CloneId: 80, DstTdId: 90}
+			info := stHealthyInfo()
+			info.CloneIdToSource = map[uint64]*pb.ResInfo{80: {
+				Status: pb.ResStatus_RES_STATUS_ERROR, Reason: tc.reason,
+				Details: why}}
+			fake.setInfo(nil, nil, nil, info)
+			env.put(pool)
+			rows := stRowsOf(env.status(0, ""), "p0")
+			var mine []*pb.StatusRow
+			for _, row := range rows {
+				if strings.Contains(row.GetObject(), "clone c1") {
+					mine = append(mine, row)
+				}
+			}
+			if len(mine) != 1 {
+				t.Fatalf("%d rows of the clone, want one: %v", len(mine),
+					rows)
+			}
+			row := mine[0]
+			if row.GetKind() != tc.kind {
+				t.Fatalf("row %v, want kind %v", row, tc.kind)
+			}
+			if tc.kind != pb.StatusKind_STATUS_KIND_CLONE {
+				return
+			}
+			if row.GetText() != "not started: "+why ||
+				row.GetReason() != pb.ResReason_RES_REASON_CLONE_REFUSED ||
+				row.GetObjName() != "c1" {
+				t.Errorf("row %v, want the refusal's text and reason", row)
+			}
+		})
 	}
 }
 
@@ -1127,8 +1505,11 @@ func TestStatusDeletingCloneRowsAreItsDrains(t *testing.T) {
 // max_data_groups, a controller node short of budget and no disk node with
 // room; and the ones it does not list: a pending grow, a data grow the
 // volumes do not need, a grow the disk nodes have room for and a store below
-// its pool's mark. A store with no free cluster, or whose metadata pages
-// reach common.MdPagesWarnPct, gives a row of its own whatever its grow.
+// its pool's mark. A snapshot volume counts twice in the need: a slice
+// whose data two volumes' sizes cover lists the refusal again once one of
+// them is the other's snapshot. A store with no free cluster, or whose
+// metadata pages reach common.MdPagesWarnPct, gives a row of its own
+// whatever its grow.
 func TestStatusGrowRefused(t *testing.T) {
 	bigTd := map[string]*pb.ThinDevice{"vol": {Size: 1 << 40}}
 	// past is a store past any mark: one cluster in a hundred free.
@@ -1163,6 +1544,21 @@ func TestStatusGrowRefused(t *testing.T) {
 			}, true, pb.StatusKind_STATUS_KIND_GROW, model.ReasonGrpListFull},
 		{"covered", past, nil,
 			false, pb.StatusKind_STATUS_KIND_NONE, ""},
+		{"covered: two volumes of half the slice's data each", past,
+			func(_ *stEnv, pool *stPool) {
+				pool.tds = map[string]*pb.ThinDevice{
+					"vol":   {TdId: 70, Size: stDataSize / 2},
+					"other": {TdId: 71, Size: stDataSize / 2},
+				}
+			}, false, pb.StatusKind_STATUS_KIND_NONE, ""},
+		{"a snapshot counts twice: not covered", past,
+			func(_ *stEnv, pool *stPool) {
+				pool.tds = map[string]*pb.ThinDevice{
+					"vol": {TdId: 70, Size: stDataSize / 2},
+					"snap": {TdId: 71, OriginTdId: 70,
+						Size: stDataSize / 2},
+				}
+			}, false, pb.StatusKind_STATUS_KIND_GROW, "no candidate"},
 		{"pending", stStore(10, 0, 12, 4096),
 			func(_ *stEnv, pool *stPool) {
 				pool.tds = bigTd
@@ -1980,4 +2376,158 @@ func TestStatusSubsystemHostCutPending(t *testing.T) {
 			"transfer id 9", rows[0].GetObject(), rows[1].GetObject())
 	}
 	stWantAge(t, rows[0], 30*time.Second)
+}
+
+// stStandbyRows are the rows of kind STATUS_KIND_STANDBY of pool p0.
+func stStandbyRows(e *stEnv) []*pb.StatusRow {
+	return stKinds(stRowsOf(e.status(0, ""), "p0"),
+		pb.StatusKind_STATUS_KIND_STANDBY)
+}
+
+// TestStatusStandbyThatReachesNoLeg pins the status read's standby row
+// (architecture.md, Clusters, GetClusterStatus): it asks each enabled
+// standby with no health epoch for its latest report, and lists one row of
+// STATUS_KIND_STANDBY per group every leg of which the report lists
+// unreached; one leg of a group listed gives none, a standby with a health
+// epoch is not asked, nor a disabled one, and a report whose sweep left a
+// stack, or an agent that answers it is starting, gives no row.
+func TestStatusStandbyThatReachesNoLeg(t *testing.T) {
+	const standbyId, sickId, offId = stCntlr + 1, stCntlr + 2, stCntlr + 3
+	env := newStEnv(t)
+	cn, fake := env.addCn("cn")
+	fake.setInfo(nil, nil, nil, stHealthyInfo())
+	cn2, fake2 := env.addCn("cn2")
+	cn3, fake3 := env.addCn("cn3")
+	cn4, fake4 := env.addCn("cn4")
+	// Every leg of the meta group, one of the data group.
+	fake2.setInfo(nil, nil, nil, &pb.CntlrInfo{
+		UnreachedLegIdList: []uint64{4, 6, stLeg},
+	})
+	fake3.setInfo(nil, nil, nil, &pb.CntlrInfo{
+		UnreachedLegIdList: []uint64{4, 6},
+	})
+	fake4.setInfo(nil, nil, nil, &pb.CntlrInfo{
+		UnreachedLegIdList: []uint64{4, 6},
+	})
+	p := env.newPool("p0", cn, stDns(env))
+	p.conf.CntlrIdList = append(p.conf.CntlrIdList, standbyId, sickId, offId)
+	p.cntlrs[standbyId] = &pb.Cntlr{AddrPort: cn2, NvmeTrConf: testTrConf(cn2)}
+	p.cntlrs[sickId] = &pb.Cntlr{AddrPort: cn3, NvmeTrConf: testTrConf(cn3),
+		ErrEpoch: 1}
+	p.cntlrs[offId] = &pb.Cntlr{AddrPort: cn4, NvmeTrConf: testTrConf(cn4),
+		Disabled: true}
+	env.put(p)
+	got := stStandbyRows(env)
+	if len(got) != 1 || got[0].GetCntlrId() != standbyId ||
+		got[0].GetGrpId() != stMetaGrp {
+		t.Fatalf("standby rows %v, want one of cntlr %d for group %d", got,
+			standbyId, stMetaGrp)
+	}
+	want := fmt.Sprintf("cntlr %d (standby, cn %s)", standbyId, cn2)
+	if got[0].GetObject() != want ||
+		!strings.Contains(got[0].GetText(), "reaches no leg of group") ||
+		!strings.Contains(got[0].GetText(), "passes over it") {
+		t.Errorf("the row reads %q: %q, want %q and its text",
+			got[0].GetObject(), got[0].GetText(), want)
+	}
+	for _, f := range []*fakeAgent{fake3, fake4} {
+		if n := f.callCount("GetCntlrInfo"); n != 0 {
+			t.Errorf("a standby with a health epoch or disabled was asked "+
+				"%d times", n)
+		}
+	}
+	fake2.setInfo(nil, nil, nil, &pb.CntlrInfo{
+		UnreachedLegIdList: []uint64{4, 6}, StackLeft: true,
+	})
+	stWantNone(t, stStandbyRows(env), "a standby whose sweep left a stack")
+	fake2.setInfo(nil, nil, nil, &pb.CntlrInfo{
+		UnreachedLegIdList: []uint64{4, 6},
+	})
+	fake2.setCntlrReply(&pb.AgentReply{Code: common.ReplyCodeStarting,
+		Details: "starting"})
+	stWantNone(t, stStandbyRows(env), "a starting agent")
+}
+
+// TestStatusStandbyThatReachesFewerLegs pins the status read's second
+// standby row: of the standbys that reach a leg of every group, each whose
+// report lists more unreached legs than another's gives one row, naming its
+// count and the fewest; where every standby reaches no leg of some group,
+// they are compared all the same; a lone candidate gives none.
+func TestStatusStandbyThatReachesFewerLegs(t *testing.T) {
+	const s1, s2, s3 = stCntlr + 1, stCntlr + 2, stCntlr + 3
+	env := newStEnv(t)
+	cn, fake := env.addCn("cn")
+	fake.setInfo(nil, nil, nil, stHealthyInfo())
+	cn2, fake2 := env.addCn("cn2")
+	cn3, fake3 := env.addCn("cn3")
+	cn4, fake4 := env.addCn("cn4")
+	fake2.setInfo(nil, nil, nil, &pb.CntlrInfo{
+		UnreachedLegIdList: []uint64{4, stLeg},
+	})
+	fake3.setInfo(nil, nil, nil, &pb.CntlrInfo{
+		UnreachedLegIdList: []uint64{6},
+	})
+	// Reaches no leg of the meta group: passed over for that, not counted.
+	fake4.setInfo(nil, nil, nil, &pb.CntlrInfo{
+		UnreachedLegIdList: []uint64{4, 6},
+	})
+	p := env.newPool("p0", cn, stDns(env))
+	p.conf.CntlrIdList = append(p.conf.CntlrIdList, s1, s2, s3)
+	p.cntlrs[s1] = &pb.Cntlr{AddrPort: cn2, NvmeTrConf: testTrConf(cn2)}
+	p.cntlrs[s2] = &pb.Cntlr{AddrPort: cn3, NvmeTrConf: testTrConf(cn3)}
+	p.cntlrs[s3] = &pb.Cntlr{AddrPort: cn4, NvmeTrConf: testTrConf(cn4)}
+	env.put(p)
+	got := stStandbyRows(env)
+	if len(got) != 2 {
+		t.Fatalf("standby rows %v, want two", got)
+	}
+	var fewer, noLeg *pb.StatusRow
+	for _, row := range got {
+		if row.GetGrpId() == 0 {
+			fewer = row
+		} else {
+			noLeg = row
+		}
+	}
+	if fewer.GetCntlrId() != s1 ||
+		!strings.Contains(fewer.GetText(), "reaches fewer legs than another "+
+			"candidate, 2 unreached to 1") {
+		t.Errorf("the fewer-legs row %v, want cntlr %d's naming 2 to 1",
+			fewer, s1)
+	}
+	if noLeg.GetCntlrId() != s3 || noLeg.GetGrpId() != stMetaGrp {
+		t.Errorf("the no-leg row %v, want cntlr %d's of group %d", noLeg, s3,
+			stMetaGrp)
+	}
+	// Every standby reaches no leg of some group: all are compared.
+	fake2.setInfo(nil, nil, nil, &pb.CntlrInfo{
+		UnreachedLegIdList: []uint64{4, 6, stLeg},
+	})
+	fake3.setInfo(nil, nil, nil, &pb.CntlrInfo{
+		UnreachedLegIdList: []uint64{stLeg, stLeg2},
+	})
+	got = stStandbyRows(env)
+	fewerCnt := 0
+	for _, row := range got {
+		if row.GetGrpId() == 0 {
+			fewerCnt++
+			if row.GetCntlrId() != s1 || !strings.Contains(row.GetText(),
+				"3 unreached to 2") {
+				t.Errorf("all marked: the fewer-legs row %v, want cntlr "+
+					"%d's naming 3 to 2", row, s1)
+			}
+		}
+	}
+	if fewerCnt != 1 || len(got) != 4 {
+		t.Errorf("all marked: rows %v, want three no-leg rows and one "+
+			"fewer-legs row", got)
+	}
+	// A lone candidate is taken whatever it reaches.
+	p.cntlrs[s2].ErrEpoch, p.cntlrs[s3].ErrEpoch = 1, 1
+	env.put(p)
+	for _, row := range stStandbyRows(env) {
+		if row.GetGrpId() == 0 {
+			t.Errorf("a lone candidate got a fewer-legs row %v", row)
+		}
+	}
 }

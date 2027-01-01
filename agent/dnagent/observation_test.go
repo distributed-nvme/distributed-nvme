@@ -47,6 +47,7 @@ func TestEveryConvergeEndStoresAnObservation(t *testing.T) {
 		got.GetAgentReply().GetCode() != dn.GetAgentReply().GetCode() {
 		t.Errorf("GetDnInfo %v after SyncupDn %v", got, dn)
 	}
+	h.syncupSide(h.sideReq(1, false, 0, 0), 0)
 	sreq := h.sideReq(1, true, 0, 1)
 	side, err := h.srv.SyncupSide(traceCtx("t-side"), sreq)
 	if err != nil {

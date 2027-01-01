@@ -1376,10 +1376,11 @@ func TestAgentPathHangingAgentAbortsWithinBudget(t *testing.T) {
 // TestAgentPathForceFalseRefusesUnreachableAgent pins AG3's exception for
 // the force false checks: for DeleteClone and FinishMigration an unreachable
 // agent is FAILED_PRECONDITION, not the usual ABORTED, because the caller
-// cannot PROVE hydration finished and silence is not proof (architecture.md,
-// Clones and Migrations), and for DeleteDiskNode and DeleteControllerNode
-// the same, because the caller cannot prove the node clean (architecture.md,
-// Disk nodes, Controller nodes).
+// cannot PROVE hydration finished, or a WHOLE migration's mirror whole, and
+// silence is not proof (architecture.md, Clones and Migrations), and for
+// DeleteDiskNode and DeleteControllerNode the same, because the caller
+// cannot prove the node clean (architecture.md, Disk nodes, Controller
+// nodes).
 //
 // Both subtests seed etcd by hand rather than building an SP through the
 // creating handlers: the subject is the between-the-phases call and the code
@@ -1460,12 +1461,27 @@ func TestAgentPathForceFalseRefusesUnreachableAgent(t *testing.T) {
 			srcSideId = uint64(0xa01)
 			dstSideId = uint64(0xa02)
 			migrId    = uint64(0xb01)
+			cntlrId   = uint64(0x411)
 		)
 		agentpathPut(t, cli, model.SpConfKey(cid, spName), &pb.SpConf{
 			SpId:         spId,
 			ShardCode:    shard,
+			CntlrIdList:  []uint64{cntlrId},
 			SliceIdList:  []uint64{sliceId},
 			MigrNameList: []string{migrName},
+		})
+		// A WHOLE migration's finish reads the primary's report
+		// (architecture.md, Migrations): the primary sits on the dead
+		// address, so the refusal is its silence's, not the state's.
+		agentpathPut(t, cli, model.CntlrKey(cid, spId, cntlrId), &pb.Cntlr{
+			AddrPort:   dead,
+			NvmeTrConf: agentpathTrConf(dead),
+			Primary:    true,
+		})
+		agentpathPut(t, cli, model.CnConfKey(cid, dead), &pb.CnConf{
+			CnId:       0x511,
+			ShardCode:  3,
+			NvmeTrConf: agentpathTrConf(dead),
 		})
 		agentpathPut(t, cli, model.SpRevKey(shard, cid, spId),
 			&pb.SpRev{SpName: spName, Revision: spRev})
@@ -1499,6 +1515,7 @@ func TestAgentPathForceFalseRefusesUnreachableAgent(t *testing.T) {
 				MigrId:    migrId,
 				SrcSideId: srcSideId,
 				DstSideId: dstSideId,
+				State:     pb.MigrState_MIGR_STATE_WHOLE,
 			})
 		agentpathPut(t, cli, model.DnConfKey(cid, dead), &pb.DnConf{
 			DnId:       0xc01,
@@ -1516,6 +1533,10 @@ func TestAgentPathForceFalseRefusesUnreachableAgent(t *testing.T) {
 		if got := agentpathCode(err); got != codes.FailedPrecondition {
 			t.Fatalf("FinishMigration code = %v (%v), want %v",
 				got, err, codes.FailedPrecondition)
+		}
+		if !strings.Contains(err.Error(), "did not answer") {
+			t.Errorf("FinishMigration refused with %v, want the silent "+
+				"agent's refusal", err)
 		}
 		if !agentpathGet(t, cli,
 			model.MigrationKey(cid, spId, migrName), &pb.Migration{}) {

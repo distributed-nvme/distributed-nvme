@@ -5,12 +5,13 @@
  * channel side of a replay, the age cap and reset (gate/design/DESIGN.md
  * 3, 4, 5.1, 5.3, 5.4, 5.6, 5.7).
  *
- * Every function here but dnv_gate_walk_*, dnv_gate_run_send and the reset
- * message runs on a channel thread and touches only its own channel. A
- * channel reads the gate's published record only under the gate's
- * spinlock, at its create and at each walk visit (DESIGN 3); the gate is
- * otherwise reached through atomics (the sequence, the held count, the
- * drain word, the counters) and messages to the gate thread.
+ * Every function here but dnv_gate_walk_*, dnv_gate_run_send, the reset
+ * message and dnv_gate_zalloc (any thread) runs on a channel thread and
+ * touches only its own channel. A channel reads the gate's published record
+ * only under the gate's spinlock, at its create and at each walk visit
+ * (DESIGN 3); the gate is otherwise reached through atomics (the sequence,
+ * the held count, the drain word, the counters) and messages to the gate
+ * thread.
  */
 
 #include "spdk/stdinc.h"
@@ -20,6 +21,22 @@
 #include "spdk/env.h"
 
 #include "dnv_gate_internal.h"
+
+#ifdef SPDK_UNIT_TEST
+int g_dnv_gate_ut_alloc_fail;
+#endif
+
+void *
+dnv_gate_zalloc(size_t size)
+{
+#ifdef SPDK_UNIT_TEST
+	if (g_dnv_gate_ut_alloc_fail > 0) {
+		g_dnv_gate_ut_alloc_fail--;
+		return NULL;
+	}
+#endif
+	return calloc(1, size);
+}
 
 static inline struct dnv_gate_io *
 gate_io(struct spdk_bdev_io *bdev_io)
@@ -166,8 +183,10 @@ gate_unhold(struct dnv_gate_channel *ch, struct dnv_gate_io *io)
 	ch->nheld--;
 	__atomic_fetch_sub(&ch->g->queued, 1, __ATOMIC_RELAXED);
 	if (ch->nheld == 0) {
-		/* Nothing held is left to keep later IO behind (DESIGN 4). */
+		/* Nothing held is left to keep later IO behind (DESIGN 4), nor
+		 * for a kept hold message to hold (DESIGN 3). */
 		ch->self_hold = false;
+		ch->hold_unsent = false;
 	}
 }
 
@@ -233,14 +252,19 @@ gate_fail_held(struct dnv_gate_channel *ch, enum gate_pick pick, uint16_t st, bo
 	return n;
 }
 
+static bool gate_resend_hold(struct dnv_gate_channel *ch);
+
 /* DESIGN 5.4: every held IO fails with 3/0x02 20 s after it reached the
- * gate, whatever holds followed. */
+ * gate, whatever holds followed. A hold message the channel kept for want
+ * of memory is sent again first (DESIGN 3). */
 static int
 gate_age_poll(void *arg)
 {
 	struct dnv_gate_channel *ch = arg;
+	bool sent;
 	uint32_t n;
 
+	sent = gate_resend_hold(ch);
 	n = gate_fail_held(ch, GATE_PICK_OLD, DNV_GATE_ST_ANA_INACCESSIBLE, false,
 			   &ch->g->cnt.failed_age);
 	if (n > 0) {
@@ -250,7 +274,7 @@ gate_age_poll(void *arg)
 	if (ch->nheld == 0) {
 		spdk_poller_unregister(&ch->age_poller);
 	}
-	return n > 0 ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
+	return n > 0 || sent ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -572,21 +596,77 @@ gate_retry(void *arg)
 	gate_run_ack_check(ch);
 }
 
-/* Tell the gate thread about a base error that queued (DESIGN 5.2). */
-static void
-gate_send_hold(struct dnv_gate_channel *ch, const struct dnv_gate_error *err)
+/* A hold message to the gate thread; false without memory. */
+static bool
+gate_hold_msg(struct dnv_gate_channel *ch, const struct dnv_gate_error *err, uint64_t r1_gen,
+	      bool no_space)
 {
-	struct dnv_gate_hold_msg *m = calloc(1, sizeof(*m));
+	struct dnv_gate_hold_msg *m = dnv_gate_zalloc(sizeof(*m));
 
 	if (m == NULL) {
-		/* The age cap still bounds the IO this channel holds. */
-		SPDK_ERRLOG("gate %s: no memory to report a base error\n", ch->g->name);
-		return;
+		return false;
 	}
 	m->g = ch->g;
 	m->error = *err;
-	m->r1_gen = ch->r1_gen;
+	m->r1_gen = r1_gen;
+	m->no_space = no_space;
 	gate_to_app(dnv_gate_on_hold, m);
+	return true;
+}
+
+/* The hold message the channel kept for want of memory (DESIGN 3), sent
+ * again: by the channel's next base error, and at each period of its age
+ * poller. A channel that holds nothing any more drops it: nothing is left
+ * for the gate to hold. True if it was sent now. */
+static bool
+gate_resend_hold(struct dnv_gate_channel *ch)
+{
+	if (!ch->hold_unsent) {
+		return false;
+	}
+	if (ch->nheld == 0) {
+		ch->hold_unsent = false;
+		return false;
+	}
+	if (!gate_hold_msg(ch, &ch->unsent_error, ch->unsent_gen, ch->unsent_no_space)) {
+		return false;
+	}
+	ch->hold_unsent = false;
+	SPDK_NOTICELOG("gate %s: a base error kept for want of memory is reported\n", ch->g->name);
+	return true;
+}
+
+/*
+ * Tell the gate thread about a base error that queued (DESIGN 5.2), a
+ * no-space answer (no_space) or another error. Without memory a channel
+ * that holds IO keeps the message (DESIGN 3), one for all its errors until
+ * it is sent: the first error, unless it was a no-space answer and another
+ * error followed, which makes it a hold on error; the generation of the
+ * newest. A channel that holds nothing (the IO went over the queue limit)
+ * has nothing for the gate to hold, and its message is dropped.
+ */
+static void
+gate_send_hold(struct dnv_gate_channel *ch, const struct dnv_gate_error *err, bool no_space)
+{
+	gate_resend_hold(ch);
+	if (!ch->hold_unsent && gate_hold_msg(ch, err, ch->r1_gen, no_space)) {
+		return;
+	}
+	if (ch->nheld == 0) {
+		SPDK_ERRLOG("gate %s: no memory to report a base error\n", ch->g->name);
+		return;
+	}
+	if (!ch->hold_unsent) {
+		SPDK_ERRLOG("gate %s: no memory to report a base error; the channel sends it again "
+			    "while it holds IO\n", ch->g->name);
+		ch->unsent_error = *err;
+		ch->unsent_no_space = no_space;
+	} else if (ch->unsent_no_space && !no_space) {
+		ch->unsent_error = *err;
+		ch->unsent_no_space = false;
+	}
+	ch->hold_unsent = true;
+	ch->unsent_gen = ch->r1_gen;
 }
 
 /* A base IO ended in error (DESIGN 4, base completion). The status and its
@@ -597,12 +677,25 @@ gate_base_error(struct dnv_gate_channel *ch, struct dnv_gate_io *io, int status,
 {
 	struct spdk_bdev_io *b = gate_bio(io);
 
-	if (nospace) {
-		/* No-space always passes through (DESIGN 1.9). */
+	if (nospace && !ch->pub.hold_on_no_space) {
+		/* No-space passes through unless its hold is on (DESIGN 1.9). */
 		spdk_bdev_io_complete(b, status);
 		return;
 	}
 	if (gate_lease_mode(ch, io)) {
+		return;
+	}
+	if (nospace) {
+		/* The hold on no-space (DESIGN 5.2): an IO that fails after a
+		 * release never queues (DESIGN 4). */
+		if (!ch->pub.hold_ok) {
+			spdk_bdev_io_complete(b, status);
+			return;
+		}
+		if (gate_enqueue(ch, io)) {
+			ch->self_hold = true;
+		}
+		gate_send_hold(ch, err, true);
 		return;
 	}
 	if (!ch->pub.hold_on_error) {
@@ -624,7 +717,7 @@ gate_base_error(struct dnv_gate_channel *ch, struct dnv_gate_io *io, int status,
 	if (gate_enqueue(ch, io)) {
 		ch->self_hold = true;
 	}
-	gate_send_hold(ch, err);
+	gate_send_hold(ch, err, false);
 }
 
 static void
@@ -899,6 +992,9 @@ gate_r1(struct dnv_gate_channel *ch, uint64_t gen)
 	ch->replaying = true;
 	ch->r1_gen = gen;
 	ch->self_hold = false;
+	/* A hold message still kept here is for an IO that failed before this
+	 * R1, which this replay sends again (DESIGN 5.2). */
+	ch->hold_unsent = false;
 	while ((io = TAILQ_FIRST(&ch->queue)) != NULL) {
 		TAILQ_REMOVE(&ch->queue, io, link);
 		io->where = DNV_GATE_IO_REPLAY;
@@ -1006,7 +1102,7 @@ gate_run_msg(void *arg)
 int
 dnv_gate_run_send(struct dnv_gate *g, uint64_t last_seq, struct spdk_io_channel *_ch)
 {
-	struct dnv_gate_walk *w = calloc(1, sizeof(*w));
+	struct dnv_gate_walk *w = dnv_gate_zalloc(sizeof(*w));
 	int rc;
 
 	if (w == NULL) {
@@ -1034,8 +1130,10 @@ gate_visit(struct spdk_io_channel_iter *i)
 
 	gate_copy_pub(ch);
 	if (ch->nheld == 0) {
-		/* Nothing held here: nothing to keep later IO behind (DESIGN 4). */
+		/* Nothing held here: nothing to keep later IO behind (DESIGN 4),
+		 * nor for a kept hold message to hold (DESIGN 3). */
 		ch->self_hold = false;
+		ch->hold_unsent = false;
 	}
 	switch (w->kind) {
 	case DNV_GATE_WALK_BASE:
@@ -1078,33 +1176,61 @@ gate_visit(struct spdk_io_channel_iter *i)
 	spdk_for_each_channel_continue(i, 0);
 }
 
+/* The walk ends on the gate thread. done may start the same embedded object
+ * again, or free the resume that holds it: w is not touched after it. */
 static void
 gate_walk_end(struct spdk_io_channel_iter *i, int status)
 {
 	struct dnv_gate_walk *w = spdk_io_channel_iter_get_ctx(i);
 	struct dnv_gate *g = w->g;
+	dnv_gate_walk_done done = w->done;
+	bool embedded = w->embedded;
 
 	DNV_GATE_ASSERT_APP();
 	assert(g->walks > 0);
 	g->walks--;
-	if (w->done != NULL) {
-		w->done(w);
+	if (embedded) {
+		w->busy = false;
 	}
-	free(w);
+	if (done != NULL) {
+		done(w);
+	}
+	if (!embedded) {
+		free(w);
+	}
 	dnv_gate_walk_finished(g);
+}
+
+static void
+gate_walk_set(struct dnv_gate_walk *w, struct dnv_gate *g, enum dnv_gate_walk_kind kind,
+	      dnv_gate_walk_done done, bool embedded)
+{
+	memset(w, 0, sizeof(*w));
+	w->g = g;
+	w->kind = kind;
+	w->done = done;
+	w->embedded = embedded;
+	w->busy = true;
 }
 
 struct dnv_gate_walk *
 dnv_gate_walk_new(struct dnv_gate *g, enum dnv_gate_walk_kind kind, dnv_gate_walk_done done)
 {
-	struct dnv_gate_walk *w = calloc(1, sizeof(*w));
+	struct dnv_gate_walk *w = dnv_gate_zalloc(sizeof(*w));
 
 	if (w != NULL) {
-		w->g = g;
-		w->kind = kind;
-		w->done = done;
+		gate_walk_set(w, g, kind, done, false);
 	}
 	return w;
+}
+
+void
+dnv_gate_walk_init(struct dnv_gate_walk *w, struct dnv_gate *g, enum dnv_gate_walk_kind kind,
+		   dnv_gate_walk_done done)
+{
+	DNV_GATE_ASSERT_APP();
+	assert(!w->busy);
+	gate_walk_set(w, g, kind, done, true);
 }
 
 void

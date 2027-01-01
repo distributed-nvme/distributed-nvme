@@ -59,6 +59,12 @@
 # (scripts/vm-setup.sh --hugepages-exact reserves exactly that many: a 2-vCPU machine of 7.5 GiB
 # cannot hold 4096). Every other class, and every layout without the entry or whose numbers are
 # reported, keeps the fixed minimums above (a layout only raises them).
+# The hugepage floor: a marker line hugepages_floor=N lowers the 4096 of the blobstore and
+# fullstack classes to N, for a machine whose kernel cannot give 4096 x 2 MiB at once (a lane
+# that shares a long-running kernel with the build host, whose memory is too fragmented for that
+# many free 2 MiB blocks). N below 3456, the pages the processes of the largest suite take at
+# once (the e2e suite's three CNs, four DNs and host process), is refused; the marker's
+# hugepages= count is then the pool the clean step and the reserve steps aim at.
 #
 # Output: "preflight: ok|warn|FAIL <check>: <detail>", for a library the VM lacks also
 # "preflight: MISSING-LIB <soname> <file>"; last line "preflight: PASS" or "preflight: FAIL (<n>)".
@@ -122,6 +128,24 @@ class_minimums() {
 	fi
 }
 class_minimums
+
+# The hugepage floor (above): the marker's hugepages_floor=N in place of the 4096 of the blobstore
+# and fullstack classes, never below HUGE_FLOOR_MIN
+HUGE_FLOOR_MIN=3456
+huge_floor=
+if [[ -r $MARKER ]]; then
+	huge_floor=$(sed -n 's/^hugepages_floor=//p' "$MARKER" | head -n 1)
+fi
+if [[ -n $huge_floor && ($class == blobstore || $class == fullstack) ]]; then
+	if [[ ! $huge_floor =~ ^[0-9]+$ ]]; then
+		fail "hugepages: the marker's hugepages_floor=$huge_floor is no count"
+	elif ((huge_floor < HUGE_FLOOR_MIN)); then
+		fail "hugepages: the marker's hugepages_floor=$huge_floor is below $HUGE_FLOOR_MIN, what the largest suite's processes take at once"
+	elif ((huge_floor < need_huge)); then
+		warn "hugepages: the marker's hugepages_floor=$huge_floor in place of $need_huge (a kernel that cannot give $need_huge at once)"
+		need_huge=$huge_floor
+	fi
+fi
 
 # --- the perf class: the run's machine layout (read only; the kit resolves "auto" cores itself) -----
 layout_path= lay_err= lay_name= lay_huge_mb=0 lay_top=-1 lay_auto=0 lay_kstack=skip lay_gov=-

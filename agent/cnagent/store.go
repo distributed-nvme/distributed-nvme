@@ -35,15 +35,19 @@ import (
 //     whatever the record says (made before its report reached etcd); else
 //     the concat is loaded (60 s plus 1 ms per metadata page); only a load
 //     that answers -EILSEQ ("no valid store", which a damaged super block
-//     also gives) on a slice whose store neither the record nor the made
-//     file says created is followed by a create, which writes zeros over
-//     the metadata region alone. A store of another name on a never-created
-//     slice is a deleted pool's leftover on reused extents: it is unloaded
-//     without writing (abandon), then the store is created. A created slice
-//     whose load fails is an error row with RES_REASON_STORE_LOAD_FAILED,
-//     never a create. The store's metadata region is concat member 0, and
-//     the store grows to a concat that grew, within the slice's
-//     max_growable_size. The made file names a store the node made or
+//     and a store whose create never completed also give) on a slice whose
+//     store neither the record nor the made file says created is followed
+//     by a create, which writes zeros over the metadata region alone. A
+//     store of another name on a never-created slice is not the slice's: it
+//     is unloaded without writing (abandon), then the store is created. A
+//     created slice's load that fails is never followed by a create: one
+//     whose answer says the base holds no valid store (storeInvalid) is an
+//     error row with RES_REASON_STORE_LOAD_FAILED, any other refusal or no
+//     answer the error row of a failed step, which the verdict names. A
+//     store of another name on a created slice is an error row with
+//     RES_REASON_STORE_LOAD_FAILED. The store's metadata region is concat
+//     member 0, and the store grows to a concat that grew, within the
+//     slice's max_growable_size. The made file names a store the node made or
 //     adopted before anything is built on it or reported.
 //   - Token 0 narrows the resync of each mirror the pass started: the
 //     regions that hold a used cluster of the store, through the concat's
@@ -134,7 +138,14 @@ func (p *pass) storeGoneMembers(b *sliceBuild) []string {
 		return nil
 	}
 	cname, _ := p.storeNames(b.id)
-	cst, known := p.probe.Concat(cname)
+	return concatGoneMembers(p.probe, cname)
+}
+
+// concatGoneMembers are the members of concat cname, as probe pr lists it,
+// that went away: closed or removed, or whose mirror pr does not list. A
+// listing that did not answer shows nothing gone; so does no concat.
+func concatGoneMembers(pr *Probe, cname string) []string {
+	cst, known := pr.Concat(cname)
 	if !known || cst == nil {
 		return nil
 	}
@@ -144,7 +155,7 @@ func (p *pass) storeGoneMembers(b *sliceBuild) []string {
 			gone = append(gone, m.Bdev)
 			continue
 		}
-		if ms, known := p.probe.Mirror(m.Bdev); known && ms == nil {
+		if ms, known := pr.Mirror(m.Bdev); known && ms == nil {
 			gone = append(gone, m.Bdev)
 		}
 	}
@@ -570,10 +581,13 @@ func concatFirst(st *tgt.ConcatStatus) *tgt.ConcatMember {
 // when the load answers -EILSEQ and neither the record nor the made file
 // says it was created, created with the metadata region of member 0 and
 // the slice's max_growable_size; a store of another name on a
-// never-created slice is unloaded without writing first. A created slice
-// whose load fails is an error row with RES_REASON_STORE_LOAD_FAILED, never
-// a create. The made file names the store before anything is built on it
-// or reported. Then the store's metadata region must be concat member 0,
+// never-created slice is unloaded without writing first. A created slice's
+// load that fails is never followed by a create: one refused because the
+// base holds no valid store (storeInvalid) is an error row with
+// RES_REASON_STORE_LOAD_FAILED; any other refusal, or no answer, is the
+// error row of a failed step, which the verdict names, so that the request
+// is sent again. The made file names the store before anything is built on
+// it or reported. Then the store's metadata region must be concat member 0,
 // and the store grows to a concat that grew, within max_growable_size. It
 // sets the slice's store and answers whether it stands; the reading gives
 // the store's row and typed fields.
@@ -646,9 +660,17 @@ func (p *pass) storeLoadOrCreate(b *sliceBuild, cname, lvs string,
 	mdSize := storeMdSize(b.slice)
 	other := p.storeOn(cname, lvs)
 	if other == "" {
+		// The load holds the node's cloneSrcMu shared: an esnap clone it
+		// opens may read another pool's clone-source controller, whose
+		// detach looks for such an lvol holding it alone (cloneSrcDetach).
+		// The hold ends with the call's answer: a load that did not answer
+		// in its time runs on in dnv_tgt with no hold (cnagent.md, Known
+		// limits).
+		p.s.cloneSrcMu.RLock()
 		res, err := p.tgt.BdevLvolLoadLvstore(p.ctx,
 			tgt.BdevLvolLoadLvstoreParams{BdevName: cname},
 			common.StoreLoadTimeout(mdSize/common.MdPageSize))
+		p.s.cloneSrcMu.RUnlock()
 		switch {
 		case err == nil && res.Name == lvs:
 			p.noteStoreLoaded(lvs)
@@ -661,13 +683,17 @@ func (p *pass) storeLoadOrCreate(b *sliceBuild, cname, lvs string,
 				cname, err))
 			p.probe.RefreshStore(lvs)
 			return false
-		case created:
-			what := "load refused"
-			if tgt.IsErrno(err, syscall.EILSEQ) {
-				what = "no valid store (damaged or absent)"
-			}
-			row.ErrReason(lvs, fmt.Sprintf("%s on %s: %v", what, cname, err),
+		case created && storeInvalid(err):
+			row.ErrReason(lvs, fmt.Sprintf("no valid store (damaged or "+
+				"absent) on %s: %v", cname, err),
 				pb.ResReason_RES_REASON_STORE_LOAD_FAILED)
+			return false
+		case created:
+			// A refusal that proves no store that is not valid (a load in
+			// progress, a store of the name loaded, a lack of memory, a base
+			// gone, an IO error): the next request tries again.
+			row.Failed(lvs, fmt.Sprintf("load refused on %s: %v", cname, err))
+			p.probe.RefreshStore(lvs)
 			return false
 		case !tgt.IsErrno(err, syscall.EILSEQ):
 			row.Failed(lvs, fmt.Sprintf("load refused on %s: %v", cname, err))
@@ -682,8 +708,8 @@ func (p *pass) storeLoadOrCreate(b *sliceBuild, cname, lvs string,
 			return false
 		}
 		if !p.unloadStore(other, true) {
-			row.Failed(lvs, fmt.Sprintf("%s holds store %s, a deleted pool's "+
-				"leftover, which does not unload", cname, other))
+			row.Failed(lvs, fmt.Sprintf("%s holds store %s, which does not "+
+				"unload", cname, other))
 			return false
 		}
 	}
@@ -699,6 +725,28 @@ func (p *pass) storeLoadOrCreate(b *sliceBuild, cname, lvs string,
 	}
 	p.noteStoreLoaded(lvs)
 	return p.storeAdopt(b, lvs, row)
+}
+
+// storeInvalid reports whether a refused load of a store says that its base
+// holds no valid store, which no retry cures, against a refusal of this node
+// or of this moment, which a retry may:
+//
+//   - EILSEQ: the blobstore's super block is not valid, or its metadata does
+//     not replay, or the store's create never completed (the blobstore names
+//     no super blob, or the super blob has no uuid);
+//   - ENXIO: the base holds a blobstore of another type;
+//   - EINVAL: the store's super blob has a uuid that is not valid or no
+//     valid name, or an lvol no valid name. The load's other EINVAL answers,
+//     a missing name and a base formatted with metadata, cannot be given for
+//     a concat this agent built.
+//
+// Every other answer (EBUSY: a load or create in progress on the base, as
+// the second call after one the client gave up on meets; EEXIST: a store on
+// the base, one being removed, or one of the name loaded; ENODEV: the base
+// gone, or a super blob that did not open or close; ENOMEM; EIO) proves no
+// store that is not valid.
+func storeInvalid(err error) bool {
+	return tgt.IsErrno(err, syscall.EILSEQ, syscall.ENXIO, syscall.EINVAL)
 }
 
 // storeCheck reads the store after its step: listed, its metadata region

@@ -184,7 +184,8 @@ chooses. An entry marked **Decided** says what the owner chose to keep.
 - **Today:** before the CN agent removes a leg whose re-add the mirror refused because another
   lineage wrote it (-ESTALE) and adds it again with `wipe`, it reads the leg's superblock
   (`dnv_mirror_read_superblock`); a forced-start record that no lineage confirmation of the group
-  names holds the leg, and so does a superblock that cannot be read: a pending row with the reason
+  names holds the leg, and so does a superblock that cannot be read (one slot that cannot be read
+  counts so, since it may hold the leg's newest superblock): a pending row with the reason
   `LINEAGE_HELD`, the leg listed in the primary's report as held, nothing written. A hold for a
   record lasts until a person confirms the wipe of that leg with that record (the gateway's
   `ConfirmLegWipe`); a hold for an unreadable superblock has no record to confirm, and the gateway
@@ -197,9 +198,15 @@ chooses. An entry marked **Decided** says what the owner chose to keep.
   back after the pool took a newer term while it was away, holds a key older than the mirror's
   durable one, so the mirror does not refuse its re-add (`mop_probed()` in
   `mirror/module/dnv_mirror_fill.c`); it runs a full compare and overwrites that lineage's writes,
-  and no one is asked. A leg refused for another reason that the agent answers by a remove and an
-  add (no usable superblock, removed from the mirror, no member of it) is wiped without its
-  superblock being read. What tells a foreign leg is a record that differs from the mirror's own,
+  and no one is asked. An ordinary start does not bring that about: the group keeps the term of
+  its last forced start that acted, and a start whose given legs are all older than it is refused
+  (`min_term`, `mirror/design/DESIGN.md` 7.2 step 3a), so the pool never runs from the legs that
+  forced start left out. It takes a second forced start, or a floor that was never recorded: the
+  floor is written only after one report of the primary that ran the forced start, and when that
+  node is lost before, a later primary holds none. A leg refused for another reason that the
+  agent answers by a remove and an add (no usable superblock, removed from the mirror, no member
+  of it) is wiped without its superblock being read; one of a newer major version is not wiped
+  (an error row). What tells a foreign leg is a record that differs from the mirror's own,
   which `dnv_mirror_get` does not report (only `forced`, a boolean).
 - **Why it matters:** the rule holds legs it need not hold, each keeping its group a copy short
   until a person acts, with no bound for a leg whose superblock stays unreadable, and lets through a leg of another lineage whose writes are then lost
@@ -256,8 +263,9 @@ chooses. An entry marked **Decided** says what the owner chose to keep.
 
 ### A15. Posting the upstream drafts
 
-- **Today:** `docs/upstream/` holds 21 drafts for SPDK's issue tracker, each checked against
-  upstream master as read on 2026-12-16, the data-integrity defects first (drafts 1 to 6).
+- **Today:** `docs/upstream/` holds 26 drafts for SPDK's issue tracker, each but drafts 25 and 26
+  checked against upstream master as read on 2026-12-16, the data-integrity defects first (drafts 1
+  to 6).
   Nothing is posted and no patch is offered. Drafts 15 and 16 say at their top why they are not to
   be posted as they stand: 15 has no backtrace, and master reports 16's window as
   `reconnect_is_delayed`, so 16 is not a bug there. Open reviews on SPDK's Gerrit and existing
@@ -270,7 +278,7 @@ chooses. An entry marked **Decided** says what the owner chose to keep.
   - Keep them unposted.
 - **Recommendation:** post before SPDK 27.01 is released, the six data-integrity drafts first
   (`docs/DECISIONS.md` row 78).
-- **Where:** `docs/upstream/README.md` and drafts 01 to 21; `docs/DECISIONS.md` rows 78 and 116;
+- **Where:** `docs/upstream/README.md` and drafts 01 to 26; `docs/DECISIONS.md` rows 78 and 116;
   the drafts' gaps: C14.
 
 ### A16. Two AWS runs
@@ -363,8 +371,12 @@ chooses. An entry marked **Decided** says what the owner chose to keep.
 
 What the data plane, or the stock SPDK it builds on, does wrong or does not cover, and why it is
 left as it is: the stock SPDK defects the fork keeps first (B1 to B8, each with its report in
-[docs/upstream/](docs/upstream/README.md)), then the data plane's own limits, its test gaps and its
-harmless messages, and last the limits kept by decision (B28 to B32).
+[docs/upstream/](docs/upstream/README.md), but the failed metadata write of a set external parent
+in B4), then the data plane's own limits, its test gaps and its
+harmless messages, the limits kept by decision (B28 to B32), two stock SPDK paths that no
+module can handle (B33 and B34, with their reports in [docs/upstream/](docs/upstream/README.md),
+drafts 24 and 26), and last three defects of the store's code, read and not run, with no report
+(B35 to B37).
 
 ### B1. Six failure paths of stock snapshot, clone and snapshot delete stay unfixed
 
@@ -424,7 +436,14 @@ harmless messages, and last the limits kept by decision (B28 to B32).
   fork keeps it. A fix would close the super blob first, call back only after the destroy
   completes, and abandon and unload the blobstore if the destroy fails.
 - **Why it matters:** it is the likely end of a hot-remove during a store's creation on a base
-  that fails IO, such as a lost NVMe-oF path: the base's unregister then never completes.
+  that fails IO, such as a lost NVMe-oF path: the base's unregister then never completes. What
+  such a creation leaves on the base depends on how far it came. Failed before its last write, it
+  leaves a super block that names no super blob or a super blob without its uuid, which reads as
+  no valid store (fork change 69), so an agent creates the store again; failed after it (the super
+  blob's close, or a metadata sync that wrote and then reported an error), it leaves a whole
+  store, which loads. Either way no store is served in that process (the claim of a store made
+  over the base, and every later load, are refused with -EPERM), and the next process, or the
+  next primary, loads it.
 - **Where:** `blobstore/spdk/lib/lvol/lvol.c` (`exit_error_lvs_req()`);
   [docs/upstream/10-lvol-create-failure-orphans-blobstore.md](docs/upstream/10-lvol-create-failure-orphans-blobstore.md);
   `docs/DECISIONS.md` row 18.
@@ -449,7 +468,7 @@ harmless messages, and last the limits kept by decision (B28 to B32).
   [docs/upstream/02-blob-md-channel-page-buffers.md](docs/upstream/02-blob-md-channel-page-buffers.md);
   `docs/DECISIONS.md` row 77.
 
-### B4. Five more stock lib/blob defects that dnv's flows do not reach
+### B4. Five more stock lib/blob defects; dnv's flows reach one, through a clone's set parent
 
 - **Today:** stock v26.09 has each of these; the fork keeps them:
   - **A snapshot does not swap the arrays' lengths.** `bs_snapshot_swap_cluster_maps()` swaps
@@ -487,8 +506,16 @@ harmless messages, and last the limits kept by decision (B28 to B32).
     after inflate, decouple and shallow copy.
 - **Why it matters:** memory written past an array's end, a thick blob with a hole or a clone
   reading the wrong data, a bdev unregister that never completes, and two uses after free. dnv's
-  flows reach none: they call neither inflate, decouple, set parent, set external parent nor
-  shallow copy; a degraded lvol has no bdev and so no host IO when its external snapshot comes
+  flows call neither inflate, decouple, set parent nor shallow copy. They call set external parent
+  (`bdev_lvol_set_parent_bdev`) once per lvol, to make a created, empty volume an esnap clone of a
+  clone's source (the repository's `doc/llm/cnagent.md` CN14), with every gate that reads the
+  volume suspended for the call: the split op (the third item) meets that swap, in which the
+  blob's back device is NULL for a moment, only through a host's unmap or Write Zeroes across a
+  cluster's edge that a suspend ending at its deadline during the call lets through, and it then
+  ends the process. The same call has a stock defect outside this list: when the metadata write
+  after the swap fails, `lvol_set_external_parent_cb()` destroys the device the blob now reads
+  through, so its next read of an unallocated cluster, or the lvol's close, uses freed memory. A
+  degraded lvol has no bdev and so no host IO when its external snapshot comes
   back; a snapshot of a volume that still hydrates waits for the clone's detach (decision row
   72); the agent detaches an external parent only while every gate that can read the lvol is
   suspended (decision row 71); the fork's lvol hydrate gives its channel back with
@@ -698,12 +725,13 @@ harmless messages, and last the limits kept by decision (B28 to B32).
 ### B17. No keep-alive probe of a clone's source while no hydrate call runs
 
 - **Today:** SPDK's initiator acts on no missed keep-alive and a clone source sets no command
-  timeout, so the CN agent's hydrate call is the keep-alive probe of a clone's source: a call
-  with no answer within `hydrateCallTimeout` (10 s, SPDK's keep-alive timeout) and nothing of the
-  call's range mapped meanwhile makes the agent abort its own `dnv_tgt`'s connections to every
-  path of the source (`source_reset`, with `ss -K`); with some of it mapped it records
-  `source_slow` and resets nothing. No probe runs while no hydrate call does: the hydration held,
-  the level `NO_CLONE` or below, has-data clusters not known yet, or nothing left to copy.
+  timeout, so the CN agent's hydrate call is the keep-alive probe of a clone's source: while a
+  hydrate call runs (the lvol's allocated clusters answer busy) and the source bdev completes no
+  read for `hydrateCallTimeout` (10 s, SPDK's keep-alive timeout), the agent aborts its own
+  `dnv_tgt`'s connections to every path of the source (`source_reset`, with `ss -K`); with reads
+  completed it records `source_slow` and resets nothing. No probe runs while no hydrate call
+  does: the hydration held, the level `NO_CLONE` or below, has-data clusters not known yet, or
+  nothing left to copy.
 - **Why it matters:** a source that goes silent while no call runs is noticed only at the next
   hydrate call; until then nothing resets its connections. Any other SPDK-based reader of a dnv
   namespace has no answer to a silent path at all.
@@ -973,14 +1001,21 @@ harmless messages, and last the limits kept by decision (B28 to B32).
 ### B29. No repair in place: a leg's IO error takes the whole leg out, and a scrub repairs nothing
 
 - **Decided:** not built (a repair of a read error in place, and a repair of what a scrub finds).
-- **Today:** the mirror fails a leg at any read or write error and repairs nothing in place
-  (`mirror/design/DESIGN.md` 9.1): the group runs a copy short, the region set in the leg's missed
+- **Today:** the mirror fails a leg at any read or write error while another leg of the group is
+  healthy, never its last healthy leg, and repairs nothing in place (`mirror/design/DESIGN.md` 9.1,
+  5.2): the group runs a copy short, the region set in the leg's missed
   map, until the CN agent re-adds the leg once its controller reads reachable, which copies the
   regions the leg missed, the failed one among them; a leg whose errors go on is replaced by the
-  worker's leg repair, a full copy onto a new leg. A scrub (`dnv_mirror_scrub`, started by the CN
+  worker's leg repair, a full copy onto a new leg. A group whose last healthy leg has a block it
+  cannot read gets no second copy back. A fill copies whole regions and stops at the first one it
+  cannot read; the mirror keeps no list of bad blocks and skips none. The primary tries again after
+  1 minute, then with doubled waits up to 1 hour, and the status read names the leg and the region
+  (the mirror's `fill_stop`, `mirror/design/DESIGN.md` 9.3 and 13). A scrub (`dnv_mirror_scrub`, started by the CN
   agent at the worker's request) counts and records the regions whose legs differ and changes
   none: the mirror's `repair` action, which equalizes listed regions from the resync source, is
-  called by no agent, and nothing decides which copy of a mismatching region is right.
+  called by no agent, and nothing decides which copy of a mismatching region is right. The count
+  includes regions whose legs differ only in space the store never wrote, which nothing makes
+  equal across the legs, so a count above zero is no sign of damage by itself.
 - **Why it matters:** one bad block of a leg costs the group a copy until the re-add ends, or a
   full copy of the leg when it keeps failing; a mismatch the scrub finds stays until a person acts.
 - **What a change would take:** a read error answered by a read from another leg and a rewrite of
@@ -990,19 +1025,26 @@ harmless messages, and last the limits kept by decision (B28 to B32).
   `agent/cnagent/mirrors.go` (the leg step and the scrub); `docs/DECISIONS.md` row 157; `lab.scrub`,
   `lab.dn_disk_error`.
 
-### B30. Nothing checks the drives and the hosts against their requirements
+### B30. Nothing checks the drives' 4 KiB write and the hosts against their requirements
 
-- **Decided:** not built (an acceptance check of a drive, and a check of a host); the requirements
-  are published.
-- **Today:** dnv's promise rests on the DN drives and on the hosts, and nothing checks either:
+- **Decided:** not built (an acceptance check of a drive's atomic write and Write Zeroes, and a
+  check of a host); the requirements are published. The node check reads a drive's volatile
+  write cache.
+- **Today:** dnv's promise rests on the DN drives and on the hosts, and only the drives' volatile
+  write cache is checked:
   - **Drives.** A volume reports no volatile write cache, so a host sends no flush and none passes
     the stack (decision row 2): an acknowledged write is durable only where every drive under the
     group's legs completes a write once it is on stable media, and writes a 4 KiB block whole at a
     power cut, which the mirror's superblocks and the stores' metadata rely on. Zero-on-allocate
     sends Write Zeroes, which on a drive without a native one become writes of zeros (first
-    writes ran up to ten times slower on the AWS drives, which lack it). The DN agent checks only
-    the disk's block size (4096, or 512 under `dnv_blk4k`); an `aio` disk, a file or a block device,
-    carries no check of the device under it; the node check reads none of these.
+    writes ran up to ten times slower on the AWS drives, which lack it). The DN agent checks the
+    disk's block size (4096, or 512 under `dnv_blk4k`), and logs a volatile write cache without
+    refusing the drive. The node check (`dnv-agent check dn`) reads the write cache as the kernel
+    reports it for a block device and as the controller reports it for an NVMe drive
+    (`dnv_tgt_probe_bdev`'s `write_cache`), and fails a drive that reports one unless it is run
+    with `--ignore-write-cache`; a drive that reports wrongly is not seen, and an `aio` disk given
+    as a file carries no check of the device under it. Nothing checks the 4 KiB write or Write
+    Zeroes.
   - **Hosts.** A host is a Linux NVMe/TCP initiator with native multipath and an IO timeout of at
     least 30 s, the kernel's default (the timer rule: the lease plus the gate's hold, and the
     gate's age cap, stay below it; decision row 27), and dnv sets nothing on it. While every path
@@ -1012,17 +1054,19 @@ harmless messages, and last the limits kept by decision (B28 to B32).
     limit, mainline at 7.4-rc5 (read on 2026-12-04) fails it at once (C4), and an SPDK-based host
     fails it once every path has been inaccessible for the target's ANA transition time, 10 s
     (`ANA_TRANSITION_TIME_IN_SEC`, `spdk-26.09/lib/nvmf/ctrlr.c:35`, a constant). A planned
-    handover holds, then flips, so no moment has every path inaccessible.
+    handover holds, then flips, so a host that keeps its path to the old primary sees no moment
+    with every path inaccessible; a host that follows the discovery log does, from its drop of
+    that path until the new primary serves.
 - **Why it matters:** a drive with a volatile cache loses acknowledged writes at a power cut, on
-  every leg at once when the legs' machines lose power together; a torn 4 KiB block can damage a
-  superblock or the store's metadata; a host outside the requirements fails IO that dnv holds.
-  Each is taken with no warning.
-- **What a change would take:** for `pcie` drives, a check at the DN agent's start of the drive's
-  identify data (the volatile write cache, the atomic write unit, Write Zeroes support), refusing
-  or reporting a drive outside the requirements; for hosts, a dnv component on each host, which
-  dnv does not have.
+  every leg at once when the legs' machines lose power together, and is taken by the agent with a
+  warning alone; a torn 4 KiB block can damage a superblock or the store's metadata; a host
+  outside the requirements fails IO that dnv holds. The last two are taken with no warning.
+- **What a change would take:** for `pcie` drives, a check of the drive's identify data (the
+  atomic write unit, Write Zeroes support), refusing or reporting a drive outside the
+  requirements; for hosts, a dnv component on each host, which dnv does not have.
 - **Where:** `docs/DECISIONS.md` rows 2, 27, 52, 99 and 100; `agent/dnagent` (the disk's block
-  size); `mirror/design/CONTRACTS.md`; `lab/dnvlab/failover.py` (`timer_problems`,
+  size, the write cache record); `agent/nodecheck` (the disk write cache row);
+  `mirror/design/CONTRACTS.md`; `lab/dnvlab/failover.py` (`timer_problems`,
   `IO_TIMEOUT_MS`); `lab/dnvlab/hostcheck.py` (`anatt_explains`).
 
 ### B31. One subsystem per leg, store metadata on one thread, and a scale no run measures
@@ -1042,13 +1086,15 @@ harmless messages, and last the limits kept by decision (B28 to B32).
   memory for its whole queue depth, about 0.65 to 0.9 MiB by SPDK's structure sizes (an estimate,
   not a measurement): at its default memory of 2,048 MiB a DN machine's process serves about 400
   legs to CNs of one core, fewer than the 1,024 one disk may hold (`deploy/dnv/dnv-tgt-dn.env`
-  gives the formula). A DN machine's process holds at most 4,096 subsystems
-  (`nvmf_set_max_subsystems` in its start-up config: four disks at 1,024 legs each), shared by
-  every disk of the machine. A CN's process sets no limit and keeps SPDK's 1,024 subsystems, one
-  of them its discovery subsystem, while a CN may hold 256 cntlrs, each with a subsystem on the CN
-  for each of its pool's host subsystems (4 at most) and transfers (4 at most); nothing counts
-  them, and a create past the limit is refused (the repository's `doc/llm/dataplane.md`, Known
-  limits). SPDK serves 64 JSON-RPC connections per process, and each agent's
+  gives the formula). A DN machine's process holds 4,096 subsystems as shipped
+  (`nvmf_set_max_subsystems` in its start-up config), shared by every disk of the machine; one of
+  them is its discovery subsystem, so they hold 4,095 legs, one short of four disks at 1,024 legs
+  each. The agents accept a larger limit and refuse a smaller one, and a larger one costs the
+  process memory (`deploy/dnv/dnv-tgt-dn.env`). A CN's process sets no limit and keeps SPDK's
+  1,024 subsystems, one of them its discovery subsystem, while a CN may hold 256 cntlrs, each with
+  a subsystem on the CN for each of its pool's host subsystems (4 at most) and transfers (4 at
+  most); nothing counts them, and a create past the limit is refused (the repository's
+  `doc/llm/dataplane.md`, Known limits). SPDK serves 64 JSON-RPC connections per process, and each agent's
   client keeps one connection between calls and opens up to 8 for calls at once (the repository's
   `doc/llm/dataplane.md` DP10, DP11): the DN agents of a machine, one per disk, share its one
   DN-role process, so its disks' agents hold one connection each when idle, and their calls at
@@ -1109,6 +1155,122 @@ harmless messages, and last the limits kept by decision (B28 to B32).
 - **Where:** `agent/cnagent/mirrors.go` (`replaceDeadlineS`); `agent/cnagent/store.go`
   (`storeResponder`); `mirror/design/DESIGN.md` 9.2 and 9.6; `mirror/docs/DESIGN_ISSUES.md` 24;
   `docs/DECISIONS.md` row 155.
+
+### B33. A failed allocation of SPDK's channel iterator leaves a gate's walk unstarted
+
+- **Today:** every walk of a gate over its channels goes through `spdk_for_each_channel`, which
+  allocates its iterator with `calloc` and, when that fails, logs "Unable to allocate iterator",
+  asserts and returns without ever calling the walk's completion
+  (`spdk-26.09/lib/thread/thread.c:2682-2687`); it returns nothing, so its caller cannot tell. No
+  allocation of the gate's own can keep a transition from its end (without memory, R1's list of
+  entries and R2's run messages leave the rest of the replay to each channel at R3), but in the
+  race in which a drain or a release finds its walk busy
+  ([gate/design/DESIGN.md](gate/design/DESIGN.md) section 3). In the release build, where the
+  assert is compiled out, a transition whose walk meets this failure never ends: the gate stays
+  `suspending`, `resuming` or `releasing`, every later suspend, resume and attach answers -EBUSY,
+  its count of running walks never falls back, and a delete or the process's shutdown waits for it
+  for good. A hold deadline's fail walk that meets it leaves the gate `active` with its queue held,
+  and the gate's own fail walk busy for good: every later hold of that gate fires its deadline
+  again, with its log line, at each tick of the gate poller and never fails its queue, so its IO
+  waits for a resume or the age cap. A walk outside a transition (a mode, a lease, the options,
+  a count) leaves its RPC unanswered. The debug build stops at the assert. The concat's and the
+  mirror's walks meet the same.
+- **Why it matters:** only when an allocation of the app thread fails, which on a controller node
+  means a process out of memory that fails in other places as well; no run brings it about.
+- **Options for a change:** a fork change under which `spdk_for_each_channel` calls the completion
+  with -ENOMEM, as it does with -ENODEV for a device it does not find
+  (`spdk-26.09/lib/thread/thread.c:2697-2704`), the gate then starting the walk again at its
+  poller's next tick; or an iterator the caller provides. The report for SPDK is upstream draft
+  24.
+- **Where:** `spdk-26.09/lib/thread/thread.c` (`spdk_for_each_channel`);
+  `gate/module/dnv_gate_io.c` (`dnv_gate_walk_start`); `gate/module/dnv_gate.c`
+  (`gate_hold_deadline_fail`); `gate/design/DESIGN.md` sections 3 and 5.4;
+  [docs/upstream/24-thread-for-each-channel-iterator-alloc.md](docs/upstream/24-thread-for-each-channel-iterator-alloc.md).
+
+### B34. A host's namespace-change notice holds the thread that polls its controller
+
+- **Today:** SPDK's NVMe host answers a target's Namespace Attribute Changed notice with a Get Log
+  Page, or with the changed-namespace list turned off an Identify, that it waits for by polling the
+  controller's admin queue on the thread that polls it, until the answer comes or
+  `admin_timeout_ms` passes, 30 s by default (`spdk-26.09/lib/nvme/nvme_ctrlr.c:3638` and `:2774`,
+  `spdk-26.09/lib/nvme/nvme_internal.h:190`). The fork does not carry lib/nvme (`mk/fork.mk`). A
+  controller node reads a clone's source through a bdev_nvme controller of its `dnv_tgt`, so a
+  source target that adds or removes a namespace of the source subsystem holds that thread for as
+  long as its answer takes; on a node of one core every poller waits with it, the mirrors' lease
+  polls and the legs' keep-alives among them. A host of the process's own target is never answered
+  there: the repository's CN agent changes no namespace of a subsystem that a controller of its own
+  process can read through its own listener, and a transfer subsystem gets its listener only once
+  its one namespace stands and goes by its delete, which disconnects every controller before it
+  drops the namespace (`spdk-26.09/lib/nvmf/subsystem.c:564-577`), so no dnv transfer sends the
+  notice (the repository's `doc/llm/cnagent.md` CN16 and CN17). A clone whose source is
+  any other subsystem, another cluster's host-facing subsystem or a target outside dnv, still gets
+  it whenever that subsystem's target changes a namespace of it.
+- **Why it matters:** a clone source that is no dnv transfer and stops answering right
+  after a namespace change, as a target that hangs or one cut off with no reset of the connection,
+  stops the destination's node for up to 30 s, and every pool whose primary runs there can lose
+  its lease (the CN agent's Known limits).
+- **Options for a change:** a fork change to lib/nvme that finishes the notice in the log page's
+  completion (`nvme_ctrlr_aer_get_changed_ns_log_cb()`) and makes the identify fallback asynchronous
+  (`nvme_ctrlr_identify_active_ns_async()`), which extends the fork beyond lib/blob, lib/lvol and
+  the lvol bdev: a new archive, its place in the link order and the symbol audit; or keep it, with
+  clones from outside the cluster read from targets that keep answering. The report for SPDK is
+  upstream draft 26.
+- **Where:** `spdk-26.09/lib/nvme/nvme_ctrlr.c` (`nvme_ctrlr_aer_get_changed_ns_log`,
+  `nvme_ctrlr_identify_active_ns`); `mk/fork.mk`; the repository's `agent/cnagent/hostside.go`
+  (`nsChange`);
+  [docs/upstream/26-nvme-ns-attr-aer-blocks-reactor.md](docs/upstream/26-nvme-ns-attr-aer-blocks-reactor.md).
+
+### B35. A load of a store marked clean takes its three masks as read
+
+- **Today:** a store unloaded clean keeps three masks, of the used metadata pages, the used
+  clusters and the used blob ids, and its next load takes them as read. The fork answers -EILSEQ
+  for a mask of the wrong type, for a used-page or used-blob-id mask whose length is not the
+  super block's `md_len`, and for a used-cluster mask shorter than the store's cluster count; a
+  longer used-cluster mask is cut to that count with a warning, as stock SPDK allows after a
+  failed grow, and loaded. The masks' bits carry no checksum, and nothing holds them against the
+  blobs' own metadata. The
+  fork's `force_recover` load option rebuilds the masks from the metadata, as a load after a crash
+  does, and no agent passes it (the repository's `agent/tgt/lvol.go`).
+- **Why it matters:** a mask damaged between a clean unload and the next load, a bit flipped on
+  the disk or written by something else, loads with no error: a used cluster read as free is
+  given to a second lvol, which then shares it with its first owner, a used metadata page read as
+  free can be given to a second lvol's metadata, and a free cluster read as used is lost until a
+  load that rebuilds the masks. In a slice's store it stays inside the pool. A disk node's store
+  holds the sides, thick lvols, of every pool with a leg on its disk, and loads clean after each
+  orderly stop of its `dnv_tgt`, as the lvol module's fini unloads it; a side made after such a
+  load can take clusters or metadata pages of another pool's side.
+- **Where:** `blobstore/spdk/lib/blob/blobstore.c` (`bs_load_used_pages_cpl()`,
+  `bs_load_used_clusters_cpl()`, `bs_load_used_blobids_cpl()`, the `force_recover` option); the
+  repository's `doc/human/scope.md`, section 5.1.
+
+### B36. A discard of a whole cluster frees it without waiting for a write to it in flight
+
+- **Today:** a discard that covers a whole cluster of a thin blob clears the cluster's mapping,
+  unmaps its range below the store and releases it (`blob_request_submit_op_single()`, its unmap
+  case). The free waits for the unmap and for the write of the extent page, not for a write to the
+  cluster that another thread sent before the mapping was cleared: once released, the cluster can
+  be claimed, zeroed and written by another volume of the pool, and the late write then lands in
+  that volume's cluster. The fork's freeze waits for cluster frees in flight; a free waits for
+  nothing. SPDK has the same code.
+- **Why it matters:** it needs a host that discards a range it is still writing, as no file
+  system does; such a host's late write changes another volume of the same pool, with no error.
+  It never crosses a pool.
+- **Where:** `blobstore/spdk/lib/blob/blobstore.c` (`blob_request_submit_op_single()`, the unmap
+  of a whole cluster and its free);
+  the repository's `doc/human/scope.md`, section 5.1.
+
+### B37. A resize's metadata write can drop a cluster an insert maps
+
+- **Today:** with an extent table, fork change 4 maps a new cluster in memory only once its extent
+  page write has completed. A persist of a resized blob that writes the same extent page
+  meanwhile (`blob_persist_write_extent_pages()`) writes it without the new cluster, the write
+  that lands last stays on disk, and the insert still reports success; stock SPDK maps first, so
+  that both writes carry the cluster. Latent: no agent resizes an lvol, a volume or a side.
+- **Why it matters:** a cluster a host wrote would read from its parent, or zeros, after the next
+  load. It matters the day a volume grow is built (the repository's `doc/human/scope.md`, section
+  2).
+- **Where:** `blobstore/spdk/lib/blob/blobstore.c` (`blob_persist_write_extent_pages()`, the
+  insert of a new cluster); [blobstore/README.md](blobstore/README.md), fork change 4.
 
 ## C. Work not done
 
@@ -1187,8 +1349,10 @@ Runs, tests and features the data plane does not have. Each entry says what it w
     - The cost of the lease's leg probes at 256 pools times their slices times three legs, and a
       lease length that fits it.
   - **Hosts.**
-    - What a held busy volume does to the bdev IO pool and the buffer pools of other volumes; holds
-      on host kernels other than the lane's and the AWS box's 7.0.
+    - What a held busy volume does to the bdev IO pool and the buffer pools of other volumes, also
+      while it waits for space (a hold on no-space keeps up to the queue limit of one namespace's
+      IO for the gate hold on each try); holds on host kernels other than the lane's and the AWS
+      box's 7.0.
     - A takeover seen by a host with the 7.4-rc5 multipath rule (IO fails at once when no path is
       usable; C4).
     - The IO scheduler of each path device (`nvmeXcYnZ`), and every host rule the design relies on,
@@ -1277,9 +1441,12 @@ Runs, tests and features the data plane does not have. Each entry says what it w
   read on 2026-12-04, fails the IO at once. Which release first carries the new rule is not
   known. A takeover whose old primary still answers produces that state from the old primary's
   lease end until the new primary's listener is optimized, and so do the levels `NO_STORE` down
-  to `NO_SIDE` and a single path to a deposed primary (B30); a planned handover does not: the old
-  primary holds its hosts' IO with its listener optimized, and turns it inaccessible only once the
-  new primary serves. The lab requires the kernel host to fail no IO through a planned handover
+  to `NO_SIDE` and a single path to a deposed primary (B30); a planned handover does not for a host
+  that keeps its path to the old primary: the old primary holds its hosts' IO with its listener
+  optimized, and turns it inaccessible only once the new primary serves. A host that follows the
+  discovery log is in that state from its drop of that path, soon after the disable, until the new
+  primary serves, so the test on a 7.4 host covers a planned handover seen through a discovery
+  client too. The lab requires the kernel host to fail no IO through a planned handover
   (`lab.planned_handover`) and through a takeover (`lab.takeover`). The host kernels tested are the
   lane's and the AWS box's (7.0.0-1021-aws).
 - **Why it matters:** on a host with the 7.4-rc5 rule a takeover, and a pool held at a teardown
@@ -1367,8 +1534,8 @@ Runs, tests and features the data plane does not have. Each entry says what it w
 
 - **Today:**
   - The regression runs the F-suite on the debug stage only (`scripts/regression.sh`:
-    `--rounds 1 fsuite`). Its 24 cases of fork changes 43, 45 and 54 have never run on the
-    release variant, and no F-suite case has run there with the batched scan (fork changes 61
+    `--rounds 1 fsuite`). Its 30 cases of fork changes 43, 45, 54, 67 and 69 have never run on
+    the release variant, and no F-suite case has run there with the batched scan (fork changes 61
     and 62).
   - Three checks that no lab case makes: `bsinspect.py` on a new store, the metadata region
     beyond the used pages reading zeros; the negative control of the isolation check of
@@ -1437,7 +1604,7 @@ Runs, tests and features the data plane does not have. Each entry says what it w
 
 ### C13. A newer SPDK, and the fork's rebase
 
-- **Today:** the fork is SPDK v26.09 with 66 changes on top (`blobstore/README.md`, the change
+- **Today:** the fork is SPDK v26.09 with 69 changes on top (`blobstore/README.md`, the change
   table; `scripts/fork-diff.sh` prints the difference), among them six carried upstream reviews
   (Gerrit 29522, 29555, 29556, 29523, 29524 and 29525). v26.09 is not a long-term-support
   release; the fence calls the design relies on arrived in 26.05, so the long-term-support
@@ -1458,10 +1625,13 @@ Runs, tests and features the data plane does not have. Each entry says what it w
 
 ### C14. Gaps in the upstream report drafts
 
-- **Today:** `docs/upstream/` holds 21 ready-to-post drafts of stock SPDK defects, none posted;
+- **Today:** `docs/upstream/` holds 26 ready-to-post drafts of stock SPDK defects, none posted;
   posting is a decision (A15). Gaps:
   - Not drafted: the stock defects that the fork's own changes among 1 to 30 fix (the other four
     of those are carried upstream reviews); whether master still has each is not checked.
+  - Not drafted: three stock defects the fork keeps, read from the code and not run: B4's failed
+    metadata write after a set external parent, B35 and B36. B37 is a latent defect of fork
+    change 4, the carried upstream review 29556, and no comment on that review is drafted.
   - Open reviews on SPDK's Gerrit and existing GitHub issues are not searched for duplicates.
   - Draft 15 (`docs/upstream/15-bdev-nvme-detach-then-stop-assert.md`; A17): its notes hold the
     caught stack, which names the caller (`rpc_bdev_nvme_get_io_paths` arriving after
@@ -1471,13 +1641,23 @@ Runs, tests and features the data plane does not have. Each entry says what it w
   - Draft 16 (`docs/upstream/16-bdev-nvme-enabled-during-reconnect.md`:
     `bdev_nvme_get_controllers` reads `enabled` during a delayed reconnect) is not a bug report:
     master reports that window as `reconnect_is_delayed`.
+  - Draft 25 (`docs/upstream/25-bdev-nvme-disable-during-reconnect-disconnect.md`) is not checked
+    against master and was not run.
+  - Draft 26 (`docs/upstream/26-nvme-ns-attr-aer-blocks-reactor.md`) is not checked against
+    master, and its reproduction on a stock `spdk_tgt` was not run (the stop was seen in a lab
+    case).
 - **Why it matters:** A duplicate, or a report without a cause, costs upstream's maintainers time
-  and is less likely to be acted on; the stock defects the fork fixes reach nobody upstream
-  without their own reports.
+  and is less likely to be acted on; the stock defects with no draft, those the fork fixes and
+  those it keeps, reach nobody upstream without their own reports.
 - **What it would take:** drafts for the stock defects fixed by the fork's changes among 1 to 30,
-  each checked against master; a search of Gerrit and GitHub before each post; draft 15's text
+  each checked against master; drafts for B4's set external parent, B35 and B36, each with a
+  reproduction on a stock `spdk_tgt`, and a comment on review 29556 for B37; a search of Gerrit
+  and GitHub before each post; draft 15's text
   rewritten around the RPC during the stop, with the stack in its notes, and a reproduction with a
-  stock `spdk_tgt` and a client polling `bdev_nvme_get_io_paths` while it stops (A17).
+  stock `spdk_tgt` and a client polling `bdev_nvme_get_io_paths` while it stops (A17); draft 25
+  read against master and reproduced with an enable and a disable sent back to back; draft 26
+  read against master's lib/nvme and reproduced with a stock `spdk_tgt` that attaches its own
+  subsystem.
 - **Where:** `docs/upstream/README.md` ("Known, not drafted"), the drafts;
   `blobstore/README.md` (the change table).
 
@@ -1487,13 +1667,15 @@ Runs, tests and features the data plane does not have. Each entry says what it w
   `pcie`, an NVMe drive at a PCI address that the node preparation binds to vfio-pci and that
   `dnv_tgt` drives with SPDK's userspace NVMe driver (`docs/DECISIONS.md` row 99). The lane has no
   NVMe drive and no IOMMU, so every lane suite runs `aio` disks on image files; the `pcie` kind's
-  attach, its size probe, its block-size rule and the node check's IOMMU and vfio rows run in unit
-  tests on the repository's fake `dnv_tgt` alone.
+  attach, its size probe, its block-size rule, the DN agent's probe of the drive's reads, the read
+  of the drive's volatile write cache and the node check's IOMMU and vfio rows run in unit tests on
+  the repository's fake `dnv_tgt` alone.
 - **Why it matters:** the disk kind meant for real drives is not shown working end to end.
 - **What it would take:** a machine with an NVMe drive and an IOMMU, prepared by the node
   preparation, with the lab's World or the kit's dnv stack on a `pcie` DN.
-- **Where:** `docs/DECISIONS.md` row 99; `agent/dnagent` (the disk kinds); the repository's
-  `deploy/dnv/dnv-node-prep.sh`; `perf/dnvperf/stacks/`.
+- **Where:** `docs/DECISIONS.md` row 99; `agent/dnagent` (the disk kinds, the disk probe) and
+  `agent/nodecheck` (the write cache row); the repository's `deploy/dnv/dnv-node-prep.sh`;
+  `perf/dnvperf/stacks/`.
 
 ## D. Product design questions
 

@@ -369,18 +369,31 @@ type healthMonitor struct {
 	// nodeRecordMaxAge old.
 	loaded time.Time
 
-	// offerMu guards the four fields below. offered is the record's err_epoch
+	// primaryEpoch is a cntlr's memo of its record's primary_epoch, folded
+	// in with the err_epoch of the same offer (offerCntlrRecord), and
+	// primaryKnown says that an offer brought one: HL10's verdict is dated
+	// at the primary_epoch of the plan its child drives, and it is no
+	// verdict while the record holds another (observeSince,
+	// cntlrDriver.termNotServed). Always zero for the other kinds.
+	primaryEpoch uint64
+	primaryKnown bool
+
+	// offerMu guards the six fields below. offered is the record's err_epoch
 	// as the sp coordinator's latest pass loaded it (offerRecord), which the
 	// owning goroutine folds into the memo before its next observation
 	// (takeOffer). writeSeq counts the monitor's successful writes; the pass
 	// reads it before its load (loadSeq) and hands it back as offerSeq, so an
 	// offer whose load may predate the monitor's own latest write is dropped
-	// instead of folded in.
-	offerMu  sync.Mutex
-	offered  uint64
-	offerSeq uint64
-	hasOffer bool
-	writeSeq uint64
+	// instead of folded in. offeredPrimary is a cntlr record's
+	// primary_epoch of the same load, which no write of the monitor's moves,
+	// so it is folded in whatever the count (hasPrimaryOffer).
+	offerMu         sync.Mutex
+	offered         uint64
+	offerSeq        uint64
+	hasOffer        bool
+	writeSeq        uint64
+	offeredPrimary  uint64
+	hasPrimaryOffer bool
 }
 
 // nodeRecordMaxAge is how long a dn or cn monitor's memo may go without
@@ -432,6 +445,21 @@ func (m *healthMonitor) offerRecord(errEpoch uint64, seq uint64) {
 	m.offerMu.Unlock()
 }
 
+// offerCntlrRecord is offerRecord for a cntlr, which also offers the
+// record's primary_epoch of the same load (HL10): one fold takes both, so
+// the memo never holds an err_epoch of one load beside a primary_epoch of an
+// older one.
+func (m *healthMonitor) offerCntlrRecord(
+	errEpoch uint64,
+	primaryEpoch uint64,
+	seq uint64,
+) {
+	m.offerMu.Lock()
+	m.offered, m.offerSeq, m.hasOffer = errEpoch, seq, true
+	m.offeredPrimary, m.hasPrimaryOffer = primaryEpoch, true
+	m.offerMu.Unlock()
+}
+
 // takeOffer folds the record last offered into the memo, on the owning
 // goroutine (RW1), before an observation is compared with it.
 func (m *healthMonitor) takeOffer() {
@@ -439,10 +467,21 @@ func (m *healthMonitor) takeOffer() {
 	errEpoch := m.offered
 	ok := m.hasOffer && m.offerSeq == m.writeSeq
 	m.hasOffer = false
+	primaryEpoch, hasPrimary := m.offeredPrimary, m.hasPrimaryOffer
+	m.hasPrimaryOffer = false
 	m.offerMu.Unlock()
+	if hasPrimary {
+		m.primaryEpoch, m.primaryKnown = primaryEpoch, true
+	}
 	if ok {
 		m.seedRecord(errEpoch)
 	}
+}
+
+// recordPrimaryEpoch is the record's primary_epoch the memo last folded in,
+// and whether an offer brought one (HL10). The owning goroutine's alone.
+func (m *healthMonitor) recordPrimaryEpoch() (uint64, bool) {
+	return m.primaryEpoch, m.primaryKnown
 }
 
 // refresh re-reads a dn or cn monitor's record before a verdict once the memo
@@ -490,6 +529,25 @@ func (m *healthMonitor) observeSettle(
 	resName string,
 	canSettle bool,
 ) bool {
+	return m.observeSince(ctx, obs, resName, canSettle, 0)
+}
+
+// observeSince is observeSettle whose unhealthy transition writes the epoch
+// since when it is not zero, the clock's now otherwise: HL10's verdict on a
+// primary that has not served its term writes its primary_epoch, from which
+// AR5's threshold then counts. Such a verdict is none — neither set nor
+// clear — while the record's primary_epoch the memo last folded in is
+// another (recordPrimaryEpoch): a plan the child still drives behind a new
+// term's fence round would date it before the new bound began. Nothing else
+// of the bookkeeping differs: transitions only, the settle, the offer, the
+// hold while no agent was heard.
+func (m *healthMonitor) observeSince(
+	ctx context.Context,
+	obs healthObs,
+	resName string,
+	canSettle bool,
+	since uint64,
+) bool {
 	m.takeOffer()
 	var unhealthy bool
 	var reason string
@@ -507,6 +565,9 @@ func (m *healthMonitor) observeSettle(
 		// HL1/HL2 (healthNone): a rejected code, and a leg row that is
 		// neither ERROR nor OK or is absent (legObservation), neither set
 		// nor clear.
+		return false
+	}
+	if unhealthy && since != 0 && m.primaryKnown && since != m.primaryEpoch {
 		return false
 	}
 	if m.verdict != nil {
@@ -528,7 +589,10 @@ func (m *healthMonitor) observeSettle(
 	}
 	var epoch uint64
 	if unhealthy {
-		epoch = m.deps.clk.nowUnix()
+		epoch = since
+		if epoch == 0 {
+			epoch = m.deps.clk.nowUnix()
+		}
 	}
 	if err := m.write(ctx, epoch, doSettle); err != nil {
 		// Left for the next round (RW12): nothing is remembered, so the
@@ -1030,6 +1094,12 @@ func cntlrObservation(code uint32, info *pb.CntlrInfo) (healthObs, string) {
 	return healthClean, ""
 }
 
+// termServedLabel is the label of the one row the same-error memo holds for
+// HL10's verdict on a primary that has not served its term (passErrorRows):
+// such a primary reports no ERROR row, and the memo would presume nothing of
+// it.
+const termServedLabel = "term_served"
+
 // cntlrRowId names one row of a map HL2 judges a cntlr by: the map's label,
 // the td of a per-td volume map (0 for any other map) and the row's key.
 type cntlrRowId struct {
@@ -1066,21 +1136,30 @@ func cntlrErrorRows(info *pb.CntlrInfo) []cntlrRowId {
 }
 
 // sharedStateOf applies HL2's two row classes to one CntlrInfo. A row is of
-// the shared-state class in two cases, each read from the rows' reasons,
+// the shared-state class in three cases, each read from the rows' reasons,
 // never from a text in their details:
 //
 //   - it belongs to the stack of a td (state) whose lvol row, in some
 //     slice, reads RES_STATUS_ERROR with the reason RES_REASON_VOLUME_LOST
 //     (a created td whose lvol the slice's store does not list) or, for a
 //     td created or not, RES_REASON_VOLUME_NOT_ADOPTED (an lvol name that
-//     holds something the agent does not adopt). The stores live on the SP's legs,
+//     holds something the agent does not adopt) or RES_REASON_VOLUME_DEGRADED
+//     (an esnap clone lvol that opened without its source while no clone of
+//     the request names the volume). The stores live on the SP's legs,
 //     so every new primary meets the same lvols, and a failover would only
 //     bring the next one to them.
+//   - it is a clone's source row that reads RES_STATUS_ERROR with
+//     RES_REASON_CLONE_REFUSED: the primary starts no copy into a destination
+//     that holds data, or from a source of another size than the volume,
+//     which every primary reads alike from the same stores and the same
+//     source.
 //   - it is the store row of a slice that reads RES_STATUS_ERROR with
 //     RES_REASON_STORE_LOAD_FAILED, a volume lvol row of that slice, or a
 //     row of the stack of a td whose lvol row in that slice does not read
-//     RES_STATUS_OK: the store of a slice created before does not load,
-//     which every node meets alike.
+//     RES_STATUS_OK: the base of a slice created before holds no valid
+//     store (or holds a store of another name), which every node meets
+//     alike. A store row ERROR with no reason, a load refused for another
+//     cause or not answered, is the cntlr's own.
 //
 // A td's stack is its own rows — its lvol rows and its stripe — and every
 // row of an object that exists for it alone — the gate and the namespace of
@@ -1111,7 +1190,8 @@ func sharedStateOf(info *pb.CntlrInfo, state *model.SpState) sharedState {
 			switch res.GetReason() {
 			case pb.ResReason_RES_REASON_VOLUME_LOST:
 				lost[tdId] = lost[tdId] || isCreated
-			case pb.ResReason_RES_REASON_VOLUME_NOT_ADOPTED:
+			case pb.ResReason_RES_REASON_VOLUME_NOT_ADOPTED,
+				pb.ResReason_RES_REASON_VOLUME_DEGRADED:
 				lost[tdId] = true
 			}
 		}
@@ -1123,7 +1203,14 @@ func sharedStateOf(info *pb.CntlrInfo, state *model.SpState) sharedState {
 			unloaded[sliceId] = true
 		}
 	}
-	if len(lost) == 0 && len(unloaded) == 0 {
+	refused := make(map[uint64]bool)
+	for cloneId, res := range info.GetCloneIdToSource() {
+		if res.GetStatus() == pb.ResStatus_RES_STATUS_ERROR &&
+			res.GetReason() == pb.ResReason_RES_REASON_CLONE_REFUSED {
+			refused[cloneId] = true
+		}
+	}
+	if len(lost) == 0 && len(unloaded) == 0 && len(refused) == 0 {
 		return sharedState{}
 	}
 	held := make(map[uint64]bool)
@@ -1141,35 +1228,48 @@ func sharedStateOf(info *pb.CntlrInfo, state *model.SpState) sharedState {
 			unloaded[row.key] {
 			continue
 		}
+		if row.label == "clone_id_to_source" && refused[row.key] {
+			continue
+		}
 		if tdId, ok := stacks.owner(row); ok && (lost[tdId] || held[tdId]) {
 			continue
 		}
 		return sharedState{}
 	}
-	return sharedState{tdIds: sortedKeys(lost), sliceIds: sortedKeys(unloaded)}
+	return sharedState{
+		tdIds:    sortedKeys(lost),
+		sliceIds: sortedKeys(unloaded),
+		cloneIds: sortedKeys(refused),
+	}
 }
 
-// sharedState is what sharedStateOf finds: the tds whose lvol a store lost or
-// holds unadopted, and the slices whose store does not load, when they
-// account for every ERROR row of a report.
+// sharedState is what sharedStateOf finds: the tds whose lvol a store lost,
+// holds unadopted or holds degraded, the slices whose base holds no valid
+// store (or holds a store of another name), and the clones the primary
+// refuses to start, when they account for every ERROR row of a report.
 type sharedState struct {
 	tdIds    []uint64
 	sliceIds []uint64
+	cloneIds []uint64
 }
 
 // holds reports whether the report's ERROR rows are all of the class.
 func (s sharedState) holds() bool {
-	return len(s.tdIds) != 0 || len(s.sliceIds) != 0
+	return len(s.tdIds) != 0 || len(s.sliceIds) != 0 || len(s.cloneIds) != 0
 }
 
 // attr is the cause a `reaction skipped` record names: the first slice
-// whose store does not load, else the first td whose lvol is lost or not
-// adopted.
+// whose base holds no valid store (or holds a store of another name), else
+// the first td whose lvol is lost, not adopted or degraded, else the first
+// clone the primary refuses to start.
 func (s sharedState) attr() slog.Attr {
 	if len(s.sliceIds) != 0 {
 		return slog.Uint64("slice_id", s.sliceIds[0])
 	}
-	return slog.Uint64("td_id", s.tdIds[0])
+	if len(s.tdIds) != 0 {
+		return slog.Uint64("td_id", s.tdIds[0])
+	}
+	return slog.Uint64("clone_id", s.cloneIds[0])
 }
 
 // tdStacks maps the rows of the objects that exist for one td alone to that
@@ -1230,23 +1330,26 @@ func (s *tdStacks) owner(row cntlrRowId) (uint64, bool) {
 // and serving the request's term: the cntlr reports term the term served
 // (CntlrInfo.term_served, which needs its lease wait over and its listener
 // optimized), and no row of the maps HL2 judges a cntlr by, the mirror rows
-// aside, reads RES_STATUS_PROVISIONING or RES_STATUS_PENDING, or
-// RES_STATUS_MISSING with neither RES_REASON_SP_LEVEL nor
-// RES_REASON_SOURCE_FAULT. It reads the reasons alone, never the details,
-// which are for people. HL2's settle requires it. A primary reports what it
-// still builds PROVISIONING — the stack over a slice whose sides are not
-// ready — or PENDING — a start that waits for its legs' confirmations or its
-// lease, a snapshot barrier: a clean reply that says nothing about the build
-// still to come, and a settle on it would leave that build to be judged by
-// primary_unhealthy, which a long first build exceeds. The mirror rows are
-// left out: a grow's new group reads PROVISIONING there while its sides
-// are made, beside a serving store, and a group a start could not run leaves
-// the store over it short of what it needs. A row the sp_level suppresses
-// reads MISSING with RES_REASON_SP_LEVEL and holds nothing, and so do the
-// clone rows the agent keeps missing while it does not read the clone's
-// source as ready (RES_REASON_SOURCE_FAULT): what they lack waits on the
-// source, and that wait is not a build in progress. A term of zero asks for
-// no served term.
+// aside, reads RES_STATUS_PROVISIONING or RES_STATUS_PENDING with any reason
+// but RES_REASON_SOURCE_FAULT, or RES_STATUS_MISSING with neither
+// RES_REASON_SP_LEVEL nor RES_REASON_SOURCE_FAULT. It reads the reasons
+// alone, never the details, which are for people. HL2's settle requires it.
+// A primary reports what it still builds PROVISIONING — the stack over a
+// slice whose sides are not ready — or PENDING — a start that waits for its
+// legs' confirmations or its lease, a snapshot barrier: a clean reply that
+// says nothing about the build still to come, and a settle on it would leave
+// that build to be judged by primary_unhealthy, which a long first build
+// exceeds. The mirror rows are left out: a grow's new group reads
+// PROVISIONING there while its sides are made, beside a serving store, and a
+// group a start could not run leaves the store over it short of what it
+// needs. A row the sp_level suppresses reads MISSING with RES_REASON_SP_LEVEL
+// and holds nothing, and so does every row the agent writes because a
+// clone's source is not ready (RES_REASON_SOURCE_FAULT), whatever its
+// status: the clone's source row, the clone's lvol rows, its volume's
+// stripe row, the gate rows of the namespaces and transfers over that
+// volume, and the rows of a snapshot volume whose take waits for that
+// clone's detach. What they lack waits on the source, and that wait is not a
+// build in progress. A term of zero asks for no served term.
 func primaryShapeBuilt(info *pb.CntlrInfo, term uint64) bool {
 	if term != 0 && info.GetTermServed() != term {
 		return false
@@ -1259,7 +1362,9 @@ func primaryShapeBuilt(info *pb.CntlrInfo, term uint64) bool {
 			switch res.GetStatus() {
 			case pb.ResStatus_RES_STATUS_PROVISIONING,
 				pb.ResStatus_RES_STATUS_PENDING:
-				return false
+				if res.GetReason() != pb.ResReason_RES_REASON_SOURCE_FAULT {
+					return false
+				}
 			case pb.ResStatus_RES_STATUS_MISSING:
 				reason := res.GetReason()
 				if reason != pb.ResReason_RES_REASON_SP_LEVEL &&
@@ -1297,17 +1402,23 @@ func sideObservation(code uint32, info *pb.SideInfo) (healthObs, string) {
 // legObservation applies the HL2 leg row: the PRIMARY cntlr's report of one
 // leg (a new leg of a repair or a migration included) of the group grpId:
 // its controller row, and its slot of the group's mirror while the mirror
-// runs. An ERROR controller row, a slot OUT, FAILING or REMOVED, and a
-// member of the group (member) the running mirror holds in no slot set;
-// a HEALTHY slot clears; everything else — a slot that fills, a mirror that
-// does not run or is not reported, a new leg in no slot yet — neither sets
-// nor clears. A STANDBY holds no leg and is never passed in here (HL2).
+// runs. An ERROR controller row, a slot OUT, FAILING or REMOVED, a member of
+// the group (member) the running mirror holds in no slot, and the new leg of
+// a STARTED repair (started) the running mirror holds in no slot set; a
+// HEALTHY slot clears; everything else — a slot that fills, a mirror that
+// does not run or is not reported, any other new leg in no slot yet —
+// neither sets nor clears. A STARTED repair's new leg has held a slot, so a
+// slot gone is the mirror dropping it, as when its disk node dies during the
+// copy: the epoch lets leg_unhealthy bound the repair's wait while its side
+// stays healthy (AR8). A STANDBY holds no leg and is never passed in here
+// (HL2).
 func legObservation(
 	code uint32,
 	info *pb.CntlrInfo,
 	legId uint64,
 	grpId uint64,
 	member bool,
+	started bool,
 ) (healthObs, string) {
 	if !accepted(code) {
 		return healthNone, ""
@@ -1322,7 +1433,7 @@ func legObservation(
 	}
 	slot := mirrorSlotOf(mirror, legId)
 	if slot == nil {
-		if member {
+		if member || started {
 			return healthErrorRow, "grp_id_to_mirror_info"
 		}
 		return healthNone, ""
@@ -1355,8 +1466,9 @@ func mirrorSlotOf(mirror *pb.MirrorInfo, legId uint64) *pb.MirrorInfo_Slot {
 // markCntlrUnknown records RES_STATUS_UNKNOWN on a cntlr's in-memory info
 // while its stream is dead (architecture.md, Live-state reporting), and drops
 // its typed fields, which no row's status can mark: the mirrors, the stores,
-// the gates, the clones and the repairs, and the handover's terms. A reading
-// the node did not give again decides nothing.
+// the gates, the clones and the repairs, the handover's terms, a standby's
+// unreached legs, and the groups' forced-start terms. A reading the node did
+// not give again decides nothing.
 func markCntlrUnknown(info *pb.CntlrInfo) {
 	if info == nil {
 		return
@@ -1378,6 +1490,8 @@ func markCntlrUnknown(info *pb.CntlrInfo) {
 	info.HeldLegList = nil
 	info.TermServed = 0
 	info.Released = 0
+	info.UnreachedLegIdList = nil
+	info.GrpIdToForcedTerm = nil
 }
 
 // markSideUnknown records RES_STATUS_UNKNOWN on a side's in-memory info while

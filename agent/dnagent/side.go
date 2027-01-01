@@ -14,13 +14,15 @@ import (
 // A side and its export (DN36, DN37). A side is a thick lvol d4-{sp}-{side} of
 // ext_cnt extents in the disk node's store; an existing thick lvol of exactly
 // that size is adopted, any other shape is the side row's error and is left as
-// it is, and a side is never resized. Nothing on a disk node is zeroed. A
-// provisioned side, at a level below SP_LEVEL_NO_SIDE, is exported in one
-// subsystem of its own: the leg's NQN, serial and model, the cntlids of the
-// disk nodes' slot, allow_any_host off, one namespace of the leg's identity, a
-// listener at the agent's own address, and the host of its pool's fence once
-// it is confirmed (fence.go). A subsystem of another identity is the export
-// row's error and is never changed.
+// it is, and a side is never resized. The lvol is made only while the request
+// says the side is not provisioned: a provisioned side whose lvol is absent is
+// the side row's error sideLvolMissing and is never made again. Nothing on a
+// disk node is zeroed. A provisioned side, at a level below SP_LEVEL_NO_SIDE,
+// is exported in one subsystem of its own: the leg's NQN, serial and model,
+// the cntlids of the disk nodes' slot, allow_any_host off, one namespace of
+// the leg's identity, a listener at the agent's own address, and the host of
+// its pool's fence once it is confirmed (fence.go). A subsystem of another
+// identity is the export row's error and is never changed.
 
 // ResTracker keys of a side's rows.
 const (
@@ -30,6 +32,12 @@ const (
 
 // legNsid is the namespace of a leg subsystem.
 const legNsid = 1
+
+// sideLvolMissing is the side row's error detail for a provisioned side
+// whose lvol the disk node's store does not list (DN36). The text is
+// byte-exact on purpose: runbooks and suites grep it.
+const sideLvolMissing = "lvol missing: the side is provisioned and its lvol " +
+	"is not in the disk node's store; it is never made again"
 
 // sideBytes is the side's size: ext_cnt extents.
 func sideBytes(req *pb.SyncupSideRequest, extentSize uint64) uint64 {
@@ -63,8 +71,10 @@ func sideProblems(lv *tgt.Lvol, b *tgt.Bdev, bytes uint64) []string {
 // false its judge alone. It answers the lvol, nil unless it stands as wanted,
 // the side row, and the step's failure that a later pass may cure, which the
 // side's verdict names: a listing that did not answer, a create that failed,
-// an lvol made that is not listed. A store that is not loaded, or a store or
-// an lvol the step refuses, is the row's alone.
+// an lvol made that is not listed. A store that is not loaded, a store or an
+// lvol the step refuses, or the absent lvol of a provisioned side
+// (sideLvolMissing), which it never makes, is the row's alone. An absent lvol
+// is made only for a side not yet provisioned.
 func (s *DnAgentServer) ensureSide(
 	ctx context.Context,
 	t *agent.ResTracker,
@@ -97,6 +107,12 @@ func (s *DnAgentServer) ensureSide(
 	lv := l.lvols[name]
 	made := false
 	if lv == nil {
+		if req.GetSideConf().GetProvisioned() {
+			// The worker flips provisioned only once the lvol stood, so
+			// the bytes the group wrote there are gone: an lvol made now
+			// would pass an empty leg for the data-bearing one.
+			return nil, t.Err(resKeySide, alias, sideLvolMissing), nil
+		}
 		if !mutate {
 			return nil, t.Missing(resKeySide, alias, "the side's lvol is "+
 				"not made"), nil

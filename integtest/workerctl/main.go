@@ -1154,8 +1154,9 @@ func cmdPing(g *globals, args []string) {
 //     (MaxLegCntPerGrp), and the slice ceiling (MaxSliceCntPerSp), which is
 //     CreateClone's src_slice_cnt bound;
 //   - the timers a suite sizes its waits by: the default check interval, the
-//     default primary threshold, the demotion hold's wait (dnv-worker.md
-//     RW22), the bound of the fence round after it in check intervals
+//     default primary threshold, the demotion hold's wait and a planned
+//     handover's wait for the release (dnv-worker.md RW22), the bound of
+//     the fence round after it in check intervals
 //     (dnv-worker.md RW24), the start hold (dnv-worker.md HL8), the scrub
 //     interval a cluster created without one stores, the etcd client's
 //     budget of one operation (dnv-worker.md EU5), and the worker's three
@@ -1190,6 +1191,7 @@ func cmdConstants(g *globals, args []string) {
 		"DefaultHealthCheckInterval":      common.DefaultHealthCheckInterval,
 		"DefaultPrimaryUnhealthy":         common.DefaultPrimaryUnhealthy,
 		"DemotionHoldTimeout":             common.DemotionHoldTimeout,
+		"HandoverReleaseTimeout":          common.HandoverReleaseTimeout,
 		"FenceRoundIntervals":             common.FenceRoundIntervals,
 		"DefaultStartHoldSeconds":         common.DefaultStartHoldSeconds,
 		"DefaultScrubDays":                common.DefaultScrubDays,
@@ -2675,6 +2677,7 @@ func cmdDrainSp(g *globals, args []string) {
 		"steps":      drain.Steps,
 		"cntlr_cnt":  drain.CntlrCnt,
 		"repair_cnt": drain.RepairCnt,
+		"migr_cnt":   drain.MigrCnt,
 		"grp_cnt":    drain.GrpCnt,
 		"slice_cnt":  drain.SliceCnt,
 		"sp_deleted": drain.Deleted,
@@ -2948,12 +2951,20 @@ func repairNameCmd(
 
 // cmdFinishRepair finishes a STARTED repair through model.FinishRepair: the
 // new leg takes the bad leg's place, whose side goes back to its disk node.
+// The op is handed the rep_id of the record read first, which it pins; a
+// repair with no record is left to the op's own refusal.
 func cmdFinishRepair(g *globals, args []string) {
 	ctx, done, cli, cl, target, name := repairNameCmd(
 		g, "finish-repair", args)
 	defer done()
+	rep := &pb.Repair{}
+	if _, err := cli.Get(ctx, model.RepairKey(cl.Id, target.Id, name),
+		rep); err != nil {
+		die("finish-repair: %v", err)
+	}
 	repId, err := model.FinishRepair(ctx, cli, cl.Id,
-		target.Shard, target.Id, target.Name, 0, name, cl.Conf)
+		target.Shard, target.Id, target.Name, 0, name, rep.GetRepId(),
+		cl.Conf)
 	if err != nil {
 		die("finish-repair: %v", err)
 	}

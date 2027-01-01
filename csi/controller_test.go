@@ -497,6 +497,70 @@ func TestCreateVolumeSizes(t *testing.T) {
 	}
 }
 
+// TestCreateVolumeFitsItsPoolsCeiling holds the driver's sizing to the
+// gateway's volume ceiling (architecture.md, Thin devices; csi.md, The
+// volume model): every volume, of one cluster, around eight extents and one
+// that needs twice volumeSteps data groups, is created on the fake gateway
+// with the bound on, its pool's slice count x max_data_groups x first data
+// group covers it, and the bound is proved on by a thin device one cluster
+// above the pool's ceiling, which the fake refuses.
+func TestCreateVolumeFitsItsPoolsCeiling(t *testing.T) {
+	const mib = int64(1) << 20
+	extent := int64(fakeExtent)
+	for _, tc := range []struct {
+		name   string
+		size   int64
+		region uint64
+		groups uint32
+	}{
+		{"one cluster", int64(fakeStoreCluster), 0, 1},
+		{"just below eight extents", 8*extent - mib, 0, 10},
+		{"eight extents", 8 * extent, 0, 10},
+		{"just above eight extents", 8*extent + mib, 0, 5},
+		// Under a region of one extent a data group of two extents holds
+		// one: sixteen of them cover the volume.
+		{"twice volumeSteps groups", gib, fakeExtent, 2 * volumeSteps},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, g := newTestController(t)
+			if tc.region != 0 {
+				g.mu.Lock()
+				g.clusters[fakeClusterOne].conf.GetBdevConf().
+					GetRedundConf().GetRedundMirror().RegionSize = tc.region
+				g.mu.Unlock()
+			}
+			_, err := c.CreateVolume(t.Context(), createReq(testVolume,
+				tc.size))
+			wantCode(t, err, codes.OK, tc.name)
+			g.mu.Lock()
+			cl := g.clusters[fakeClusterOne]
+			p := cl.pools[testVolume]
+			groups := p.req.GetBdevConf().GetStoreConf().GetMaxDataGroups()
+			tdSize := p.tds[testVolume].GetSize()
+			ceiling, err := cl.volumeCeiling(p)
+			g.mu.Unlock()
+			if groups != tc.groups {
+				t.Fatalf("the pool's max_data_groups %d, want %d", groups,
+					tc.groups)
+			}
+			if tdSize != uint64(tc.size) {
+				t.Fatalf("the thin device's size %d, want %d", tdSize,
+					tc.size)
+			}
+			if err != nil || ceiling < uint64(tc.size) {
+				t.Fatalf("the pool's ceiling %d, %v, does not cover %d",
+					ceiling, err, tc.size)
+			}
+			_, err = g.CreateThinDevice(t.Context(),
+				&pb.CreateThinDeviceRequest{
+					ClusterName: fakeClusterOne, SpName: testVolume,
+					TdName: "above", Size: ceiling + fakeStoreCluster,
+				})
+			wantCode(t, err, codes.InvalidArgument, "above the ceiling")
+		})
+	}
+}
+
 // TestVolumeSizeIsAtLeastOneUnit pins csi.md CSI9's floor: a size is at
 // least one unit, the pool's store cluster size, since the gateway takes a
 // size only as a positive multiple of it, and a range that holds no such
@@ -783,6 +847,7 @@ func TestGetCapacity(t *testing.T) {
 	}
 	wantReq := &pb.GetClusterCapacityRequest{
 		ClusterName: fakeClusterOne, LegCnt: 2, CntlrCnt: 2, SliceCnt: 1,
+		MaxDataGroups: maxVolumeGroups,
 	}
 	if got := lastReq(); !proto.Equal(got, wantReq) {
 		t.Errorf("the capacity request is %v, want %v", got, wantReq)
@@ -819,6 +884,7 @@ func TestGetCapacity(t *testing.T) {
 	}
 	wantReq = &pb.GetClusterCapacityRequest{
 		ClusterName: fakeClusterOne, LegCnt: 1, SliceCnt: 1,
+		MaxDataGroups: maxVolumeGroups,
 	}
 	if got := lastReq(); !proto.Equal(got, wantReq) {
 		t.Errorf("the capacity request is %v, want %v", got, wantReq)
@@ -853,6 +919,38 @@ func TestGetCapacity(t *testing.T) {
 	g.mu.Unlock()
 	_, err = c.GetCapacity(ctx, req)
 	wantCode(t, err, codes.Aborted, "a gateway refusal")
+}
+
+// TestGetCapacityAsksForTheDriversGroups pins csi.md CSI11: the capacity
+// read asks for pools of the most data groups the driver gives a volume,
+// twice volumeSteps, so the largest volume it reports has a pool whose
+// metadata group the answer sized; a class of any shape asks the same.
+func TestGetCapacityAsksForTheDriversGroups(t *testing.T) {
+	c, g := newTestController(t)
+	for _, params := range []map[string]string{
+		{paramCluster: fakeClusterOne},
+		{paramCluster: fakeClusterOne, paramLegs: "3", paramCntlrs: "1"},
+	} {
+		g.mu.Lock()
+		g.capReqs = nil
+		g.mu.Unlock()
+		if _, err := c.GetCapacity(t.Context(), &csi.GetCapacityRequest{
+			Parameters: params,
+		}); err != nil {
+			t.Fatalf("GetCapacity %v: %v", params, err)
+		}
+		g.mu.Lock()
+		reqs := slices.Clone(g.capReqs)
+		g.mu.Unlock()
+		if len(reqs) != 1 {
+			t.Fatalf("GetCapacity %v sent %d capacity reads, want 1",
+				params, len(reqs))
+		}
+		if got := reqs[0].GetMaxDataGroups(); got != 2*volumeSteps {
+			t.Errorf("GetCapacity %v asks for max_data_groups %d, want %d",
+				params, got, 2*volumeSteps)
+		}
+	}
 }
 
 // TestCreateVolumeWithANameDnvDoesNotTake pins csi.md, The volume model: a

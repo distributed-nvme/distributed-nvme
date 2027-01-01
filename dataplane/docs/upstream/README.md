@@ -30,11 +30,15 @@ searched: check both for duplicates before posting.
 Data or memory corruption first (the six of decision row 78), then the others. Where each stands
 in this folder: the fork fixes draft 1 (fork change 50), draft 18 (fork change 57), draft 20
 (fork change 56), items 1 to 7 of draft 17 (fork changes 6 and 59), the first case of draft 21
-(fork change 60) and all but two of draft 14's paths in the lvol bdev (fork changes 47 to 49);
+(fork change 60), draft 22 (fork change 67), draft 23 (fork change 68) and all but two of draft
+14's paths in the lvol bdev (fork changes 47 to 49);
 what it leaves is in [open_questions.md](../../open_questions.md): B1 (17, items 8 to 11; 21), B2
-(10), B3 (2), B4 (3, 4, 7, 8, 9), B5 (5, 11, 12, 13, 19), B6 (14), B7 (6) and B8 (16), with A13
-for the second case of draft 21 and A17 for draft 15. Drafts 15 and 16 say at their top why they
-are not to be posted as they stand.
+(10), B3 (2), B4 (3, 4, 7, 8, 9), B5 (5, 11, 12, 13, 19), B6 (14), B7 (6), B8 (16), B33 (24)
+and B34 (26: a defect of lib/nvme, which the fork does not carry; the CN agent keeps it from its
+own process, and a clone source that is no dnv transfer still meets it), with A13 for the
+second case of draft 21 and A17 for draft 15. Draft 25 is a defect of an RPC that dnv's agents do
+not call, and leaves nothing there (its notes). Drafts 15 and 16 say at their top why they are not
+to be posted as they stand.
 
 | # | Draft | In one line | Still in master on 2026-12-16 |
 |---|---|---|---|
@@ -59,6 +63,11 @@ are not to be posted as they stand.
 | 19 | [19-blob-inflate-decouple-hold-back-writes.md](19-blob-inflate-decouple-hold-back-writes.md) | Inflate and decouple take their channel's next allocation before the ops queued behind the previous one run: a host write that needs an allocation on that channel waits for the whole operation (fork change 55 makes the fork's hydrate take turns with the writes). | yes (identical code) |
 | 20 | [20-blob-esnap-channel-failure-asserts.md](20-blob-esnap-channel-failure-asserts.md) | `bs_sequence_start_blob()` asserts when an esnap device cannot give a channel (a bdev_nvme source whose controller resets, with `bdev_retry_count` 0), where its sibling `bs_batch_open()` fails the op; the -ENOMEM that a release build returns is retried by the bdev layer every 10 ms (fork change 56 drops the assert). | yes (identical code) |
 | 21 | [21-blob-delete-recovery-leaks-snapshot-clusters.md](21-blob-delete-recovery-leaks-snapshot-clusters.md) | A load that ends a snapshot delete interrupted after the clone's sync clears the snapshot's whole cluster map before deleting it: the snapshot's clusters under the clone's own stay in use, mapped by no blob (found by the consistency campaign's `merge_kill`; fork change 60 fixes it). Also, from a unit test only: a crash after the delete's in-place extent page rewrite keeps the snapshot while the clone maps its clusters too. | yes (identical code) |
+| 22 | [22-blob-super-block-layout-unchecked.md](22-blob-super-block-layout-unchecked.md) | A load, a grow or a dump uses the layout fields of a super block with a valid CRC as read: a cluster size of 0 divides by zero, a mask length times the page size is taken in 32 bits for a buffer the whole mask is read into, the masks' headers are checked by asserts only, and the metadata pages may end past the store or past 32-bit page numbers (fork change 67 checks the layout first). | yes (identical code) |
+| 23 | [23-blob-load-iteration-error-leaks-blobstore.md](23-blob-load-iteration-error-leaks-blobstore.md) | A load whose blob iteration fails (-ENOMEM, or an error of the open that follows a snapshot the load deleted) answers the error without freeing the blobstore: its open blobs and its device, with its write descriptor on the bdev, stay for the life of the process (fork change 68 frees it). | yes (identical code) |
+| 24 | [24-thread-for-each-channel-iterator-alloc.md](24-thread-for-each-channel-iterator-alloc.md) | `spdk_for_each_channel()` that cannot allocate its iterator logs, asserts and returns without calling its completion, and returns nothing the caller could read: in a release build the caller waits for good (a bdev reset never completes; a module's operation run through channel walks never ends). | yes (identical code in lib/thread) |
+| 25 | [25-bdev-nvme-disable-during-reconnect-disconnect.md](25-bdev-nvme-disable-during-reconnect-disconnect.md) | `bdev_nvme_disable_controller` sent while a failed reset's disconnect is in progress (the path reads `enabled`) has its own disconnect refused as busy and completes as a failed reset, whose next disconnect is refused the same way, over and over in one call, each dropping a reference: an assert in a debug build, a controller freed while in use in a release build. | not established (bdev_nvme changed) |
+| 26 | [26-nvme-ns-attr-aer-blocks-reactor.md](26-nvme-ns-attr-aer-blocks-reactor.md) | A host answers a Namespace Attribute Changed notice with a Get Log Page (or an Identify) that it waits for by polling its admin queue until `admin_timeout_ms` (30 s), on the thread that polls it: a host attached to a subsystem of its own process stops that process for 30 s at every namespace change of it (found by the lab's `clone_force_delete`). | not established (lib/nvme not compared) |
 
 ## Known, not drafted
 
@@ -72,3 +81,10 @@ are not to be posted as they stand.
   of stock SPDK, not drafted. The fork keeps the claim instead (fork change 58); the cluster that
   an unmap frees in a blob without an extent table is left out of that rule
   ([open_questions.md](../../open_questions.md) B9).
+- Three stock defects the fork keeps, read from the code and not run: a load of a store marked
+  clean takes its three masks as read, with no checksum
+  ([open_questions.md](../../open_questions.md) B35); a discard of a whole cluster frees it
+  without waiting for a write to it in flight (B36); and, when the metadata write after a set
+  external parent fails, `lvol_set_external_parent_cb()` destroys the device the blob then reads
+  through (B4). Master's `lib/blob/` and `lib/lvol/` are those of v26.09 (How master was read).
+  Not drafted (C14).

@@ -27,6 +27,9 @@ func typedCalls() []typedCall {
 	return []typedCall{
 		// The application and the framework.
 		{MethodDnvTgtGetInfo, "", func(ctx context.Context, c *Client) error { return ignore(c.DnvTgtGetInfo(ctx)) }},
+		{MethodDnvTgtProbeBdev, `{"name":"dk","offset_blocks":0,"timeout_ms":2000}`, func(ctx context.Context, c *Client) error {
+			return ignore(c.DnvTgtProbeBdev(ctx, DnvTgtProbeBdevParams{Name: "dk", TimeoutMs: 2000}))
+		}},
 		{MethodRpcGetMethods, "", func(ctx context.Context, c *Client) error { return ignore(c.RpcGetMethods(ctx)) }},
 		{MethodSpdkGetVersion, "", func(ctx context.Context, c *Client) error { return ignore(c.SpdkGetVersion(ctx)) }},
 		{MethodFrameworkStartInit, "", func(ctx context.Context, c *Client) error { return c.FrameworkStartInit(ctx) }},
@@ -87,12 +90,13 @@ func typedCalls() []typedCall {
 		{MethodBdevAioDelete, `{"name":"dk"}`, func(ctx context.Context, c *Client) error { return c.BdevAioDelete(ctx, "dk") }},
 		{MethodBdevNvmeAttachController, `{"name":"c9","trtype":"tcp","adrfam":"ipv4","traddr":"10.0.0.1","trsvcid":"4420",` +
 			`"subnqn":"nqn.s","hostnqn":"nqn.h","hostaddr":"10.0.0.2","ctrlr_loss_timeout_sec":30,"reconnect_delay_sec":1,` +
-			`"fast_io_fail_timeout_sec":0}`,
+			`"fast_io_fail_timeout_sec":0,"fabrics_connect_timeout_us":2000000}`,
 			func(ctx context.Context, c *Client) error {
 				return ignore(c.BdevNvmeAttachController(ctx, BdevNvmeAttachControllerParams{Name: "c9",
 					Trtype: "tcp", Adrfam: "ipv4", Traddr: "10.0.0.1", Trsvcid: "4420", Subnqn: "nqn.s",
 					Hostnqn: "nqn.h", Hostaddr: "10.0.0.2", CtrlrLossTimeoutSec: Ptr(int32(30)),
-					ReconnectDelaySec: Ptr(uint32(1)), FastIoFailTimeoutSec: Ptr(uint32(0))}))
+					ReconnectDelaySec: Ptr(uint32(1)), FastIoFailTimeoutSec: Ptr(uint32(0)),
+					FabricsConnectTimeoutUs: 2000000}))
 			}},
 		{MethodBdevNvmeAttachController, `{"name":"c7","trtype":"tcp","traddr":"a","multipath":"multipath"}`,
 			func(ctx context.Context, c *Client) error {
@@ -246,6 +250,16 @@ func typedCalls() []typedCall {
 				return ignore(c.DnvMirrorStart(ctx, DnvMirrorStartParams{Name: "ca", Legs: []string{"a"},
 					Term: 4, LeaseGroup: "g", Force: true, LeaseMs: 4000, DeadlineMs: 2000}))
 			}},
+		{MethodDnvMirrorStart, `{"name":"ca","legs":["a","b"],"term":5,"lease_group":"g","uuid":"u","min_term":3}`,
+			func(ctx context.Context, c *Client) error {
+				return ignore(c.DnvMirrorStart(ctx, DnvMirrorStartParams{Name: "ca", Legs: []string{"a", "b"},
+					Term: 5, LeaseGroup: "g", UUID: "u", MinTerm: 3}))
+			}},
+		{MethodDnvMirrorStart, `{"name":"ca","legs":["a"],"term":6,"lease_group":"g","force":true,"uuid":"u","dry_run":true}`,
+			func(ctx context.Context, c *Client) error {
+				return ignore(c.DnvMirrorStartDryRun(ctx, DnvMirrorStartParams{Name: "ca", Legs: []string{"a"},
+					Term: 6, LeaseGroup: "g", Force: true, UUID: "u"}))
+			}},
 		{MethodDnvMirrorStop, `{"name":"ca"}`, func(ctx context.Context, c *Client) error { return c.DnvMirrorStop(ctx, "ca") }},
 		{MethodDnvMirrorDelete, `{"name":"ca"}`, func(ctx context.Context, c *Client) error { return c.DnvMirrorDelete(ctx, "ca") }},
 		{MethodDnvMirrorFreeze, `{"lease_group":"g","term":0}`, func(ctx context.Context, c *Client) error {
@@ -292,10 +306,11 @@ func typedCalls() []typedCall {
 		}},
 
 		// dnv_gate.
-		{MethodDnvGateCreate, `{"name":"c6","num_blocks":256,"uuid":"u","hold_on_error":false,"hold_sc":0,"lease_group":"g","lease_term":0}`,
+		{MethodDnvGateCreate, `{"name":"c6","num_blocks":256,"uuid":"u","hold_on_error":false,"hold_on_no_space":false,"hold_sc":0,"lease_group":"g","lease_term":0}`,
 			func(ctx context.Context, c *Client) error {
 				return ignore(c.DnvGateCreate(ctx, DnvGateCreateParams{Name: "c6", NumBlocks: 256, UUID: "u",
-					HoldOnError: Ptr(false), HoldSc: Ptr(uint32(0)), LeaseGroup: "g", LeaseTerm: &zero}))
+					HoldOnError: Ptr(false), HoldOnNoSpace: Ptr(false), HoldSc: Ptr(uint32(0)), LeaseGroup: "g",
+					LeaseTerm: &zero}))
 			}},
 		{MethodDnvGateDelete, `{"name":"c6"}`, func(ctx context.Context, c *Client) error { return c.DnvGateDelete(ctx, "c6") }},
 		{MethodDnvGateAttach, `{"name":"c6","base":"c4","read_only":true}`, func(ctx context.Context, c *Client) error {
@@ -316,10 +331,10 @@ func typedCalls() []typedCall {
 		{MethodDnvGateSetLease, `{"name":"c6","clear":true}`, func(ctx context.Context, c *Client) error {
 			return ignore(c.DnvGateSetLease(ctx, DnvGateSetLeaseParams{Name: "c6", Clear: true}))
 		}},
-		{MethodDnvGateSetOptions, `{"name":"c6","hold_on_error":true,"hold_deadline_ms":10000,"queue_limit":64}`,
+		{MethodDnvGateSetOptions, `{"name":"c6","hold_on_error":true,"hold_on_no_space":true,"hold_deadline_ms":10000,"queue_limit":64}`,
 			func(ctx context.Context, c *Client) error {
 				return c.DnvGateSetOptions(ctx, DnvGateSetOptionsParams{Name: "c6", HoldOnError: Ptr(true),
-					HoldDeadlineMs: 10000, QueueLimit: 64})
+					HoldOnNoSpace: Ptr(true), HoldDeadlineMs: 10000, QueueLimit: 64})
 			}},
 		{MethodDnvGateGet, "", func(ctx context.Context, c *Client) error { return ignore(c.DnvGateGet(ctx, "")) }},
 		{MethodDnvGateGet, `{"name":"c6"}`, func(ctx context.Context, c *Client) error { return ignore(c.GetGate(ctx, "c6")) }},
@@ -389,7 +404,8 @@ func typedCalls() []typedCall {
 
 // cannedResults are answers of the shape each method's result type reads.
 var cannedResults = map[string]any{
-	MethodDnvTgtGetInfo:                  map[string]any{"api_version": 1},
+	MethodDnvTgtGetInfo:                  map[string]any{"api_version": 2},
+	MethodDnvTgtProbeBdev:                map[string]any{"ok": true, "write_cache": false},
 	MethodRpcGetMethods:                  []string{"a"},
 	MethodSpdkGetVersion:                 map[string]any{"version": "SPDK v26.09"},
 	MethodFrameworkGetConfig:             []any{},
@@ -507,6 +523,7 @@ func TestTypedMethodsSendTheExactJSON(t *testing.T) {
 		MethodDnvStripeViewCreate, MethodDnvStripeViewDelete, MethodDnvBlk4kCreate,
 		MethodDnvtestReadRaw, MethodBdevErrorCreate, MethodBdevErrorDelete, MethodBdevDelayCreate,
 		MethodBdevDelayDelete, MethodDnvTgtGetInfo, MethodFrameworkGetSubsystems,
+		MethodDnvTgtProbeBdev,
 	} {
 		if !methods[m] {
 			t.Errorf("%s has no typed method in the test's table", m)
@@ -557,6 +574,13 @@ func TestSetDataRegionsInPieces(t *testing.T) {
 		Regions: make([]uint64, MaxScrubRegions+1)}); err == nil || IsNoAnswer(err) {
 		t.Errorf("a scrub of too many regions: %v", err)
 	}
+	if _, err := c.DnvMirrorStart(context.Background(), DnvMirrorStartParams{Name: "ca", Legs: []string{"a"},
+		LeaseGroup: "g", DryRun: true}); err == nil || IsNoAnswer(err) {
+		t.Errorf("a start with dry_run: %v", err)
+	}
+	if n := len(s.requests()); n != 3 {
+		t.Errorf("%d requests: the refused calls were sent", n)
+	}
 }
 
 // TestResultsDecode: answers written as dnv_tgt's C code writes them decode
@@ -576,6 +600,7 @@ func TestResultsDecode(t *testing.T) {
 			"resync":{"active":true,"source_slot":0,"unverified":4,"total":100,"position":50},
 			"data_bitmap":{"wanted":true,"token":77,"given":false},
 			"scrub":{"active":false,"done":100,"total":100,"mismatches":2,"regions":[3,9]},
+			"fill_stop":{"target":"c9bn1","source_slot":0,"region":5,"time":1700,"count":2},
 			"lease":{"group":"dnv-1-2","term":7,"held":true,"serving":true,"lease_ms":4000,
 			  "legs":[{"slot":0,"ms_since_contact":3}]},
 			"counters":{"reads":1,"writes":2,"sb_failures":0},"deadline_ms":2000,"rate_mib_s":0}]`,
@@ -602,7 +627,8 @@ func TestResultsDecode(t *testing.T) {
 			"base":null,"closed_base":{"name":"c4","uuid":"v","read_only":false,"removed":false},"queued":3,
 			"in_flight":null,"queue_limit":64,"hold":{"reason":"suspend","since_ms":5,"deadline_in_ms":0,
 			"action":"fail","nvme_sct":3,"nvme_sc":2,"error":null},"hold_on_error":{"enabled":true,
-			"deadline_ms":10000,"sc":2},"lease":{"group":"g","term":7,"lost":true},"counters":{"holds":1}}]`,
+			"deadline_ms":10000,"sc":2},"hold_on_no_space":true,"lease":{"group":"g","term":7,"lost":true},
+			"counters":{"holds":1,"holds_no_space":2}}]`,
 		MethodDnvConcatGet: `[{"name":"c1","uuid":"u","state":"open","block_size":4096,"size":2097152,
 			"alignment":1048576,"operation":null,"members":[{"index":0,"bdev":"ca","state":"open","offset":0,
 			"size":1048576,"errors":1,"refused":0,"unmaps":0,"write_zeroes":0,"last_error":{"status":"nvme",
@@ -613,8 +639,10 @@ func TestResultsDecode(t *testing.T) {
 		MethodDnvBlk4kGet: `[{"name":"da","uuid":"u","state":"open","base":"dk","base_removed":false,
 			"base_block_size":512,"base_num_blocks":64,"factor":8,"block_size":4096,"num_blocks":8,
 			"unused_bytes":0,"errors":0,"refused":0}]`,
-		MethodDnvTgtGetInfo: `{"version":"v1-3-gabc","api_version":1,"spdk_version":"SPDK v26.09",
-			"instance":"i-u","pid":42,"start_time":1800000000}`,
+		MethodDnvTgtGetInfo: `{"version":"v1-3-gabc","api_version":2,"spdk_version":"SPDK v26.09",
+			"instance":"i-u","pid":42,"start_time":1800000000,"build":"product"}`,
+		// As the probe's result function writes it.
+		MethodDnvTgtProbeBdev: `{"ok":true,"write_cache":true}`,
 		// As dnv_sb_write_answer writes it: slot A the superblock of a forced
 		// start that left slot 2 out, slot B a bad CRC.
 		MethodDnvMirrorReadSuperblock: `{"bdev":"c9n1","slots":[{"slot":0,"valid":true,"major":1,"minor":0,
@@ -628,11 +656,26 @@ func TestResultsDecode(t *testing.T) {
 			{"slot":3,"uuid":null,"state":"empty"}],"forced_start":{"term":7,"generation":12,"left_out_mask":4},
 			"saved":{"term":0,"instance":"00000000-0000-0000-0000-000000000000","generation":0,"maps_present":0}},
 			{"slot":1,"valid":false,"reason":"bad CRC (stored 0x00000000, computed 0x5a5a5a5a)",
-			"unsupported":false}]}`,
+			"unsupported":false,"unread":false}]}`,
+		// As rpc_start_dry_cb writes it: a forced start that would run from
+		// leg c9n1 and leave the slot of c9bn1's UUID out.
+		MethodDnvMirrorStart: `{"dry_run":true,"name":"ca","force":true,"term":8,"would_start":true,
+			"refusal":null,"array_uuid":"6f1d2c3b-4a59-4e68-9f70-8a1b2c3d4e5f",
+			"newest":{"bdev":"c9n1","term":7,"generation":12},"clean":false,
+			"legs":[{"bdev":"c9n1","read":"ok","leg_uuid":"1a2b3c4d-0000-4000-8000-000000000001","term":7,
+			"generation":12,"slot":1,"state":"healthy"}],"left_out":["1a2b3c4d-0000-4000-8000-000000000000"]}`,
 		MethodBdevLvolGetAllocatedClusters: `{"uuid":"u","alias":"s/c3","cluster_size":1048576,
 			"num_clusters":8,"allocated_clusters":3,"external_snapshot":"e-u","is_degraded":false,
 			"ranges":[[0,2],[5,1]],"next_cluster":0,"more":false}`,
 		MethodDnvtestReadRaw: `{"status":"success","nvme_sct":0,"nvme_sc":0,"data":"AQID"}`,
+		// As spdk_bdev_dump_io_stat_json writes one bdev's counters.
+		MethodBdevGetIostat: `{"tick_rate":2000000000,"ticks":99,"bdevs":[{"name":"dk","bytes_read":8192,
+			"num_read_ops":2,"bytes_written":4096,"num_write_ops":1,"bytes_unmapped":0,"num_unmap_ops":0,
+			"bytes_copied":4096,"num_copy_ops":1,"read_latency_ticks":30,"max_read_latency_ticks":20,
+			"min_read_latency_ticks":10,"write_latency_ticks":7,"max_write_latency_ticks":7,
+			"min_write_latency_ticks":7,"unmap_latency_ticks":0,"max_unmap_latency_ticks":0,
+			"min_unmap_latency_ticks":0,"copy_latency_ticks":5,"max_copy_latency_ticks":5,
+			"min_copy_latency_ticks":5,"io_error":{"failed":2}}]}`,
 	}
 	s := newTestServer(t, func(r srvReq) srvAnswer {
 		return srvAnswer{Result: json.RawMessage(compact(t, answers[r.Method]))}
@@ -644,6 +687,10 @@ func TestResultsDecode(t *testing.T) {
 	m, err := c.GetMirror(ctx, "ca")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if fs := m.FillStop; fs == nil || fs.Target != "c9bn1" || fs.SourceSlot != 0 || fs.Region != 5 ||
+		fs.Time != 1700 || fs.Count != 2 {
+		t.Errorf("fill stop: %+v", fs)
 	}
 	if m.State != MirrorRunning || m.Term != 7 || !m.Forced || m.CleanStart || !m.Lease.Held ||
 		!m.Lease.Serving || !m.Resync.Active || m.Scrub.Mismatches != 2 || len(m.Scrub.Regions) != 2 ||
@@ -693,7 +740,8 @@ func TestResultsDecode(t *testing.T) {
 	g, err := c.GetGate(ctx, "c6")
 	if err != nil || g.State != GateNoBase || g.Mode.Mode != GateModeFailAll || *g.Mode.NvmeSc != 2 ||
 		g.Base != nil || g.ClosedBase.Name != "c4" || g.InFlight != nil || g.Hold.Action != GateActionFail ||
-		!g.Lease.Lost || g.Counters.Holds != 1 {
+		!g.Lease.Lost || g.Counters.Holds != 1 || !g.HoldOnNoSpace || g.Counters.HoldsNoSpace != 2 ||
+		g.Hold.Reason != GateHoldSuspend || g.Mode.By != GateModeByDeadline {
 		t.Errorf("gate: %+v, %v", g, err)
 	}
 	cc, err := c.GetConcat(ctx, "c1")
@@ -710,8 +758,13 @@ func TestResultsDecode(t *testing.T) {
 	}
 	info, err := c.DnvTgtGetInfo(ctx)
 	if err != nil || !APIVersionSupported(info.APIVersion) || info.Instance != "i-u" || info.Pid != 42 ||
-		info.StartTime != 1800000000 || APIVersionSupported(2) {
+		info.StartTime != 1800000000 || info.Build != BuildProduct || APIVersionSupported(3) ||
+		APIVersionSupported(1) {
 		t.Errorf("info: %+v, %v", info, err)
+	}
+	pr, err := c.DnvTgtProbeBdev(ctx, DnvTgtProbeBdevParams{Name: "dk"})
+	if err != nil || !pr.Ok || !pr.WriteCache {
+		t.Errorf("probe: %+v, %v", pr, err)
 	}
 	sb, err := c.DnvMirrorReadSuperblock(ctx, "c9n1")
 	if err != nil || len(sb.Slots) != 2 {
@@ -727,9 +780,22 @@ func TestResultsDecode(t *testing.T) {
 		s0.Saved.Term != 0 || s0.Saved.MapsPresent != 0 || !strings.Contains(string(s0.Raw), `"map_area_bytes":24576`) {
 		t.Errorf("slot 0: %+v", s0)
 	}
-	if s1.Valid || !strings.HasPrefix(s1.Reason, "bad CRC") || s1.Unsupported || s1.OwnSlot != nil ||
-		s1.ResyncSource != nil || s1.Forced {
+	if s1.Valid || !strings.HasPrefix(s1.Reason, "bad CRC") || s1.Unsupported || s1.Unread ||
+		s1.OwnSlot != nil || s1.ResyncSource != nil || s1.Forced {
 		t.Errorf("slot 1: %+v", s1)
+	}
+	var unread MirrorSbSlot
+	if err := json.Unmarshal([]byte(`{"slot":0,"valid":false,"reason":"read error","unsupported":false,
+		"unread":true}`), &unread); err != nil || unread.Valid || !unread.Unread || unread.Reason != "read error" {
+		t.Errorf("an unread slot: %+v, %v", unread, err)
+	}
+	dry, err := c.DnvMirrorStartDryRun(ctx, DnvMirrorStartParams{Name: "ca", Legs: []string{"c9n1"}, Term: 8,
+		LeaseGroup: "g", Force: true})
+	if err != nil || !dry.DryRun || !dry.WouldStart || dry.Refusal != nil || dry.RefusalError() != nil ||
+		dry.Newest == nil || dry.Newest.Generation != 12 || len(dry.Legs) != 1 || dry.Legs[0].Slot == nil ||
+		*dry.Legs[0].Slot != 1 || dry.Legs[0].State != LegHealthy || dry.Legs[0].Read != "ok" ||
+		len(dry.LeftOut) != 1 || dry.ArrayUUID != "6f1d2c3b-4a59-4e68-9f70-8a1b2c3d4e5f" {
+		t.Errorf("dry run: %+v, %v", dry, err)
 	}
 	ac, err := c.BdevLvolGetAllocatedClusters(ctx, BdevLvolGetAllocatedClustersParams{Name: "s/c3"})
 	if err != nil || *ac.ExternalSnapshot != "e-u" || len(ac.Ranges) != 2 || ac.Ranges[1].First() != 5 ||
@@ -739,6 +805,15 @@ func TestResultsDecode(t *testing.T) {
 	rr, err := c.DnvtestReadRaw(ctx, DnvtestReadRawParams{Bdev: "c9n1", NumBlocks: 1})
 	if err != nil || !bytes.Equal(rr.Data, []byte{1, 2, 3}) {
 		t.Errorf("raw read: %+v, %v", rr, err)
+	}
+	io, err := c.BdevGetIostat(ctx, "dk")
+	if err != nil || io.TickRate != 2000000000 || len(io.Bdevs) != 1 {
+		t.Fatalf("iostat: %+v, %v", io, err)
+	}
+	if b := io.Bdevs[0]; b.BytesRead != 8192 || b.NumCopyOps != 1 || b.BytesCopied != 4096 ||
+		b.ReadLatencyTicks != 30 || b.MaxReadLatencyTicks != 20 || b.MinReadLatencyTicks != 10 ||
+		b.MinWriteLatencyTicks != 7 || b.MaxCopyLatencyTicks != 5 || string(b.IoError) != `{"failed":2}` {
+		t.Errorf("iostat: %+v", b)
 	}
 }
 

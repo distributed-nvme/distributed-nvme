@@ -3,9 +3,11 @@
 """Unit tests of dnvlab.flows_m6's pure parts: each case's World (dn4 for the 3-leg cases,
 none for the forced starts), the allow() of a dead DN's legs' rows, the region of data_leg_replace (a)'s held
 cluster in an answer (by the answer's time) and before it, a refused start's missing legs, the
-controls' order, the repair's RPC order, the AllocWriter's budgets, the cases' timing constants
-and the bounds that follow the pool's lease and leg deadline. No socket, no SPDK."""
+controls' order, the repair's RPC order, the forced start's answers, the starts of
+leg_repair_restart's takeover, the AllocWriter's budgets, the cases' timing constants and the
+bounds that follow the pool's lease and leg deadline. No socket, no SPDK."""
 
+import json
 import os
 import sys
 import types
@@ -28,7 +30,9 @@ class Topology(unittest.TestCase):
         for n in flows_m6.M6_FLOWS:
             want = n not in ('md_forced_start', 'data_forced_start')
             self.assertEqual(flows_m6.M6_WORLD[n], {'dn4': want}, n)
-        self.assertEqual(len(flows_m6.M6_FLOWS), 9)
+        self.assertEqual(len(flows_m6.M6_FLOWS), 10)
+        i = flows_m6.M6_FLOWS.index('leg_repair')
+        self.assertEqual(flows_m6.M6_FLOWS[i + 1], 'leg_repair_restart')
 
     def test_sizes(self):
         # max_data_groups 31 gives a 32 MiB metadata mirror (4 regions) at metadata ratio 100,
@@ -49,7 +53,8 @@ class Topology(unittest.TestCase):
         # every case's AllocWriter quotas fit its budget
         f, m = flows_m6.AW_FAULT, flows_m6.AW_FILL
         uses = {'md_leg_fail_readd': 3 * f, 'data_leg_fail_readd': 2 * f, 'leg_deadline': 2 * f,
-                'md_leg_replace': m, 'leg_repair': m, 'md_forced_start': f,
+                'md_leg_replace': m, 'leg_repair': m, 'leg_repair_restart': m,
+                'md_forced_start': f,
                 'data_forced_start': f}
         for case, n in uses.items():
             self.assertLessEqual(n, flows_m6.AW_MAX, case)
@@ -181,6 +186,67 @@ class Helpers(unittest.TestCase):
         self.assertLess(max(adds), min(removes))
         adds, removes = flows_m6.repair_order(ads + rms, 'm', 'bC', ('ub1',))
         self.assertFalse(max(adds) < min(removes))      # B1 went before C came: refused
+
+    def test_forced_start_answers(self):
+        """The forced start's answer of the forced-start case's part (b): the calls with force
+        true, the confirmation's dry run left out, params logged as an object or as JSON
+        text; a dry run alone is no forced start."""
+        def rec(method='dnv_mirror_start', error=None, text=False, **params):
+            prm = dict(name='m', legs=['bA'], term=3, **params)
+            x = {'method': method, 'actor': lrpc.AGENT,
+                 'params': json.dumps(prm) if text else prm}
+            if error:
+                x['error'] = {'message': 'dnv_mirror_start: %s' % error, 'code': -5}
+            return x
+        dry = rec(force=True, dry_run=True)
+        refused = rec(force=True, error='start refused')
+        started = rec(force=True, text=True)
+        recs = [rec(), dry, refused, rec('dnv_mirror_add_leg', force=True), started]
+        self.assertEqual(flows_m6.forced_start_answers(recs), [refused, started])
+        self.assertEqual(flows_m6.forced_start_answers([rec(), dry]), [])
+        self.assertEqual(flows_m6.forced_start_answers(
+            [rec(force=True, dry_run=True, text=True)]), [])
+
+    def test_restart_starts(self):
+        """leg_repair_restart's reading of the takeover's starts: the calls of one mirror at
+        one term, dry runs left out; one refused as removed naming the old leg, the last given
+        two legs and answered."""
+        def rec(legs, error=None, name='m', term=7, **kw):
+            x = {'method': 'dnv_mirror_start', 'actor': lrpc.AGENT,
+                 'params': dict(name=name, legs=list(legs), term=term, **kw)}
+            if error:
+                x['error'] = {'message': 'dnv_mirror_start: nothing written: %s (code %d)'
+                              % error, 'code': error[1]}
+            return x
+        unread = ('start refused: leg unreadable (read error, no valid superblock, or newer '
+                  'major version): leg bY', -5)
+        removed = ('start refused: leg was removed from the array: leg bX', -2)
+        recs = [rec(['bA', 'bB', 'bX', 'bY'], name='m', term=6),            # another term
+                rec(['bA', 'bB', 'bX', 'bY'], unread),
+                rec(['bA', 'bB', 'bX'], removed),
+                rec(['bA', 'bB', 'bX'], removed, name='n'),                 # another mirror
+                rec(['bA', 'bB'], dry_run=True),                            # a dry run
+                rec(['bA', 'bB'])]
+        got = flows_m6.term_starts(recs, 'm', 7)
+        self.assertEqual(got, [(['bA', 'bB', 'bX', 'bY'], -5, unread[0]),
+                               (['bA', 'bB', 'bX'], -2, removed[0]), (['bA', 'bB'], 0, '')])
+        self.assertEqual(flows_m6.restart_start_problems(got, 'bX'), [])
+        # no refusal naming the old leg as removed
+        self.assertEqual(len(flows_m6.restart_start_problems(got, 'bZ')), 1)
+        self.assertEqual(len(flows_m6.restart_start_problems(
+            [x for x in got if x[1] != -2], 'bX')), 1)
+        # an ENOENT that names another leg, or another verdict naming the old leg
+        self.assertEqual(len(flows_m6.restart_start_problems(
+            [(['bA', 'bX'], -2, 'start refused: leg was removed from the array: leg bA'),
+             (['bX'], -5, 'start refused: leg unreadable (...): leg bX'), (['bA', 'bB'], 0, '')],
+            'bX')), 1)
+        # the last start refused, or given the old leg, or given three legs
+        self.assertEqual(len(flows_m6.restart_start_problems(got[:2], 'bX')), 1)
+        self.assertEqual(len(flows_m6.restart_start_problems(
+            got[:2] + [(['bA', 'bX'], 0, '')], 'bX')), 1)
+        self.assertEqual(len(flows_m6.restart_start_problems(
+            got[:2] + [(['bA', 'bB', 'bC'], 0, '')], 'bX')), 1)
+        self.assertEqual(len(flows_m6.restart_start_problems([], 'bX')), 2)
 
     def test_dn_label(self):
         """dn_hex: the ids of the case's pool's legs on the DN (flows.legs_on)."""

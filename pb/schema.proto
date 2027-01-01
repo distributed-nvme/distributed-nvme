@@ -70,7 +70,8 @@ message BdevIoStat {
     uint64 copy_latency_ticks = 21;
     uint64 max_copy_latency_ticks = 22;
     uint64 min_copy_latency_ticks = 23;
-    // The failed IOs by SPDK's status name, where dnv_tgt counts them.
+    // The failed IOs by SPDK's status name; a status with no failed IO has
+    // no entry.
     map<string, uint32> io_error = 24;
 }
 
@@ -272,10 +273,12 @@ message Group {
     string rep_name = 7;
     // An operator's forced start of the group's mirror, unset while none
     // stands: ForceStartGroup writes it, in the transaction that gives the
-    // pool's primary a new term, and withdraws it on a cancel; the sp worker
-    // clears it once the primary reports the mirror running at a term at or
-    // past the mark's revision. The primary acts on it only when its
-    // revision is the request's term, once per (group, term).
+    // pool's primary a new term, withdraws it on a cancel, and carries every
+    // other standing mark of the pool to the new term; the sp worker clears
+    // it once the primary reports that it force-started the group at the
+    // mark's revision (CntlrInfo.grp_id_to_forced_term). The primary acts on
+    // it only when its revision is the request's term, once per (group,
+    // term) unless the mirror's refusal wrote nothing.
     ForcedStart forced_start = 9;
     // The operator's take-over of the group from the sp worker, false while
     // none stands: UpdateGroupOperatorInCharge sets and clears it, and while
@@ -304,6 +307,12 @@ message Group {
     // adds it back with wipe when the leg's superblock carries the confirmed
     // forced-start record, and holds it otherwise.
     repeated LineageOk lineage_ok_list = 16;
+    // The term of the group's last forced start that acted, zero for a group
+    // never started by force: the sp worker raises it from the primary's
+    // report (CntlrInfo.grp_id_to_forced_term), and nothing lowers it; the
+    // primary refuses an ordinary start whose newest superblock is of an
+    // older term.
+    uint64 forced_term = 17;
 }
 
 // The schedule of one group's scrub (Group.scrub; dnv-worker.md AR16).
@@ -329,7 +338,8 @@ message ScrubSchedule {
 
 // The mark of a forced start (Group.forced_start): the legs the primary
 // starts the group's mirror from with force, the SpRev revision the write of
-// the mark committed, which is the pool's new term, and the refusals the
+// the mark committed, or that of a later ForceStartGroup of the pool that
+// carried the mark, which is the pool's new term, and the refusals the
 // operator chose to pass. The start is given leg_id and every leg of
 // extra_leg_id_list, each a leg of the group's leg_list or the new leg of
 // its open repair or migration, each named once; the mirror keeps healthy
@@ -456,9 +466,16 @@ enum ResReason {
     // the worker's settle reads such a row as built (dnv-worker.md HL2).
     RES_REASON_SP_LEVEL = 3;
     // This node does not read a clone's source as ready: the cn agent sets
-    // it on the clone's RES_STATUS_MISSING rows from its own reading of the
-    // source. It names this node's reading, not a fault proven on the
-    // source's own node. The worker's settle reads such a row as built.
+    // it, from its own reading of the source, on every row that waits on
+    // that source, whatever its status: the clone's source row
+    // (RES_STATUS_MISSING), the clone's lvol rows (RES_STATUS_PENDING), its
+    // volume's stripe row (RES_STATUS_MISSING), the gate rows of the
+    // namespaces and of the transfers over that volume (RES_STATUS_PENDING),
+    // and the lvol, stripe and gate rows (RES_STATUS_PENDING) of a snapshot
+    // volume whose take waits for that clone's detach. It names this node's
+    // reading, not a fault proven on the source's own node. The worker's
+    // settle reads such a row as built (dnv-worker.md HL2); no verdict names
+    // the reason.
     RES_REASON_SOURCE_FAULT = 4;
     // The object is there and differs from what the desired state wants in a
     // way a converge rewrites and that leaves no primary without its
@@ -488,9 +505,13 @@ enum ResReason {
     // lvol that is not an empty plain lvol: the agent does not adopt it.
     // Set on the RES_STATUS_ERROR lvol row.
     RES_REASON_VOLUME_NOT_ADOPTED = 16;
-    // A slice whose store the record says is created and whose load fails:
-    // the agent never creates a store over it. Set on the RES_STATUS_ERROR
-    // store row, its details the load's error.
+    // A slice whose store the record says is created and whose base holds no
+    // valid store (the load answered EILSEQ, ENXIO or EINVAL) or a store of
+    // another name: the agent never creates a store over it, and its verdict
+    // does not name the row. Set on the RES_STATUS_ERROR store row, its
+    // details the load's error. A load refused for any other cause, or not
+    // answered, is a store row RES_STATUS_ERROR with no reason, which the
+    // verdict names.
     RES_REASON_STORE_LOAD_FAILED = 17;
     // A store with no free cluster: writes that allocate fail with Capacity
     // Exceeded. Set on the store's row, which reads RES_STATUS_OK.
@@ -511,6 +532,19 @@ enum ResReason {
     // higher term comes. Set on the cntlr's RES_STATUS_ERROR rows; the
     // failover moves the pool (dnv-worker.md AR5).
     RES_REASON_DATA_PLANE_RESTARTED = 22;
+    // A mirror's start waits: every attached leg's superblock is older than
+    // the group's last forced start. Set on the mirror's RES_STATUS_PENDING
+    // row.
+    RES_REASON_BELOW_FORCED_TERM = 23;
+    // A created volume's lvol is an esnap clone that opened without its
+    // source, and no clone of the request names the volume: it has no bdev
+    // and is never detached. Set on the RES_STATUS_ERROR lvol row.
+    RES_REASON_VOLUME_DEGRADED = 24;
+    // A clone the primary does not start: its destination holds data, or its
+    // source's size differs from its volume's. Set on the RES_STATUS_ERROR
+    // clone source row; every primary reads the same, so the worker moves no
+    // role for it.
+    RES_REASON_CLONE_REFUSED = 25;
 }
 
 message ResInfo {
@@ -530,6 +564,8 @@ message DataPlaneInfo {
     uint32 api_version = 2;
     // A UUID made at each start of the process.
     string instance = 3;
+    // The build of the process: product or test.
+    string build = 4;
 }
 
 // The typed fields of one lvol store, as bdev_lvol_get_lvstores answers
@@ -745,6 +781,22 @@ message MirrorInfo {
         // compares every region that holds data.
         bool missed_unknown = 8;
     }
+    // The last fill of the instance that stopped because no healthy leg
+    // could be read, as dnv_mirror_get's fill_stop says it: the fill copies
+    // whole regions and ends at the first one it cannot read.
+    message FillStop {
+        // The leg that was being filled; zero for a leg the request does
+        // not name.
+        uint64 target_leg_id = 1;
+        // The healthy leg whose read failed; zero for a leg the request does
+        // not name, and when the mirror names no slot.
+        uint64 source_leg_id = 2;
+        // The region the fill stopped at.
+        uint64 region = 3;
+        // The stops of the instance so far; each start of the mirror counts
+        // them from one again.
+        uint64 count = 4;
+    }
     MirrorState state = 1;
     uint64 term = 2;
     uint64 generation = 3;
@@ -758,6 +810,11 @@ message MirrorInfo {
     Scrub scrub = 8;
     // Every slot that holds a leg, by slot.
     repeated Slot slot_list = 9;
+    // Absent while no fill of the instance stopped for want of a readable
+    // source; once set it stays for the instance. The status read names both
+    // legs and the region from it while the target leg waits on that stop
+    // (gateway.md GW20).
+    FillStop fill_stop = 10;
 }
 
 // The state of a dnv gate, as dnv_gate_get answers it.
@@ -827,6 +884,9 @@ message CntlrInfo {
         // A slice's lvol opened without its source: its reads of clusters
         // not copied fail until the source is back.
         bool degraded = 4;
+        // Every slice's lvol of the clone's volume is, or was, an esnap clone
+        // of the clone's source.
+        bool parented = 5;
     }
     // A leg the lineage rule holds: its superblock carries this forced-start
     // record, which no confirmation of the request names.
@@ -888,6 +948,18 @@ message CntlrInfo {
     uint64 released = 34;
     // The legs the lineage rule holds, by leg id.
     repeated HeldLeg held_leg_list = 35;
+    // On a cntlr that is not the primary, the member legs of its request
+    // whose side's listener did not answer the agent's TCP dial, ascending; a
+    // leg not dialled is not listed. No health rule reads it; the failover's
+    // election does (dnv-worker.md AR5).
+    repeated uint64 unreached_leg_id_list = 36;
+    // By group id, the largest term at which this node's forced start of the
+    // group's mirror succeeded, from the node's made file
+    // (MadeObjects.ForcedAttempt.acted); no entry for a group this node
+    // never started by force. Fields, not rows: no health rule reads them;
+    // the sp worker clears a group's forced-start mark and raises its
+    // Group.forced_term from them.
+    map<uint64, uint64> grp_id_to_forced_term = 37;
 }
 
 // One clone bitmap chunk's address: the source slice the chunk describes and
@@ -1099,8 +1171,13 @@ message Cntlr {
     // settling is true from the moment this cntlr becomes primary (or,
     // still primary, is re-enabled) until the worker first observes it
     // clean in that role with its stack built — no row outside
-    // leg_id_to_leg PROVISIONING, or MISSING but for the sp_level's or the
-    // source fault's reason (dnv-worker.md HL2) — or a failover demotes it.
+    // leg_id_to_leg and grp_id_to_mirror PROVISIONING or PENDING, or
+    // MISSING, but for the rows with the source fault's reason, which the
+    // cn agent writes on every row that waits on a clone's source not
+    // ready (its source row, its lvol rows, its volume's stripe, the gates
+    // over that volume, a snapshot volume whose take waits for the clone's
+    // detach), and a MISSING row with the sp_level's reason (dnv-worker.md
+    // HL2) — or a failover demotes it.
     // AR5 holds a settling primary to cntlr_unhealthy instead of
     // primary_unhealthy when that is the longer. A record without it reads
     // false = settled.
@@ -1146,6 +1223,12 @@ message Cntlr {
     // the worker's replacement refuse the cntlr until its phase is NONE
     // again. The worker's alone: the cntlr's request leaves it out.
     ReleasePhase release_phase = 12;
+    // Unix seconds at which the cntlr was last asked to start serving as the
+    // primary: its promotion, its pool's create, its new term, its re-enable,
+    // or its pool's return to a level that serves. Zero on a standby. A
+    // settling primary that has not served its term for cntlr_unhealthy since
+    // is judged unhealthy (dnv-worker.md HL10).
+    uint64 primary_epoch = 13;
 }
 
 // {dnv_prefix} slice {cluster_id} {sp_id} {slice_id}
@@ -1213,6 +1296,10 @@ message Clone {
     // coordinator drains the chunk keys (dnv-worker.md, The clone drain).
     bool deleting = 12;
     HydrateConf hydrate_conf = 15;
+    // The primary reported every slice's lvol of the destination an esnap
+    // clone of the clone's source: the copy started. Written by the sp
+    // worker; never cleared.
+    bool parented = 16;
 }
 
 // {dnv_prefix} clone_bitmap {cluster_id} {sp_id} {clone_name} {src_slice_idx} {bm_idx}
@@ -1396,6 +1483,9 @@ message GetClusterCapacityRequest {
     uint32 leg_cnt = 2;
     uint32 cntlr_cnt = 3;
     uint32 slice_cnt = 4;
+    // The most data groups a slice of the pools the answer is for may hold;
+    // zero takes the cluster's stored bdev_conf.
+    uint32 max_data_groups = 5;
 }
 
 // CapacityLimit is the limit a cluster reaches first for pools of one shape,
@@ -1438,6 +1528,10 @@ message ClusterSpace {
     CapacityLimit limit = 12;
     // The cluster's pools, those being deleted included.
     uint32 pool_cnt = 13;
+    // The most data groups a slice of the pools the answer is for may hold,
+    // the request's or, for its zero, the cluster's: the metadata group the
+    // largest first data group goes with is sized for it.
+    uint32 max_data_groups = 14;
 }
 
 // DnCapacityEntry is one disk node's recorded counts and flags as
@@ -1511,22 +1605,31 @@ enum StatusKind {
     STATUS_KIND_ROW = 6;
     // A health epoch the worker set.
     STATUS_KIND_HEALTH = 7;
-    // A group's reading or mark: a mirror not whole, a leg the lineage rule
-    // holds, the operator in charge, a forced-start mark, a scrub that
-    // found mismatches.
+    // A group's reading or mark: a mirror not whole, a start that waits for
+    // a leg of the group's last forced start, a fill stopped for want of a
+    // readable source, a leg the lineage rule holds, the operator in charge,
+    // a forced-start mark, a scrub that found mismatches.
     STATUS_KIND_GROUP = 8;
     // An open repair.
     STATUS_KIND_REPAIR = 9;
     // A migration that waits for its finish, whose copy fails, or whose
     // primary gives no reading of its copy.
     STATUS_KIND_MIGRATION = 10;
-    // A clone being deleted or waiting for its source.
+    // A clone being deleted, one its primary does not start
+    // (RES_REASON_CLONE_REFUSED), or one waiting for its source.
     STATUS_KIND_CLONE = 11;
     // A worker role with no registration, or a registration not refreshed
     // by the gateway's clock.
     STATUS_KIND_WORKER = 13;
     // The rows a pool's cap left out: how many, and where to read them.
     STATUS_KIND_MORE = 14;
+    // An enabled standby with no health epoch whose latest report lists every
+    // leg of a group unreached (CntlrInfo.unreached_leg_id_list), or more
+    // unreached legs than another candidate's: it reaches no leg of a group,
+    // or fewer legs than another candidate, and the failover passes over it
+    // while another candidate stands, once two of its reports in a row read
+    // so (dnv-worker.md AR5).
+    STATUS_KIND_STANDBY = 15;
 }
 
 // StatusRow is one thing the status read finds wrong. The id and name fields
@@ -2144,8 +2247,9 @@ message DeleteCloneRequest {
     string sp_name = 2;
     SpRev sp_rev = 3;
     string clone_name = 4;
-    // Delete a clone the primary does not report detached: the volume loses
-    // every cluster not copied yet.
+    // Delete a clone the primary does not report detached: the volume keeps
+    // the clusters copied and reads zeros in the others, and the clone's
+    // record goes once the primary has detached the volume.
     bool force = 5;
 }
 
@@ -2283,15 +2387,30 @@ message FinishMigrationReply {
 // migration ends WHOLE. It also takes a MIGR_STATE_ABORTED one, which it
 // deletes, freeing the new leg's side, by the write the sp worker makes for
 // an ABORTED migration itself. It refuses a WHOLE one.
+//
+// With force, a COPYING migration is ended at once, its new leg's side
+// freed with no word from the mirror, when the pool has no primary, when
+// the primary gives no reading, or when the primary's report, answering a
+// request at or past the pool's revision, shows the group's mirror not
+// running. It is refused while the report shows the mirror starting,
+// running or stopping, or shows it not running at a revision below the
+// pool's, and while the group's forced-start mark names the new leg. A
+// forced cancel of an ABORTED migration ends it as the plain one does; a
+// WHOLE one stays refused, since the finish ends it.
 message CancelMigrationRequest {
     string cluster_name = 1;
     string sp_name = 2;
     SpRev sp_rev = 3;
     string migr_name = 4;
+    bool force = 5;
 }
 
 message CancelMigrationReply {
     uint64 migr_id = 1;
+    // Set only by a forced cancel that ended a COPYING migration: the risk
+    // the cancel took, that the new leg may hold the only whole copy of the
+    // group, and which condition let the cancel through.
+    string loss = 2;
 }
 
 message GetMigrationRequest {
@@ -2400,6 +2519,9 @@ message ForceStartGroupReply {
     // The revision the mark carries (ForcedStart.revision), the pool's new
     // term; zero for a cancel.
     uint64 revision = 2;
+    // The other groups of the pool whose standing forced-start mark the call
+    // carried to its revision; empty for a cancel.
+    repeated uint64 carried_grp_id_list = 3;
 }
 
 message UpdateGroupOperatorInChargeRequest {
@@ -2926,8 +3048,8 @@ message SyncupCntlrRequest {
     // The cntlr's record: its role, its slot and its listener.
     Cntlr cntlr = 7;
     // The pool's slices by slice id, their groups, legs and sides embedded;
-    // a group carries its forced-start mark, its lineage confirmations and
-    // its scrub request.
+    // a group carries its forced-start mark, its forced term, its lineage
+    // confirmations and its scrub request.
     map<string, Slice> id_to_slice = 8;
     repeated ThinDevice td_list = 9;
     map<string, Subsystem> nqn_to_subsystem = 10;
@@ -3105,10 +3227,14 @@ message InspectedMember {
     // The leg's bdev is attached on the node, so its superblock is read; a
     // leg the converge would attach first reads false.
     bool available = 3;
-    // Why the superblock read did not answer, or why no read was made: ""
-    // when it answered.
+    // Why the superblock read did not answer, or why no read was made; for a
+    // read that answered, a superblock slot it could not read ("superblock
+    // slot <n> could not be read") or one of a newer version than the agent
+    // reads; "" when it read both slots.
     string read_error = 4;
-    // The read found a valid superblock, in superblock.
+    // The read found a valid superblock, in superblock. With a slot not read
+    // (read_error), it is the other slot's record, which may be older than
+    // the one the slot not read holds.
     bool has_superblock = 5;
     LegRole role = 14;
     // For a joining leg: the leg it takes the place of.
@@ -3116,18 +3242,36 @@ message InspectedMember {
     LegSuperblock superblock = 16;
 }
 
-// What a forced start from the legs a mark names would do, with no call to
-// the mirror made.
+// What a forced start from the legs a mark names would do: the primary's
+// checks, then the mirror's dry run of the start (dnv_mirror_start with
+// dry_run), which decides as the start would and writes nothing.
 message ForcedStartDryRun {
+    // A given leg the mirror refuses by name, with the mirror's words.
+    message RefusedLeg {
+        uint64 leg_id = 1;
+        string text = 2;
+    }
     // Why the start would not run, "" when it would: a refusal no override
-    // passes, as a mirror of the group that runs.
+    // passes, as a mirror of the group that runs, or the mirror's refusal of
+    // the start.
     string refusal = 1;
     // Every refusal an override passes that the start's checks met, passed
     // or not, in the order they meet them.
     repeated ForcedStartRefusal refusal_list = 5;
     // The legs the start leaves out: their slots become out, and each comes
-    // back by a full compare.
+    // back by a full compare. The legs of refused_leg_list are among them.
     repeated uint64 left_out_leg_id_list = 6;
+    // The given legs the mirror would keep healthy: the legs the start
+    // starts from.
+    repeated uint64 kept_leg_id_list = 7;
+    // The given legs the start leaves out because the mirror refuses them
+    // by name, each with the mirror's words; the start goes on with the
+    // rest.
+    repeated RefusedLeg refused_leg_list = 8;
+    // The other groups of the pool whose standing forced-start mark a
+    // ForceStartGroup of the same request would carry to its term; set by
+    // InspectGroup, never by the primary.
+    repeated uint64 carried_grp_id_list = 9;
 }
 
 message InspectGrpRequest {
@@ -3295,10 +3439,15 @@ message MadeObjects {
         uint64 term = 2;
     }
     // A forced start of a group's mirror tried under a term, written before
-    // the call: never a second attempt for the same pair.
+    // the call and dropped only when the mirror answers a refusal that wrote
+    // nothing: never a second attempt for the same pair once a call may
+    // have written.
     message ForcedAttempt {
         uint64 grp_id = 1;
         uint64 term = 2;
+        // The forced start of the pair answered success, or was found
+        // running at the term started with force.
+        bool acted = 3;
     }
     uint64 cluster_id = 1;
     uint64 cn_id = 2;

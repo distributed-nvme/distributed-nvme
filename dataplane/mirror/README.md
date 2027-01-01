@@ -36,11 +36,11 @@ the requirement and failure cases in [design/REQUIREMENTS.md](design/REQUIREMENT
 | Path | What |
 |---|---|
 | `mirror/module/` | the module: `dnv_mirror_core.c` (the bdev module, create, start, orderly stop, freeze, lease, status, the superblock read of any bdev), `_io.c` (the IO path, the leg deadline), `_owner.c` (leg failures, the superblock writer, barriers), `_fill.c` (resync, fills, membership changes, scrub), `_format.c` (on-disk format, start rule), `_sbjson.c` (the answer of `dnv_mirror_read_superblock`: a bdev's two superblock slots as JSON), `_lease.c` (the lease objects: the flag of each lease group and term, its three values, the count of running mirrors; design issue 20 of `DESIGN_ISSUES.md`), `_rpc.c` (the RPCs); `include/dnv_mirror.h` is the public header |
-| `mirror/test/unit/` | seven CUnit programs and their `Makefile` |
+| `mirror/test/unit/` | nine CUnit programs and their `Makefile` |
 | `mirror/test/harness/` | the Python VM tests: module tests, NVMe-oF scenarios, mutants, speed ([its README](test/harness/README.md)) |
 | `mirror/design/` | the design: requirements, decisions, the module, its contracts, the test plan, the model checker |
 | `mirror/docs/` | the implementation's notes: `ARCHITECTURE.md` (how the code realizes the design), `DESIGN_ISSUES.md` (where the design is unclear and what the code does), `INTEGRATION_NOTES.md` (the contracts between the module's source files) |
-| [app/dnv_tgt/](../app/dnv_tgt/) | `dnv_tgt.c`, the target program; `dnvtest.c`, `dnvtest.h`, its test RPCs |
+| [app/dnv_tgt/](../app/dnv_tgt/) | `dnv_tgt.c`, the target program, and `dnv_tgt.h`, the functions its sources share; `dnv_tgt_info.c` and `dnv_tgt_probe.c`, its own RPCs; `dnvtest.c`, `dnvtest.h`, its test RPCs |
 | [python/](../python/README.md) | `dnv_rpc.py`, the JSON-RPC client the harness uses (also a command line) |
 
 ## Reading order
@@ -70,17 +70,17 @@ and the status object; [python/README.md](../python/README.md) has the client):
 | Call | Does |
 |---|---|
 | `dnv_mirror_create` | a new mirror over 1 to 3 legs that hold no mirror superblock (or with `wipe`) |
-| `dnv_mirror_start` | starts a mirror from its legs' superblocks (refused when a healthy leg is missing; `force` for a forced start) |
+| `dnv_mirror_start` | starts a mirror from its legs' superblocks (refused when a healthy leg is missing; `force` for a forced start; `uuid` the array it expects, `min_term` the floor of the group's last forced start, `dry_run` to decide only; a refusal that wrote nothing, other than a parameter error (-32602), says `nothing written: `) |
 | `dnv_mirror_stop` | orderly stop, saving the missed maps |
 | `dnv_mirror_delete` | closes the legs and unregisters; writes nothing |
 | `dnv_mirror_freeze` | freezes one mirror, or every mirror of a lease group and term |
-| `dnv_mirror_get` | the status of one mirror or all |
+| `dnv_mirror_get` | the status of one mirror or all (`fill_stop`: the last fill that stopped for want of a readable source) |
 | `dnv_mirror_add_leg`, `dnv_mirror_readd_leg` | adds an empty leg; brings a known leg back (catch-up or compare) |
 | `dnv_mirror_replace_leg`, `dnv_mirror_remove_leg`, `dnv_mirror_fail_leg` | membership changes (`replace_leg` takes the optional `wipe` of `add_leg`: DESIGN_ISSUES 22) |
 | `dnv_mirror_set_data_regions` | answers the mirror's request for the bitmap of regions that hold data (in pieces when large) |
 | `dnv_mirror_scrub` | starts or stops a scrub, or repairs regions; the product only starts scrubs and reports their mismatches, and no agent calls `repair` (decision row 157) |
 | `dnv_mirror_set_options` | changes the resync rate or the leg deadline |
-| `dnv_mirror_read_superblock` | reads both superblock slots of any bdev, a mirror's leg or not, without a claim, and answers each slot decoded or with the reason it does not decode |
+| `dnv_mirror_read_superblock` | reads both superblock slots of any bdev, a mirror's leg or not, without a claim, a read per slot, and answers each slot decoded, with the reason it does not decode, or as unread |
 
 Besides the RPCs, the gate (`dnv_gate`, [gate/README.md](../gate/README.md)) reads a lease
 group's state through two C calls: `dnv_mirror_lease_flag` (its three values: DESIGN_ISSUES 20)
@@ -111,19 +111,21 @@ SPDK's.
 ## Tests
 
 **Unit tests** (build host), from the top-level folder:
-`make unit-run UT="format_ut io_ut concurrency_ut dnvtest_ut lease_ut owner_ut fill_ut"` (or `make unit-run`
-for all 19 programs of the folder). Expected, all passing with no sanitizer
+`make unit-run UT="format_ut io_ut concurrency_ut dnvtest_ut lease_ut owner_ut fill_ut core_ut tgt_probe_ut"`
+(or `make unit-run` for all 21 programs of the folder). Expected, all passing with no sanitizer
 report:
 
 | Program | Tests | What it tests |
 |---|---|---|
-| `format_ut` | 25 | the on-disk format and the start rule (a table built from the model's situations); the answer of `dnv_mirror_read_superblock`, each slot's reason and the whole JSON object |
+| `format_ut` | 32 | the on-disk format and the start rule (a table built from the model's situations, and tests of the expected array UUID, a superblock slot that was not read, the term floor and the layout checks); what a create zeroes; the answer of `dnv_mirror_read_superblock`, each slot's reason, an unread slot and the whole JSON object |
 | `io_ut` | 16 | the IO path, on SPDK's simulated threads |
 | `concurrency_ut` | 13 | the IO path and the owner together, on simulated threads |
 | `dnvtest_ut` | 12 | `dnv_tgt`'s test RPCs: patterns and the journal |
 | `lease_ut` | 13 | the lease objects (`dnv_mirror_lease.c`, built alone): the flag's three values, the count of running mirrors, a loss against the moves, the status's pair from one read of the flag, also while a loss lands; the lease's expiry (0 at first, forward only, also from four threads at once) and a leg's contact, which completions out of order never move back |
-| `owner_ut` | prints "all ok" | the owner thread, every outside function mocked |
-| `fill_ut` | prints "ALL OK" | resync and fills, with fakes |
+| `owner_ut` | prints "all ok" | the owner thread, every outside function mocked; a retry of a failed superblock write never lands on the slot of the durable one |
+| `fill_ut` | prints "ALL OK" | resync and fills, with fakes; the leg operations refuse a leg with an unread superblock slot, and a fill with no readable source records where it stopped |
+| `core_ut` | 4 | the create (`dnv_mirror_core.c`) on SPDK's real bdev layer over RAM legs, the module's owner threads polled: the start of every leg's data area zeroed before any superblock write, natively and through the layer's emulation; a leg that fails the zeroing; a create refused before its writes writes nothing |
+| `tgt_probe_ut` | 8 | `dnv_tgt`'s `dnv_tgt_probe_bdev` (`app/dnv_tgt/dnv_tgt_probe.c`, #included), its bdev calls and JSON-RPC answers faked, on simulated threads: the result, the refused params, no bdev, a failed read, a timeout and the late completion that frees the context, a second call while a read of the bdev is in flight, the io-wait queue, the shutdown answer |
 
 **The model** (build host, pure Python): `python3 -B mirror/design/model/sbmodel.py --mutants`
 (about 13 minutes and 2 GB of memory). Expected: the results stated in
@@ -134,14 +136,14 @@ report:
 top-level folder:
 
 ```
-scripts/vm-run.sh mirror --repeat 1                       # 31 module tests and 8 NVMe-oF scenarios, once
+scripts/vm-run.sh mirror --repeat 1                       # 37 module tests and 8 NVMe-oF scenarios, once
 scripts/vm-run.sh mirror --module-only --module-args "--only 1"
 scripts/vm-run.sh mirror --nvmf-only --nvmf-args "--only primary_crash"
 scripts/vm-run.sh mutants --bdev-module mirror --repeat 2 --timeout 300    # the mirror's 11 mutants, up to twice
 scripts/vm-run.sh --variant release speed --reps 3        # speed, on the release build
 ```
 
-Expected: with `--repeat 1`, `summary.txt` says 39 passed (module tests 31 of 31, NVMe-oF
+Expected: with `--repeat 1`, `summary.txt` says 45 passed (module tests 37 of 37, NVMe-oF
 scenarios 8 of 8), with `--repeat K` K times as many; no sanitizer report; the mutants 10 CAUGHT
 and `no_epoch_drain` MISSED. A sanitizer report, a failed `assert()` in a process's log or an
 unclean exit of any process fails the test, and so does a planned kill -9 or SIGSTOP of a process
@@ -255,8 +257,9 @@ cited here are those of [docs/DECISIONS.md](../docs/DECISIONS.md).
   section 7); clones and transfers use the blobstore's esnap clones (row 24).
 - Not built (decision row 157): no durable activity log, so an unclean takeover compares every
   region that holds data, hours on a large pool ([open_questions.md](../open_questions.md) B28);
-  no repair in place and no scrub repair, so any leg IO error takes the whole leg out and a scrub
-  only reports (B29); and the lineage rule stays too broad and too narrow (A12).
+  no repair in place and no scrub repair, so a leg IO error takes the whole leg out while another
+  leg of the group is healthy (never the last healthy leg), and a scrub only reports (B29); and the
+  lineage rule stays too broad and too narrow (A12).
 - The design does without a durable write-intent map and a floor of two in-sync legs, on purpose
   (REQUIREMENTS.md section 6): one healthy leg is enough to write, the last healthy leg is never
   failed, and membership lives on the legs' superblocks (row 96).

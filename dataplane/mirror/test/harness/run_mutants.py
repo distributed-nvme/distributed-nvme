@@ -239,7 +239,7 @@ MUTANTS = [
            'the gate still suspended',
            module='gate'),
     Mutant('stripe_view_member',
-           'stripe DESIGN 2.5 (M10, plan 8.7): view i of a stripe (N, U) maps the blocks of '
+           'stripe DESIGN 2.5: view i of a stripe (N, U) maps the blocks of '
            'member i of its source, so that slice i\'s esnap clone copies its own part',
            [('stripe', 'view_clone')],
            'CAUGHT: the stripe over the four clones of the views does not read the source '

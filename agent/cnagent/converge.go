@@ -83,7 +83,8 @@ type pass struct {
 	// The steps' outputs, in the order the steps make them.
 	//
 	// ready: the host-facing namespaces whose gate and namespace stand
-	// (step 4); parked: those the request parks.
+	// (step 4); parked: those the pass parks (parkedNs), decided after step
+	// 4 and again after step 11b.
 	ready  []nsRef
 	parked []nsRef
 	// confirmed: the legs the request confirms at its term for this
@@ -101,6 +102,17 @@ type pass struct {
 	// attach to: the lvol at one slice, the stripe over several (steps 11
 	// and 11b).
 	bases map[uint64]string
+	// srcWait: the td ids of the volumes whose base waits on a clone's
+	// source not ready, and of the snapshot volumes whose take waits for
+	// such a clone's detach (steps 11 and 11b): the rows built over their
+	// base carry RES_REASON_SOURCE_FAULT (cnagent.md CN18).
+	srcWait map[uint64]bool
+	// cloneRefused: by clone id, why the primary does not start a clone
+	// whose copy has not started (cnagent.md CN14, CN18): its source's size
+	// is not its volume's (step 6b), or its volume holds data (step 11).
+	// Such a clone's volume is built as a volume with no clone, and its
+	// hydrator does not run (step 12b).
+	cloneRefused map[uint64]string
 	// attached: the namespaces whose gate has its base (step 12).
 	attached []nsRef
 	// removalBegin is when the pass's first host removal began (step 4,
@@ -110,7 +122,8 @@ type pass struct {
 	// pollBegin is when the pass's first poll began, under pollMu: every
 	// poll of the pass (pollLeft) stops common.InCallPollBound after it,
 	// so that the polls of one pass together never reach the worker's
-	// deadline of the call.
+	// deadline of the call; a pause of the pass's work moves it on
+	// (resumePolls).
 	pollMu    sync.Mutex
 	pollBegin time.Time
 
@@ -120,8 +133,15 @@ type pass struct {
 
 	// stMu guards the cntlrState fields the slices' steps write while the
 	// slices build at once (given, held, refusals): write them through
-	// noteGiven, setHeld, dropHeld and setRefusal.
+	// noteGiven, setHeld, dropHeld and setRefusal; and waits.
 	stMu sync.Mutex
+	// waits are the waits the converge's steps left (wait, cnagent.md
+	// CN63), by key, which the cntlr keeps as its last (noteInfo) for its
+	// reads to test; written through wait.
+	waits map[string]passWait
+	// noSpace is the pass's answer of the hold on no-space's rule
+	// (pass.noSpaceHold), nil until asked; under stMu.
+	noSpace *noSpaceAnswer
 }
 
 // noteGiven records legs given to a mirror's start or create at the
@@ -268,6 +288,9 @@ func (s *CnAgentServer) newPass(ctx context.Context, key string,
 		sources:   map[uint64][]string{},
 		slices:    map[uint64]*sliceBuild{},
 		bases:     map[uint64]string{},
+		srcWait:   map[uint64]bool{},
+
+		cloneRefused: map[uint64]string{},
 	}
 	p.layers = layersOf(p.primary, p.level)
 	p.term = s.termOf(key)
@@ -319,13 +342,13 @@ func (s *CnAgentServer) convergeCntlrOf(ctx context.Context, key string,
 			slog.String("cntlr", key), slog.String("error", err.Error()))
 		return &pb.CntlrInfo{}, &agent.SweepResult{}, false, ""
 	}
-	p := s.newPass(s.passCtx(ctx), key, st)
+	p := s.newPass(s.convergeCtx(ctx), key, st)
 	if p.refused != "" {
 		return &pb.CntlrInfo{}, p.sweep, false, p.refused
 	}
 	p.run()
 	info := p.finish()
-	st.noteInfo(info, p.failedKeys())
+	st.noteInfo(info, p.failedKeys(), p.waits)
 	complete := p.complete()
 	s.convergedUnder(p.ctx, complete)
 	return info, p.sweep, complete, ""
@@ -350,14 +373,26 @@ func (s *CnAgentServer) convergedUnder(ctx context.Context, ok bool) {
 	}
 }
 
-// passCtx is the ctx of a converge's calls to dnv_tgt: the process's ctx
-// with the trace id of the call (common.TraceIdFromCtx).
+// passCtx is the ctx of the calls to dnv_tgt the agent makes for a call it
+// serves: the process's ctx with the trace id of the call
+// (common.TraceIdFromCtx). A converge's calls take convergeCtx, which marks
+// it bulk.
 func (s *CnAgentServer) passCtx(callCtx context.Context) context.Context {
 	traceId, ok := common.TraceIdFromCtx(callCtx)
 	if !ok {
 		traceId = common.NewTraceId()
 	}
 	return common.WithTraceId(s.rootCtx, traceId)
+}
+
+// convergeCtx is the ctx of a converge's calls to dnv_tgt (cnagent.md
+// CN64): passCtx marked bulk (tgt.WithBulk), so that the converges of the
+// node, a cntlr's, the CN's and the startup pass's together, hold at most
+// the client's bulk share of its connections, and a read, the fence watch's
+// round, a waiter, a responder or a hydrator always finds a connection
+// beside them.
+func (s *CnAgentServer) convergeCtx(callCtx context.Context) context.Context {
+	return tgt.WithBulk(s.passCtx(callCtx))
 }
 
 // run is the converge of one cntlr, in the step order and with the step
@@ -419,6 +454,18 @@ func (p *pass) failListings() {
 // defer adds a deferred action of the pass (pass.after).
 func (p *pass) deferAction(f func()) { p.after = append(p.after, f) }
 
+// parkedReady are the ready namespaces the pass parks (parkedNs), as its
+// listings stand.
+func (p *pass) parkedReady() []nsRef {
+	var out []nsRef
+	for _, r := range p.ready {
+		if p.parkedNs(r.ns) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // buildPrimary is a primary's build under its term, steps 4 to 14 of
 // cnagent.md CN9: the host side first, with every namespace's ANA group
 // inaccessible while the level keeps no optimized listener or the term is not
@@ -441,11 +488,7 @@ func (p *pass) buildPrimary() {
 	if p.leaseLost.Load() {
 		return
 	}
-	for _, r := range p.ready {
-		if nsParked(p.req, r.ns) {
-			p.parked = append(p.parked, r)
-		}
-	}
+	p.parked = p.parkedReady()
 	switch {
 	case !L.has(layerOptimized) || !p.servedNow():
 		p.setAna(p.ready, anaInaccessible)
@@ -474,17 +517,20 @@ func (p *pass) buildPrimary() {
 	}
 	p.volumes()
 	p.snapshots()
+	// The park is decided again once the volumes stand: a clone the
+	// volumes step refused, or whose lvols it gave their source, changes it
+	// (cloneUnparks).
+	p.parked = p.parkedReady()
 	p.parkGates()
 	p.attachGates()
 	if p.leaseLost.Load() {
 		return
 	}
 	p.transferGates()
-	if L.has(layerHydrate) {
-		p.clones()
-	} else {
-		p.stopClones()
-	}
+	// At every level that keeps the stores: a clone latched for deletion is
+	// detached at each, and a level without hydration stops the others'
+	// hydrators (cloneStep).
+	p.clones()
 	p.serve()
 	p.restackEnd()
 }
@@ -528,6 +574,12 @@ func (p *pass) buildSlices() {
 // passWidth is how many calls of one step a pass makes at once: the
 // slices of a pool, the legs it attaches.
 const passWidth = 8
+
+// TgtConns is the size of the cn agent's connection pool to its dnv_tgt
+// (tgt.Options.Conns): the converges take half of it (tgt.Options.Bulk,
+// convergeCtx), which is what one step makes at once (passWidth), and the
+// other calls keep the rest (cnagent.md CN64).
+const TgtConns = 2 * passWidth
 
 // buildSlice is one slice's steps 7 to 10; each step returns whether the
 // steps above it may run in this pass.
@@ -586,12 +638,18 @@ func parallel(jobs []func(), width int) {
 // finish ends the pass: its rows, those the steps wrote over the reading
 // of the node at the pass's end (readRows), recorded through the cntlr's
 // tracker with the pass's ctx bound, and its typed fields; the verdict names
-// every row of a step whose call failed (nameFailedSteps).
+// every row of a step whose call failed (nameFailedSteps) and, in a read of a
+// dnv_tgt it accepts under a term neither lost nor deposed, each wait the
+// last converge left whose condition the read sees cleared (redriveWaits).
 func (p *pass) finish() *pb.CntlrInfo {
 	if p.probe.ok() && !p.reading {
 		p.probe.Refresh()
 	}
 	p.readRows()
+	if p.reading && p.probe.ok() && p.refusal() == "" && !p.lost &&
+		!p.deposed {
+		p.redriveWaits()
+	}
 	p.nameFailedSteps()
 	defer p.st.tracker.Bind(p.ctx)()
 	return p.rows.finish(p.st.tracker)
@@ -680,7 +738,7 @@ func (s *CnAgentServer) convergeCn(ctx context.Context,
 // converge removes nothing, and its info is no observation).
 func (s *CnAgentServer) convergeCnOf(ctx context.Context,
 	st *cnState) (*pb.CnInfo, *agent.SweepResult, bool, string) {
-	np := s.newNodePass(s.passCtx(ctx), st)
+	np := s.newNodePass(s.convergeCtx(ctx), st)
 	complete := false
 	switch {
 	case np.probe.ok() && s.seeInstance(np.ctx, np.probe.Info):
@@ -1192,6 +1250,30 @@ func (p *pass) pollLeft(begin time.Time, bound time.Duration) time.Duration {
 	pass := p.pollBegin
 	p.pollMu.Unlock()
 	return min(bound-now.Sub(begin), common.InCallPollBound-now.Sub(pass))
+}
+
+// resumePolls resumes a pass whose work paused at paused on the server's
+// clock (the fence watch's, between a cntlr's stop and its teardown, while
+// its round works on other cntlrs and its teardown task waits for its
+// place, fenceRound): when a poll of the pass began before, the start of
+// the pass's polls' bound (pollLeft) moves on by the pause, so that only
+// the pass's own time counts against it.
+func (p *pass) resumePolls(paused time.Time) {
+	now := p.s.now()
+	p.pollMu.Lock()
+	defer p.pollMu.Unlock()
+	if !p.pollBegin.IsZero() && now.After(paused) {
+		p.pollBegin = p.pollBegin.Add(now.Sub(paused))
+	}
+}
+
+// moveTo makes ctx the ctx of the pass's calls to dnv_tgt, its probe's
+// included: for a pass whose work goes on under a ctx of its own in another
+// goroutine than the one that began it (the fence watch's teardown task,
+// fenceRound). The caller is the pass's only user.
+func (p *pass) moveTo(ctx context.Context) {
+	p.ctx = ctx
+	p.probe.ctx = ctx
 }
 
 // ---------------------------------------------------------------------------

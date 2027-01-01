@@ -2,13 +2,16 @@
 
 This document owns the one path every dnv binary takes to the operating
 system: the `OsClient` interface for OS commands, for directory listings,
-for modification-time reads, for device-number reads, for exclusive opens
-and for file, protobuf and direct block IO, its production implementation
+for modification-time reads, for device-number reads, for exclusive
+opens, for a TCP connect that tests whether an address answers, for
+a TCP bind that tests whether the machine holds an address and for
+file, protobuf and direct block IO, its production implementation
 `LimitedOsClient` with its concurrency limit, its command timeouts and kill
 rule, the guarantees of each operation (a listing's names, all of them in
 byte order or none; the time of the path itself, never of what a link names;
-the number of the block device a path leads to, links followed; the atomic
-replace and fsync of a file write; the exact-length direct read of a block),
+the number of the block device a path leads to, links followed;
+the dial's timeout told from a refusal; the atomic replace and
+fsync of a file write; the exact-length direct read of a block),
 the exported raw helper behind its direct read, and what emitting the record
 of each operation requires. It leans on `log.md` for the helpers it reuses
 (`PbToLogValue`, `TruncForLog`, `LogStrDataLimit`, `ReadLevel`,
@@ -39,7 +42,8 @@ calls — `oswrap.go`, `disk.go`).
   its wrap file (`dnagent.md` DN49); the cn role for the `ss` commands that
   reset its node's connections to a clone's source (`cnagent.md` CN53); and the
   node check and the gather for their reads, the local store's modification
-  times among them, their commands and the archive's write (`dnagent.md`
+  times among them, their commands, the node check's bind test of a
+  controller node's leg source address and the archive's write (`dnagent.md`
   CM5, CM6). And `dnv-csi`'s node plugin, for its nvme-cli, blkid,
   filesystem maker and mount commands, its sysfs and mount table reads, its
   read of a volume's device link, its direct read of a volume's start before
@@ -48,11 +52,14 @@ calls — `oswrap.go`, `disk.go`).
   its write of a path's ctrl_loss_tmo in sysfs (`csi.md` CSI14). **All** OS
   command execution, directory listing, modification-time read,
   device-number read, exclusive open of a block device made to test whether
-  anything holds it (OpenExclusive) and disk file IO in production code goes
+  anything holds it (OpenExclusive), TCP connect made to test whether an
+  address answers (DialTcp), TCP bind made to test whether the machine
+  holds an address (BindTcp) and disk file IO in production code goes
   through an `OsClient` — never call `os/exec` or
-  `os.ReadFile`/`os.WriteFile`, and never read a directory, stat a path or
-  make such a test open directly outside this file. This is what makes the
-  logging rules of `log.md` R8 (its first, second and fifth to eighth
+  `os.ReadFile`/`os.WriteFile`, and never read a directory, stat a path,
+  make such a test open, open such a connection or make such a bind
+  directly outside this file. This is what makes the logging rules of
+  `log.md` R8 (its first, second, fifth to eighth, tenth and eleventh
   items) enforceable and makes every consumer unit-testable via
   `FakeOsClient`. The package-level helper `ReadBlockDirectAt` is the body
   of `ReadBlockDirect` (Exported raw helpers); no production code outside
@@ -114,6 +121,21 @@ the method set is exactly the following, each taking the caller's ctx:
   process and closes it at once; the kernel refuses it while any mount of
   the device is left or another exclusive opener holds it
   (OpenExclusive).
+* `DialTcp` opens one TCP connection to an address ("host:port") in the
+  caller's own process, waits at most the caller's timeout for the peer,
+  closes the connection at once and sends no byte; a nil error means the
+  peer completed the TCP handshake. An address that did not answer within
+  the timeout, while the ctx was still live, is an error wrapping
+  `ErrDialTimeout` that names the address; a dial the ctx ended wraps the
+  ctx's error and not `ErrDialTimeout`; a refusal wraps
+  `syscall.ECONNREFUSED`, and it and every other failure do not wrap
+  `ErrDialTimeout` (DialTcp).
+* `BindTcp` opens a TCP socket in the caller's own process, binds it to an
+  IP literal with the port left to the kernel and closes it at once; the
+  socket never listens and never connects. The kernel refuses an address
+  the machine does not hold with an error that wraps
+  `syscall.EADDRNOTAVAIL`; a host that is no IP literal is refused before
+  any system call (BindTcp).
 * `ReadProto` reads a protobuf binary file and deserializes it into a
   non-nil target message.
 * `WriteProto` serializes a message to wire binary and writes it with the
@@ -126,7 +148,7 @@ the method set is exactly the following, each taking the caller's ctx:
 * `NewLimitedOsClient` takes the limit; a limit of zero or less means "use
   `DefaultOsClientLimit`", the default cap on in-flight operations
   (commands, directory listings, modification-time reads, device-number
-  reads, exclusive opens, file IO and proto IO combined) that
+  reads, exclusive opens, dials, binds, file IO and proto IO combined) that
   `constants.go` holds. Its reason: a process can fan out many commands,
   listings and state-file writes at once, and the default bounds fork and
   disk pressure while leaving ample parallelism.
@@ -137,10 +159,11 @@ the method set is exactly the following, each taking the caller's ctx:
   acquires one unit (blocking, ctx-aware: a cancelled or expired ctx returns
   the ctx error without performing the operation and without logging an
   operation record) and releases it when it returns.
-* `LimitedOsClient` is safe for concurrent use and holds no other mutable
-  state. One instance per process is the expected usage, but for the CSI
-  node plugin, which holds two, one for each side of its work (`csi.md`,
-  The node plugin).
+* `LimitedOsClient` is safe for concurrent use. Besides the semaphore it
+  holds one value, the dial source (`SetDialSource`, DialTcp), which a
+  process sets once, before it shares the client. One instance per process
+  is the expected usage, but for the CSI node plugin, which holds two, one
+  for each side of its work (`csi.md`, The node plugin).
 
 ### RunCommand
 
@@ -311,11 +334,12 @@ the method set is exactly the following, each taking the caller's ctx:
 
 * `ReadDevNo` reads the number of a block device in the caller's own
   process; no child process runs. An agent reads a disk's number this way,
-  to read the disk's size and logical block size from sysfs, which names
-  each block device by its number (`Cmd.DiskSizes`; `dnagent.md`, OS calls
-  — `oswrap.go`, `disk.go`).
+  to read the disk's size, logical block size and volatile write cache
+  from sysfs, which names each block device by its number
+  (`Cmd.DiskSizes`, `Cmd.WriteCache`; `dnagent.md`, OS calls —
+  `oswrap.go`, `disk.go`).
 * It returns the number and nothing else, as "major:minor", the form sysfs
-  prints. Reason: the size reads use the number to find the device's
+  prints. Reason: the sysfs reads use the number to find the device's
   directory in sysfs — the node plugin calls it too, to test that a block
   device is there, and drops the number (Scope and placement) — and a
   general stat would add surface no caller needs.
@@ -393,6 +417,67 @@ among them, and which plain opens do not stop.
 * One `os open exclusive` record covers the call (`log.md`, OS commands and
   file IO).
 
+### DialTcp
+
+How an agent tests whether a listener answers: a TCP connect in the
+agent's own process, bounded by the caller's timeout.
+
+* It takes one semaphore slot, checks the ctx error after acquiring it
+  (a ctx that ended before the slot, or right after, dials nothing and
+  logs nothing), and holds the slot until it returns, so a dial to an
+  address that does not answer holds it for up to its timeout. Callers
+  therefore bound how many dials they run at once and dial an address once
+  per read.
+* A dial is bounded by its own timeout and by its ctx for its whole length,
+  unlike the other in-process calls, whose ctx is checked once, after the
+  slot (`dnagent.md` SH15).
+* A connection that opened is closed at once with a plain close, a FIN: no
+  byte is sent, no linger option is set and nothing holds the connection
+  open. Reason: an SPDK target logs nothing above its debug level for a
+  connection that opens and closes with no byte, while a reset before the
+  target has read the connection's addresses is an error line there.
+* A dial that succeeds proves the listener's TCP reach: not the host's
+  admission, and not an NVMe-oF Connect.
+* A dial that the timeout ended, while the caller's ctx was still live, is
+  an error wrapping `ErrDialTimeout` that names the address: the one
+  outcome its caller decides by, told apart without reading the error's
+  text. A dial the ctx ended returns an error that wraps the ctx's and not
+  `ErrDialTimeout`, so a caller that went away never reads an address as
+  dead. A refusal, and every other failure, comes back as the dialer gave
+  it.
+* The dial source. A client given one by `SetDialSource` (an IPv4 or IPv6
+  literal; the empty text clears it) binds the dial's local address to it
+  when the destination's host is an IP literal of the source's address
+  family, and the kernel picks the local port; a destination of the other
+  family, or one that is no IP literal, binds nothing, and so does a client
+  with no source. `SetDialSource` refuses a value that is no IP literal, or
+  the unspecified address, and keeps the earlier source; `DialSource`
+  answers the source in its canonical text. The cn agent's process sets it
+  from its leg source address (`cnagent.md` CN-CM2).
+* One `os dial` record covers the call (`log.md`, OS commands and file
+  IO), at Debug when the connection opened and at Info otherwise.
+
+### BindTcp
+
+How the node check learns whether the machine holds a controller node's
+leg source address (`dnagent.md` CM5): a bind in the checker's own process,
+which the kernel refuses for an address no interface of the machine
+carries.
+
+* It takes one semaphore slot, checks the ctx error after acquiring it,
+  and gives the slot back when it returns.
+* A host that `net.ParseIP` does not parse is refused with no system call.
+  Else it opens a TCP socket of the address's family, close-on-exec, binds
+  it to the address with port 0, so the kernel picks a port, and closes
+  it. The socket never listens and never connects: no packet leaves, and
+  nothing is left on the node.
+* A refused bind returns an error that wraps the bind's errno: an address
+  the machine does not hold is `syscall.EADDRNOTAVAIL`. A machine that
+  allows binds to addresses it does not hold (the kernel's non-local bind
+  setting) grants every bind, and the call says what the kernel said.
+* One `os bind` record covers the call (`log.md`, OS commands and file
+  IO), at Debug when the bind was granted and at Info otherwise.
+
 ### Exported raw helpers
 
 The raw body of the direct read is exported from `common/osclient.go` as a
@@ -423,8 +508,9 @@ attributes `log.md` owns (R8, and OS commands and file IO: each `OsClient`
 method emits the "os …" record assigned to it there, and `error` is appended
 only when the error is non-nil), at the log level `log.md` R9 gives. Debug:
 a read that succeeded, and an `OpenExclusive` that was granted, an answer
-its caller decides by though it reads nothing; a `ReadFile`, `ReadProto`,
-`ReadMtime`, `ReadDevNo`, `ReadDir` or `OpenExclusive` that found its path
+its caller decides by though it reads nothing, a dial that connected and a
+bind that was granted; a `ReadFile`, `ReadProto`, `ReadMtime`,
+`ReadDevNo`, `ReadDir` or `OpenExclusive` that found its path
 absent (`pathReadLevel`), an error wrapping
 `fs.ErrNotExist` that its callers decide by (Interface); a `ReadDevNo` that
 found no block device at its path (`devNoLevel`), by which the CSI node
@@ -432,10 +518,10 @@ plugin tells a block volume from a mounted filesystem on every stats call;
 and a command of the read list (`commandReadsOnly`) that succeeded. Info:
 every other outcome, a block read that finds its device absent among them,
 and every write. A call that can log at Debug — a read, a listing, an
-exclusive open or a command — works out its log level first and builds the
-record's attributes only when the process logs that log level, so a dropped
-read pays no `TruncForLog` or `PbToLogValue`; a write is always at Info and
-builds its record as it logs it (`log.md` R9).
+exclusive open, a dial, a bind or a command — works out its log level
+first and builds the record's attributes only when the process logs that
+log level, so a dropped read pays no `TruncForLog` or `PbToLogValue`; a
+write is always at Info and builds its record as it logs it (`log.md` R9).
 `ReadProto` and `WriteProto` log the decoded message through `PbToLogValue`
 rather than the file bytes (`log.md` R11).
 
@@ -463,4 +549,12 @@ any age a caller judges by, and a "not exist" default would pass every path
 over as gone, so a test that reads times says what they are. It is
 exported — not a `_test.go` file — so tests in other packages can reuse it.
 Its field for the direct read serves `ReadBlockDirect` alone: the raw
-helper is not on the interface, so this double cannot stand in for it.
+helper is not on the interface, so this double cannot stand in for it. An
+unset `DialTcpFn` succeeds: the address answers. `FakeDialer` is a
+programmable dial for a test that dials several addresses: it answers each
+address with the outcome the test set (`DialAnswers`, `DialRefused`,
+`DialTimesOut`), or a default, in the error shapes of `LimitedOsClient`,
+records every call (`Calls`, `Count`, `Reset`), opens no socket and never
+waits; its `Dial` has the signature of `DialTcpFn`, and a test that runs a
+real `LimitedOsClient` overrides its `DialTcp` with it. An unset
+`BindTcpFn` succeeds: the machine holds the address.

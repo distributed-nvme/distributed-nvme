@@ -23,7 +23,9 @@ them decoded (DESIGN 13):
 
 answer_of() builds that answer from 8 KiB read here (so that a test compares
 the two), read_superblock() makes the call, and pick_answer() picks a leg's
-superblock from an answer as pick() does from the bytes.
+superblock from an answer as pick() does from the bytes. The call reads each
+slot on its own; a slot whose read failed is answered "unread": true, with no
+decoded field, and counts as a slot with no valid superblock.
 
 Format (little-endian):
     0  magic "DNVMIRSB"        8  major (2)       10 minor (2)
@@ -357,12 +359,16 @@ def _answer_reason(r):
     return 'bad magic' if r.reason.startswith('bad magic') else r.reason
 
 
-def slot_answer(index, buf):
-    """The answer's object of slot `index` (0 = A, 1 = B) for its 4096 bytes."""
+def slot_answer(index, buf, unread=False):
+    """The answer's object of slot `index` (0 = A, 1 = B) for its 4096 bytes, or for a slot
+    whose read failed (unread: its bytes are not looked at)."""
+    if unread:
+        return {'slot': index, 'valid': False, 'reason': 'read error', 'unsupported': False,
+                'unread': True}
     r = decode_slot(buf)
     if not r.valid:
         return {'slot': index, 'valid': False, 'reason': _answer_reason(r),
-                'unsupported': bool(r.unsupported)}
+                'unsupported': bool(r.unsupported), 'unread': False}
     sb = r.sb
     own = sb.own_slot()
     return {
@@ -382,6 +388,7 @@ def slot_answer(index, buf):
                          'left_out_mask': sb.forced_left_out_mask},
         'saved': {'term': sb.saved_term, 'instance': sb.saved_instance,
                   'generation': sb.saved_generation, 'maps_present': sb.saved_maps_present},
+        'unread': False,
     }
 
 
@@ -389,10 +396,12 @@ def _state_answer(state):
     return STATE_NAMES.get(state, 'unknown')
 
 
-def answer_of(bdev, buf8k):
-    """What dnv_mirror_read_superblock answers for a bdev whose first 8 KiB are buf8k."""
+def answer_of(bdev, buf8k, unread_mask=0):
+    """What dnv_mirror_read_superblock answers for a bdev whose first 8 KiB are buf8k; bit i of
+    unread_mask marks slot i as one whose read failed."""
     b = bytes(buf8k)
-    return {'bdev': bdev, 'slots': [slot_answer(i, b[i * SB_SIZE:(i + 1) * SB_SIZE])
+    return {'bdev': bdev, 'slots': [slot_answer(i, b[i * SB_SIZE:(i + 1) * SB_SIZE],
+                                                bool(unread_mask & (1 << i)))
                                     for i in (0, 1)]}
 
 
@@ -407,7 +416,8 @@ def answer_errors(ans, bdev=None):
     if not isinstance(slots, list) or len(slots) != 2:
         return errs + ['slots is not a list of two: %r' % (slots,)]
     for i, s in enumerate(slots):
-        if not isinstance(s, dict) or s.get('slot') != i or not isinstance(s.get('valid'), bool):
+        if (not isinstance(s, dict) or s.get('slot') != i or not isinstance(s.get('valid'), bool)
+                or not isinstance(s.get('unread'), bool)):
             errs.append('slot %d: %r' % (i, s))
         elif s['valid'] and not all(k in s for k in ('array_uuid', 'term', 'generation',
                                                      'members', 'forced_start')):
@@ -431,7 +441,7 @@ def pick_answer(ans):
     """(slot, '') with the slot object of the leg's superblock in an answer, the valid slot with
     the larger key (dnv_sb_pick, DESIGN 3.2), or (None, why there is none): a slot of a larger
     major version makes the leg unreadable, two invalid slots mean no superblock, equal keys a
-    fork."""
+    fork. An unread slot counts as one with no valid superblock (dnv_sb_pick_slots)."""
     a, b = ans['slots'][0], ans['slots'][1]
     if a.get('unsupported') or b.get('unsupported'):
         return None, 'unsupported major version (A: %s; B: %s)' % (
@@ -599,7 +609,7 @@ def _selftest():
     assert pick_answer(ans) == (s1, '')
     ans = answer_of('leg', bytes(SB_SIZE) + bytes(major2))
     assert ans['slots'][0] == {'slot': 0, 'valid': False, 'reason': 'no magic',
-                               'unsupported': False}
+                               'unsupported': False, 'unread': False}
     assert ans['slots'][1]['unsupported'] and ans['slots'][1]['reason'] == 'major version 2 > 1'
     assert pick_answer(ans)[0] is None and 'unsupported' in pick_answer(ans)[1]
     assert pick_answer(answer_of('leg', bytes(2 * SB_SIZE)))[0] is None
@@ -608,6 +618,14 @@ def _selftest():
     bad[0:8] = b'DNVMIRMP'
     assert answer_of('leg', bytes(bad) + raw)['slots'][0]['reason'] == 'bad magic'
     assert answer_errors({'bdev': 'leg', 'slots': [s0]}) and answer_errors(None)
+    # A slot whose read failed: answered unread, the other slot decides.
+    ans = answer_of('leg', encode(older) + raw, unread_mask=0x2)
+    assert not answer_errors(ans, 'leg'), answer_errors(ans, 'leg')
+    assert ans['slots'][1] == {'slot': 1, 'valid': False, 'reason': 'read error',
+                               'unsupported': False, 'unread': True}
+    assert ans['slots'][0]['valid'] and ans['slots'][0]['unread'] is False
+    assert pick_answer(ans) == (ans['slots'][0], '')
+    assert pick_answer(answer_of('leg', encode(older) + raw, unread_mask=0x3))[0] is None
     print('sbdecode self-test passed')
 
 

@@ -43,7 +43,14 @@ type methodSpec struct {
 	fn       handlerFunc
 	phases   phase
 	testOnly bool
+	held     heldHook
 }
+
+// heldHook marks what a call that a Fault delays or holds keeps busy in
+// dnv_tgt while it is in flight: it runs with the lock held when the call is
+// received, and the undo it answers (nil: nothing) runs with the lock held
+// when the call is applied (before its handler) or dropped unapplied.
+type heldHook func(f *Fake, params json.RawMessage) (undo func())
 
 // methodOpt shapes a method at its registration.
 type methodOpt func(*methodSpec)
@@ -61,6 +68,11 @@ func anyPhase(s *methodSpec) { s.phases = phaseStartup | phaseRuntime }
 // error, delay and passthru bdevs, the dnvtest RPCs): the product build
 // answers it CodeMethodNotFound.
 func testBuild(s *methodSpec) { s.testOnly = true }
+
+// whileHeld sets the method's heldHook: what its call keeps busy while a
+// Fault delays or holds it (a bdev_lvol_hydrate holds its lvol's operation
+// lock from its start).
+func whileHeld(fn heldHook) methodOpt { return func(s *methodSpec) { s.held = fn } }
 
 // methods is the registry, filled by the init functions of the package's
 // files before any Fake exists, and only read afterwards.

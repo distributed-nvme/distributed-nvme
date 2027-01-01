@@ -253,9 +253,6 @@ WAIT_HOST_CLEAN=180
 FILL_SIZE=4Gi
 FILL_BYTES=4294967296
 WAIT_FILL=2400
-# How long a grow of the fill's pool may take to land once a pass of the
-# fill has met the store's end.
-WAIT_GROW=300
 SANITY_TIMEOUT=2400
 # The free space the run needs on the lane's file system of the run folder,
 # GiB, with the fill case and without it.
@@ -3053,10 +3050,10 @@ case_many() {
 # it writes every block from the first to the last with direct IO, eight
 # 1 MiB writes in flight, each block carrying its own check, then reads every
 # block against its check. A write that needs a cluster of a data group the
-# pool has not grown yet fails at once with Capacity Exceeded, which the
-# kernel host reports as no space, error 28 (ENOSPC), and the pass ends
-# there, before its read. FIO_OUT is its report, FIO_RC its exit status,
-# FIO_LOG its log on the lane.
+# pool has not grown yet waits in the namespace's gate for the grow (the
+# gate's hold on no-space), with every IO of the namespace, and goes on once
+# the grow lands. FIO_OUT is its report, FIO_RC its exit status, FIO_LOG its
+# log on the lane.
 fill_run() { # <device>
 	local name dir
 	PROC_N=$((PROC_N + 1))
@@ -3089,11 +3086,11 @@ fill_log() { # <pass>
 		'BEGIN { printf "pause_s=%.2f (the longest write of fill pass %s)", ns / 1e9, p }')"
 }
 
-# fill_report checks the pass that met no error: it wrote and read back the
+# fill_report checks that the fill met no error: it wrote and read back the
 # whole device.
 fill_report() {
-	assert_eq "$(jq_of "$FIO_OUT" '.jobs[0].error')" 0 "the first error fio met on the fill's last pass"
-	assert_eq "$(jq_of "$FIO_OUT" '.jobs[0].total_err')" 0 "the errors fio counted on the fill's last pass and its read back"
+	assert_eq "$(jq_of "$FIO_OUT" '.jobs[0].error')" 0 "the first error fio met on the fill"
+	assert_eq "$(jq_of "$FIO_OUT" '.jobs[0].total_err')" 0 "the errors fio counted on the fill and its read back"
 	assert_eq "$FIO_RC" 0 "fio's exit status"
 	assert_eq "$(jq_of "$FIO_OUT" '.jobs[0].write.io_kbytes * 1024')" "$FILL_BYTES" "the bytes fio wrote"
 	assert_eq "$(jq_of "$FIO_OUT" '.jobs[0].read.io_kbytes * 1024')" "$FILL_BYTES" "the bytes fio read back"
@@ -3108,52 +3105,15 @@ fill_records() { # <sp id>
 			"\(.kind) \(.old_total) \(.new_total) \(.seconds) \(.time)"'
 }
 
-# fill_grown answers whether the worker has logged a grow of a pool's store
-# to more data clusters than a count.
-fill_grown() { # <sp id> <clusters>
-	local recs top
-	recs=$(fill_records "$1") || return 1
-	top=$(awk '$1 == "grow_data" && $3 + 0 > m { m = $3 + 0 } END { print m + 0 }' <<< "$recs")
-	WAIT_DETAIL="the store's last grow logged: to $top data clusters"
-	((top > $2))
-}
-
-# fill_passes writes a fresh volume's device from its first block to its
-# last at the device's speed while its pool grows under it, a pass of fio at
-# a time (fill_run), and races the growth (plan F2.6): where a pass outruns
-# the grows, its writes past the store's end fail at once with Capacity
-# Exceeded, no space and no other error, and the pool, its store past its
-# mark, grows on; the next pass starts once the worker has logged a grow of
-# the store past where the pass ended. The pass that meets no error writes
-# every block and reads every block back. A pass that meets no space with
-# the pool at its max_data_groups fails the case, as does a grow that does
-# not come.
-fill_passes() { # <pool> <device>
-	local sp csize maxg pass=0 err wrote clusters others
-	ctl_ok sp get --sp "$1"
-	sp=$(jq_of "$CTL_OUT" '.sp_conf.sp_id | tostring')
-	csize=$(jq_of "$CTL_OUT" '.sp_conf.bdev_conf.store_conf.cluster_size | tostring')
-	maxg=$(jq_of "$CTL_OUT" '.sp_conf.bdev_conf.store_conf.max_data_groups | tostring')
-	[[ $sp =~ ^[0-9]+$ && $csize =~ ^[1-9][0-9]*$ && $maxg =~ ^[1-9][0-9]*$ ]] ||
-		die "the pool $1 reads no id ('$sp'), cluster size ('$csize') or max_data_groups ('$maxg')"
-	while :; do
-		pass=$((pass + 1))
-		fill_run "$2"
-		fill_log "$pass"
-		err=$(jq_of "$FIO_OUT" '.jobs[0].error')
-		[[ $err == 28 ]] || break
-		others=$(lane_sudo grep -a 'io_u error' "$FIO_LOG" | grep -v 'No space left on device' | head -n 3) || true
-		[[ -z $others ]] || die "a write of fill pass $pass failed with an error other than no space: $others"
-		((pass < maxg)) ||
-			die "fill pass $pass met Capacity Exceeded (fio: error 28, ENOSPC) after $pass passes, as many as the $maxg data groups the pool may have"
-		wrote=$(jq_of "$FIO_OUT" '.jobs[0].write.io_kbytes * 1024')
-		[[ $wrote =~ ^[0-9]+$ ]] || die "fill pass $pass reads no written bytes ('$wrote')"
-		clusters=$((wrote / csize))
-		log "  fill pass $pass met Capacity Exceeded (fio: error 28, ENOSPC) past byte $wrote, where the pool's store ended: the writer outran the growth"
-		wait_until "$WAIT_GROW" "the worker to log a grow of the pool's store past $clusters data clusters" \
-			fill_grown "$sp" "$clusters"
-	done
-	log "  fill: pass $pass wrote and read back the whole device"
+# fill_whole writes a fresh volume's device from its first block to its last
+# at the device's speed while its pool grows under it, in one pass of fio
+# (fill_run): a write past the store's end waits in the gate for the grow, so
+# the pass writes every block and reads every block back, and any error
+# fails the case.
+fill_whole() { # <device>
+	fill_run "$1"
+	fill_log 1
+	log "  fill: one pass wrote and read back the whole device"
 	fill_report
 }
 
@@ -3188,8 +3148,8 @@ fill_grows() { # <pool>
 
 # case_fill fills a fresh volume from its first block to its last at the
 # device's speed while its pool grows under it (csi.md, The cases): a write
-# past the grown store fails at once with Capacity Exceeded, the pool grows
-# on until a pass writes the whole volume, and every block reads back.
+# past the grown store waits in the gate for the grow, one pass writes the
+# whole volume, every block reads back, and any error fails the case.
 case_fill() {
 	CASE=fill
 	local pv dev
@@ -3200,8 +3160,8 @@ case_fill() {
 	dev=/dev/disk/by-id/nvme-uuid.$(pv_attr "$pv" uuid)
 	wait_until "$WAIT_DEVICE" "the node to show $dev at $FILL_BYTES bytes" dev_ready "$dev" "$FILL_BYTES"
 
-	stage 02 "fio writes the whole device with checked blocks at the device's speed while the pool grows, a pass at a time until one writes every block and reads every block back"
-	fill_passes "$pv" "$dev"
+	stage 02 "fio writes the whole device with checked blocks at the device's speed while the pool grows, in one pass, and reads every block back"
+	fill_whole "$dev"
 
 	stage 03 "the grows the worker logged for the pool, one per data group it added"
 	fill_grows "$pv"
@@ -3593,8 +3553,8 @@ local_fill() {
 	dev=$(lv_dev fl0)
 	wait_until "$WAIT_DEVICE" "the node to show $dev at $FILL_BYTES bytes" dev_ready "$dev" "$FILL_BYTES"
 
-	stage 02 "fio writes the whole device with checked blocks at the device's speed while the pool grows, a pass at a time until one writes every block and reads every block back"
-	fill_passes fl0 "$dev"
+	stage 02 "fio writes the whole device with checked blocks at the device's speed while the pool grows, in one pass, and reads every block back"
+	fill_whole "$dev"
 
 	stage 03 "the grows the worker logged for the pool, one per data group it added"
 	fill_grows fl0

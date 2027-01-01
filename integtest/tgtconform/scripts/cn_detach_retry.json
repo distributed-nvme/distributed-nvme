@@ -1,0 +1,214 @@
+{
+  "name": "cn_detach_retry",
+  "doc": "A detach of an esnap clone whose metadata writes fail (an error bdev of the test build under the store fails the sync's write and the close's): the call answers EIO with the lvol detached in memory alone (no external snapshot listed) and its blob on disk still an esnap clone. Three such clones: the first gets the confirming call (no parent), which writes it; the second stays detached in memory alone; the third is snapshotted, and the snapshot's take writes its metadata. An abandoned unload writes nothing more, so the load shows what reached the disk: the first detached, the second an esnap clone again (both its writes failed), the third a clone of its snapshot, which is no esnap clone. The second detached in memory alone again, a clean unload's close of it writes it, and the next load opens it detached.",
+  "role": "cn",
+  "build": "test",
+  "setup": {"files": [{"name": "src", "size_mib": 4}, {"name": "base", "size_mib": 32}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "src", "filename": "${file.src}", "block_size": 4096},
+      "expect": {"result": "src"}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "src"},
+      "expect": {"result": [{"uuid": {"$type": "uuid"}}]},
+      "save": {"src_uuid": "[0].uuid"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "base", "filename": "${file.base}", "block_size": 4096},
+      "expect": {"result": "base"}
+    },
+    {
+      "note": "the store's base fails the writes the test arms",
+      "method": "bdev_error_create",
+      "params": {"base_name": "base"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_create_lvstore",
+      "params": {
+        "bdev_name": "EE_base",
+        "lvs_name": "dnv-0000000000000001-000000000000000f-0000000000000001",
+        "cluster_sz": 1048576,
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "note": "three esnap clones of the source",
+      "method": "bdev_lvol_clone_bdev",
+      "params": {
+        "bdev": "src",
+        "lvs_name": "dnv-0000000000000001-000000000000000f-0000000000000001",
+        "clone_name": "c3-0000000000000091"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "method": "bdev_lvol_clone_bdev",
+      "params": {
+        "bdev": "src",
+        "lvs_name": "dnv-0000000000000001-000000000000000f-0000000000000001",
+        "clone_name": "c3-0000000000000092"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "method": "bdev_lvol_clone_bdev",
+      "params": {
+        "bdev": "src",
+        "lvs_name": "dnv-0000000000000001-000000000000000f-0000000000000001",
+        "clone_name": "c3-0000000000000093"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "note": "the next two writes fail: the detach's sync and its close",
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_base", "io_type": "write", "error_type": "failure", "num": 2},
+      "expect": {"result": true}
+    },
+    {
+      "note": "both metadata writes fail: EIO, the lvol detached in memory alone",
+      "method": "bdev_lvol_detach_parent_bdev",
+      "params": {
+        "name": "dnv-0000000000000001-000000000000000f-0000000000000001/c3-0000000000000091",
+        "parent": "${src_uuid}"
+      },
+      "expect": {"error": {"errno": "EIO"}}
+    },
+    {
+      "method": "bdev_lvol_get_allocated_clusters",
+      "params": {"name": "dnv-0000000000000001-000000000000000f-0000000000000001/c3-0000000000000091"},
+      "expect": {"result": {"external_snapshot": null, "is_degraded": false}}
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000f-0000000000000001"},
+      "expect": {"result": {"$has": {"name": "c3-0000000000000091", "is_esnap_clone": false}}}
+    },
+    {
+      "note": "the second clone: both writes fail, and nothing writes it before the unload",
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_base", "io_type": "write", "error_type": "failure", "num": 2},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_detach_parent_bdev",
+      "params": {
+        "name": "dnv-0000000000000001-000000000000000f-0000000000000001/c3-0000000000000092",
+        "parent": "${src_uuid}"
+      },
+      "expect": {"error": {"errno": "EIO"}}
+    },
+    {
+      "note": "the third clone: both writes fail, then a snapshot of it",
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_base", "io_type": "write", "error_type": "failure", "num": 2},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_detach_parent_bdev",
+      "params": {
+        "name": "dnv-0000000000000001-000000000000000f-0000000000000001/c3-0000000000000093",
+        "parent": "${src_uuid}"
+      },
+      "expect": {"error": {"errno": "EIO"}}
+    },
+    {
+      "note": "the take writes the lvol's metadata: detached, a clone of the snapshot",
+      "method": "bdev_lvol_snapshot",
+      "params": {
+        "lvol_name": "dnv-0000000000000001-000000000000000f-0000000000000001/c3-0000000000000093",
+        "snapshot_name": "cb-0000000000000093"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "note": "the confirming call, with no parent, writes the first clone's detach",
+      "method": "bdev_lvol_detach_parent_bdev",
+      "params": {"name": "dnv-0000000000000001-000000000000000f-0000000000000001/c3-0000000000000091"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "an abandoned unload: nothing more is written, closes included",
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000f-0000000000000001", "abandon": true},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "EE_base"},
+      "expect": {"result": {"name": "dnv-0000000000000001-000000000000000f-0000000000000001"}}
+    },
+    {
+      "note": "the load opens what reached the disk",
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000f-0000000000000001"},
+      "expect": {
+        "result": {
+          "$includes": [
+            {"name": "c3-0000000000000091", "is_esnap_clone": false, "is_degraded": false},
+            {"name": "c3-0000000000000092", "is_esnap_clone": true, "is_degraded": false},
+            {"name": "c3-0000000000000093", "is_clone": true, "is_esnap_clone": false, "is_degraded": false},
+            {"name": "cb-0000000000000093", "is_snapshot": true, "is_esnap_clone": false, "is_degraded": false}
+          ]
+        }
+      }
+    },
+    {
+      "note": "the second clone detached in memory alone again",
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_base", "io_type": "write", "error_type": "failure", "num": 2},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_detach_parent_bdev",
+      "params": {
+        "name": "dnv-0000000000000001-000000000000000f-0000000000000001/c3-0000000000000092",
+        "parent": "${src_uuid}"
+      },
+      "expect": {"error": {"errno": "EIO"}}
+    },
+    {
+      "note": "a clean unload: the close of the lvol writes its dirty blob",
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000f-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "EE_base"},
+      "expect": {"result": {"name": "dnv-0000000000000001-000000000000000f-0000000000000001"}}
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000f-0000000000000001"},
+      "expect": {
+        "result": {
+          "$has": {"name": "c3-0000000000000092", "is_esnap_clone": false, "is_degraded": false}
+        }
+      }
+    },
+    {
+      "method": "bdev_lvol_delete_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000f-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {"method": "bdev_error_delete", "params": {"name": "EE_base"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "base"}, "expect": {"result": true}},
+    {"method": "bdev_aio_delete", "params": {"name": "src"}, "expect": {"result": true}}
+  ],
+  "cleanup": [
+    {
+      "method": "bdev_lvol_delete_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-000000000000000f-0000000000000001"}
+    },
+    {"method": "bdev_error_delete", "params": {"name": "EE_base"}},
+    {"method": "bdev_aio_delete", "params": {"name": "base"}},
+    {"method": "bdev_aio_delete", "params": {"name": "src"}}
+  ]
+}

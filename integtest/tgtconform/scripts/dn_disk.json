@@ -1,6 +1,6 @@
 {
   "name": "dn_disk",
-  "doc": "A DN agent's disk: bdev_aio_create over a file, the dnv_blk4k adapter over a 512-byte disk, their bdev_get_bdevs and bdev_get_iostat rows, and the refusals (an aio create's error is a row; a lookup or delete of what is not there is not found).",
+  "doc": "A DN agent's disk: bdev_aio_create over a file, the dnv_blk4k adapter over a 512-byte disk, their bdev_get_bdevs and bdev_get_iostat rows (every counter, the latencies and the failed IOs, an object, among them), the probe of both (dnv_tgt_probe_bdev and its refusals), what each reset_mode of bdev_get_iostat clears after its answer, and the refusals (an aio create's error is a row; a lookup or delete of what is not there is not found).",
   "role": "dn",
   "setup": {"files": [{"name": "disk", "size_mib": 64}, {"name": "disk4k", "size_mib": 32}]},
   "steps": [
@@ -119,7 +119,124 @@
             {
               "name": "dnv-0000000000000001-00000000000000d1-da",
               "num_read_ops": {"$ge": 0},
-              "num_write_ops": {"$ge": 0}
+              "num_write_ops": {"$ge": 0},
+              "num_copy_ops": {"$ge": 0},
+              "read_latency_ticks": {"$ge": 0},
+              "min_read_latency_ticks": {"$ge": 0},
+              "io_error": {"$type": "object"}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "note": "the probe reads block 0 of the disk bdev; an aio bdev reports a write cache",
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk", "offset_blocks": 0, "timeout_ms": 2000},
+      "expect": {"result": {"ok": true, "write_cache": true}}
+    },
+    {
+      "note": "the probe opens a claimed bdev: the adapter's base, and the adapter, which reports its base's write cache",
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-da"},
+      "expect": {"result": {"ok": true, "write_cache": true}}
+    },
+    {
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "dnv-0000000000000001-00000000000000d9-dk"},
+      "expect": {"error": {"errno": "ENODEV", "contains": "no bdev named dnv-0000000000000001-00000000000000d9-dk"}}
+    },
+    {
+      "note": "the block count is past the last block",
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk", "offset_blocks": 131072},
+      "expect": {"error": {"errno": "EINVAL", "contains": "beyond the end"}}
+    },
+    {
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk", "timeout_ms": 0},
+      "expect": {"error": {"errno": "EINVAL", "contains": "timeout_ms must be 1 to 60000"}}
+    },
+    {
+      "note": "params with no name do not decode",
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"offset_blocks": 0},
+      "expect": {"error": {"code": -32602}}
+    },
+    {
+      "note": "reset_mode error answers the counters, the probe's read among them, then clears the failed IOs alone",
+      "method": "bdev_get_iostat",
+      "params": {"names": ["dnv-0000000000000001-00000000000000d1-da"], "reset_mode": "error"},
+      "expect": {
+        "result": {
+          "bdevs": [
+            {
+              "name": "dnv-0000000000000001-00000000000000d1-da",
+              "num_read_ops": {"$ge": 1},
+              "io_error": {"$type": "object"}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "note": "reset_mode maxmin answers the counters, then clears each largest and smallest latency",
+      "method": "bdev_get_iostat",
+      "params": {"names": ["dnv-0000000000000001-00000000000000d1-da"], "reset_mode": "maxmin"},
+      "expect": {
+        "result": {
+          "bdevs": [
+            {
+              "name": "dnv-0000000000000001-00000000000000d1-da",
+              "num_read_ops": {"$ge": 1},
+              "max_read_latency_ticks": {"$ge": 0}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "note": "the counts stay; a largest and a smallest latency with no read since read 0",
+      "method": "bdev_get_iostat",
+      "params": {"names": ["dnv-0000000000000001-00000000000000d1-da"]},
+      "expect": {
+        "result": {
+          "bdevs": [
+            {
+              "name": "dnv-0000000000000001-00000000000000d1-da",
+              "num_read_ops": {"$ge": 1},
+              "bytes_read": {"$ge": 4096},
+              "max_read_latency_ticks": 0,
+              "min_read_latency_ticks": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "note": "reset_mode all answers the counters, then clears every one",
+      "method": "bdev_get_iostat",
+      "params": {"names": ["dnv-0000000000000001-00000000000000d1-da"], "reset_mode": "all"},
+      "expect": {
+        "result": {
+          "bdevs": [{"name": "dnv-0000000000000001-00000000000000d1-da", "num_read_ops": {"$ge": 1}}]
+        }
+      }
+    },
+    {
+      "method": "bdev_get_iostat",
+      "params": {"names": ["dnv-0000000000000001-00000000000000d1-da"]},
+      "expect": {
+        "result": {
+          "bdevs": [
+            {
+              "name": "dnv-0000000000000001-00000000000000d1-da",
+              "num_read_ops": 0,
+              "bytes_read": 0,
+              "read_latency_ticks": 0,
+              "max_read_latency_ticks": 0,
+              "min_read_latency_ticks": 0,
+              "io_error": {"$len": 0}
             }
           ]
         }

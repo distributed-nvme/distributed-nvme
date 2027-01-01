@@ -48,14 +48,19 @@ state — whether the startup pass still runs, the start time every reply's
 stamp carries and whether the node's `dnv_tgt` of the agent's role
 restarted — with the records of the instance read and the starting refusal
 (SH33); `dataplane.go` the check of the node's `dnv_tgt` of the agent's
-role and the typed reading of it a reply carries (SH36); `store.go` the
+role and the typed reading of it a reply carries (SH36), with
+`testbuild.go` and `testbuild_dnvtest.go`, which say by the binary's tag
+whether the agent runs on the test build of `dnv_tgt` too
+(`TakesTestBuild`); `iostat.go` the read of a bdev's IO counters both roles'
+inspects share (`ReadBdevIoStat`); `store.go` the
 local store and its row (SH4 to SH7, SH35);
 `revision.go` the revision gate and the reply builders (SH8, SH9); `conf.go`
 the stored-conf validators, whose rejection is SH9's; `locks.go` the lock
 hierarchy (SH10 to SH13); `resinfo.go` the `ResInfo` tracker (SH14);
 `oswrap.go` the command and listing plumbing a package that touches the node
-shares (`Cmd`, `CmdCtx`, `CmdError`; SH15), with `disk.go`, the read of a
-block device's byte size and logical block size (`Cmd.DiskSizes`);
+shares (`Cmd`, `CmdCtx`, `CmdError`; SH15), with `disk.go`, the reads of
+a block device's byte size and logical block size (`Cmd.DiskSizes`) and of
+its volatile write cache (`Cmd.WriteCache`);
 `bitmap.go` the
 clone bitmap-chunk store (SH21, SH22); `observation.go` the observation, the
 slot that holds an object's latest one and its running background read, and
@@ -724,8 +729,9 @@ An agent touches its node through the process's single
 through `agent/tgt` (`dataplane.md`, The client). `Cmd` is the plumbing a
 package that touches the node shares: it runs a command (`Cmd.Run`,
 `Cmd.RunOk`), lists a directory in the agent's own process (`Cmd.ListDir`),
-and reads a block device's byte size and logical block size
-(`Cmd.DiskSizes`). The node check and the gather use it too (CM5, CM6). No
+reads a block device's byte size and logical block size
+(`Cmd.DiskSizes`) and its volatile write cache (`Cmd.WriteCache`). The node
+check and the gather use it too (CM5, CM6). No
 role calls `Cmd.ListDir`: the local store lists its directory through the
 `OsClient` itself (SH6).
 
@@ -741,7 +747,10 @@ in-process `OsClient` call — a directory listing, a modification-time read,
 a device-number read, a file, proto or block read or write — is bounded
 only until its syscall starts: its ctx is checked once, before it
 (`osclient.md`, ReadFile / WriteFile / WriteFileDirect; for a listing,
-`osclient.md`, ReadDir). A child blocked in an uninterruptible kernel wait
+`osclient.md`, ReadDir). A dial (`OsClient.DialTcp`) is the exception:
+it is bounded by its own timeout and by its ctx for its whole
+length, and a caller passes a timeout below the soft timeout
+(`osclient.md`, DialTcp). A child blocked in an uninterruptible kernel wait
 is not bounded at all: both signals are delivered, and the call returns,
 and gives back its `OsClient` slot, only when the kernel does.
 
@@ -774,7 +783,11 @@ nothing. The two reads stand apart: one that fails leaves its size zero and
 keeps the other's answer, and the error names every read that failed; a
 failure is never a size. Reason for the reads in process: every read of a
 DN takes its disk's sizes, and a read in the agent's own process costs far
-less than a child process.
+less than a child process. `Cmd.WriteCache` reads the same number, then
+the write cache file of the same `queue/` directory, through `..` for a
+partition, and answers one of the kernel's two texts, `WriteCacheBack` or
+`WriteCacheThrough`; a missing file, another text or a read that failed is
+an error, never a value.
 
 SH34. **The host name.** `HostName` reads the machine's host name, which
 the two size calls, `GetDnSize` and `GetCnSize`, reply beside the size
@@ -1050,10 +1063,15 @@ SH36. **The check of the node's `dnv_tgt`** (`dataplane.md` DP18, DP19). A
 role judges the process behind its client with `CheckDataPlane` and its
 role's requirements, `DataPlaneDn` or `DataPlaneCn`. The check reads
 `dnv_tgt_get_info` and refuses an API version the client is not built for
-(`tgt.APIVersionSupported`) and an empty instance; it then reads
+(`tgt.APIVersionSupported`), an empty instance, and a build the agent does
+not run on (`dataplane.md` DP19): `BuildRefusal` judges the answer's build
+by `TakesTestBuild`, which the binary's tag sets (CM7), after the instance
+and before the settings, and the node check tells that refusal from one of
+the settings by it (CM5). It then reads
 `framework_get_config` of `bdev` and of `nvmf` and holds the process to the
 role's settings of `dataplane.md` DP7 that those two show: the duplicate-host
-policy, the role's subsystem ceiling where it has one, a TCP transport with
+policy, the role's least subsystem limit where it has one (a raised limit
+is accepted, a lower one refused with the running value), a TCP transport with
 the role's queue pairs per controller and the queue depth and in-capsule
 data size both roles share, bdev examine off, a controller node's initiator
 options that end retries (no command timeout, no action on a timeout, no
@@ -1068,8 +1086,9 @@ check failed or did not answer, which says nothing of the process
 (`dataplane.md` DP14). What a role does with each — wait at its start,
 answer that it is starting, look again — is the role's (DN24 for the dn,
 `cnagent.md` CN38 for the cn).
-`DataPlaneInfoOf` turns the process's answer into the typed `data_plane` a
-node's info carries (`architecture.md`, Live-state reporting). Reason: a
+`DataPlaneInfoOf` turns the process's answer, its build included, into the
+typed `data_plane` a node's info carries (`architecture.md`, Live-state
+reporting). Reason: a
 process of the other role, or one started with another config, would hold
 the role's objects under settings its safety rests on, zero-on-allocate and
 the duplicate-host policy among them, and nothing else would tell.
@@ -1109,8 +1128,8 @@ exist before the agent starts, SH3); `--log-level`, one of the three words
 of `log.md` R6, `info` by default; and `--config`, an optional viper config
 file. The dn alone takes the flags of its disk (`addDnFlags`): `--disk`, the
 disk the agent gives the cluster, required, `--disk-kind` and `--blk4k`
-(DN20). The cn alone takes `--capacity` (`cnagent.md` CN-CM1). The test
-build adds each role's hook flags (CM7).
+(DN20). The cn alone takes `--capacity` and `--leg-src-addr` (`cnagent.md`
+CN-CM1). The test build adds each role's hook flags (CM7).
 
 Running several agents on one node: each needs its own `--grpc-address`
 and its own NVMe/TCP listener; two agents of the **same role** also need
@@ -1185,10 +1204,11 @@ a failure one fix line. A failure is a fact the role's process or agent
 cannot work without, or that safety rests on. A warning is a setting the
 check warns for rather than fails, which must still be set, as a
 preparation the next boot would not repeat; a process that runs with
-other settings or another file than its unit's next start gives it; or a
+other settings or another file than its unit's next start gives it; a
 fact the check could not read, whose detail starts "not read" and whose
-fix line says how to read it by hand or what to do first. The rows, by
-role:
+fix line says how to read it by hand or what to do first; or a disk the
+check cannot judge, as an `aio` file, or a failure a flag passes, as
+`--ignore-write-cache` passes a volatile write cache. The rows, by role:
 
 - `dnv_tgt settings`: the role's settings file, in the settings directory
   `--etc-dir` names (`nodecheck.DefaultEtcDir` by default, where the
@@ -1219,10 +1239,12 @@ role:
   replaced since its start, an upgrade it has not taken yet (`dataplane.md`
   DP5), or another file warns;
 - `dnv_tgt process`: the process on the role's socket, `--tgt-socket`,
-  judged as the role's agent judges it before it trusts it
-  (`agent.CheckDataPlane`, SH36): no answer, an API version the agent is
-  not built for, and settings other than the role's, a process of the other
-  role's among them, each fail;
+  judged as the agent of the check's own binary judges it before it trusts
+  it (`agent.CheckDataPlane`, SH36): no answer, an API version the agent is
+  not built for, a build it does not run on, whose fix names the product
+  build (`agent.BuildRefusal`), and settings other than the role's, a
+  process of the other role's among them, each fail; an accepted process's
+  detail names its build;
 - `transport caps`: the TCP transport's queue pairs per controller in the
   role's start-up config, which must be the role's own, since its agents
   refuse a process of another; and on a machine that runs the controller
@@ -1232,6 +1254,15 @@ role:
   source controller the controller node role's (`dataplane.md`, Known
   limits). A disk node machine holds no controller node's mask, so each
   controller node's own check holds its mask to the caps;
+- cn given a leg source address alone (`--leg-src-addr`, `cnagent.md`
+  CN-CM1), `leg source address`: a value that is no IPv4 or IPv6 literal,
+  or the unspecified address, fails; else one bind of a TCP socket to it
+  (`OsClient.BindTcp`, which leaves no socket, sends no packet and writes
+  nothing): granted passes, refused as an address the machine does not
+  hold fails, and any other refusal warns, its detail starting "not read".
+  A machine that allows binds to addresses it does not hold passes any
+  address, and the detail says what the kernel said. Without the setting
+  the row is absent;
 - dn with a `pcie` disk alone (`--disk-kind`), `IOMMU`: the IOMMU on, with
   the drive in a group; and `vfio-pci binding`: the drive bound to
   vfio-pci and the role's settings letting the process take it, else
@@ -1242,7 +1273,22 @@ role:
   `aio` file passing as a file, whose block size the agent sets; a `pcie`
   drive's namespace as the role's process reports it when a controller of
   the drive is attached there, else as the kernel reports it while its nvme
-  driver drives the drive, else a warning that it was not read.
+  driver drives the drive, else a warning that it was not read;
+- dn alone, `disk write cache`: the disk's volatile write cache, on which
+  the durability of a write a host saw complete rests, since dnv sends no
+  flush (`architecture.md`, The write cache). An `aio` block device's is
+  read as the kernel reports it in its queue (`Cmd.WriteCache`): write back
+  fails, write through passes, a read that fails warns; an `aio` file
+  warns, since neither its file system nor the device under it is read. A
+  `pcie` drive's is its controller's volatile write cache bit, read from
+  three sources in turn: through the role's process when a controller of
+  the drive is attached there (`DnvTgtProbeBdev` of the drive's namespace
+  bdev, its `WriteCache`), else as the kernel reports it while its nvme
+  driver drives the drive, else a warning whose fix is to read the bit by
+  hand before the node preparation binds the drive, or to run the check
+  again once the disk node is created. A cache reported fails, unless
+  `--ignore-write-cache` (`IgnoreWriteCache`) turns the failure into a
+  warning; the dn agent refuses no drive for it (DN51).
 
 Reason: an agent refuses a process it does not accept and stays starting
 (`dataplane.md` DP19), and a process whose memory, cores or drive the node
@@ -1251,10 +1297,12 @@ names the fact behind either, before the node serves and after a failure.
 
 Each takes its role's flags, bound through `bindViper` as the role binds
 them, so the agent's own config file and command line serve its check: the
-role's `--tgt-socket`, and for `check dn` the disk's `--disk`,
-`--disk-kind` and `--blk4k`; both add `--tgt-binary` and `--etc-dir`, which
-the agents do not take. It runs no `requireValues`, reads no
-`--log-level` and needs no cluster value. It prints text, or with
+role's `--tgt-socket`, for `check dn` the disk's `--disk`,
+`--disk-kind` and `--blk4k`, and for `check cn` the leg source address's
+`--leg-src-addr`; both add `--tgt-binary` and `--etc-dir`, and `check dn`
+`--ignore-write-cache`, which the agents do not take. It runs no
+`requireValues`, reads no `--log-level` and needs no cluster value. It
+prints text, or with
 `--output json` one JSON report for the suites (`OutputText`,
 `OutputJson`). It exits `nodecheck.ExitOk` when nothing failed, warnings
 allowed, `nodecheck.ExitFailed` when a result failed, and
@@ -1264,9 +1312,10 @@ bare `check` or a word after it that names no role — by a
 `nodecheck.ExitError`, which `main` turns into the exit status in place of
 cobra's error print. It logs at Warn (`log.md` R6). It changes nothing on
 the node: it reads files through the `OsClient`, runs only `stat` and
-`readlink`, and calls only reads of `dnv_tgt`, over a client of its own
-with one connection (`dataplane.md` DP11). The check and the gather catch
-SIGINT, SIGTERM, SIGHUP and SIGQUIT
+`readlink`, makes at most the one bind of the leg source address's
+row, which leaves nothing behind, and calls only reads of `dnv_tgt`,
+over a client of its own with one connection (`dataplane.md` DP11).
+The check and the gather catch SIGINT, SIGTERM, SIGHUP and SIGQUIT
 (`toolSignals`, `toolSignalContext`): the first stops the tool at its next
 step, later ones are ignored, so a hang-up of the session that runs it
 still leaves its teardown to run.
@@ -1298,8 +1347,11 @@ last the read list, every read and how it ended. The dumps of one
 its own with one connection (`dataplane.md` DP11): the process's info,
 its framework subsystems and the config of each, its bdevs and their IO
 statistics, its stores and lvols, its NVMe controllers, its NVMe-oF
-subsystems and the controllers of each, and the objects of the dnv
-modules (`dataplane.md`, Scope and placement). An error answer is kept in
+subsystems and the controllers and the listeners of each, with each
+listener's ANA states for a subsystem that reports ANA (a controller
+node's host-facing and transfer subsystems, `cnagent.md` CN16 and CN17;
+`dnv_tgt` lists none for any other), and the objects of the dnv modules
+(`dataplane.md`, Scope and placement). An error answer is kept in
 its file and the reads go on; a read that gets no answer ends the reads of
 that process, each read it skips in the read list, so that a process that
 does not answer, or a socket no process serves, as a role the machine
@@ -1334,7 +1386,10 @@ the role packages' hook files carry the tag, beside stand-ins of the product
 build that do nothing, and the command's hook variables (`dnTestFlags` and
 `dnTestApply` for the dn, `cnTestFlags` and `cnTestHooks` for the cn) stay
 nil there. Reason: a hook makes a fault on purpose, which a node must never
-be able to turn on by a flag or a config file.
+be able to turn on by a flag or a config file. For the same reason the two
+builds take different builds of `dnv_tgt` (`dataplane.md` DP19): the test
+build's agents and node check accept either, and the product build's the
+product build alone, which `agent.TakesTestBuild` says by the tag.
 
 ## The dn role — package `dnagent`
 
@@ -1361,8 +1416,9 @@ and `GetDnSize`; `store.go` the DN store, its typed reading and the
 listener row; `side.go` the side lvol and its export; `fence.go` the fence;
 `sweep.go` the removal of dropped sides, the sweep and the end of fence
 records; `listing.go` the names, one pass's listing of `dnv_tgt` and the
-attribution; `check.go` the info reads, the check streams and the
-background reads; `testhooks.go` the hook of the test build, and
+attribution; `probe.go` the disk probe and the write cache record (DN50,
+DN51); `check.go` the info reads, the check streams and the background
+reads; `testhooks.go` the hook of the test build, and
 `testhooks_off.go` its stand-in in the product build (DN48, DN49). As for
 package `agent`, the file list is a guide; package boundaries are binding.
 
@@ -1502,9 +1558,9 @@ take in order: the data plane (DN24); the local store row (SH35); the
 listener row (DN31); one listing of the node's `dnv_tgt` (`bdev_get_bdevs`,
 `bdev_lvol_get_lvstores`, the lvols of the disk node's store when it is
 listed, `nvmf_get_subsystems`), so that a pass with nothing to do sends
-reads alone; the disk (DN28); the store (DN29); and, in a converge, the
-removal of dropped sides (DN32), the sweep (DN33) and the end of fence
-records (DN34). A failed step stops only what depends on it. A stored
+reads alone; the disk (DN28), whose step probes the disk in a read (DN50);
+the store (DN29); and, in a converge, the removal of dropped sides (DN32),
+the sweep (DN33) and the end of fence records (DN34). A failed step stops only what depends on it. A stored
 request whose extent size is zero, which only a file written by hand
 carries, errs the store row and converges and sweeps nothing of the disk
 node (`architecture.md`, Common agent rules, Conf gate).
@@ -1523,8 +1579,11 @@ size is refused, the text naming `--blk4k` where it would fit. Under
 `--blk4k` an absent adapter (`DiskAdapterName`) is made over the disk bdev
 (`dnv_blk4k_create`), and a listed one is held to it: its base, blocks of
 `BlockSize`, the disk's size. A problem is the `disk_info` row's error, and
-no store is looked for, loaded or made in that pass. Nothing checks the
-drive itself (`architecture.md`, Known limits).
+no store is looked for, loaded or made in that pass. A read then probes the
+disk bdev (DN50), whose failure errs the row alone. The drive's volatile
+write cache is read by the node check (CM5) and logged by the agent
+(DN51), which refuses no drive for it; nothing checks that the drive writes
+a 4096-byte block whole (`architecture.md`, Known limits).
 
 DN29. **The store is never made over what may be one** (`architecture.md`,
 Disk node; [D21]). The store base is the disk bdev, or the adapter under
@@ -1536,11 +1595,12 @@ error, and so is the disk node's store listed on another bdev. With none
 listed, the agent loads one (`bdev_lvol_load_lvstore`, timed by
 `StoreLoadTimeout` of the metadata pages a store of the disk's size is
 created with), and a load that finds a store of another name is an error.
-A load that answers EILSEQ, "no valid store", which a damaged super block
-gives too, licenses a create only while the request's `formatted` is
-false; once it is true that answer is an error and nothing is created. Any
-other answer is an error, and so is a disk of fewer extents than a store
-needs. Local files license nothing: a side or a fence file may predate a
+A load that answers EILSEQ, "no valid store", which a damaged super block,
+a super block whose layout cannot be used or a mask of used pages, clusters
+or blob ids that does not fit it gives too, or a store whose create never
+completed, licenses a create only while the request's `formatted` is false;
+once it is true that answer is an error and nothing is created. Any other
+answer is an error, and so is a disk of fewer extents than a store needs. Local files license nothing: a side or a fence file may predate a
 first create that failed. The create (`bdev_lvol_create_lvstore`) names the
 store, takes the extent as its cluster, clears nothing (`ClearMethodNone`)
 and sizes the metadata by a ratio of pages per hundred clusters
@@ -1616,7 +1676,9 @@ deletes the fence record of each pool of which nothing is left on the disk
 node — no held side, no leg subsystem and no side lvol of the pool — and
 drops the pool's fence state and lock entry with it. A listing that did not
 answer, or a store the converge did not accept, keeps every record. A pool
-at `SP_LEVEL_DISABLE` keeps its side lvols, and so its record.
+at `SP_LEVEL_DISABLE` keeps its side lvols, and so its record. A record
+that does not load is kept: the converge reads its pool and its node from
+the record (`dropStaleFences`).
 
 ### `SyncupSide`
 
@@ -1641,11 +1703,19 @@ DN36. **The side lvol** (`architecture.md`, Disk node). A side lvol is made
 or adopted only in the disk node's own store: listed under its name, with
 the extent as its cluster, on the store base (DN29); otherwise the
 `side_info` row is an error naming the store and the step makes nothing. An
-absent lvol (`SideLvolName`) is made thick: `bdev_lvol_create` of `ext_cnt`
-extents, `ClearMethodNone`. A listed one is adopted when it is thick, no
-snapshot or clone, not degraded and exactly of that size; any other shape is
-an error and is left as it is. A side is never resized, and nothing on it
-is zeroed. A standing lvol makes the side `ready` (`SideInfo.ready`). The
+absent lvol (`SideLvolName`) is made only while the request says the side is
+not provisioned, thick: `bdev_lvol_create` of `ext_cnt` extents,
+`ClearMethodNone`. For a provisioned side an absent lvol is the `side_info`
+error `sideLvolMissing`, never made again, and its export waits (DN37).
+Reason: the worker sets `provisioned` only from `ready` (`architecture.md`,
+Side provisioning protocol), so the lost lvol held the group's bytes, and an
+lvol made in its place would pass an empty leg for the one that bore them.
+The row stays until the side leaves its disk node's request or an lvol of its
+name is listed, which this rule then judges. A listed one is adopted when it
+is thick, no snapshot or clone, not degraded and exactly of that size; any
+other shape is an error and is left as it is. A side is never resized, and
+nothing on it is zeroed. A standing lvol makes the side `ready`
+(`SideInfo.ready`). The
 converge's verdict names a listing that did not answer, a create that
 failed and an lvol made but not listed (SH31).
 
@@ -1694,10 +1764,18 @@ one verdict that breaks SH31's rule (Known limits).
 
 DN39. **The record before any change.** A new fence writes its record
 unconfirmed before any call to `dnv_tgt` that changes something; the
-listings come first. A record that does not load, or whose write fails, is
-the fence step's error. Reason: a fence carried out and then forgotten by a
-crash would leave its hosts removed and no term to refuse an older fence
-with; with the record first, the next pass resumes it.
+listings come first. A record whose write fails is the fence step's error.
+A record that does not load ends the fence step, in a read and in a
+converge, with no call and no write of the step: its error names the
+record's file, and for bytes that do not decode (`common.ErrProtoDecode`)
+it adds that the node admits and removes no host of the pool until a
+person moves the file aside; a read that failed for another cause is
+tried again by the next pass. No pass takes such a record as absent,
+renames it or writes over it (Known limits). Reason: a fence carried out
+and then forgotten by a crash would leave its hosts removed and no term to
+refuse an older fence with; with the record first, the next pass resumes
+it. A record that cannot be read hides the term below which the node
+refuses a fence, and no request proves that term.
 
 DN40. **A fence is judged on a whole listing.** The fence lists the node's
 subsystems again, since the export step may have made one, and runs only
@@ -1751,7 +1829,11 @@ clean while a waiter of the very fence its record holds runs, the worker
 reading the pending row as "not yet" (`dnv-worker.md` HL2); with none, the
 verdict names the fence (SH31), so that the worker sends the `SyncupSide`
 again, which resumes it. The removal of the pool's last held side, and the
-deletion of its record, end the waiter (DN32, DN34).
+deletion of its record, end the waiter (DN32, DN34). The poll inside the
+call (DN41) holds what its `SyncupSide` took, the side's object lock and the
+node read lock (DN22), up to `InCallPollBound`, and each further
+`SyncupSide` of the pool polls again, also while a waiter of that fence
+runs; the waiter holds neither lock while it polls (Known limits).
 
 DN43. **A confirmed fence holds.** A confirmed record is held on every
 pass: any other host is taken off the pool's leg subsystems, each removal
@@ -1780,8 +1862,12 @@ pool, as a new pool's or one that lost its local store, takes the fence its
 requests carry as confirmed, writing the record confirmed at once, when no
 leg subsystem of the pool on the node lists another host and none has a
 controller at all, not even of the fence's own host; a listing that did not
-answer does not qualify. Otherwise the fence is new (DN41). Known limits
-says what this costs.
+answer does not qualify. Otherwise the fence is new (DN41), its own host
+included: a primary still connected to the pool's legs on the node, as
+after a loss of the local store while `dnv_tgt` kept running, is taken off
+them and admitted again once its controllers are gone, since the agent
+cannot tell a lost record from a new pool and a connected host taken as
+confirmed would weaken the fence. Known limits says what this costs.
 
 DN46. **The fence in the reports.** Every side of a pool reports the pool's
 record as its typed fence (`SideInfo.fence`, a `FenceInfo`: term, host,
@@ -1797,19 +1883,74 @@ and the sweep naming every orphan (DN33); a disk node's read also writes the
 store's probe file while the store refuses writes (SH35). Besides the
 sweep's leftovers, a disk node's read names each row it finds
 `RES_STATUS_MISSING` (the disk bdev not made, the store not loaded) and each
-held side whose pointer has left the node's list. A side's read names each
-row it finds missing for a reason other than the level — the lvol not made;
-the leg subsystem, its namespace or its listener not made; the fence's host
+held side whose pointer has left the node's list. A disk node's read also
+probes its disk (DN50); a failed probe errs the disk row alone and is never
+named, since a re-sent syncup does not cure a disk. A side's read names each
+row it finds missing for a reason other than the level — the lvol of a side
+not yet provisioned not made; the leg subsystem, its namespace or its
+listener not made; the fence's host
 not the one host admitted — a listed subsystem of a side not to export, a
 fence no converge has begun (its record absent, or of a lower term) and an
 unconfirmed fence with no waiter. A side's converge names its failed lvol
 and export steps, its fence's failure and a fence wait with no waiter
 (DN36, DN37, DN42, DN43); refusals — of the store, of a subsystem's
-identity, of a fence — are rows alone, since a re-sent syncup would not cure
+identity, of a fence, and the absent lvol of a provisioned side
+(`sideLvolMissing`) — are rows alone, since a re-sent syncup would not cure
 them. A disk node's converge names only its removals and its sweep (DN32,
 DN33): the read after it names the rest. A `GetDnInfo` with `read_io_stats`
 reads the disk bdev's counters at the call (`bdev_get_iostat`), holding no
-lock (SH28).
+lock (SH28): every counter the answer carries for the bdev — the bytes and
+operations of each kind, copies among them, each kind's latency sum, maximum
+and minimum, and its failed IOs by status — through `ReadBdevIoStat`, which
+both roles' inspects share, so that a read that fails, or an answer that
+does not list the bdev, carries its error and no counter, never zeros.
+
+DN50. **The disk probe** (`probeDisk`). A disk node's read, once its disk
+passes DN28, reads one block of the disk bdev through `dnv_tgt`
+(`DnvTgtProbeBdev`, block 0, `DnDiskProbeTimeoutMs`; `dataplane.md` DP28):
+the aio bdev, or a `pcie` drive's namespace bdev, never the blk4k adapter
+nor the test hook's error bdev over the store base (DN49). It probes at most
+once per `DnDiskProbeInterval` for each disk, and a converge never probes:
+both answer the last verdict (`diskProbe`), kept with the instance of
+`dnv_tgt` that answered it, so that a verdict of another instance counts as
+none, and a disk bdev a converge makes starts with none. A probe that
+succeeds stores a success. Three errors keep the verdict: busy with an
+earlier probe read, the process shutting down, and the read pass
+cancelled. One with no answer (`IsNoAnswer`) errs the row for that pass
+alone and stores nothing, so that the next read probes again. Any other
+error stores its error, among them a failed read, a read that did not end
+within its timeout, no such bdev, a refused parameter, no such method in a
+`dnv_tgt` without it, a process with no memory for the read, and another
+errno of the open or the submit (DP28). A stored failure makes the
+`disk_info` row `RES_STATUS_ERROR`, its text `probe: `, the probe's error
+and the disk's own text, in reads and converges alike, until a probe
+succeeds; the row is written once in a pass. The store row, the counts, the
+lvols, the removals and the sweep are judged as before: the probe's errors
+are verdicts of the disk row alone and license no create and no removal
+(`architecture.md`, Common agent rules). The worker's rule for a disk node's
+rows then gives the node a health epoch, so that it gets no new leg. A
+change of the verdict is a record: `dn disk probe failed` when a failure
+follows no verdict or a success, `dn disk probe recovered` when a success
+follows a failure (`log.md`, The data plane). The probe is sent by a read
+alone, under the node read lock, so it never runs beside a disk node's
+converge, which alone loads or makes the store and holds the node write lock
+(SH10). A side's converge (SH11) can run beside it. A probe whose read pass
+is cancelled can still have its read in `dnv_tgt` beside a disk node's
+converge, past its timeout when the disk does not answer (DP28): a
+read-only open with no claim and one block of IO, which neither a load nor
+a create conflicts with. Reason: no other pass reads the
+disk, and an idle disk node sends no IO, so a disk whose reads fail would
+keep its store listed from memory and its node allocatable.
+
+DN51. **The write cache record.** A dn agent logs once in its process that
+its disk reports a volatile write cache (`log.md`, Agent start): at its
+start for an `aio` block device whose queue reads `agent.WriteCacheBack`
+(`Cmd.WriteCache`), and at its first successful probe of a `pcie` drive
+whose probe answers `WriteCache` (DN50). An `aio` block device whose read
+fails logs that; a file, and a path that is not there, log nothing. The
+agent refuses no drive for it and changes no row and no reply: dnv sends no
+flush (`architecture.md`, The write cache), and the node check is the gate
+(CM5).
 
 ### The test hook
 
@@ -1842,20 +1983,28 @@ The dn role's unit tests run on the fake `dnv_tgt` (`dataplane.md` DP24):
 every rule above, the crash walks that end the process before and after
 each mutating call of a pass and start it again over the same local store
 and node, and the comparison with the fake agent (`dnv-worker.md`,
-Integration test plan). The node check's and the gather's unit tests run
-on a node made of the install kit's own settings files and start-up
-configs, with a fake `dnv_tgt` of each role on its socket, and hold both
-tools to calling reads alone (CM5, CM6). What they cannot show runs on the
-lane:
+Integration test plan). They converge one side more than `MaxSideCntPerDn`
+on the fake, each side of a pool of its own, since the agent bounds no
+count, and meet the subsystem cap of the process the disk node shares: the
+export past it is an error row, every other side stays exported, and the
+side exports once an id is free and its request comes again. The node
+check's and the gather's unit tests run on a node made of the install
+kit's own settings files and start-up configs, with a fake `dnv_tgt` of
+each role on its socket, and hold both tools to calling reads alone (CM5,
+CM6). What they cannot show runs on the lane:
 
-**The lane smoke.** `integtest/dn_smoke.sh`, run by hand against the lane
-through `integtest/lanelib.sh` (`dataplane.md` DP26), drives one DN-role
+**The lane smoke.** `integtest/dn_smoke.sh`, a run of the runner
+(`layout.md`, Directory tree, The runner) against the lane through
+`integtest/lanelib.sh` (`dataplane.md` DP26), drives one DN-role
 `dnv_tgt` of the test build, started with its role config as its unit
 starts it, and two dn agents of the test build beside it, each on an image
 file of its own, through `integtest/dnagentctl`, with the lane's kernel
-NVMe/TCP host in the place of the cntlr the pool's fence admits. It shows,
+NVMe/TCP host in the place of the cntlr the pool's fence admits; a third
+agent, on an image of its own with a store and no side, serves its probe
+stage alone, so that no export meets its fault. It shows,
 on the real process: two agents sharing one process, each touching only its
-own objects (DN21); a store made on a disk the request calls unformatted and
+own objects (DN21), both reading the test build in its `data_plane`, which
+the agents of the test build accept (SH36); a store made on a disk the request calls unformatted and
 adopted after (DN29); a side's lvol and its export, which admits the fence's
 host alone, so that the kernel host connects with that host NQN and another
 cntlr's is refused (DN36, DN37, DN41); data written through the export and
@@ -1864,26 +2013,51 @@ startup pass sends no mutating call and sees no restart of the data plane,
 while the IO goes on (DN23); `dnv_tgt` killed and started again, after which
 the agents report the restart, the store loads, the exports come back
 admitting the stored host alone and the kernel host reads the data back
-(DN25, DN43); the log level's signals (`log.md` R13); and a teardown by a
+(DN25, DN43); the log level's signals (`log.md` R13); the third agent's
+disk probe, whose image cut below one block fails the read of its first
+block while SPDK's aio module keeps the bdev, so that the disk row reads an
+error from the probe while the store row stays OK and the agent sends no
+mutating call, and reads OK again once the image is grown back with its
+content, each change of the verdict a record (DN50); and a teardown by a
 `SyncupDn` with no side that removes every subsystem, lvol, side file and
 fence record (DN32, DN34), after which no dnv object, SPDK process or
 hugepage is left. The pauses it measures, the IO's across an agent restart
 and each leg's across a restart of `dnv_tgt`, are logged and never judged.
+The smoke runs the debug variant's test builds; a pause it logs is that
+variant's (`dataplane.md` DP9).
 
-**The node check on the lane.** `integtest/nodecheck_lane.sh`, run by hand
-against the lane through `integtest/lanelib.sh`, runs `check dn`, on an
+**The node check on the lane.** `integtest/nodecheck_lane.sh`, a run of
+the runner (`layout.md`, Directory tree, The runner) against the lane
+through `integtest/lanelib.sh`, runs `check dn`, on an
 image file of kind `aio`, and `check cn` (CM5) as root against each role's
 `dnv_tgt` of the release's product build, started as its unit starts it
 (`dataplane.md` DP6) with the install kit's settings files and start-up
 configs as they ship, once the node preparation has set the pool
 `node.env` asks (`dataplane.md` DP8). With the files of both roles, as a
 machine of both roles holds them, and with those of each role alone, every
-row passes. With both processes stopped and the pool given back, both
-checks fail, the hugepages row on the empty pool. After it no SPDK process
-or hugepage is left.
+row passes but the disk write cache row of the image file, which warns and
+which the suite explains by the lane, the `dnv_tgt process` row naming the
+product build. With both processes stopped and the pool given back, both
+checks fail, the hugepages row on the empty pool. On a loop device of
+4096-byte sectors over a second image, the disk write cache row follows
+what the device's queue reports, which the suite reads itself: a
+write-back cache fails the check and passes it with a warning under
+`--ignore-write-cache`, a write-through one passes both. After it no SPDK
+process, loop device or hugepage is left.
 
 ## Known limits
 
+* **The disk probe sees that the disk answers, not what it holds** (DN50).
+  It reads one block of the disk bdev, at most once per
+  `DnDiskProbeInterval`: it does not see blocks a tool overwrote from
+  outside while they still read, which show only when the store is next
+  loaded; an image file removed or replaced while `dnv_tgt` holds it open,
+  which `dnv_tgt` still reads through its open file; bad blocks elsewhere
+  on the disk; a disk that fails writes alone; or a disk that answers within
+  the probe's timeout, however slowly. A disk whose probe fails at times
+  flips the row at each change, at most once per interval, with no
+  hysteresis. A suite that empties or replaces a disk node's image under a
+  running `dnv_tgt` reads that node unhealthy.
 * **A disk node that lost its local store takes a fence with no stored
   term** (DN45). Its fence records went with the store, so after a restart
   of its `dnv_tgt` it holds no term for the pool, and it takes the fence its
@@ -1892,7 +2066,75 @@ or hugepage is left.
   it stores that fence it has no term to refuse a lower one with, so a fence
   of an older term, from a worker that still drives the pool with an older
   load, is taken as well, and its host is admitted until a fence of a higher
-  term comes.
+  term comes. When its `dnv_tgt` kept running and the pool's primary is
+  still connected, the fence is new instead (DN45): the primary, unchanged,
+  is taken off the pool's leg subsystems on the node and admitted again once
+  its controllers are gone, so it loses those legs until it reconnects and
+  its mirrors catch them up; a group with no other healthy leg waits. An
+  etcd restore, which deletes every agent's local files while each node's
+  `dnv_tgt` keeps running, does this on every disk node within one fence
+  round for every pool whose term did not move since the backup.
+* **A fence record that does not decode stops the pool's fence on the
+  node** (DN39). The agent admits no host to the pool's leg subsystems on
+  the node and removes none, begins and confirms no fence, and keeps the
+  file; the export row of each side of the pool on the node names the file
+  and the step by hand, and the side's verdict names the fence, so the
+  worker sends the side's `SyncupSide` again every round, with the same
+  answer. A new primary gets none of those legs, and a group whose newest
+  record calls such a leg healthy waits for it. Each fence round of the
+  pool waits its whole bound for those sides, which answer and never
+  confirm (`dnv-worker.md` RW24). Once the pool's last side leaves the
+  node the converge keeps the file, which it cannot read (DN34), and a
+  later side of the pool there stops the same way. No pass may take the
+  record as absent: any path that admits a host without it could admit an
+  older term's host. The step is a person's: confirm the pool's term, then
+  move the file aside, which makes the next pass take the fence anew and
+  costs a connected primary its legs on the node for a moment (DN45).
+* **A fence that waits holds the node read lock for its poll** (DN42). A
+  fence whose old controllers do not go, as with IO stuck on the disk,
+  polls inside each `SyncupSide` of the pool for up to `InCallPollBound`
+  while that call holds the side's object lock and the node read lock. A
+  `SyncupDn` that arrives meanwhile waits for the node write lock, and Go's
+  read-write lock then holds every later `SyncupSide` and every background
+  read of the agent behind it. After a restart the startup pass
+  (`convergeAll`) runs that poll once for each side of such a pool under
+  the node write lock, and the agent answers starting throughout. The bound
+  and the locks stay: the fence's safety rests on the order of its listings
+  and its calls.
+* **Every side read lists the whole `dnv_tgt`** (DN35). Each read and each
+  converge of a side lists the whole process (`list`: `bdev_get_bdevs` and
+  `nvmf_get_subsystems` with no filter and the store's two listings), and a
+  fence lists the subsystems again (DN40). Each check round of each side
+  starts one read (`refreshSide`), and the startup pass lists once for each
+  side under the node write lock (`convergeAll`). All disk node agents of a
+  machine share one `dnv_tgt`, whose shipped mask is one core, so one round
+  costs the sides of the agent times the objects of the machine, written by
+  the app thread on the core that also serves the legs' IO: on a machine of
+  many legs the reads outlast their round, the side reports age, and leg IO
+  waits behind the listings. No listing is shared or cached, since the
+  agent's creates and removals rest on a whole listing of their own pass.
+  The cost is read from the code, not measured.
+* **A disk above about a hundred TiB at the smallest extent size loses
+  its last extent** (DN29). The store's metadata ratio is a whole number of
+  pages per hundred clusters, one at least (`storeMdRatio`), and past about
+  1.6 million clusters that least ratio gives more metadata than one
+  extent of the smallest size holds: the metadata passes the first extent,
+  the store holds one data cluster fewer than `common.DnTotalExtCnt` counts
+  and the disk node's record carries, and the allocation of the node's
+  last extent fails. The agent reports the store's true count; nothing
+  corrects the record. At the default extent size no disk reaches it.
+* **A side behind a refused fence shows a fresh error row every pass**
+  (DN37, DN38). For a side not yet exported in a pool whose fence the node
+  refuses, the export step writes its own status and the export row
+  (`exportRow`) then writes the fence's refusal over it in the same pass,
+  so the row's status changes twice a pass and its epoch, which the status
+  read gives as the row's age, is always the current time.
+* **The node check's IOMMU line reads ok for a drive that shares its group
+  with a device on a kernel driver** (CM5). vfio opens an IOMMU group only
+  when every device of it is bound to vfio-pci or to no driver, and the
+  line lists the drive's group fellows at level ok: the node preparation
+  binds the drive, the check passes, and `dnv_tgt` cannot open the drive,
+  which the disk node's disk row then reports.
 * **A rebuild cut at its own judgement is not run again** (DN25). A
   rebuild clears its mark before it judges the process. When that
   judgement cannot judge the process, or refuses the instance just

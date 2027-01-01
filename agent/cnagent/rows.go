@@ -203,6 +203,17 @@ func (r rowRef) Status() (pb.ResStatus, bool) {
 	return e.status, true
 }
 
+// Reason is the row's reason as written in this pass, none when it was not
+// written.
+func (r rowRef) Reason() pb.ResReason {
+	r.sink.mu.Lock()
+	defer r.sink.mu.Unlock()
+	if e := r.sink.rows[r.key]; e != nil {
+		return e.reason
+	}
+	return pb.ResReason_RES_REASON_NONE
+}
+
 func (s *rowSink) ref(key string,
 	put func(info *pb.CntlrInfo, row *pb.ResInfo)) rowRef {
 	return rowRef{sink: s, key: key, put: put}
@@ -510,7 +521,10 @@ func joinDetails(a, b string) string {
 //   - the typed fields: each present mirror's MirrorInfo, store's
 //     StoreInfo and gate's GateInfo, each clone's CloneInfo as the clones'
 //     steps keep it, each repair's verdict from its group's mirror slots,
-//     the held legs, term_served, released and stack_left.
+//     the held legs, grp_id_to_forced_term (the made file's acted
+//     forced-start terms by group), term_served, released and stack_left,
+//     and of a cntlr whose request does not make it the primary the legs
+//     whose listener its dials do not reach (standbyReach).
 //
 // A primary whose term is deposed on this node reads its stack too, after
 // the rows of the loss (deposedRows); a primary at its term that serves
@@ -539,6 +553,11 @@ func (p *pass) readRows() {
 	}
 	if !serving {
 		r.stackLeft()
+		// A lost or deposed primary is still the primary: it reports
+		// nothing of its reach.
+		if !p.primary {
+			r.standbyReach()
+		}
 	}
 	r.released()
 }
@@ -550,6 +569,12 @@ type reading struct {
 	// anaWant are the namespaces step 14 keeps optimized (anaWanted),
 	// by namespace id; nil until asked.
 	anaWant map[uint64]bool
+	// legReach are the results of the read's dials of the listeners of the
+	// legs whose controller is gone (legDials), by address.
+	legReach map[string]reachResult
+	// watchOk is whether the cntlr passes the gate watch's tests a to e on
+	// the read's probe (gateDue); nil until asked.
+	watchOk *bool
 }
 
 // anaWanted are the namespaces step 14 keeps optimized on this node, by
@@ -567,7 +592,7 @@ func (r *reading) anaWanted() map[uint64]bool {
 		return r.anaWant
 	}
 	for _, n := range p.attachedOnNode() {
-		if !nsParked(p.req, n.ns) {
+		if !p.parkedNs(n.ns) {
 			r.anaWant[n.ns.GetNsId()] = true
 		}
 	}
@@ -603,7 +628,7 @@ func (r *reading) anaUnwanted(n nsRef) string {
 	switch {
 	case p.primary && !p.lost && !p.deposed:
 		if p.layers.has(layerOptimized) && p.servedNow() &&
-			!nsParked(p.req, n.ns) {
+			!p.parkedNs(n.ns) {
 			return ""
 		}
 	case !p.primary && p.req.GetRelease() == pb.ReleaseMode_RELEASE_MODE_HOLD:
@@ -620,22 +645,82 @@ func (r *reading) anaUnwanted(n nsRef) string {
 }
 
 // absent writes the row of an object not on the node: in a read the last
-// converge's row when it says more than MISSING, MISSING otherwise. A row
-// the last converge wrote for a step whose call failed (rowRef.Failed)
-// stays such a row, so that the read's verdict names it too.
+// converge's row when it says more than MISSING (a status other than OK and
+// MISSING, or MISSING with RES_REASON_SOURCE_FAULT: a wait on a clone's
+// source, cnagent.md CN30), MISSING otherwise. A row the last converge
+// wrote for a step whose call failed (rowRef.Failed) stays such a row, so
+// that the read's verdict names it too. rebuild says a converge of this
+// cntlr builds the object again: a read then names, under the re-drive rule
+// (cnagent.md CN63), an object whose last converge's row read OK. The
+// converge that follows lists it again or writes a row that is not OK, and
+// the rule names it no more.
 func (r *reading) absent(ref rowRef, resName, details string,
-	last *pb.ResInfo) {
+	last *pb.ResInfo, rebuild bool) {
 	if ref.Written() {
 		return
 	}
-	if r.p.reading && last != nil && last.GetStatus() !=
+	if r.p.reading && last != nil && (last.GetStatus() !=
 		pb.ResStatus_RES_STATUS_OK && last.GetStatus() !=
-		pb.ResStatus_RES_STATUS_MISSING {
+		pb.ResStatus_RES_STATUS_MISSING ||
+		last.GetStatus() == pb.ResStatus_RES_STATUS_MISSING &&
+			last.GetReason() == pb.ResReason_RES_REASON_SOURCE_FAULT) {
 		ref.set(resName, last.GetStatus(), last.GetDetails(),
 			last.GetReason(), r.p.st.lastFailed[ref.key])
 		return
 	}
 	ref.Missing(resName, details)
+	if rebuild && r.p.reading && last != nil &&
+		last.GetStatus() == pb.ResStatus_RES_STATUS_OK {
+		r.p.redrive(resName, "the last converge built it and the node "+
+			"does not list it")
+	}
+}
+
+// listenerGone names, under the re-drive rule (cnagent.md CN63), a listed
+// subsystem of this cntlr whose last converge's row read OK and that holds
+// no listener of this agent: the converge's ensureListener adds it. A
+// listing of its listeners that did not answer names nothing.
+func (r *reading) listenerGone(nqn string, last *pb.ResInfo) {
+	p := r.p
+	if !p.reading || last.GetStatus() != pb.ResStatus_RES_STATUS_OK {
+		return
+	}
+	ls, err := p.probe.Listeners(nqn)
+	if err != nil {
+		return
+	}
+	for _, l := range ls {
+		if p.isOwnListener(l.Address) {
+			return
+		}
+	}
+	p.redrive(nqn+" listener", "the subsystem has no listener of this agent")
+}
+
+// hostsGone names, under the re-drive rule (cnagent.md CN63), a listed
+// subsystem of this cntlr whose last converge's row read OK and whose host
+// list lacks a host of want, the hosts the converge allows on it: the
+// converge's ensureHosts adds a missing host at once, or writes a failed row.
+func (r *reading) hostsGone(nqn string, sub *tgt.NvmfSubsystem, want []string,
+	last *pb.ResInfo) {
+	p := r.p
+	if !p.reading || last.GetStatus() != pb.ResStatus_RES_STATUS_OK {
+		return
+	}
+	var gone []string
+	for _, h := range want {
+		if !slices.ContainsFunc(sub.Hosts, func(a tgt.NvmfHost) bool {
+			return a.NQN == h
+		}) {
+			gone = append(gone, h)
+		}
+	}
+	if len(gone) == 0 {
+		return
+	}
+	slices.Sort(gone)
+	p.redrive(nqn+" hosts", "the subsystem does not allow hosts "+
+		strings.Join(slices.Compact(gone), ", "))
 }
 
 // held writes the row of a present object that only a converge may accept:
@@ -706,9 +791,15 @@ func (r *reading) hostSide() {
 		case !known:
 			r.unknown(ref, nqn, ListingSubsystems, last)
 		case sub == nil:
-			r.absent(ref, nqn, "no subsystem", last)
+			// Another cntlr's read names an NQN that cntlr builds.
+			owner, _ := p.nqnOwner(nqn)
+			r.absent(ref, nqn, "no subsystem", last, owner == p.key)
 		default:
 			r.sharedNqn(ref, nqn, ss)
+			if owner, _ := p.nqnOwner(nqn); owner == p.key {
+				r.listenerGone(nqn, last)
+				r.hostsGone(nqn, sub, ss.GetAllowedHosts(), last)
+			}
 		}
 	}
 	for _, ns := range nsRefs(p.req) {
@@ -800,7 +891,7 @@ func (r *reading) namespace(n nsRef) {
 		r.ok(nsRow, nsName, "", pb.ResReason_RES_REASON_NONE)
 	default:
 		r.absent(nsRow, nsName, "no namespace",
-			lastRow(r.last.GetNsIdToNamespace(), nsId))
+			lastRow(r.last.GetNsIdToNamespace(), nsId), true)
 	}
 	g, known := p.probe.Gate(gname)
 	lastGate := lastRow(r.last.GetNsIdToGate(), nsId)
@@ -808,14 +899,15 @@ func (r *reading) namespace(n nsRef) {
 	case !known:
 		r.unknown(gateRow, gname, ListingGates, lastGate)
 	case g == nil:
-		r.absent(gateRow, gname, "no gate", lastGate)
+		r.absent(gateRow, gname, "no gate", lastGate, true)
 	default:
-		parked := p.primary && !p.lost && nsParked(p.req, n.ns)
+		parked := p.primary && !p.lost && p.parkedNs(n.ns)
 		reason := pb.ResReason_RES_REASON_NONE
 		if parked {
 			reason = pb.ResReason_RES_REASON_PARKED
 		}
-		r.ok(gateRow, gname, "state "+g.State, reason)
+		r.ok(gateRow, gname, gateRowDetails(g), reason)
+		r.gateDue(g, n.ns.GetTdId(), p.parkedNs(n.ns))
 		if !p.lost {
 			drained := parked && p.st.drained[nsId] == p.req.GetRevision() &&
 				g.Mode.Mode == tgt.GateModeFailAll
@@ -828,6 +920,67 @@ func (r *reading) namespace(n nsRef) {
 				}
 			})
 		}
+	}
+}
+
+// gateRowDetails are the details of a present gate's row: its state, the
+// reason of a hold it lists, and the fail_all a hold's deadline set.
+func gateRowDetails(g *tgt.GateStatus) string {
+	d := "state " + g.State
+	if g.Hold != nil {
+		d += ", hold " + g.Hold.Reason
+	}
+	if g.Mode.Mode == tgt.GateModeFailAll && g.Mode.By == tgt.GateModeByDeadline {
+		d += ", mode fail_all by hold_deadline"
+	}
+	return d
+}
+
+// gateDue names in a read's verdict, under the re-drive rule (cnagent.md
+// CN63), a gate of volume td that a converge's gate step ends now and that
+// the gate watch would end (cnagent.md CN65): one that passes the watch's
+// tests a to i on the read's probe (a to e judged once per read, the base
+// looked up in the probe alone), unparked, and held on an error of its base,
+// failing every IO in the mode its hold's deadline set, or held on no-space
+// while every slice's store has room or the pool cannot grow (noSpaceHold).
+// It registers no wait: the condition is the gate's own state, which the
+// read lists; and it reads no memo of the watch, so it names the gate
+// whether the watch acted or not. It does nothing in a converge.
+func (r *reading) gateDue(g *tgt.GateStatus, td uint64, parked bool) {
+	p := r.p
+	if !p.reading || parked {
+		return
+	}
+	if r.watchOk == nil {
+		ok := false
+		if names, err := poolMirrorNames(p.probe, p.req); err == nil {
+			ok = p.watchPoolOk(names)
+		}
+		r.watchOk = &ok
+	}
+	if !*r.watchOk || !p.watchGateOk(g, watchedGate{name: g.Name, td: td},
+		false) {
+		return
+	}
+	why := ""
+	switch {
+	case g.State == tgt.GateHeld && g.Hold != nil &&
+		g.Hold.Reason == tgt.GateHoldError:
+		why = "held on an error of its base"
+	case g.State == tgt.GateActive && g.Mode.By == tgt.GateModeByDeadline:
+		why = "fails every IO since its hold's deadline"
+	case gateHeldOnNoSpace(g):
+		want, room, known := noSpaceHold(p.req, p.probe, p.nf)
+		switch {
+		case !known:
+		case room:
+			why = "held on no space while every slice's store has room"
+		case !want:
+			why = "held on no space for a store that cannot grow"
+		}
+	}
+	if why != "" {
+		p.redrive("gate "+g.Name, why)
 	}
 }
 
@@ -868,16 +1021,19 @@ func (r *reading) transfers() {
 				lastRow(r.last.GetXferIdToNamespace(), id))
 		case sub == nil:
 			r.absent(ssRow, nqn, "no subsystem",
-				lastRow(r.last.GetXferIdToSubsystem(), id))
+				lastRow(r.last.GetXferIdToSubsystem(), id), true)
 			r.absent(nsRow, nsName, "no namespace",
-				lastRow(r.last.GetXferIdToNamespace(), id))
+				lastRow(r.last.GetXferIdToNamespace(), id), true)
 		default:
 			r.ok(ssRow, nqn, "", pb.ResReason_RES_REASON_NONE)
+			lastSs := lastRow(r.last.GetXferIdToSubsystem(), id)
+			r.listenerGone(nqn, lastSs)
+			r.hostsGone(nqn, sub, xferHosts(p.req, x), lastSs)
 			if hasNamespace(sub, 1, gname) {
 				r.ok(nsRow, nsName, "", pb.ResReason_RES_REASON_NONE)
 			} else {
 				r.absent(nsRow, nsName, "no namespace",
-					lastRow(r.last.GetXferIdToNamespace(), id))
+					lastRow(r.last.GetXferIdToNamespace(), id), true)
 			}
 		}
 		g, known := p.probe.Gate(gname)
@@ -886,9 +1042,12 @@ func (r *reading) transfers() {
 		case !known:
 			r.unknown(gateRow, gname, ListingGates, lastGate)
 		case g == nil:
-			r.absent(gateRow, gname, "no gate", lastGate)
+			r.absent(gateRow, gname, "no gate", lastGate, true)
 		default:
-			r.ok(gateRow, gname, "state "+g.State, pb.ResReason_RES_REASON_NONE)
+			r.ok(gateRow, gname, gateRowDetails(g), pb.ResReason_RES_REASON_NONE)
+			if td := xferOrigin(p.req, x); td != nil {
+				r.gateDue(g, td.GetTdId(), false)
+			}
 			if !p.lost {
 				p.rows.typed(func(info *pb.CntlrInfo) {
 					if info.GetXferIdToGateInfo()[id] == nil {
@@ -907,6 +1066,7 @@ func (r *reading) transfers() {
 // repairs and held legs.
 func (r *reading) stack() {
 	p := r.p
+	r.legDials()
 	for _, l := range legsOf(p.req) {
 		r.leg(l)
 	}
@@ -925,6 +1085,30 @@ func (r *reading) stack() {
 			}
 		})
 	}
+	// The forced starts the made file records as acted, by group: the sp
+	// worker clears a group's mark and raises its forced term from them
+	// (cnagent.md CN60).
+	forced := map[uint64]uint64{}
+	for _, g := range allGroups(p.req) {
+		if t := p.made.ForcedActedTerm(g.grp.GetGrpId()); t > 0 {
+			forced[g.grp.GetGrpId()] = t
+		}
+	}
+	if len(forced) > 0 {
+		p.rows.typed(func(info *pb.CntlrInfo) {
+			if info.GrpIdToForcedTerm == nil {
+				info.GrpIdToForcedTerm = forced
+			}
+		})
+	}
+}
+
+// rebuildsStack says a converge of this cntlr builds a stack object again
+// (reading.absent's rebuild): a primary whose term is neither lost nor
+// deposed; a lost or deposed term builds no stack again.
+func (r *reading) rebuildsStack() bool {
+	p := r.p
+	return p.primary && !p.lost && !p.deposed
 }
 
 // stackRows reads the request's mirrors, slices, volumes and clones' sources
@@ -948,7 +1132,7 @@ func (r *reading) stackRows() map[uint64]*pb.MirrorInfo {
 		case !known:
 			r.unknown(ref, name, ListingMirrors, last)
 		case st == nil:
-			r.absent(ref, name, "no mirror", last)
+			r.absent(ref, name, "no mirror", last, r.rebuildsStack())
 		default:
 			mi := p.mirrorInfoOf(st)
 			mirrors[grpId] = mi
@@ -1015,7 +1199,7 @@ func (r *reading) leg(l legRef) {
 		case !p.legConfirmedByReq(legId):
 			ref.Pending(name, "no fence confirmation of the leg at the term")
 		default:
-			r.absent(ref, name, "no controller", last)
+			r.legGone(l, ref, name, last)
 		}
 	default:
 		state := ""
@@ -1023,6 +1207,92 @@ func (r *reading) leg(l legRef) {
 			state = c.Ctrlrs[0].State
 		}
 		r.ok(ref, name, "state "+state, pb.ResReason_RES_REASON_NONE)
+	}
+}
+
+// legDials dials, in one call of the dial memo (reach), the listener of each
+// leg a read finds with no controller and a converge would attach
+// (legDialAddr), each address once, in a read of a primary that is not
+// deposed: a deposed primary's teardown detached its legs, and no converge
+// attaches them under its term. A read with no such leg dials nothing.
+func (r *reading) legDials() {
+	p := r.p
+	if !p.reading || p.deposed || !p.layers.has(layerLegs) {
+		return
+	}
+	var addrs []string
+	for _, l := range legsOf(p.req) {
+		if a := r.legDialAddr(l); a != "" && !slices.Contains(addrs, a) {
+			addrs = append(addrs, a)
+		}
+	}
+	r.legReach = p.s.reach(p.ctx, addrs, true, nil)
+}
+
+// legDialAddr is the listener a read dials for leg l (cnagent.md CN10), ""
+// when it dials none: the leg is a member or a joining leg, its side is
+// provisioned with an address, the request confirms it at its term, the
+// lineage rule does not hold it, the node lists no controller of it, and its
+// last row is not a failed step's (that row is named as it is).
+func (r *reading) legDialAddr(l legRef) string {
+	p := r.p
+	id := l.leg.GetLegId()
+	sides := l.leg.GetSideList()
+	if l.role == pb.LegRole_LEG_ROLE_LEAVING || len(sides) == 0 ||
+		!sides[0].GetProvisioned() || !p.legConfirmedByReq(id) ||
+		p.st.lastFailed[p.rows.Leg(id).key] {
+		return ""
+	}
+	p.stMu.Lock()
+	held := p.st.held[id] != nil
+	p.stMu.Unlock()
+	if held {
+		return ""
+	}
+	if c, known := p.probe.Ctrlr(p.legCtrl(id)); !known || c != nil {
+		return ""
+	}
+	tr := sides[0].GetNvmeTrConf()
+	if tr.GetTrAddr() == "" || tr.GetTrSvcId() == "" {
+		return ""
+	}
+	return agent.DialAddress(tr)
+}
+
+// legGone writes the row of a leg the request confirms, whose side is
+// provisioned and whose controller the node does not list (cnagent.md
+// CN10). In a read of a primary that is not deposed, for a member or a
+// joining leg whose last row is not a failed step's, the row reads MISSING
+// with what the dial of its listener answered (legDials); when the
+// listener answers, the read names the leg under the re-drive rule (CN63):
+// the converge that follows attaches it, and its leg step puts it back in its
+// mirror. A last row that reads pending is not carried over: a converge that
+// ran while the controller still reconnected wrote it, and carrying it would
+// hide the gone controller. Otherwise the leg is an absent object, as any
+// other: a leaving leg, which its record's abort takes out of the mirror, a
+// deposed primary's, a converge's reading, and a failed attach's row, which
+// is named as it is.
+func (r *reading) legGone(l legRef, ref rowRef, name string,
+	last *pb.ResInfo) {
+	p := r.p
+	if !p.reading || p.deposed || l.role == pb.LegRole_LEG_ROLE_LEAVING ||
+		p.st.lastFailed[ref.key] {
+		r.absent(ref, name, "no controller", last, false)
+		return
+	}
+	addr := r.legDialAddr(l)
+	res, dialled := r.legReach[addr]
+	switch {
+	case addr == "" || !dialled || !res.made:
+		ref.Missing(name, "no controller")
+	case res.ok:
+		ref.Missing(name, "no controller; its disk node answers at "+addr+
+			": the next converge attaches it")
+		p.redrive("leg "+idKey(l.leg.GetLegId()),
+			"no controller and its disk node answers at "+addr)
+	default:
+		ref.Missing(name, "no controller; its disk node does not answer at "+
+			addr)
 	}
 }
 
@@ -1051,7 +1321,7 @@ func (r *reading) slice(id uint64) {
 		case !known:
 			r.unknown(cref, cname, ListingConcats, last)
 		case c == nil:
-			r.absent(cref, cname, "no concat", last)
+			r.absent(cref, cname, "no concat", last, r.rebuildsStack())
 		default:
 			r.ok(cref, cname, fmt.Sprintf("state %s, %d members", c.State,
 				len(c.Members)), pb.ResReason_RES_REASON_NONE)
@@ -1067,7 +1337,7 @@ func (r *reading) slice(id uint64) {
 	case !known:
 		r.unknown(sref, lvs, ListingStores, last)
 	case st == nil:
-		r.absent(sref, lvs, "no store", last)
+		r.absent(sref, lvs, "no store", last, r.rebuildsStack())
 	default:
 		si := storeInfoOf(st)
 		r.ok(sref, lvs, fmt.Sprintf("%d of %d clusters free",
@@ -1104,7 +1374,8 @@ func (r *reading) volume(td *pb.ThinDevice) {
 			continue
 		}
 		if st == nil {
-			r.absent(ref, alias, "the slice's store is not loaded", last)
+			r.absent(ref, alias, "the slice's store is not loaded", last,
+				false)
 			continue
 		}
 		lvols, err := p.probe.Lvols(lvs)
@@ -1127,13 +1398,19 @@ func (r *reading) volume(td *pb.ThinDevice) {
 			// refuses.
 			r.held(ref, alias, "listed, not adopted yet: neither the "+
 				"request nor the made file says it created", last)
+		case lvols[alias] != nil && td.GetOriginTdId() == 0 &&
+			p.volLvolDegraded(alias, lvols[alias]):
+			// A degraded lvol is never OK: step 11's row (volDegradedRow).
+			if !ref.Written() {
+				p.volDegradedRow(ref, tdId, alias, cloneOfTd(p.req, tdId))
+			}
 		case lvols[alias] != nil:
 			r.ok(ref, alias, "", pb.ResReason_RES_REASON_NONE)
 		case td.GetCreated() && !ref.Written():
 			ref.ErrReason(alias, "the volume is created and its store "+
 				"lists no lvol of it", pb.ResReason_RES_REASON_VOLUME_LOST)
 		default:
-			r.absent(ref, alias, "no lvol", last)
+			r.absent(ref, alias, "no lvol", last, false)
 		}
 	}
 	if len(ids) < 2 {
@@ -1151,7 +1428,7 @@ func (r *reading) volume(td *pb.ThinDevice) {
 	case !known:
 		r.unknown(ref, name, ListingStripes, last)
 	case st == nil:
-		r.absent(ref, name, "no stripe", last)
+		r.absent(ref, name, "no stripe", last, r.rebuildsStack())
 	default:
 		r.ok(ref, name, "state "+st.State, pb.ResReason_RES_REASON_NONE)
 	}
@@ -1180,6 +1457,24 @@ func (r *reading) clone(c *pb.Clone) {
 			}
 		})
 	}
+	td := tdOf(p.req, c.GetDstTdId())
+	if td == nil && c.GetDeleting() {
+		// A clone latched for deletion whose volume went: nothing of it
+		// is wanted on the node, and its record goes with the drain.
+		return
+	}
+	if p.layers.has(layerStores) && !ci.GetDetached() {
+		// A refused clone reads the same in a converge and a read.
+		if td != nil {
+			if why := p.cloneRefusal(c, td); why != "" {
+				if !ref.Written() {
+					ref.ErrReason(name, why,
+						pb.ResReason_RES_REASON_CLONE_REFUSED)
+				}
+				return
+			}
+		}
+	}
 	switch {
 	case !p.layers.has(layerStores):
 		// The source stands at every level with stores: the lvol's
@@ -1193,13 +1488,33 @@ func (r *reading) clone(c *pb.Clone) {
 		switch {
 		case !known:
 			r.unknown(ref, name, ListingCtrlrs, last)
+		case ctrl == nil && p.cloneNeedsNoSource(c):
+			// Every slice is detached: the converge that confirms the
+			// detach holds the clone detached (cnagent.md CN52).
+			r.ok(ref, name, "no source needed: no slice reads it",
+				pb.ResReason_RES_REASON_NONE)
 		case ctrl == nil:
-			r.absent(ref, name, "no source controller", last)
+			r.absent(ref, name, "no source controller", last, false)
 		default:
 			// A hydrator's state is the row's as the converge writes it:
-			// its progress, or the source's fault while it backs off.
-			if hs, ok := p.cloneHydrateStatusOf(id); ok && !ref.Written() {
+			// its progress, or the source's fault while it backs off. With
+			// no hydrator (the converge stopped it before a detach that
+			// answered an error, or for the forced detach) a read reports
+			// the last converge's row when it said more than OK, as for an
+			// object the node lacks: the row names the slice and the error
+			// until the next converge (cnagent.md CN30, CN52).
+			hs, running := p.cloneHydrateStatusOf(id)
+			switch {
+			case ref.Written():
+			case running:
 				p.cloneProgress(ref, name, id, hs)
+			case p.reading && last != nil && (last.GetStatus() !=
+				pb.ResStatus_RES_STATUS_OK && last.GetStatus() !=
+				pb.ResStatus_RES_STATUS_MISSING ||
+				last.GetStatus() == pb.ResStatus_RES_STATUS_MISSING &&
+					last.GetReason() == pb.ResReason_RES_REASON_SOURCE_FAULT):
+				ref.set(name, last.GetStatus(), last.GetDetails(),
+					last.GetReason(), p.st.lastFailed[ref.key])
 			}
 			r.ok(ref, name, "", pb.ResReason_RES_REASON_NONE)
 		}
@@ -1266,7 +1581,7 @@ func (r *reading) servedTerm() {
 		return
 	}
 	for _, n := range nsRefs(p.req) {
-		if nsParked(p.req, n.ns) {
+		if p.parkedNs(n.ns) {
 			continue
 		}
 		g, _ := p.probe.Gate(p.gateOf(n))
@@ -1369,7 +1684,9 @@ func (r *reading) stackLeft() {
 // leg (Leg.uuid), zero for neither. The scrub's done epoch is the request
 // epoch of the scrub the mirrors' step saw end while the request asks for
 // it; its mismatching regions are listed for the group whose scrub the
-// request asks for alone.
+// request asks for alone. A fill stopped for want of a readable source
+// names its target leg by its bdev and its source by the leg of its slot,
+// alike.
 func (p *pass) mirrorInfoOf(st *tgt.MirrorStatus) *pb.MirrorInfo {
 	byBdev := map[string]uint64{}
 	byUuid := map[string]uint64{}
@@ -1446,6 +1763,18 @@ func (p *pass) mirrorInfoOf(st *tgt.MirrorStatus) *pb.MirrorInfo {
 	sort.Slice(mi.SlotList, func(i, j int) bool {
 		return mi.SlotList[i].GetSlot() < mi.SlotList[j].GetSlot()
 	})
+	if fs := st.FillStop; fs != nil {
+		mi.FillStop = &pb.MirrorInfo_FillStop{TargetLegId: byBdev[fs.Target],
+			Region: fs.Region, Count: fs.Count}
+		if fs.SourceSlot >= 0 && fs.SourceSlot < len(st.Legs) {
+			l := st.Legs[fs.SourceSlot]
+			id, ok := byBdev[l.Bdev]
+			if !ok && l.UUID != "" {
+				id = byUuid[strings.ToLower(l.UUID)]
+			}
+			mi.FillStop.SourceLegId = id
+		}
+	}
 	return mi
 }
 

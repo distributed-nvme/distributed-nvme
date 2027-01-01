@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 dnv authors
 """Unit tests of dnvlab.faults' pure parts: the nftables rules and commands (the Firewall over a
-recording runner), the bdev RPCs' parameters, the worker's timeline and the agents' (their log
-records read as events and calls), the machines' faults and the wrap file over a stand-in
-World, the hold of a CN agent at an event, and faults_m6's wrap file and DN restart. No
-process, no nft."""
+recording runner) and the counts a listing shows, the bdev RPCs' parameters, the worker's
+timeline and the agents' (their log records read as events and calls), the machines' faults
+and the wrap file over a stand-in World, the hold of a CN agent at an event, and faults_m6's
+wrap file and DN restart. No process, no nft."""
 
 import os
 import subprocess
@@ -36,12 +36,29 @@ class Rec:
         return subprocess.CompletedProcess(argv, rc, 'Error: rc %d' % rc if rc else '')
 
 
+# What `nft list table inet dnvtest` prints for a Firewall that dropped the listener at
+# 127.0.0.11:4420 and the pairs of 127.0.0.11 with ports 4421 and 4422: a counting rule is
+# listed with its counter's packets and bytes in the counter's place.
+LISTING = ('table inet dnvtest {\n'
+           '\tchain input {\n'
+           '\t\ttype filter hook input priority filter - 10; policy accept;\n'
+           '\t\tip daddr 127.0.0.11 tcp dport 4420 drop\n'
+           '\t\tip saddr 127.0.0.11 tcp sport 4420 drop\n'
+           '\t\tip saddr 127.0.0.11 tcp dport 4421 counter packets 37 bytes 2220 drop\n'
+           '\t\tip daddr 127.0.0.11 tcp sport 4421 counter packets 0 bytes 0 drop\n'
+           '\t\tip saddr 127.0.0.11 tcp dport 4422 counter packets 5 bytes 300 drop\n'
+           '\t\tip daddr 127.0.0.11 tcp sport 4422 counter packets 12 bytes 7448 drop\n'
+           '\t}\n'
+           '}\n')
+
+
 class Rules(unittest.TestCase):
     def test_port_and_pair_rules(self):
         self.assertEqual(faults.port_rules(4420), ['tcp dport 4420 drop', 'tcp sport 4420 drop'])
+        # the pair rules count, so that a case tells a rule that matched from one that did not
         self.assertEqual(faults.pair_rules('127.0.0.11', '4421'),
-                         ['ip saddr 127.0.0.11 tcp dport 4421 drop',
-                          'ip daddr 127.0.0.11 tcp sport 4421 drop'])
+                         ['ip saddr 127.0.0.11 tcp dport 4421 counter drop',
+                          'ip daddr 127.0.0.11 tcp sport 4421 counter drop'])
         for bad in ('127.0.0', 'localhost', '127.0.0.256', '1.2.3.4; flush ruleset'):
             with self.assertRaises(ValueError):
                 faults.pair_rules(bad, 4421)
@@ -51,6 +68,31 @@ class Rules(unittest.TestCase):
         self.assertEqual(faults.listener_rules('127.0.0.12', '4430'),
                          ['ip daddr 127.0.0.12 tcp dport 4430 drop',
                           'ip saddr 127.0.0.12 tcp sport 4430 drop'])
+
+    def test_rule_hits(self):
+        out, back = faults.pair_rules('127.0.0.11', 4421)
+        # a counting rule with packets, and one with none
+        self.assertEqual(faults.rule_hits(LISTING, out), 37)
+        self.assertEqual(faults.rule_hits(LISTING, back), 0)
+        self.assertEqual([faults.rule_hits(LISTING, r)
+                          for r in faults.pair_rules('127.0.0.11', 4422)], [5, 12])
+        # a counting rule the listing does not hold (another address, another port)
+        self.assertIsNone(faults.rule_hits(LISTING, faults.pair_rules('127.0.0.12', 4421)[0]))
+        self.assertIsNone(faults.rule_hits(LISTING, faults.pair_rules('127.0.0.11', 4423)[1]))
+        # a rule with no counter, listed or not
+        for r in faults.listener_rules('127.0.0.11', 4420) + faults.port_rules(4420):
+            self.assertIsNone(faults.rule_hits(LISTING, r))
+        # no listing (no table)
+        self.assertIsNone(faults.rule_hits('', out))
+        self.assertIsNone(faults.rule_hits(None, out))
+        # a listing with handles (nft -a) and a rule listed twice: the packets of both lines
+        twice = LISTING.replace('counter packets 37 bytes 2220 drop',
+                                'counter packets 37 bytes 2220 drop # handle 4')
+        twice = twice.replace('\t}\n}', '\t\t%s # handle 9\n\t}\n}'
+                              % out.replace('counter', 'counter packets 3 bytes 180'))
+        self.assertEqual(faults.rule_hits(twice, out), 40)
+        # the listed form of the rule only: a rule that is a prefix of a listed one is not it
+        self.assertIsNone(faults.rule_hits(LISTING, 'ip saddr 127.0.0.11 tcp dport 4421 counter'))
 
     def test_commands(self):
         self.assertEqual(faults.setup_cmds()[0], ['nft', 'add table inet dnvtest'])
@@ -77,6 +119,39 @@ class Rules(unittest.TestCase):
         fw.drop_listener('127.0.0.12', 4430)    # the table is made again after a restore
         self.assertEqual(rec.argv[n + 1][0][1], 'add table inet dnvtest')
         self.assertEqual(fw.rules[-1], 'ip saddr 127.0.0.12 tcp sport 4430 drop')
+
+    def test_firewall_hits(self):
+        rec = Rec()
+        listings = []
+
+        def run(argv, check_rc=True):
+            r = rec(argv, check_rc)
+            if argv[1].startswith('list table'):
+                return subprocess.CompletedProcess(argv, 0, listings.pop(0))
+            return r
+        fw = faults.Firewall(run=run)
+        # no counting rule: nothing, and no listing
+        self.assertEqual(fw.hits(), {})
+        fw.drop_listener('127.0.0.11', 4420)
+        self.assertEqual(fw.hits(), {})
+        self.assertFalse([a for a, _ in rec.argv if a[1].startswith('list table')])
+        fw.drop_pair('127.0.0.11', 4421)
+        fw.drop_pair('127.0.0.11', 4422)
+        fw.drop_pair('127.0.0.11', 4423)
+        n = len(rec.argv)
+        listings.append(LISTING)
+        hits = fw.hits()
+        # one listing for every rule, the table's own
+        self.assertEqual(rec.argv[n:], [(['nft', 'list table inet dnvtest'], False)])
+        p21, p22, p23 = (faults.pair_rules('127.0.0.11', p) for p in (4421, 4422, 4423))
+        # every counting rule, and no other: the listener's rules do not count
+        self.assertEqual(hits, {p21[0]: 37, p21[1]: 0, p22[0]: 5, p22[1]: 12,
+                                p23[0]: None, p23[1]: None})
+        # a table that is not there: every counting rule unlisted
+        rec2 = Rec({'list table': 1})
+        fw2 = faults.Firewall(run=rec2)
+        fw2.drop_pair('127.0.0.11', 4421)
+        self.assertEqual(fw2.hits(), {p21[0]: None, p21[1]: None})
 
     def test_restore_failure_reported(self):
         # no table yet (the first restore of for_world): the failed delete is no problem

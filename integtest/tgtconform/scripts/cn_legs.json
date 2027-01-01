@@ -1,6 +1,6 @@
 {
   "name": "cn_legs",
-  "doc": "A CN agent's legs over NVMe/TCP from the DN-role process of the run: the DN exports a leg and admits the cntlr's host; the CN attaches it with its host NQN and the leg options, reads its controller and the namespace bdev, reads the leg's superblock over the fabric, adds a second path; the DN's fence removes the host (true once no controller remains) and the CN's paths go down, then come back once admitted again; an attach the DN refuses (any error is a row), bdev_nvme_set_options refused with a controller attached (EPERM), and the not-found answers of get and detach (-EINVAL \"does not exist\" for get_controllers).",
+  "doc": "A CN agent's legs over NVMe/TCP from the DN-role process of the run: the DN exports a leg and admits the cntlr's host; the CN attaches it with its host NQN, the leg options, its leg source address and the pool's Fabrics Connect bound, reads its controller, which names that source address, and the namespace bdev, probes the namespace bdev (dnv_tgt_probe_bdev: one block read, the controller's write cache bit), reads the leg's superblock over the fabric, adds a second path from the same source address with the same bound; the DN's fence removes the host (true once no controller remains) and the CN's paths go down, then come back once admitted again; an attach the DN refuses (any error is a row), bdev_nvme_set_options refused with a controller attached (EPERM), and the not-found answers of get and detach (-EINVAL \"does not exist\" for get_controllers).",
   "role": "cn",
   "setup": {"peer": true, "files": [{"name": "side", "size_mib": 17, "on": "dn"}]},
   "steps": [
@@ -70,9 +70,11 @@
         "trsvcid": "${port}",
         "subnqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
         "hostnqn": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:3",
+        "hostaddr": "${addr}",
         "ctrlr_loss_timeout_sec": 30,
         "reconnect_delay_sec": 1,
-        "fast_io_fail_timeout_sec": 0
+        "fast_io_fail_timeout_sec": 0,
+        "fabrics_connect_timeout_us": 2000000
       },
       "expect": {"result": ["dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008n1"]}
     },
@@ -92,6 +94,12 @@
       }
     },
     {
+      "note": "the probe reads the leg's namespace bdev; it reports the controller's VWC bit, which the target sets for the aio bdev behind the namespace",
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008n1"},
+      "expect": {"result": {"ok": true, "write_cache": true}}
+    },
+    {
       "method": "bdev_nvme_get_controllers",
       "params": {"name": "dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008"},
       "expect": {
@@ -109,7 +117,7 @@
                   "trsvcid": "${port}",
                   "subnqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008"
                 },
-                "host": {"nqn": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:3"}
+                "host": {"nqn": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:3", "addr": "${addr}"}
               }
             ]
           }
@@ -192,9 +200,11 @@
         "trsvcid": "${port2}",
         "subnqn": "nqn.2024-01.io.dnv:5:0000000000000001:000000000000000a:0000000000000008",
         "hostnqn": "nqn.2024-01.io.dnv:6:0000000000000001:000000000000000a:0000000000000007:3",
+        "hostaddr": "${addr}",
         "ctrlr_loss_timeout_sec": 30,
         "reconnect_delay_sec": 1,
         "fast_io_fail_timeout_sec": 0,
+        "fabrics_connect_timeout_us": 2000000,
         "multipath": "multipath"
       },
       "expect": {"result": ["dnv-0000000000000001-00000000000000c1-c9-000000000000000a-0000000000000008n1"]}

@@ -40,10 +40,10 @@ const (
 //
 // It checks the token first (checkSpRev) and takes a pool that is not being
 // deleted (loadSpConfAnyLevel) and a group its slice still holds (loadGrp).
-// The leg must be one a forced start may be given (forcedStartNamable): a
-// leg of the group or the new leg of its open repair or migration; and the
-// forced record must be one, its term not zero. The confirmation rides to
-// every cntlr in the group's slice, so the write raises SpRev.
+// The leg must be a leg of the group or the new leg of its open repair or
+// migration (grpLegNamable); and the forced record must be one, its term not
+// zero. The confirmation rides to every cntlr in the group's slice, so the
+// write raises SpRev.
 func ConfirmLegWipe(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -79,7 +79,7 @@ func ConfirmLegWipe(
 		if forcedTerm == 0 {
 			return fail(opConfirmLegWipe, "no forced record")
 		}
-		namable, _, err := forcedStartNamable(
+		namable, _, err := grpLegNamable(
 			s, opConfirmLegWipe, cid, conf, grp, legId)
 		if err != nil {
 			return err

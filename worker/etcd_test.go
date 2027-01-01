@@ -469,7 +469,7 @@ func TestReactionRepairOpsThroughModel(t *testing.T) {
 	}
 	newLegId := loadRepair(repName).GetNewLegList()[0].GetLegId()
 	finished, err := ops.finishRepair(
-		ctx, cid, shard, spId, spName, repName, cc,
+		ctx, cid, shard, spId, spName, repName, repId, cc,
 	)
 	if err != nil {
 		t.Fatalf("finishRepair: %v", err)

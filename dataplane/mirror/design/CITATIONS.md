@@ -89,6 +89,9 @@ another SPDK release.
 | `spdk-26.09/lib/jsonrpc/jsonrpc_server_tcp.c:273` | "size_t recv_avail = SPDK_JSONRPC_RECV_BUF_SIZE - conn->recv_len;" | A connection receives into that fixed buffer, so a request must fit in it |
 | `spdk-26.09/lib/nvme/nvme.c:316` | "} while (rc == -EAGAIN);" | The admin wait loops |
 | `spdk-26.09/lib/nvme/nvme_fabric.c:146` | "rc = nvme_wait_for_adminq_completion(ctrlr, status, false);" | A fabrics property read waits synchronously |
+| `spdk-26.09/lib/nvme/nvme_fabric.c:569-572` | "if (ctrlr->opts.fabrics_connect_timeout_us > 0) {" | A Fabrics Connect is bounded only by a non-zero fabrics_connect_timeout_us |
+| `spdk-26.09/lib/nvme/nvme_internal.h:224-230` | "#define NVME_FABRIC_CONNECT_COMMAND_TIMEOUT 500000" | The default Connect bound: none under DEBUG, 500 ms otherwise |
+| `spdk-26.09/lib/nvme/nvme_tcp.c:2543-2552` | "rc = nvme_parse_addr(&src_addr, family," | The source address is parsed in the destination's family |
 | `spdk-26.09/lib/nvmf/ctrlr.c:171-172` | "due to keep alive timeout." | Keep-alive drops a silent host |
 | `spdk-26.09/lib/nvmf/ctrlr.c:4169` | "Command not aborted" | An SPDK target without abort support refuses aborts |
 | `spdk-26.09/lib/nvmf/ctrlr.c:464` | "rsp->status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;" | A refused duplicate-host Connect |
@@ -110,6 +113,7 @@ another SPDK release.
 | `spdk-26.09/lib/nvmf/subsystem.c:3012-3016` | "if (tmp_ctrlr->listener == ctrlr->listener &&" | Duplicate-host check: same listener and Host ID |
 | `spdk-26.09/lib/nvmf/subsystem.c:3049` | "TAILQ_REMOVE(&subsystem->ctrlrs, ctrlr, link);" | Where a controller leaves the list |
 | `spdk-26.09/lib/sock/sock.c:408` | "AI_NUMERICHOST;" | Addresses are resolved as numeric only |
+| `spdk-26.09/lib/sock/sock.c:578` | "rc = bind(fd, src_ai->ai_addr, src_ai->ai_addrlen);" | A client socket is bound to its source address before it connects |
 | `spdk-26.09/module/bdev/error/vbdev_error.c:174-176` | "spdk_bdev_io_complete(spdk_bdev_io_from_ctx(error_io), SPDK_BDEV_IO_STATUS_ABORTED);" | The error bdev aborts held IO on reset |
 | `spdk-26.09/module/bdev/error/vbdev_error.c:399` | "error_io->corruption_buf, 0, error_io->corruption_buf_size" | The error bdev writes its corrupted buffer at offset 0 of its base |
 | `spdk-26.09/module/bdev/lvol/vbdev_lvol.c:152` | "vbdev_lvs_unload(lvs_bdev->lvs, NULL, NULL);" | A store is unloaded when its base bdev is removed |
@@ -138,6 +142,7 @@ another SPDK release.
 | `spdk-26.09/module/bdev/raid/concat.c:42` | "raid_bdev_io_complete(raid_io, SPDK_BDEV_IO_STATUS_FAILED);" | Concat flattens member errors |
 | `spdk-26.09/module/event/subsystems/nvmf/nvmf_rpc.c:155` | "offsetof(struct spdk_nvmf_tgt_conf, opts.dup_host_policy)" | nvmf_set_config takes the policy |
 | `spdk-26.09/module/event/subsystems/nvmf/nvmf_rpc.c:180` | "rpc_nvmf_set_config, SPDK_RPC_STARTUP)" | at startup only |
+| `spdk-26.09/schema/schema.yaml:2070-2072` | "- name: fabrics_connect_timeout_us" | Per-controller Fabrics Connect bound, in microseconds |
 | `spdk-26.09/schema/schema.yaml:2080-2082` | "- name: ctrlr_loss_timeout_sec" | Per-controller loss timeout |
 | `spdk-26.09/schema/schema.yaml:2083-2085` | "- name: reconnect_delay_sec" | Per-controller reconnect delay |
 | `spdk-26.09/test/external_code/hello_world/Makefile:41` | "-Wl,--whole-archive,-Bstatic -lpassthru_external $(SPDK_DPDK_LIB)" | Static module linked whole |

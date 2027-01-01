@@ -20,14 +20,25 @@
 #                      module and an explicit list of SPDK libraries (no bdev
 #                      module besides nvme, aio and the fork's lvol); its
 #                      audit (scripts/nm-audit.sh product) runs on the way
-#   make unit-run      build and run the fork's three, the mirror's seven and
+#   make unit-run      build and run the fork's three, the mirror's nine and
 #                      the other modules' unit tests; fails on any failure;
 #                      prints a summary table
-#   make check         after "all": portability, citations, generated-header
-#                      checksum, guard, nm audit and product audit (each with
-#                      a negative control); one of them: make check-portable,
-#                      check-citations, check-header, check-guard,
+#   make check         after "all": portability, citations, the mirror's
+#                      model, generated-header checksum, third-party notices,
+#                      guard, nm audit and product audit (the model, the guard
+#                      and the audits each with a negative control); one of
+#                      them: make check-portable, check-citations,
+#                      check-model, check-header, check-notices, check-guard,
 #                      check-audit, check-product
+#   make check-model   the mirror's model (mirror/design/model/sbmodel.py) on
+#                      the three configurations that finish below its state
+#                      limit, and the mutant any-start, which it must catch;
+#                      needs Python 3 alone, no SPDK tree
+#   make notices       writes THIRD_PARTY_NOTICES, the tracked notices of the
+#                      code dnv_tgt links statically, from SPDK_DIR's license
+#                      files and the copyright notices of the product's
+#                      SPDK and DPDK sources (scripts/gen-notices.sh); the
+#                      one goal that writes a tracked file
 #   make lint-rpc      SPDK's RPC lints over the fork's schema, CLI, RPC code
 #   make mutants       BUILD_DIR/mutants/dnv_tgt_<name>, one per module mutant
 #   make mutant-hydrate-race  the hydrate-race mutant: blob_ut against a patched
@@ -143,13 +154,14 @@ $(error run "make $(filter $(DNV_CLEAN_GOALS),$(MAKECMDGOALS))" on its own, then
 endif
 endif
 
-# Goals of this file that need no SPDK tree (pb, agents, pyunit: below). With
-# only these on the command line, or these and mk/dnv.mk's own such goals
-# (DNV_NO_SPDK_GOALS there), the tree is not checked, so that the Python unit
-# tests run on a machine without SPDK.
+# Goals of this file that need no SPDK tree (pb, agents, pyunit: below;
+# check-model). With only these on the command line, or these and
+# mk/dnv.mk's own such goals (DNV_NO_SPDK_GOALS there), the tree is not
+# checked, so that the Python unit tests and the mirror's model run on a
+# machine without SPDK.
 DNV_PY_GOALS := pb agents pyunit
 ifneq ($(MAKECMDGOALS),)
-ifeq ($(filter-out $(DNV_PY_GOALS) clean distclean clean-mutants help check-portable,$(MAKECMDGOALS)),)
+ifeq ($(filter-out $(DNV_PY_GOALS) clean distclean clean-mutants help check-portable check-model,$(MAKECMDGOALS)),)
 DNV_SKIP_SPDK_CHECK := 1
 endif
 endif
@@ -305,7 +317,7 @@ $(eval $(call dnv_flags_rule,$(FLAGS_DIR)/app.ldflags,$(CC) $(DNV_LDFLAGS) $(FOR
 # ----------------------------------------------------------------- goals
 
 .PHONY: all gen forklib module app product spdk-progs fork-unit mirror-unit unit unit-run \
-	check-app check-product check stage stage-nofork clean distclean help
+	check-app check-product check notices stage stage-nofork clean distclean help
 
 APP_STAMP := $(AUDIT_DIR)/dnv_tgt.ok
 
@@ -357,10 +369,10 @@ endif
 # (matched without regard to case: fill_ut prints "ALL OK"; mk/unit-run.sh).
 # A program without an entry only has to pass. Change a number only when tests were
 # added or removed on purpose.
-UNIT_EXPECT_blob_ut := 996
-UNIT_EXPECT_lvol_ut := 58
+UNIT_EXPECT_blob_ut := 1021
+UNIT_EXPECT_lvol_ut := 59
 UNIT_EXPECT_vbdev_lvol_ut := 65
-UNIT_EXPECT_format_ut := 25
+UNIT_EXPECT_format_ut := 32
 UNIT_EXPECT_io_ut := 16
 UNIT_EXPECT_concurrency_ut := 13
 UNIT_EXPECT_dnvtest_ut := 12
@@ -370,14 +382,25 @@ UNIT_EXPECT_dnvtest_ut := 12
 UNIT_EXPECT_lease_ut := 13
 UNIT_EXPECT_owner_ut := ok
 UNIT_EXPECT_fill_ut := ok
+# The create on SPDK's bdev layer (mirror/module/dnv_mirror_core.c): the
+# zeroing of the data area's start, natively and emulated, a leg that fails
+# it, and a create refused before its writes.
+UNIT_EXPECT_core_ut := 4
+# dnv_tgt_probe_bdev (app/dnv_tgt/dnv_tgt_probe.c, built in mirror/test/unit):
+# the result, the refused params, no bdev, a failed read, a timeout and the
+# late completion, a second call while a read is in flight, the io-wait
+# queue, the shutdown answer.
+UNIT_EXPECT_tgt_probe_ut := 8
 # dnv_concat (concat/design/DESIGN.md 10): the eight io cases and the nine
 # control cases (rows 2 and 9-15, and the RPCs).
 UNIT_EXPECT_concat_io_ut := 8
 UNIT_EXPECT_concat_ctl_ut := 9
-# dnv_gate (gate/design/DESIGN.md 11): rows 1-10 with 5a (the lease flag's
-# "not serving") and rows 11-23.
-UNIT_EXPECT_gate_io_ut := 13
-UNIT_EXPECT_gate_ctl_ut := 13
+# dnv_gate (gate/design/DESIGN.md 11): rows 1-10 with 5a, 5b, 5c (the lease
+# flag's "not serving", the lease's expiry, the lease at completion), 24
+# (the hold on no-space) and 27 (a hold message sent again), and rows 11-23
+# with 25 (gates that share a base) and 26 (no allocation in a transition).
+UNIT_EXPECT_gate_io_ut := 15
+UNIT_EXPECT_gate_ctl_ut := 15
 # dnv_stripe (stripe/design/DESIGN.md 12): rows 1-11 and rows 12-17.
 UNIT_EXPECT_stripe_io_ut := 11
 UNIT_EXPECT_stripe_ctl_ut := 6
@@ -606,7 +629,7 @@ CHECK_PRODUCT_RPCS := rpc_framework_start_init rpc_framework_wait_init rpc_frame
 # their modules: every RPC of the app itself (an rpc_dnv_tgt_ name; the audit
 # counts them) and the modules' RPCs that the agents need by name. Both builds
 # carry them (check-app).
-CHECK_PRODUCT_DNV_RPCS := rpc_dnv_tgt_get_info rpc_dnv_mirror_read_superblock
+CHECK_PRODUCT_DNV_RPCS := rpc_dnv_tgt_get_info rpc_dnv_tgt_probe_bdev rpc_dnv_mirror_read_superblock
 CHECK_PRODUCT_ABSENT_RPCS := rpc_dnvtest_ rpc_bdev_raid_ rpc_bdev_error_ rpc_bdev_delay_ rpc_bdev_split_ \
 	rpc_bdev_null_ rpc_bdev_passthru_ rpc_bdev_malloc_ rpc_bdev_ftl_ rpc_bdev_zone_block_ rpc_bdev_kvmalloc_ \
 	rpc_accel_error_ rpc_ioat_ rpc_ae4dma_ rpc_keyring_file_ rpc_keyring_linux_
@@ -675,13 +698,14 @@ check-product: product app
 
 # ---------------------------------------------------------------- checks
 #
-# make check: the static checks (README.md, sections 3 and 7), after a build,
-# one after the other. Each part is also a target of its own (check-portable,
-# check-citations, check-header, check-guard, check-audit, check-product,
-# above). A check that could pass by seeing nothing has a negative control.
+# make check: the static checks (README.md, section 3), after a build, one
+# after the other. Each part is also a target of its own (check-portable,
+# check-citations, check-model, check-header, check-notices, check-guard,
+# check-audit, check-product, above). A check that could pass by seeing
+# nothing has a negative control.
 
 CHECK_DIR := $(BUILD_DIR)/check
-CHECK_PARTS := check-portable check-citations check-header check-guard check-audit check-product
+CHECK_PARTS := check-portable check-citations check-model check-header check-notices check-guard check-audit check-product
 .PHONY: $(CHECK_PARTS)
 
 define dnv_check_portable
@@ -710,11 +734,70 @@ define dnv_check_citations
 	done
 endef
 
+# The mirror's model (mirror/design/model/README.md) on the configurations
+# that finish below its default state limit, which stays: a change that
+# blows a state space up ends at the limit with no " ok: " line and fails
+# here. A design run exits 1 on a violation; a mutant run exits 0 and prints
+# VIOLATION when it catches the mutant, which the negative control reads.
+define dnv_check_model
+	@echo "== mirror model: the superblock and start rules"
+	$(Q)mkdir -p '$(CHECK_DIR)' && cd '$(DNV_ROOT)/mirror/design/model' && \
+	for c in two-legs-takeovers one-leg-replaced two-legs-one-replaced; do \
+		python3 -B sbmodel.py --config $$c > '$(CHECK_DIR)'/model-$$c.log 2>&1 \
+			|| { cat '$(CHECK_DIR)'/model-$$c.log; exit 1; }; \
+		grep -q ' ok: ' '$(CHECK_DIR)'/model-$$c.log \
+			|| { cat '$(CHECK_DIR)'/model-$$c.log; echo "error: the model did not finish $$c"; exit 1; }; \
+		tail -n 1 '$(CHECK_DIR)'/model-$$c.log; \
+	done
+	@echo "== mirror model, negative control: the mutant any-start must be caught"
+	$(Q)mkdir -p '$(CHECK_DIR)' && cd '$(DNV_ROOT)/mirror/design/model' && \
+	python3 -B sbmodel.py --config two-legs --mutant any-start \
+		> '$(CHECK_DIR)'/model-mutant.log 2>&1; \
+	if grep -q 'VIOLATION' '$(CHECK_DIR)'/model-mutant.log; then \
+		echo "the model catches it, as it must"; \
+	else cat '$(CHECK_DIR)'/model-mutant.log; \
+		echo "error: the model did not catch the mutant any-start"; exit 1; fi
+endef
+
 define dnv_check_header
 	@echo "== generated RPC header: regenerated, SHA-256 against RPC_AUTOGEN_SHA256"
 	$(call fork_gen_header,$(CHECK_DIR)/gen/rpc_autogen.h)
 	$(Q)cmp '$(CHECK_DIR)/gen/rpc_autogen.h' '$(GEN_HDR)' && \
 		echo "$(call dnv_rel,$(GEN_HDR)): SHA-256 $(RPC_AUTOGEN_SHA256), regenerated identically"
+endef
+
+# THIRD_PARTY_NOTICES: the notices of the code dnv_tgt links statically (SPDK
+# with the fork, SPDK's DPDK, ISA-L), which the repository's release copies
+# into its archive (README.md, section 11). It is tracked, since a release
+# build has no SPDK tree; scripts/gen-notices.sh prints it from SPDK_DIR's
+# license files and from the copyright notices of the sources of the
+# product's SPDK libraries (PRODUCT_SPDK_LIBS) and DPDK libraries
+# (PRODUCT_DPDK_LIBS, which SPDK's build gives). make notices writes it;
+# check-notices prints it again into CHECK_DIR and fails when the tracked
+# file differs, or when the system libraries of the link (APP_SYS_LIBS, the
+# product's too) hold a static archive besides ISA-L's libisal.a, whose
+# notices the file would lack.
+NOTICES := $(DNV_ROOT)/THIRD_PARTY_NOTICES
+GEN_NOTICES := $(DNV_ROOT)/scripts/gen-notices.sh
+# Recursive: pkg-config runs only when a notices recipe runs.
+GEN_NOTICES_ARGS = '$(SPDK_DIR)' '$(PRODUCT_SPDK_LIBS)' \
+	'$(patsubst -lrte_%,%,$(filter -lrte_%,$(PRODUCT_DPDK_LIBS)))'
+
+define dnv_check_notices
+	@echo "== third-party notices: $(call dnv_rel,$(NOTICES)) against $(call dnv_rel,$(SPDK_DIR)), and the link's static archives"
+	@mkdir -p '$(CHECK_DIR)'
+	$(Q)'$(GEN_NOTICES)' $(GEN_NOTICES_ARGS) > '$(CHECK_DIR)/THIRD_PARTY_NOTICES'
+	$(Q)if cmp -s '$(CHECK_DIR)/THIRD_PARTY_NOTICES' '$(NOTICES)'; then \
+		echo "$(call dnv_rel,$(NOTICES)): regenerated identically"; \
+	else diff -u '$(NOTICES)' '$(CHECK_DIR)/THIRD_PARTY_NOTICES' | head -n 40; \
+		echo "error: $(call dnv_rel,$(NOTICES)) differs from what $(call dnv_rel,$(SPDK_DIR)) gives; run make notices and commit the file"; \
+		exit 1; fi
+	$(Q)libs='$(APP_SYS_LIBS)'; \
+	[ -n "$$libs" ] || { echo "error: pkg-config gives no system libraries for the link (spdk_syslibs)"; exit 1; }; \
+	static=; bad=; for w in $$libs; do case "$$w" in *.a) static="$$static $${w##*/}"; \
+		[ "$${w##*/}" = libisal.a ] || bad="$$bad $$w";; esac; done; \
+	if [ -n "$$bad" ]; then echo "error: the link takes a static archive whose notices $(call dnv_rel,$(NOTICES)) lacks:$$bad"; exit 1; fi; \
+	echo "static archives of the link besides SPDK's and DPDK's:$${static:- none}; the notices cover them"
 endef
 
 define dnv_check_guard
@@ -750,7 +833,9 @@ endef
 check: all
 	$(dnv_check_portable)
 	$(dnv_check_citations)
+	$(dnv_check_model)
 	$(dnv_check_header)
+	$(dnv_check_notices)
 	$(dnv_check_guard)
 	$(dnv_check_audit)
 	$(dnv_check_product)
@@ -760,8 +845,17 @@ check-portable:
 	$(dnv_check_portable)
 check-citations:
 	$(dnv_check_citations)
+check-model:
+	$(dnv_check_model)
 check-header: $(GEN_HDR)
 	$(dnv_check_header)
+check-notices:
+	$(dnv_check_notices)
+notices:
+	@mkdir -p '$(CHECK_DIR)'
+	$(Q)'$(GEN_NOTICES)' $(GEN_NOTICES_ARGS) > '$(CHECK_DIR)/THIRD_PARTY_NOTICES.new'
+	$(Q)cp '$(CHECK_DIR)/THIRD_PARTY_NOTICES.new' '$(NOTICES)'
+	@echo "wrote $(call dnv_rel,$(NOTICES)) from $(call dnv_rel,$(SPDK_DIR))"
 check-guard: all
 	$(dnv_check_guard)
 check-audit: all

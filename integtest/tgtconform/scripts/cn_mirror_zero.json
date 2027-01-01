@@ -1,0 +1,124 @@
+{
+  "name": "cn_mirror_zero",
+  "doc": "A mirror's create zeroes the start of its data area on every leg before its first superblock: a store made on array A over a leg, unloaded and A stopped; a create of array B over that leg without wipe is refused with EEXIST naming wipe and writes nothing (A starts again and its store loads); the create of B with wipe zeroes the head, so a load of B finds no store (EILSEQ), which is what lets the CN agent create a new slice's store whatever the legs held.",
+  "role": "cn",
+  "setup": {
+    "files": [
+      {"name": "leg0", "size_mib": 17}
+    ]
+  },
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg0", "filename": "${file.leg0}", "block_size": 4096},
+      "expect": {"result": "leg0"}
+    },
+    {
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000001",
+        "legs": ["leg0"],
+        "region_size": 1048576,
+        "term": 1,
+        "lease_group": "dnv-0000000000000001-0000000000000010",
+        "uuid": "5d0c4a2e-8b1f-4c3d-9e6a-7f2b1c0d3e4a",
+        "size": 16777216
+      },
+      "expect": {"result": {"state": "running", "size": 16777216}}
+    },
+    {
+      "note": "a store on array A",
+      "method": "bdev_lvol_create_lvstore",
+      "params": {
+        "bdev_name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000001",
+        "lvs_name": "dnv-0000000000000001-0000000000000010-0000000000000001",
+        "cluster_sz": 1048576,
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000010-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_stop",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "array B over a leg that holds A's superblock, without wipe: refused before any write",
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000002",
+        "legs": ["leg0"],
+        "region_size": 1048576,
+        "term": 3,
+        "lease_group": "dnv-0000000000000001-0000000000000010",
+        "uuid": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+        "size": 16777216
+      },
+      "expect": {"error": {"errno": "EEXIST", "contains": "pass wipe"}}
+    },
+    {
+      "note": "the refusal wrote nothing: A starts and its store loads",
+      "method": "dnv_mirror_start",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000001",
+        "legs": ["leg0"],
+        "term": 2,
+        "lease_group": "dnv-0000000000000001-0000000000000010",
+        "uuid": "5d0c4a2e-8b1f-4c3d-9e6a-7f2b1c0d3e4a"
+      },
+      "expect": {"result": {"state": "running", "term": 2, "clean_start": true}}
+    },
+    {
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000001"},
+      "expect": {"result": {"name": "dnv-0000000000000001-0000000000000010-0000000000000001"}}
+    },
+    {
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000010-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_stop",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "array B with wipe: its create zeroes the start of the data area first",
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000002",
+        "legs": ["leg0"],
+        "region_size": 1048576,
+        "term": 3,
+        "lease_group": "dnv-0000000000000001-0000000000000010",
+        "uuid": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+        "size": 16777216,
+        "wipe": true
+      },
+      "expect": {"result": {"state": "running", "uuid": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"}}
+    },
+    {
+      "note": "A's store is not found over B: no valid store",
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000002"},
+      "expect": {"error": {"code": -84, "errno": "EILSEQ"}}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000002"},
+      "expect": {"result": true}
+    }
+  ],
+  "cleanup": [
+    {"method": "bdev_lvol_unload_lvstore", "params": {"lvs_name": "dnv-0000000000000001-0000000000000010-0000000000000001", "abandon": true}},
+    {"method": "dnv_mirror_delete", "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000001"}},
+    {"method": "dnv_mirror_delete", "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000010-0000000000000002"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg0"}}
+  ]
+}

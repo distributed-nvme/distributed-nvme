@@ -1019,21 +1019,30 @@ cntlr_host_nqn() { # <sp_id> <cntlr_id> <term>
 cn_dir_of() { printf 'cn%d' $((${1##*:} - CN_PORT_BASE)); }
 dn_dir_of() { printf 'dn%d' $((${1##*:} - DN_PORT_BASE)); }
 
+# SENT_CLONES is a jq filter of a `workerctl get-sp` read: the clones the
+# worker sends every cntlr of the pool (dnv-worker.md CLD5, RW16) — each one
+# not latched, and a latched one, flagged `deleting`, while the pool holds its
+# destination thin device or the read lacks a thin device td_name_list names.
+SENT_CLONES='[.tds[] | .td_id] as $tdIds
+	| (($tdIds | length) != (.sp_conf.td_name_list | length)) as $tdsShort
+	| [.clones[] | select((.deleting | not) or $tdsShort
+		or (.dst_td_id as $d | any($tdIds[]; . == $d)))]'
+
 # plant_cntlrs writes the state of the fake behind every cntlr of <sp>: the
 # request a worker sends the cntlr at <revision> (dnv-worker.md, Integration
 # test plan, The fake agent, `fakeagent`), since no worker runs here — the
-# pool's stored layout, volumes, subsystems, clones not latched, transfers,
-# repairs and migrations, the cntlr's own record and the pool's term, the
-# primary's primary_revision. The primary's request also carries every side
-# provisioned and every leg — each group's and each repair's and
-# migration's new leg — confirmed at the term for the primary's host NQN, as
-# the fence round leaves them (architecture.md, Failover), so that its fake
-# reports the stack built: every leg attached, every mirror running at the
-# term with each new leg filling, each slice's store up with its typed
-# fields, the term served. A standby's request carries no confirmation, and
-# its fake reports no leg and no mirror. <filter>, a jq filter, rewrites the
-# primary's request last. Each controller node's state holds the one cntlr
-# of the pool it carries, and nothing else.
+# pool's stored layout, volumes, subsystems, the clones the worker sends
+# (SENT_CLONES), transfers, repairs and migrations, the cntlr's own record and
+# the pool's term, the primary's primary_revision. The primary's request also
+# carries every side provisioned and every leg — each group's and each
+# repair's and migration's new leg — confirmed at the term for the primary's
+# host NQN, as the fence round leaves them (architecture.md, Failover), so
+# that its fake reports the stack built: every leg attached, every mirror
+# running at the term with each new leg filling, each slice's store up with
+# its typed fields, the term served. A standby's request carries no
+# confirmation, and its fake reports no leg and no mirror. <filter>, a jq
+# filter, rewrites the primary's request last. Each controller node's state
+# holds the one cntlr of the pool it carries, and nothing else.
 plant_cntlrs() { # <sp> <revision> [<jq filter of the primary's request>]
 	local sp=$1 rev=$2 filter=${3:-.} json reps spId term entry key addr
 	local cntlrId cnId req
@@ -1074,7 +1083,7 @@ plant_cntlrs() { # <sp> <revision> [<jq filter of the primary's request>]
 			   sp_level: .sp_conf.sp_level, cntlr: .cntlrs[$key],
 			   id_to_slice: $slices, td_list: [.tds[]],
 			   nqn_to_subsystem: .subsystems,
-			   clone_list: [.clones[] | select(.deleting | not)],
+			   clone_list: ('"$SENT_CLONES"'),
 			   xfer_list: [.xfers[]],
 			   name_to_repair: $repairs, name_to_migration: $migrs,
 			   term: $term,
@@ -3205,10 +3214,34 @@ EOF
 		--rev "$SP_REV" --name m1
 	assert_field "$SMOKE_OUT" '.message | test("is whole")' "true" \
 		"m1: the refused cancel says the migration is whole"
+	# The finish frees the old leg's side, so with a primary it is taken
+	# only on the primary's report of the group's mirror at the pool's
+	# revision: when the mirror runs, the new leg healthy and no slot of the
+	# old leg (architecture.md, Migrations). The primary's fake, planted
+	# with the request of the pool's revision, reports the mirror running
+	# with m1's new leg filling, and the finish is refused with nothing
+	# written; a slot lever then makes the new leg healthy, which ends the
+	# replace: the old leg leaves the mirror, and the finish is taken.
+	local mPrimary mPrimaryId mPrimaryDir
+	mPrimary=$(sp_primary_cntlr sp0)
+	mPrimaryId=${mPrimary%% *}
+	mPrimaryDir=$(cn_dir_of "${mPrimary##* }")
+	plant_cntlrs sp0 "$SP_REV"
+	assert_no_write "finish-migr of a move the primary's mirror does not show whole" \
+		smoke_gwx_out FAILED_PRECONDITION finish-migr --sp sp0 \
+		--rev "$SP_REV" --name m1
+	assert_field "$SMOKE_OUT" \
+		'.message | test("the finish would free a leg the mirror uses")' "true" \
+		"m1: the refused finish names the leg the mirror uses"
+	set_behavior "$mPrimaryDir" <<EOF
+{"objects":{"cntlr $spId:$mPrimaryId":{"mirrors":{"$dataGrp":{"slots":{
+  "$newLeg":{"state":"HEALTHY"}}}}}}}
+EOF
 	dnBefore=$(smoke_dn_ledgers)
 	out=$(gw finish-migr --sp sp0 --rev "$SP_REV" --name m1)
 	refresh_rev sp0
 	assert_field "$out" '.migr_id' "$migrId" "finish-migr reply migr_id"
+	reset_cn_fakes
 	assert_eq "$(smoke_grp_leg_ids sp0 "$dataGrp" | sed -n 1p)" "$newLeg" \
 		"the new leg took the moved leg's position in leg_list"
 	assert_eq "$(smoke_jq "$(sp_json sp0)" '
@@ -3234,6 +3267,54 @@ EOF
 	done
 	assert_eq "$(smoke_dn_free_sum)" "$((4 * DN_EXTENTS - poolCost))" \
 		"Σ DN free is unchanged by a completed migration"
+	# The forced cancel (architecture.md, Migrations, CancelMigration): a
+	# migration that copies while its group's mirror does not run is ended
+	# at once, its new leg's side freed with no word from the mirror. The
+	# cntlrs are planted again at the pool's revision, since m1's finish
+	# reset the fakes: the primary's fake reports the group's mirror
+	# running, and the forced cancel is refused with nothing written; a
+	# mirrors lever then has it report no mirror of the group, and the
+	# forced cancel ends m2, giving its new side back in one bump of its
+	# disk node, with the loss in its reply.
+	local m2Side m2Id m2Dst
+	m2Side=$(sp_side_id sp0 data 0 1)
+	dnBefore=$(smoke_dn_ledgers)
+	out=$(gw create-migr --sp sp0 --rev "$SP_REV" --name m2 --src-side "$m2Side")
+	refresh_rev sp0
+	m2Id=$(jq_of "$out" '.migr_id')
+	m2Dst=$(jq_of "$(smoke_jq "$(sp_json sp0)" '.migrs.m2 | @json')" \
+		'.new_leg.side_list[0].addr_port')
+	smoke_check_dn_moves "$dnBefore" "$m2Dst" "-$grpExt" 1 1 \
+		"after create-migr m2"
+	plant_cntlrs sp0 "$SP_REV"
+	assert_field "$(gw get-migr --sp sp0 --name m2)" '.mirror.state' \
+		"MIRROR_STATE_RUNNING" "m2: the primary's fake reports the group's mirror running"
+	assert_no_write "the forced cancel of m2 while the group's mirror runs" \
+		smoke_gwx_out FAILED_PRECONDITION cancel-migr --sp sp0 \
+		--rev "$SP_REV" --name m2 --force
+	assert_field "$SMOKE_OUT" '.message | test("cancel without force")' \
+		"true" "m2: the refused forced cancel names the cancel without force"
+	set_behavior "$mPrimaryDir" <<EOF
+{"objects":{"cntlr $spId:$mPrimaryId":{"mirrors":{"$dataGrp":{"state":"NONE"}}}}}
+EOF
+	assert_field "$(gw get-migr --sp sp0 --name m2)" '.mirror == null' \
+		"true" "m2: the primary's fake reports no mirror of the group"
+	dnBefore=$(smoke_dn_ledgers)
+	spRevBefore=$SP_REV
+	out=$(gw cancel-migr --sp sp0 --rev "$SP_REV" --name m2 --force)
+	refresh_rev sp0
+	assert_field "$out" '.migr_id' "$m2Id" "the forced cancel's reply migr_id"
+	assert_field "$out" \
+		'.loss | startswith("the new leg may hold the only whole copy of the group: the primary reports the mirror of group ")' \
+		"true" "m2: the forced cancel's loss states the risk and the reading"
+	assert_eq "$SP_REV" "$((spRevBefore + 1))" \
+		"the forced cancel bumps SpRev exactly once"
+	assert_eq "$(key_count migration)" "0" "migration keys after the forced cancel"
+	assert_eq "$(smoke_jq "$(sp_json sp0)" '.sp_conf.migr_name_list | length')" \
+		"0" "sp0 migr_name_list after the forced cancel"
+	smoke_check_dn_moves "$dnBefore" "$m2Dst" "$grpExt" -1 1 \
+		"after the forced cancel of m2"
+	reset_cn_fakes
 
 	# -------------------------------------------------------------------
 	stage 15 "repairs: create, abort and cancel; create, start and finish"
@@ -3413,6 +3494,18 @@ EOF
 		--rev "$SP_REV" --name r1
 	assert_field "$SMOKE_OUT" '.message | test("does not show the replace whole")' \
 		"true" "the refused finish names the replace"
+	# A report of an older revision may describe the mirror from before the
+	# pool's last change, so it proves nothing at the pool's revision: the
+	# finish is refused naming both revisions (architecture.md, Repairs),
+	# and taken again once the primary reports the pool's revision.
+	plant_cntlrs sp0 "$((SP_REV - 1))"
+	assert_no_write "finish-repair on a report older than the pool" \
+		smoke_gwx_out FAILED_PRECONDITION finish-repair --sp sp0 \
+		--rev "$SP_REV" --name r1
+	assert_field "$SMOKE_OUT" \
+		".message | test(\"is of revision $((SP_REV - 1)), below the pool's $SP_REV\")" \
+		"true" "the refused finish names the report's and the pool's revisions"
+	plant_cntlrs sp0 "$SP_REV"
 	# A slot lever makes the new leg healthy, which ends the replace: the
 	# bad leg leaves the mirror, and the finish is taken.
 	set_behavior "$primaryDir" <<EOF
@@ -3996,8 +4089,24 @@ EOF
 	assert_eq "$(smoke_jq "$(sp_json sp0)" '.sp_conf.td_name_list | length')" \
 		"0" "sp0 td_name_list after both deletes"
 	assert_eq "$(key_count thin_device)" "0" "thin_device keys"
-	local sliceId latchRev drainOut
+	local sliceId latchRev drainOut m3Side m3Addr
 	sliceId=$(sp_first_slice sp0)
+	# A migration is no list of the delete's precondition: the drain deletes
+	# it with the pool and gives its new leg's side back (dnv-worker.md
+	# SPD16). m3 is left COPYING, the state a migration whose group's mirror
+	# cannot run keeps for ever.
+	m3Side=$(sp_side_id sp0 data 0 0)
+	dnBefore=$(smoke_dn_ledgers)
+	out=$(gw create-migr --sp sp0 --rev "$SP_REV" --name m3 --src-side "$m3Side")
+	refresh_rev sp0
+	m3Addr=$(jq_of "$(smoke_jq "$(sp_json sp0)" '.migrs.m3 | @json')" \
+		'.new_leg.side_list[0].addr_port')
+	smoke_check_dn_moves "$dnBefore" "$m3Addr" \
+		"-$(smoke_grp_field sp0 "$(sp_grp_id sp0 data 0)" ext_cnt)" 1 1 \
+		"after create-migr m3"
+	assert_eq "$(key_count migration)" "1" "migration keys before the latch"
+	assert_field "$(smoke_jq "$(sp_json sp0)" '.migrs.m3 | @json')" '.state' \
+		"MIGR_STATE_COPYING" "m3 copies at the latch"
 	out=$(gw delete-sp --sp sp0 --rev "$SP_REV")
 	assert_field "$out" '.sp_id' "$spId" "delete-sp reply sp_id"
 	# gateway.md, Storage pools and GrowSlice (SPD4): delete-sp LATCHES and
@@ -4036,8 +4145,10 @@ EOF
 	drainOut=$(wctl drain-sp --sp sp0)
 	assert_field "$drainOut" '.sp_id' "$(printf '%016x' "$spId")" \
 		"drain-sp echoes the sp_id"
-	assert_eq "$(jq_of "$drainOut" '.steps')" "$((2 + SP_SLICE_CNT))" \
-		"the drain took D1 + one batch per slice + D3"
+	assert_eq "$(jq_of "$drainOut" '.steps')" "$((3 + SP_SLICE_CNT))" \
+		"the drain took D1 + the migration batch + one batch per slice + D3"
+	assert_eq "$(jq_of "$drainOut" '.migr_cnt')" "1" \
+		"the drain deleted m3"
 	assert_eq "$(jq_of "$drainOut" '.slice_cnt')" "$SP_SLICE_CNT" \
 		"the drain emptied every slice"
 	assert_eq "$(jq_of "$drainOut" '.sp_deleted')" "true" \
@@ -4051,6 +4162,7 @@ EOF
 	assert_eq "$(key_count sp_id_to_name)" "0" "sp_id_to_name keys"
 	assert_eq "$(key_count cntlr)" "0" "cntlr keys after the drain"
 	assert_eq "$(key_count slice)" "0" "slice keys after the drain"
+	assert_eq "$(key_count migration)" "0" "migration keys after the drain"
 	global=$(raw_key "$DNV_PREFIX sp_global $cidHex")
 	assert_eq "$(jq_of "$global" '.shard_bucket | add')" "0" \
 		"SpGlobal Σbucket after the drain"
@@ -4122,8 +4234,8 @@ EOF
 # would hold, since no worker runs to send it one, and the check is read
 # back. First the agent holds sp0 at its stored revision: the pool is the
 # same. Then it holds sp0 one revision ahead, over the stored layout (its
-# slices and the clones that are not latched, as the worker sends them; sp0
-# has no open repair and no migration by then),
+# slices and the clones the worker sends, SENT_CLONES; sp0 has no open
+# repair and no migration by then),
 # with t0, a thin device the store lacks and not t1, and a cntlr of a pool
 # the store does not have: sp0 is older, its lost thin device listed, and
 # t1 listed as coming back; the other pool is new, its subsystem's NQN
@@ -4181,7 +4293,7 @@ EOF
         "cntlr_pointer":{"sp_id":"$spId","cntlr_id":"$cntlrId"},
         "revision":"$((SP_REV + 1))","cntlr":{"primary":true},
         "id_to_slice":$(smoke_jq "$sp" '.slices'),
-        "clone_list":$(smoke_jq "$sp" '[.clones[] | select(.deleting | not)]'),
+        "clone_list":$(smoke_jq "$sp" "$SENT_CLONES"),
         "td_list":[{"td_id":"$t0Id","size":"$TD_SIZE"},
                    {"td_id":"999999","size":"$TD_SIZE"}],
         "nqn_to_subsystem":$sss}},
@@ -4696,7 +4808,7 @@ case_parallel() {
 	# Teardown in reverse dependency order, each wave with tokens refetched
 	# after the previous one. The order is forced by the RPCs themselves:
 	# DeleteSubsystem refuses while a namespace is left, DeleteThinDevice
-	# while it backs a namespace, and DeleteStoragePool while ANY of the five
+	# while it backs a namespace, and DeleteStoragePool while ANY of the four
 	# name lists is non-empty — which is what makes ten OK delete-sp at the
 	# end a proof that all thirty earlier deletes landed, on all ten SPs.
 	wave=""
@@ -5441,6 +5553,34 @@ faults_validation_battery() { # <the cluster's stored cntlr_interval>
 	gwx INVALID_ARGUMENT create-td --sp sp0 --rev "$SP_REV" \
 		--name tbad --size 1000
 
+	# A volume with no origin is at most what its pool can ever hold:
+	# slice_cnt x max_data_groups x the data size of the first slice's first
+	# data group (architecture.md, Thin devices), which for the suite's pools
+	# is SP_SLICE_CNT x (MAX_GROWABLE_SIZE - MD_SIZE), model's geometry. The
+	# premise is read from sp0's records first. One volume quantum above the
+	# ceiling, the store cluster over the suite's one slice, is a whole
+	# number of quanta, so only the ceiling can refuse it, and its message
+	# says so; the check runs in the transaction, before the id minter.
+	[ "$SP_SLICE_CNT" -eq 1 ] ||
+		die "the ceiling's probe takes one slice's store cluster as the" \
+			"volume quantum, and SP_SLICE_CNT is $SP_SLICE_CNT"
+	local spOut groups dataSize ceiling
+	spOut=$(sp_json sp0)
+	groups=$(jq_of "$spOut" '.sp_conf.bdev_conf.store_conf.max_data_groups')
+	dataSize=$(jq_of "$spOut" \
+		'.slices | to_entries[0].value.data_grp_list[0].data_size')
+	is_num "$groups" "sp0's max_data_groups"
+	is_num "$dataSize" "sp0's first data group's data_size"
+	assert_eq "$(jq_of "$spOut" '.sp_conf.bdev_conf.store_conf.cluster_size')" \
+		"$DEFAULT_CLUSTER" "sp0's store cluster, the one-slice volume quantum"
+	ceiling=$((SP_SLICE_CNT * (MAX_GROWABLE_SIZE - MD_SIZE)))
+	assert_eq "$((SP_SLICE_CNT * groups * dataSize))" "$ceiling" \
+		"sp0's volume ceiling: slice_cnt x max_data_groups x data_size"
+	faults_gwx_out INVALID_ARGUMENT create-td --sp sp0 --rev "$SP_REV" \
+		--name tbig --size "$((ceiling + DEFAULT_CLUSTER))"
+	assert_field "$FAULTS_OUT" '.message | test("can ever hold")' "true" \
+		"create-td one volume quantum above sp0's ceiling: the ceiling refuses it"
+
 	# A grow names the extents of the data group it appends, never none
 	# (architecture.md, GrowSlice).
 	gwx INVALID_ARGUMENT grow-slice --sp sp0 --rev "$SP_REV" \
@@ -5461,9 +5601,11 @@ faults_validation_battery() { # <the cluster's stored cntlr_interval>
 	# unit off a power of two and one past its bound, a stripe unit whose row
 	# over the pool's slices passes MaxNvmeTcpCmdBytes, a leg count past its
 	# bound, and lease timers that break the timer rule (the leg deadline
-	# not below the lease). The pool requests are the test-time shape
-	# otherwise, as the bdev rules run after the cntlr, slice and
-	# init_ext_cnt bounds.
+	# not below the lease; a lease below its floor and a margin above its
+	# ceiling, each with all four timers named, so that the request itself
+	# is judged before any read, and every relation kept). The pool requests
+	# are the test-time shape otherwise, as the bdev rules run after the
+	# cntlr, slice and init_ext_cnt bounds.
 	gwx INVALID_ARGUMENT create-cluster --name itgwext \
 		--extent-size 100000000
 	gwx INVALID_ARGUMENT create-cluster --name itgwext \
@@ -5486,6 +5628,21 @@ faults_validation_battery() { # <the cluster's stored cntlr_interval>
 		# shellcheck disable=SC2086
 		gwx INVALID_ARGUMENT create-sp --sp spbdev --cntlr-cnt "$SP_CNTLR_CNT" \
 			--slice-cnt "$SP_SLICE_CNT" --init-ext-cnt "$SP_INIT_EXT" $bad
+	done
+	local timers want
+	for timers in \
+		"--lease-ms 999 --deadline-ms 500 --margin-ms 1000 --hold-ms 10000|the lease 999 ms is outside" \
+		"--lease-ms 4000 --deadline-ms 2000 --margin-ms 60001 --hold-ms 10000|the margin 60001 ms is above"; do
+		want=${timers#*|}
+		timers=${timers%%|*}
+		# Word-split on purpose: the entry's first part is a flag list.
+		# shellcheck disable=SC2086
+		faults_gwx_out INVALID_ARGUMENT create-sp --sp spbdev \
+			--cntlr-cnt "$SP_CNTLR_CNT" --slice-cnt "$SP_SLICE_CNT" \
+			--init-ext-cnt "$SP_INIT_EXT" $timers
+		assert_field "$FAULTS_OUT" \
+			".message | contains(\"breaks the timer rule: $want\")" "true" \
+			"create-sp $timers: refused by its own end, the one problem named"
 	done
 	gwx INVALID_ARGUMENT create-sp --sp spbdev --cntlr-cnt "$SP_CNTLR_CNT" \
 		--slice-cnt "$((MAX_NVME_TCP_CMD_BYTES / DEFAULT_STRIPE * 2))" \
@@ -5707,8 +5864,9 @@ EOF
 	wctl set-epoch leg --sp sp0 --slice "$slice" --id "$leg" --clear \
 		>/dev/null
 
-	# A slice store whose load fails, which the primary reports as an
-	# ERROR row with its reason: one row of the store.
+	# A slice store whose base holds no valid store (or holds a store of
+	# another name), which the primary reports as an ERROR row with its
+	# reason: one row of the store.
 	set_behavior "$dir" <<EOF
 {"objects":{"cntlr $spId:$cntlrId":{"rows":{
   "slice_id_to_store.$slice":{"status":"ERROR","reason":"STORE_LOAD_FAILED",
@@ -5720,8 +5878,9 @@ EOF
 	assert_field "$rows" '.[0].reason' "RES_REASON_STORE_LOAD_FAILED" \
 		"the row carries the store row's reason"
 	assert_field "$rows" '.[0].slice_id' "$slice" "the row names the slice"
-	# A slice store with no free cluster, whose writes that need one fail at
-	# once with Capacity Exceeded: a stores lever uses every cluster.
+	# A slice store with no free cluster, whose writes that need one wait for
+	# a grow for the pool's gate hold, then fail with Capacity Exceeded: a
+	# stores lever uses every cluster.
 	set_behavior "$dir" <<EOF
 {"objects":{"cntlr $spId:$cntlrId":{"stores":{"$slice":{
   "used_clusters":$((DN_EXTENTS * EXTENT_SIZE / DEFAULT_CLUSTER))}}}}}
@@ -5730,7 +5889,7 @@ EOF
 	assert_eq "$(jq_of "$rows" 'length')" "1" "a full store gives one row"
 	assert_field "$rows" '.[0].slice_id' "$slice" "the row names the slice"
 	assert_field "$rows" '.[0].text | test("Capacity Exceeded")' "true" \
-		"the row says a write that needs a cluster fails at once"
+		"the row says a write that needs a cluster waits for a grow, then fails"
 
 	# The primary's agent hangs: one UNKNOWN row, and the read ends within
 	# the status read's agent budget (StatusAgentTimeout), well inside the
@@ -5948,6 +6107,30 @@ case_faults() {
 		"space: the controller nodes' free bytes"
 	assert_field "$space" '.dn_charged_bytes' "0" "space: no disk byte charged"
 	assert_field "$space" '.pool_cnt' "0" "space: no pool"
+	# The read with no --max-data-groups sizes the metadata group for the
+	# cluster's stored max_data_groups and echoes it; one for pools of 16
+	# data groups echoes 16, and its metadata group, never smaller, leaves
+	# the largest first data group no larger, while the placeable bytes,
+	# which no max_data_groups enters while a first data group fits, stay.
+	local storedGroups space16
+	storedGroups=$(jq_of "$(raw_key "$(cluster_key)")" \
+		'.bdev_conf.store_conf.max_data_groups')
+	is_num "$storedGroups" "the cluster's stored max_data_groups"
+	assert_field "$space" '.max_data_groups' "$storedGroups" \
+		"space: the cluster's max_data_groups echoed"
+	out=$(gw get-cluster-capacity --leg-cnt "$DEFAULT_LEGS" \
+		--cntlr-cnt "$SP_CNTLR_CNT" --slice-cnt "$SP_SLICE_CNT" \
+		--max-data-groups 16)
+	space16=$(jq_of "$out" '.space')
+	assert_field "$space16" '.max_data_groups' "16" \
+		"space at 16 data groups: max_data_groups echoed"
+	assert_eq "$(jq_of "$space16" \
+		".largest_init_ext_cnt | tonumber <= $(jq_of "$space" \
+			'.largest_init_ext_cnt')")" "true" \
+		"space at 16 data groups: the largest first data group is at most the default read's"
+	assert_field "$space16" '.placeable_bytes' \
+		"$(jq_of "$space" '.placeable_bytes')" \
+		"space at 16 data groups: the placeable bytes stay"
 	make_sp sp0
 	verify_sp sp0
 	assert_eq "$SP_REV" "1" "sp0: SpRev is 1 after create-sp"
@@ -6172,8 +6355,9 @@ case_faults() {
 		gwx FAILED_PRECONDITION delete-dn --addr "$dnAddr" --rev "$dnRev" \
 		--force
 
-	# An SP that still holds tds, nqns, clones, xfers or migrs (gateway.md,
-	# Storage pools and GrowSlice).
+	# An SP that still holds tds, nqns, clones or xfers, the four name lists
+	# (gateway.md, Storage pools and GrowSlice); a migration is no list of
+	# the precondition, since the drain deletes it with the pool.
 	assert_no_write "delete-sp while it still holds objects" \
 		gwx FAILED_PRECONDITION delete-sp --sp sp0 --rev "$SP_REV"
 
@@ -6464,11 +6648,31 @@ EOF
 		"r0: the new leg is in its group"
 	dataLeg=$repLeg
 
-	# --- FinishMigration needs no report: the sp worker writes the
-	# migration's WHOLE state only from the primary's report of the replace
-	# (architecture.md, Migrations). The suite plays it, and the finish
-	# puts m0's new leg in the moved leg's place and frees the moved side.
+	# --- FinishMigration reads the primary's report too: the sp worker
+	# writes the migration's WHOLE state from the primary's report of the
+	# replace, and the finish, which frees the moved side, takes it only
+	# while the primary's report at the pool's revision shows the group's
+	# mirror running with the new leg healthy and no slot of the old leg
+	# (architecture.md, Migrations). The suite plays WHOLE; the primary's
+	# fake, planted with the request of the pool's revision, reports the
+	# new leg filling, and the finish is refused with nothing written; a
+	# slot lever then makes the new leg healthy, which ends the replace,
+	# and the finish puts m0's new leg in the moved leg's place and frees
+	# the moved side.
 	play_migr_state sp0 m0 whole
+	local migrLeg
+	migrLeg=$(jq_of "$(gw get-migr --sp sp0 --name m0)" '.migr.new_leg.leg_id')
+	plant_cntlrs sp0 "$SP_REV"
+	assert_no_write "finish-migr of a move the primary's mirror does not show whole" \
+		faults_gwx_out FAILED_PRECONDITION finish-migr --sp sp0 \
+		--rev "$SP_REV" --name m0
+	assert_field "$FAULTS_OUT" \
+		'.message | test("the finish would free a leg the mirror uses")' "true" \
+		"m0: the refused finish names the leg the mirror uses"
+	set_behavior "$cnDir" <<EOF
+{"objects":{"cntlr $spId:$cntlrId":{"mirrors":{"$metaGrp":{"slots":{
+  "$migrLeg":{"state":"HEALTHY"}}}}}}}
+EOF
 	out=$(gw finish-migr --sp sp0 --rev "$SP_REV" --name m0)
 	assert_field "$out" '.migr_id' "$migrId" "finish-migr returns m0's id"
 	refresh_rev sp0

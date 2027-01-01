@@ -823,6 +823,33 @@ func TestSetCntlrErrEpoch(t *testing.T) {
 	wantPrecondition(t, err, opSetCntlrErrEpoch)
 }
 
+// TestSetCntlrErrEpochNeverPredatesThePrimaryEpoch pins the floor of the
+// health write (dnv-worker.md HL10): an epoch older than the record's
+// primary_epoch is set as the primary_epoch, one at or after it as given,
+// and a clear is a clear.
+func TestSetCntlrErrEpochNeverPredatesThePrimaryEpoch(t *testing.T) {
+	env := newOpsEnv(t)
+	const primaryEpoch = uint64(5000)
+	env.setPrimaryEpoch(opsCntlrA, primaryEpoch)
+	set := func(epoch uint64, want uint64) {
+		t.Helper()
+		if err := SetCntlrErrEpoch(
+			env.ctx, env.cli, env.cid, opsSpId, opsCntlrA, epoch, false,
+		); err != nil {
+			t.Fatalf("SetCntlrErrEpoch(%d): %v", epoch, err)
+		}
+		if got := env.cntlr(opsCntlrA).GetErrEpoch(); got != want {
+			t.Fatalf("SetCntlrErrEpoch(%d): err_epoch %d, want %d", epoch,
+				got, want)
+		}
+	}
+	set(primaryEpoch-100, primaryEpoch)
+	set(0, 0)
+	set(primaryEpoch, primaryEpoch)
+	set(0, 0)
+	set(primaryEpoch+7, primaryEpoch+7)
+}
+
 // TestSetCntlrErrEpochSettle pins the settle half of the op (HL2): the flag
 // is cleared only by settle = true with a zero epoch, in the same STM as the
 // err_epoch clear, and a call that changes nothing writes nothing.
@@ -2881,4 +2908,107 @@ func TestReplaceCntlrPassesOverRefusingStandbys(t *testing.T) {
 	if !env.cntlr(newId).GetPrimary() {
 		t.Fatal("the replacement of the primary is not primary")
 	}
+}
+
+// opsPrimaryEpoch is the clock the tests pass to an op that makes a cntlr
+// the primary, which writes it as the cntlr's primary_epoch.
+const opsPrimaryEpoch = uint64(1000 + common.DefaultCntlrUnhealthy)
+
+// setPrimaryEpoch stamps one cntlr's primary_epoch directly, bypassing the
+// ops.
+func (e *opsEnv) setPrimaryEpoch(cntlrId uint64, epoch uint64) {
+	cntlr := e.cntlr(cntlrId)
+	cntlr.PrimaryEpoch = epoch
+	mustPut(e.t, e.cli, CntlrKey(e.cid, opsSpId, cntlrId), cntlr)
+}
+
+// TestPrimaryEpochIsWrittenWithEveryNewTerm pins the writers of
+// Cntlr.primary_epoch (dnv-worker.md HL10): every op that asks a cntlr to
+// start serving as the primary under a new term writes its now there — a
+// failover, a planned handover, a new term of the same primary, a forced
+// start, a replacement created as the primary — and the cntlr that leaves
+// the role keeps none; a standby's replacement gets none.
+func TestPrimaryEpochIsWrittenWithEveryNewTerm(t *testing.T) {
+	const old = uint64(17)
+	now := opsPrimaryEpoch
+	wantEpochs := func(t *testing.T, env *opsEnv, want map[uint64]uint64) {
+		t.Helper()
+		for id, epoch := range want {
+			if got := env.cntlr(id).GetPrimaryEpoch(); got != epoch {
+				t.Errorf("cntlr %d primary_epoch %d, want %d", id, got, epoch)
+			}
+		}
+	}
+	t.Run("failover", func(t *testing.T) {
+		env := newOpsEnv(t)
+		env.setPrimaryEpoch(opsCntlrA, old)
+		env.setCntlrErr(opsCntlrA, 1000)
+		if err := FailoverPassingOver(env.ctx, env.cli, env.cid, opsShard,
+			opsSpId, opsSpName, opsCntlrA, opsCntlrB, now, nil); err != nil {
+			t.Fatalf("FailoverPassingOver: %v", err)
+		}
+		wantEpochs(t, env, map[uint64]uint64{opsCntlrA: 0, opsCntlrB: now})
+	})
+	t.Run("handover", func(t *testing.T) {
+		env := newOpsEnv(t)
+		env.setPrimaryEpoch(opsCntlrA, old)
+		env.setCntlrDisabled(opsCntlrA, true)
+		if err := HandOver(env.ctx, env.cli, env.cid, opsShard, opsSpId,
+			opsSpName, opsCntlrA, opsCntlrB, now, nil); err != nil {
+			t.Fatalf("HandOver: %v", err)
+		}
+		wantEpochs(t, env, map[uint64]uint64{opsCntlrA: 0, opsCntlrB: now})
+	})
+	t.Run("repromote", func(t *testing.T) {
+		env := newOpsEnv(t)
+		env.setPrimaryEpoch(opsCntlrA, old)
+		env.setCntlrErr(opsCntlrA, 1000)
+		env.setCntlrErr(opsCntlrB, 1000)
+		if _, err := RepromotePrimary(env.ctx, env.cli, env.cid, opsShard,
+			opsSpId, opsSpName, opsCntlrA, now, nil); err != nil {
+			t.Fatalf("RepromotePrimary: %v", err)
+		}
+		wantEpochs(t, env, map[uint64]uint64{opsCntlrA: now, opsCntlrB: 0})
+	})
+	t.Run("forced start", func(t *testing.T) {
+		env := newOpsEnv(t)
+		env.setPrimaryEpoch(opsCntlrA, old)
+		if _, _, err := ForceStartGroup(env.ctx, env.cli, env.cid, opsShard,
+			opsSpId, opsSpName, noExpectRev, opsSliceId, opsDataGrpId,
+			opsDataLegA, nil, false, nil, now); err != nil {
+			t.Fatalf("ForceStartGroup: %v", err)
+		}
+		wantEpochs(t, env, map[uint64]uint64{opsCntlrA: now, opsCntlrB: 0})
+		// A cancel promotes nothing and leaves the epoch as it is.
+		if _, _, err := ForceStartGroup(env.ctx, env.cli, env.cid, opsShard,
+			opsSpId, opsSpName, noExpectRev, opsSliceId, opsDataGrpId, 0,
+			nil, true, nil, now+50); err != nil {
+			t.Fatalf("the cancel: %v", err)
+		}
+		wantEpochs(t, env, map[uint64]uint64{opsCntlrA: now})
+	})
+	t.Run("replacement as the primary", func(t *testing.T) {
+		env := newOpsEnv(t)
+		env.setPrimaryEpoch(opsCntlrA, old)
+		env.setCntlrErr(opsCntlrA, 1000)
+		survivors := []string{env.cntlr(opsCntlrB).GetAddrPort()}
+		newId, err := ReplaceCntlrPassingOver(env.ctx, env.cli, env.cid,
+			opsShard, opsSpId, opsSpName, opsCntlrA, env.cnCand(opsCnC),
+			survivors, true, now, []uint64{opsCntlrB})
+		if err != nil {
+			t.Fatalf("ReplaceCntlrPassingOver: %v", err)
+		}
+		wantEpochs(t, env, map[uint64]uint64{newId: now, opsCntlrB: 0})
+	})
+	t.Run("replacement of a standby", func(t *testing.T) {
+		env := newOpsEnv(t)
+		env.setCntlrErr(opsCntlrB, 1000)
+		newId, err := ReplaceCntlr(env.ctx, env.cli, env.cid, opsShard,
+			opsSpId, opsSpName, opsCntlrB, env.cnCand(opsCnC),
+			[]string{opsCnA}, false, now)
+		if err != nil {
+			t.Fatalf("ReplaceCntlr: %v", err)
+		}
+		wantEpochs(t, env, map[uint64]uint64{newId: 0, opsCntlrA: 0})
+	})
 }

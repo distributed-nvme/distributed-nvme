@@ -81,8 +81,9 @@ func TestSyncupSideIdempotent(t *testing.T) {
 
 // The side provisioning protocol on the dn: a side's request before the
 // worker's flip makes its lvol, reports it ready and exports nothing; the
-// flipped request exports it. A first request that comes already flipped,
-// as after a lost local store, makes and exports the side in one pass.
+// flipped request exports it. A first request that comes already flipped
+// over no lvol is the side row's error sideLvolMissing: the lvol is made
+// only before the flip, and nothing is exported.
 func TestSideProvisioningProtocol(t *testing.T) {
 	h := newHarness(t, harnessOpts{})
 	h.addSides(1, 2)
@@ -97,9 +98,168 @@ func TestSideProvisioningProtocol(t *testing.T) {
 		t.Errorf("after the flip: %v", side)
 	}
 	side = h.syncupSide(h.sideReq(2, true, 0, 1), 0).GetSideInfo()
-	if !side.GetReady() || side.GetExportInfo().GetStatus() !=
-		pb.ResStatus_RES_STATUS_OK || h.sub(2) == nil {
-		t.Errorf("a first request already flipped: %v", side)
+	lvolMissing(t, "a first request already flipped", side)
+	if h.sub(2) != nil || slices.Contains(h.lvols(),
+		h.ids().sideLvol(testSp, sideId(2))) {
+		t.Errorf("a first request already flipped made its side: %v, %v",
+			h.sub(2), h.lvols())
+	}
+}
+
+// lvolMissing fails the test unless info is a provisioned side's info
+// without its lvol: the side row the error sideLvolMissing, not ready, the
+// export row PENDING.
+func lvolMissing(t *testing.T, what string, info *pb.SideInfo) {
+	t.Helper()
+	if row := info.GetSideInfo(); row.GetStatus() !=
+		pb.ResStatus_RES_STATUS_ERROR || row.GetDetails() != sideLvolMissing ||
+		info.GetReady() || info.GetExportInfo().GetStatus() !=
+		pb.ResStatus_RES_STATUS_PENDING {
+		t.Errorf("%s: %v", what, info)
+	}
+}
+
+// A provisioned side whose lvol is gone is the side row's error and is never
+// made again: a SyncupSide and a read answer the error, not ready, the export
+// waiting, with code zero, since a re-sent syncup cannot cure it; nothing is
+// made. The side goes once its disk node's request drops it.
+func TestAProvisionedSideWithoutItsLvolIsAnErrorRow(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, harnessOpts{})
+	h.ready(1, 1)
+	if err := h.opts.Tgt.NvmfDeleteSubsystem(ctx,
+		h.ids().legNqn(testSp, legId(1))); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.opts.Tgt.BdevLvolDelete(ctx,
+		h.ids().sideAlias(testSp, sideId(1))); err != nil {
+		t.Fatal(err)
+	}
+	mark := h.callMark()
+	for _, what := range []string{"a syncup", "a second syncup"} {
+		reply := h.syncupSide(h.sideReq(1, true, 0, 1), 0)
+		lvolMissing(t, what, reply.GetSideInfo())
+		got := h.readSide(1)
+		if code := got.GetAgentReply().GetCode(); code != 0 {
+			t.Errorf("a read after %s: code %d (%s)", what, code,
+				got.GetAgentReply().GetDetails())
+		}
+		lvolMissing(t, "a read after "+what, got.GetSideInfo())
+	}
+	if m := h.mutationsSince(mark); slices.Contains(m,
+		tgt.MethodBdevLvolCreate) || slices.Contains(m,
+		tgt.MethodNvmfCreateSubsystem) || h.sub(1) != nil ||
+		len(h.lvols()) != 0 {
+		t.Errorf("a provisioned side without its lvol made %v", m)
+	}
+	h.dropSide(1)
+	h.syncupDn(true, 0)
+	if h.srv.getSide(h.skey(1)) != nil ||
+		slices.Contains(h.storeFiles(), h.sideFileName(1)) {
+		t.Error("the side the disk node's request dropped stays")
+	}
+}
+
+// The row of a provisioned side without its lvol ends once an lvol of its
+// name is listed, as a store load that ran on past its call's bound lists
+// each lvol once it opened it: the adoption rule judges the lvol, the read
+// names the export the side lacks, and the re-sent syncup builds it.
+func TestAnLvolListedAgainEndsTheMissingRow(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, harnessOpts{})
+	h.ready(1, 1)
+	if err := h.opts.Tgt.NvmfDeleteSubsystem(ctx,
+		h.ids().legNqn(testSp, legId(1))); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.opts.Tgt.BdevLvolDelete(ctx,
+		h.ids().sideAlias(testSp, sideId(1))); err != nil {
+		t.Fatal(err)
+	}
+	lvolMissing(t, "a syncup", h.syncupSide(h.sideReq(1, true, 0, 1),
+		0).GetSideInfo())
+	if _, err := h.opts.Tgt.BdevLvolCreate(ctx, tgt.BdevLvolCreateParams{
+		LvolName:  h.ids().sideLvol(testSp, sideId(1)),
+		SizeInMib: testExtent >> 20, LvsName: h.ids().storeName(),
+		ClearMethod: tgt.ClearMethodNone}); err != nil {
+		t.Fatal(err)
+	}
+	got := h.readSide(1)
+	if got.GetAgentReply().GetCode() != common.ReplyCodeLeftover ||
+		rowStatus(got.GetSideInfo().GetSideInfo()) !=
+			pb.ResStatus_RES_STATUS_OK || !got.GetSideInfo().GetReady() ||
+		rowStatus(got.GetSideInfo().GetExportInfo()) !=
+			pb.ResStatus_RES_STATUS_MISSING {
+		t.Errorf("a read once the lvol is listed again: %v", got)
+	}
+	h.syncupSide(h.sideReq(1, true, 0, 1), 0)
+	if got := h.readSide(1); got.GetAgentReply().GetCode() != 0 ||
+		h.sub(1) == nil {
+		t.Errorf("the read after the re-send: %v", got)
+	}
+}
+
+// A side the node never held whose first request comes provisioned, as an
+// etcd restore brings back a side whose delete freed its lvol, is the same
+// error: nothing is made.
+func TestAFirstRequestAlreadyProvisionedMakesNothing(t *testing.T) {
+	h := newHarness(t, harnessOpts{})
+	h.addSides(1)
+	h.syncupDn(false, 0)
+	mark := h.callMark()
+	reply := h.syncupSide(h.sideReq(1, true, 0, 1), 0)
+	lvolMissing(t, "a first request provisioned", reply.GetSideInfo())
+	got := h.readSide(1)
+	if code := got.GetAgentReply().GetCode(); code != 0 {
+		t.Errorf("a read: code %d (%s)", code, got.GetAgentReply().GetDetails())
+	}
+	lvolMissing(t, "a read", got.GetSideInfo())
+	if m := h.mutationsSince(mark); slices.Contains(m,
+		tgt.MethodBdevLvolCreate) || slices.Contains(m,
+		tgt.MethodNvmfCreateSubsystem) || h.sub(1) != nil ||
+		len(h.lvols()) != 0 {
+		t.Errorf("a first request provisioned made %v", m)
+	}
+}
+
+// While the disk node's store is not loaded, a provisioned side's row is the
+// store's own error, never sideLvolMissing; once the disk node's syncup
+// loads the store, the side reads OK and no lvol was made.
+func TestAStoreNotLoadedKeepsItsOwnSideRow(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, harnessOpts{})
+	h.ready(1, 1)
+	if err := h.opts.Tgt.BdevLvolUnloadLvstore(ctx,
+		tgt.BdevLvolUnloadLvstoreParams{LvsName: h.ids().storeName()}); err != nil {
+		t.Fatal(err)
+	}
+	mark := h.callMark()
+	side := h.syncupSide(h.sideReq(1, true, 0, 1), 0).GetSideInfo()
+	if row := side.GetSideInfo(); row.GetStatus() !=
+		pb.ResStatus_RES_STATUS_ERROR ||
+		!strings.Contains(row.GetDetails(), "is not loaded") ||
+		row.GetDetails() == sideLvolMissing || side.GetReady() {
+		t.Errorf("a side of a store not loaded: %v", side)
+	}
+	if row := h.readSide(1).GetSideInfo().GetSideInfo(); !strings.Contains(
+		row.GetDetails(), "is not loaded") {
+		t.Errorf("a read of a side of a store not loaded: %v", row)
+	}
+	h.syncupDn(true, 0)
+	side = h.syncupSide(h.sideReq(1, true, 0, 1), 0).GetSideInfo()
+	if !side.GetReady() || rowStatus(side.GetSideInfo()) !=
+		pb.ResStatus_RES_STATUS_OK || rowStatus(side.GetExportInfo()) !=
+		pb.ResStatus_RES_STATUS_OK {
+		t.Errorf("after the store's load: %v", side)
+	}
+	if got := h.readSide(1); got.GetAgentReply().GetCode() != 0 ||
+		rowStatus(got.GetSideInfo().GetSideInfo()) !=
+			pb.ResStatus_RES_STATUS_OK {
+		t.Errorf("a read after the store's load: %v", got)
+	}
+	if m := h.mutationsSince(mark); slices.Contains(m,
+		tgt.MethodBdevLvolCreate) {
+		t.Errorf("an lvol was made: %v", m)
 	}
 }
 
@@ -338,7 +498,7 @@ func TestAStartOnAnOlderDnListRemovesNothing(t *testing.T) {
 	h.addSides(1)
 	h.syncupDn(false, 0)
 	older := proto.Clone(h.dnReq).(*pb.SyncupDnRequest)
-	h.syncupSide(h.sideReq(1, true, 0, 1), 0)
+	h.ready(1, 1)
 	h.shutdown()
 	for _, name := range h.storeFiles() {
 		if strings.HasPrefix(name, "side-") || strings.HasPrefix(name,

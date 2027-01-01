@@ -12,9 +12,11 @@ import (
 
 // ClusterSpaceOf is the space answer of architecture.md, Clusters,
 // GetClusterCapacity: what pools of legCnt legs a group, cntlrCnt cntlrs and
-// sliceCnt slices can still place, computed from a cluster's disk node and
-// controller node records, its stored conf and its pool count. The counts
-// arrive resolved, each at least one, and cc has passed
+// sliceCnt slices, each slice holding at most maxDataGroups data groups, can
+// still place, computed from a cluster's disk node and controller node
+// records, its stored conf and its pool count. The counts arrive resolved,
+// each at least one (maxDataGroups the request's, or the cluster's stored
+// bdev_conf's for its zero), and cc has passed
 // ValidateClusterConf: the gateway runs the validator before it reads a
 // node record, and resolves the counts once it has read them all, before
 // this call.
@@ -44,10 +46,12 @@ import (
 //
 // The largest first data group is the smaller of two bounds, each the
 // largest data group size k whose slice geometry (SliceGeometryOf, with the
-// cluster's stored bdev_conf as the pool's) fits; a slice's metadata group
-// takes mdExt(k) extents, which grows with k. On the disk side every group
-// of the pool, k and mdExt(k), must fit the disk nodes with at least that
-// many free extents that pass the location count above (largestDnGroup).
+// cluster's stored bdev_conf as the pool's, its max_data_groups replaced by
+// maxDataGroups, which the answer echoes) fits; a slice's metadata group
+// takes mdExt(k) extents, which grows with k and with maxDataGroups. On the
+// disk side every group of the pool, k and mdExt(k), must fit the disk
+// nodes with at least that many free extents that pass the location count
+// above (largestDnGroup).
 // With every disk node in a location of its own this is the worst case over
 // the gateway's draws, where its earlier groups take the fullest disk
 // nodes; where a location holds several, a draw can still leave a data
@@ -64,13 +68,15 @@ func ClusterSpaceOf(
 	legCnt uint32,
 	cntlrCnt uint32,
 	sliceCnt uint32,
+	maxDataGroups uint32,
 ) *pb.ClusterSpace {
 	extent := cc.GetDnBinConf().GetExtentSize()
 	space := &pb.ClusterSpace{
-		LegCnt:   legCnt,
-		CntlrCnt: cntlrCnt,
-		SliceCnt: sliceCnt,
-		PoolCnt:  uint32(min(poolCnt, uint64(^uint32(0)))),
+		LegCnt:        legCnt,
+		CntlrCnt:      cntlrCnt,
+		SliceCnt:      sliceCnt,
+		PoolCnt:       uint32(min(poolCnt, uint64(^uint32(0)))),
+		MaxDataGroups: maxDataGroups,
 	}
 	var dnRaw, dnCharged, dnFree uint64
 	locFree := map[string]uint64{}
@@ -139,6 +145,7 @@ func ClusterSpaceOf(
 	}
 	slices.SortFunc(cnFrees, func(a, b uint64) int { return cmp.Compare(b, a) })
 	bdev := ResolveBdevConf(cc.GetBdevConf())
+	bdev.StoreConf.MaxDataGroups = maxDataGroups
 	mdExt := func(k uint64) (uint64, bool) {
 		geom, err := SliceGeometryOf(k, extent, bdev)
 		if err != nil {

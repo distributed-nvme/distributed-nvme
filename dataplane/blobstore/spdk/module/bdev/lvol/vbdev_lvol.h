@@ -148,9 +148,10 @@ typedef void (*vbdev_lvs_load_cb)(void *cb_arg, struct spdk_lvol_store *lvs, int
  *
  * Returns 0 if the load started: cb_fn is then called exactly once, after the load and every lvol
  * open are over. Errors that cb_fn gets include those of lib/lvol and the blobstore (-EILSEQ for
- * bad metadata found by recovery, -EEXIST for a store whose name is taken), of the base's open
- * and claim (-EPERM: claimed by another module), and -ENODEV when the base was hot-removed during
- * the load: the store is then abandoned and unloaded before cb_fn is called, except when the base
+ * bad metadata found by recovery and for a store whose create never completed, spdk_lvs_load();
+ * -EEXIST for a store whose name is taken), of the base's open and claim (-EPERM: claimed by
+ * another module), and -ENODEV when the base was hot-removed during the load: the store is then
+ * abandoned and unloaded before cb_fn is called, except when the base
  * was removed while the lvols opened and lib/lvol refuses that unload (-EBUSY, -ENOMEM): cb_fn
  * then gets -ENODEV at once, and the abandoned store, still listed, is unloaded by the retries of
  * the hot-remove until it is gone (its base is held until then). Some failures inside

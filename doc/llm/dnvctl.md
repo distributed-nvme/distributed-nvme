@@ -109,8 +109,8 @@ variable named after a leaf flag — and a config-file key of the same name
 reach no request. Binding every flag would let one exported variable decide
 requests nobody typed it for: `DNVCTL_REV` would put its revision on every
 token-carrying write typed without `--rev`, `DNVCTL_FORCE` would force each
-`dn delete`, `cn delete` and `clone delete` typed without `--force` and turn
-such an `xfer delete` into an abort, and `DNVCTL_NAME` would stand in for every untyped `--name`,
+`dn delete`, `cn delete`, `clone delete` and `migr cancel` typed without
+`--force` and turn such an `xfer delete` into an abort, and `DNVCTL_NAME` would stand in for every untyped `--name`,
 redirecting a bare `cluster get` or `cluster delete`. A revision token is
 per object and per write, never ambient context.
 
@@ -540,9 +540,12 @@ can still place, with the limit the cluster reaches first. `--leg-cnt`,
 zero takes the gateway's default as on `sp create`; `--leg-cnt` defaults
 to `DefaultLegCntPerGrp`, the legs `sp create` sends with no `--legs`, so
 that the answer left at its defaults is for the pools `sp create` makes the
-same way, and a zero asks for the cluster's legs. It names its cluster
-with `--name`, falling back to the global `--cluster`, and carries no
-token, as every read does (CT3).
+same way, and a zero asks for the cluster's legs. `--max-data-groups`
+names the most data groups a slice of those pools may hold, which sizes
+their metadata group, sent as typed: its zero default asks for the
+cluster's, the value a pool created with no `--max-data-groups` takes. It
+names its cluster with `--name`, falling back to the global `--cluster`,
+and carries no token, as every read does (CT3).
 
 `cluster get-status` is the status read of `architecture.md`, Clusters: what
 is wrong in the cluster, a page of pools at a time. It names its cluster as
@@ -628,8 +631,11 @@ stores a cap cannot ask for none. A pool's lease timers are fixed at its
 creation, since no RPC changes them, so these four flags are the one place
 they are set. `--slice-cnt`, `--cntlr-cnt`, `--init-ext-cnt` and every
 member of `bdev_conf` are forwarded as typed, a zero, a leg count past the
-bound, timers that break the timer rule and a mark above one hundred
-included (CT8); which zeros the gateway fills from the cluster's conf or a
+bound, timers that break the timer rule, a timer past its own end among
+them, and a mark above one hundred included (CT8); the help of each timer
+flag names its ends from the constants, `MinLeaseMs` to `MaxLeaseMs`,
+`MinDeadlineMs`, `MaxMarginMs` and `MinGateHoldMs` to `MaxGateHoldMs`
+(`dataplane.md` DP23); which zeros the gateway fills from the cluster's conf or a
 default and which values it refuses is `architecture.md`, Storage pools
 and `architecture.md`, Common validation. With no `--stripe-size` the pool
 takes the cluster's stripe unit, narrowed where its product with the slice
@@ -714,7 +720,10 @@ Subsystems, namespaces).
 
 `ns create` sends `--uuid` and `--nguid` as typed, an empty value leaving
 the gateway to mint that identity (`architecture.md`, Subsystems,
-namespaces); dnvctl generates nothing itself. `ns set-suspended` takes
+namespaces); dnvctl generates nothing itself and compares nothing: the
+gateway refuses a value another namespace of the pool carries, in any
+letter case, and its message names that namespace and its subsystem.
+`ns set-suspended` takes
 `--suspended`, which defaults to true, so resuming is written
 `--suspended=false`; a re-sent matching flag is a write and a bump here,
 unlike the flag updates `gateway.md` GW6 makes a no-op.
@@ -745,8 +754,11 @@ its pool's own values (`architecture.md`, Clones). `--hydrate-batch` and
 `--hydrate-pause-ms` tune the primary's copy (Shared flag helpers).
 
 `clone delete` with `--force` sends `force` true, which skips the gateway's
-proof that the clone is detached from its source, its copy whole, so the
-volume keeps only the clusters copied so far; the RPC latches and returns,
+proof that the clone is detached from its source, its copy whole: the
+primary detaches the volume from its source without the final check, so
+the volume keeps the clusters copied so far and reads zeros in the others,
+and the clone's record goes once the primary has reported that detach, or
+once the volume is deleted (`dnv-worker.md` CLD14); the RPC latches and returns,
 so a successful `clone delete` means teardown started, not gone. A clone whose copy is
 whole leaves by itself: the worker latches it (`dnv-worker.md` CLD13), so
 `clone delete` then answers OK with no write — `ABORTED` for a `--rev`
@@ -796,14 +808,22 @@ migration's bitmap, unlike a clone's, and no flag tunes its copy: the
 primary's mirror fills the new leg from the group's healthy legs, through
 the primary (`architecture.md`, Migrations).
 
-`migr finish` and `migr cancel` take no `--force`. The finish takes only a
+`migr finish` takes no `--force`. The finish takes only a
 migration whose copy is whole, the new leg a healthy member of the mirror
 and the moved leg gone from it, which the sp worker reads off the primary's
-report; any other is the gateway's refusal (CT8), and there is no forced
-finish, since a finish frees the moved leg's side. The cancel sets the
+report and the gateway reads again off the primary's latest report while
+the group's mirror runs; any other is the gateway's refusal (CT8), one
+that says to ask again while that report is behind the pool, and there is
+no forced finish, since a finish frees the moved leg's side. The cancel sets the
 abort flag of a migration that copies and ends an aborted one, and the
 gateway refuses it on a whole one; what the primary does with the flag is
-`architecture.md`'s (Migrations, Migration). `migr get` prints the record as stored, its `state` and abort
+`architecture.md`'s (Migrations, Migration). `migr cancel` with `--force`
+sends `force` true, which ends a migration that copies while its group's
+mirror does not run on the primary, its new leg's side freed with no word
+from the mirror; the gateway reads the primary's report and refuses it
+while the mirror runs, and on a whole migration still (CT8), and its
+reply's `loss` states the risk it let through (`architecture.md`,
+Migrations). `migr get` prints the record as stored, its `state` and abort
 flag included (CT4), and the group's mirror as the primary last reported
 it, whose new leg's slot shows the fill, which tells whether a finish or a
 cancel can end it yet.
@@ -847,8 +867,16 @@ restores one group, not the pool, is `architecture.md`'s (Repair, Forced
 start; Known limits). dnvctl asks for no
 confirmation: the leaf's name and its help say what it destroys, as a
 delete leaf's do, and the help says what a start from an older copy
-restores. The mark is a field of the group record, so `sp get` shows it
-as stored (CT4); what ends a mark is `architecture.md`, Repair.
+restores. The reply names the revision the mark carries and, in
+`carried_grp_id_list`, the other groups whose standing marks the call
+carried to that revision; a cancel carries none (`architecture.md`,
+Repairs, ForceStartGroup). The gateway waits for the primary's dry run and
+then, at once, for the pool's other cntlrs, one agent budget each, which
+can outlast the default `--timeout` when a controller node of the pool does
+not answer: a longer `--timeout` lets the call end with the gateway's own
+answer. The mark is a field of the group record, so `sp get` shows it as
+stored (CT4), and so is the group's `forced_term`, the term of its last
+forced start that acted; what ends a mark is `architecture.md`, Repair.
 
 `group confirm-wipe` sends `ConfirmLegWipe`, a person's confirmation that
 a leg the lineage rule holds out of the group's mirror may be wiped: `--grp`
@@ -870,10 +898,12 @@ primary reads the superblock of each leg the group keeps, beside the
 group's mirror as it runs there, and the reply adds each leg's row and
 health (`architecture.md`, Repairs). With `--leg` it is the dry run of
 `group force-start` from that leg and the legs of `--extra-legs`,
-`--override` as that leaf's: the reply says what the start would do, the
-legs it would leave out among it, or the refusal it would meet, and lists
-every refusal an override passes that the start's checks met, each with
-whether the request passes it; nothing runs. The dry run is this leaf and
+`--override` as that leaf's: the reply says what the start would do —
+the legs it would keep, the legs it would leave out, those the mirror
+refuses by name with the mirror's words, and the other groups whose marks
+the call would carry — or the refusal it would meet, and lists every
+refusal an override passes that the start's checks met, each with whether
+the request passes it; nothing runs, and its wait is `group force-start`'s. The dry run is this leaf and
 not a `--dry-run` of `group force-start`, since a leaf sends one RPC
 (CT1). dnvctl checks nothing but the words of `--override` (CT8); an
 `--override` or an `--extra-legs` with no `--leg` reaches the gateway,
@@ -971,7 +1001,9 @@ they exercise, on the wire, CT1 with one step per RPC in tree order, save
 `sp inspect`, `cluster get-status`, `cn check-restore`, `sp withdraw-grow`
 and `group confirm-wipe`, which run last, in that order, so that the steps
 before them keep their numbers, the unit tests' sweep table running the
-same steps argv for argv, CT2's
+same steps argv for argv, the step of `migr cancel` typing `--force` and
+that of `cluster get-capacity` typing `--max-data-groups`, so that each
+reaches its field on the wire, CT2's
 trace id and deadline, CT3's token on exactly its carriers and its refusal on
 one leaf that carries none, CT4's goldens, the status read's table among
 them, CT5's failure line and codes, exit

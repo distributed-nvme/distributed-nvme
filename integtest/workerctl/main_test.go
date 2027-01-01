@@ -650,6 +650,7 @@ func TestConstantsEmitsWhatTheSuitesRead(t *testing.T) {
 		"DefaultHealthCheckInterval":      common.DefaultHealthCheckInterval,
 		"DefaultPrimaryUnhealthy":         common.DefaultPrimaryUnhealthy,
 		"DemotionHoldTimeout":             common.DemotionHoldTimeout,
+		"HandoverReleaseTimeout":          common.HandoverReleaseTimeout,
 		"FenceRoundIntervals":             common.FenceRoundIntervals,
 		"DefaultStartHoldSeconds":         common.DefaultStartHoldSeconds,
 		"DefaultScrubDays":                common.DefaultScrubDays,

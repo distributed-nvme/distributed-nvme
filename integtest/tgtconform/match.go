@@ -23,6 +23,8 @@ import (
 //   - an object whose keys all start with "$" is a list of operators, all of
 //     which must hold:
 //     $eq: v           deep equality, every member compared
+//     $ne: v           anything but v (deep equality), such as an instance
+//     id that a restart changes
 //     $present: true   the member exists (any value, null too)
 //     $absent: true    the member does not exist
 //     $type: t         string, number, bool, object, array, null or uuid (a
@@ -59,7 +61,7 @@ func decode(raw []byte) (value, error) {
 
 // operators lists every operator a pattern may use.
 var operators = map[string]bool{
-	"$eq": true, "$present": true, "$absent": true, "$type": true, "$len": true,
+	"$eq": true, "$ne": true, "$present": true, "$absent": true, "$type": true, "$len": true,
 	"$contains": true, "$ge": true, "$gt": true, "$le": true, "$lt": true,
 	"$in": true, "$has": true, "$none": true, "$all": true, "$includes": true,
 }
@@ -258,6 +260,10 @@ func matchOp(op string, a, v value, path string) string {
 	case "$eq":
 		if !equal(a, v) {
 			return fmt.Sprintf("%s: %s, want exactly %s", where(path), show(v), show(a))
+		}
+	case "$ne":
+		if equal(a, v) {
+			return fmt.Sprintf("%s: %s, want anything else", where(path), show(v))
 		}
 	case "$type":
 		if t := a.(string); !isType(t, v) {

@@ -1138,14 +1138,14 @@ func TestMirrorReadSuperblockOfAnyBdev(t *testing.T) {
 		t.Fatalf("%+v", sl)
 	}
 	// The members of a slot, in the order dnv_mirror_sbjson.c writes them.
-	if k := mtKeys(t, sl[0].Raw); strings.Join(k, " ") != "slot valid reason unsupported" {
+	if k := mtKeys(t, sl[0].Raw); strings.Join(k, " ") != "slot valid reason unsupported unread" {
 		t.Fatalf("keys %v", k)
 	}
 	mtCreate(t, c, "m", 1, "leg0")
 	sl = mtSuperblocks(t, c, "leg0")
 	if k := mtKeys(t, sl[1].Raw); strings.Join(k, " ") != "slot valid major minor array_uuid leg_uuid own_slot "+
 		"own_state term instance generation flags orderly_stop saved_maps forced block_size region_blocks "+
-		"data_offset_blocks data_blocks map_area_bytes resync_source members forced_start saved" {
+		"data_offset_blocks data_blocks map_area_bytes resync_source members forced_start saved unread" {
 		t.Fatalf("keys %v", k)
 	}
 	if !strings.Contains(string(sl[1].Raw), `"resync_source":null`) ||
@@ -1170,9 +1170,13 @@ func TestMirrorReadSuperblockOfAnyBdev(t *testing.T) {
 	mtWant(t, "absent", read("nosuch"), -int(syscall.ENODEV), "no bdev named nosuch")
 	mtWant(t, "tiny", read("tiny"), -int(syscall.EINVAL),
 		"tiny (1 blocks of 4096 bytes) cannot hold the two 4096-byte superblock slots")
+	// A slot is read as whole blocks: a block larger than a slot is refused.
+	mtAio(t, f, c, "b8k", 1<<20, 8192)
+	mtWant(t, "8 KiB blocks", read("b8k"), -int(syscall.EINVAL),
+		"b8k (128 blocks of 8192 bytes) cannot hold the two 4096-byte superblock slots")
 	mtWant(t, "empty", read(""), codeInvalidParams, "dnv_mirror_read_superblock: 'bdev' must be a non-empty string")
 	f.Media().RemoveFile("/b512")
-	mtWant(t, "read error", read("b512"), -int(syscall.EIO), "the read of the superblock slots of b512 failed")
+	mtWant(t, "read error", read("b512"), -int(syscall.EIO), "the reads of both superblock slots of b512 failed")
 	if !tgt.IsRead(tgt.MethodDnvMirrorReadSuperblock) {
 		t.Fatal("a read")
 	}
@@ -1348,55 +1352,140 @@ func TestMirrorCleanStartKeepsTheSavedMaps(t *testing.T) {
 	}
 }
 
-func TestMirrorWipeCreateKeepsTheData(t *testing.T) {
-	f, c := mtFake(t, 3)
-	ctx := context.Background()
-	mtCreate(t, c, "m", 1, "leg0", "leg1")
-	f.w.mu.Lock()
-	med, err := f.mediumOf("m", ioWrite)
-	if err == nil {
-		med.Put("store", "written")
-	}
-	f.w.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := c.DnvMirrorDelete(ctx, "m"); err != nil {
-		t.Fatal(err)
-	}
-	// A create with wipe rewrites the superblock slots only: the data
-	// region of its legs stays, here behind a leg that held none.
-	if _, err := c.DnvMirrorCreate(ctx, tgt.DnvMirrorCreateParams{Name: "m", Legs: []string{"leg2", "leg1"},
-		RegionSize: mtRegion, Term: 2, LeaseGroup: mtGroup, Wipe: true}); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"m", "leg2", "leg1"} {
-		f.w.mu.Lock()
-		var got any
-		med, err := f.mediumOf(name, ioRead)
-		if err == nil && name != "m" {
-			med, _ = mediumItem[*Medium](med, mirrorDataKey)
+// A create zeroes the start of the data area of every leg before it writes
+// a superblock: a store an earlier array held there does not load from the
+// new one, and a leg that fails the zeroing fails the create with no
+// superblock slot of any leg written (a leg keeps the superblocks another
+// array left there) and no mirror registered. A create refused before its
+// writes writes nothing.
+func TestMirrorCreateZeroesTheDataHead(t *testing.T) {
+	t.Run("zeroed", func(t *testing.T) {
+		// A CN-role fake: auto examine off, as a load needs.
+		f, c := startFake(t, Options{Role: RoleCN})
+		mtAio(t, f, c, "leg0", mtLegSize, 4096)
+		ctx := context.Background()
+		mtCreate(t, c, "m", 1, "leg0")
+		if _, err := c.BdevLvolCreateLvstore(ctx, tgt.BdevLvolCreateLvstoreParams{BdevName: "m",
+			LvsName: "s", ClusterSz: 1 << 20, ClearMethod: tgt.ClearMethodNone}); err != nil {
+			t.Fatal(err)
 		}
-		if med != nil {
-			got = med.Get("store")
+		if err := c.BdevLvolUnloadLvstore(ctx, tgt.BdevLvolUnloadLvstoreParams{LvsName: "s"}); err != nil {
+			t.Fatal(err)
 		}
-		f.w.mu.Unlock()
-		if err != nil || got != "written" {
-			t.Fatalf("%s: %v %v", name, got, err)
+		if err := c.DnvMirrorStop(ctx, "m"); err != nil {
+			t.Fatal(err)
 		}
-	}
-	// Legs that never held data get a new one.
-	if err := c.DnvMirrorDelete(ctx, "m"); err != nil {
-		t.Fatal(err)
-	}
-	mtAio(t, f, c, "leg3", mtLegSize, 4096)
-	mtCreate(t, c, "n", 1, "leg3")
-	f.w.mu.Lock()
-	med, err = f.mediumOf("n", ioRead)
-	f.w.mu.Unlock()
-	if err != nil || med.Get("store") != nil {
-		t.Fatalf("%v %v", med, err)
-	}
+		// Refused before its writes: the leg still holds array m and its store.
+		_, err := c.DnvMirrorCreate(ctx, tgt.DnvMirrorCreateParams{Name: "n", Legs: []string{"leg0"},
+			RegionSize: mtRegion, Term: 2, LeaseGroup: mtGroup})
+		mtWant(t, "no wipe", err, -int(syscall.EEXIST), "pass wipe")
+		if _, err := c.DnvMirrorStart(ctx, tgt.DnvMirrorStartParams{Name: "m", Legs: []string{"leg0"},
+			Term: 1, LeaseGroup: mtGroup}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := c.BdevLvolLoadLvstore(ctx, tgt.BdevLvolLoadLvstoreParams{BdevName: "m"}, 0)
+		if err != nil || res.Name != "s" {
+			t.Fatalf("%+v %v", res, err)
+		}
+		if err := c.BdevLvolUnloadLvstore(ctx, tgt.BdevLvolUnloadLvstoreParams{LvsName: "s"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.DnvMirrorStop(ctx, "m"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.DnvMirrorCreate(ctx, tgt.DnvMirrorCreateParams{Name: "n", Legs: []string{"leg0"},
+			RegionSize: mtRegion, Term: 2, LeaseGroup: mtGroup, Wipe: true}); err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.BdevLvolLoadLvstore(ctx, tgt.BdevLvolLoadLvstoreParams{BdevName: "n"}, 0)
+		if tgt.ErrnoOf(err) != syscall.EILSEQ {
+			t.Fatalf("load over the new array: %v", err)
+		}
+	})
+	t.Run("the zeroing fails", func(t *testing.T) {
+		// Both legs hold array x's superblocks, which a create with wipe
+		// overwrites: generation 1 in slot B and the stop's generation 2 in
+		// slot A. After the failed zeroing each leg still holds both, so the
+		// create wrote no superblock slot of either leg, the one that failed
+		// the zeroing or the other.
+		_, c := mtFake(t, 2)
+		ctx := context.Background()
+		x := mtCreate(t, c, "x", 1, "leg0", "leg1")
+		if err := c.DnvMirrorStop(ctx, "x"); err != nil {
+			t.Fatal(err)
+		}
+		mtErrorLegs(t, c, "leg1")
+		legs := []string{"leg0", "EE_leg1"}
+		holdsX := func(when string) {
+			t.Helper()
+			for _, leg := range legs {
+				sl := mtSuperblocks(t, c, leg)
+				for i, gen := range []uint64{2, 1} {
+					if !sl[i].Valid || sl[i].ArrayUUID != x.UUID || sl[i].Generation != gen {
+						t.Fatalf("%s, %s slot %d: valid %v array %s generation %d, want array %s "+
+							"generation %d", when, leg, i, sl[i].Valid, sl[i].ArrayUUID, sl[i].Generation,
+							x.UUID, gen)
+					}
+				}
+			}
+		}
+		holdsX("before the create")
+		if err := c.BdevErrorInjectError(ctx, tgt.BdevErrorInjectErrorParams{Name: "EE_leg1",
+			IoType: "write", ErrorType: "failure", Num: 1}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := c.DnvMirrorCreate(ctx, tgt.DnvMirrorCreateParams{Name: "m", Legs: legs,
+			RegionSize: mtRegion, Term: 2, LeaseGroup: mtGroup, Wipe: true})
+		mtWant(t, "zeroing", err, -int(syscall.EIO),
+			"zeroing the start of the data area failed on leg EE_leg1")
+		holdsX("after the create")
+		if st, err := c.GetMirror(ctx, "m"); err != nil || st != nil {
+			t.Fatalf("%+v %v", st, err)
+		}
+		// The next create, its leg writing again, stands.
+		if _, err := c.DnvMirrorCreate(ctx, tgt.DnvMirrorCreateParams{Name: "m", Legs: legs,
+			RegionSize: mtRegion, Term: 2, LeaseGroup: mtGroup, Wipe: true}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("a base with Write Zeroes of its own", func(t *testing.T) {
+		// An aio bdev made with fallocate has Write Zeroes: the error bdev
+		// over it passes the zeroing on unfailed, and the armed write
+		// failure meets the create's next write, slot A's zeros, which go
+		// to every leg all the same: leg2 loses the stop superblock another
+		// array left in its slot A.
+		f, c := mtFake(t, 1)
+		ctx := context.Background()
+		f.Media().AddFile("/leg1", mtLegSize, 4096)
+		if _, err := c.BdevAioCreate(ctx, tgt.BdevAioCreateParams{Name: "leg1", Filename: "/leg1",
+			Fallocate: true}); err != nil {
+			t.Fatal(err)
+		}
+		mtAio(t, f, c, "leg2", mtLegSize, 4096)
+		mtCreate(t, c, "x", 1, "leg2")
+		if err := c.DnvMirrorStop(ctx, "x"); err != nil {
+			t.Fatal(err)
+		}
+		if sl := mtSuperblocks(t, c, "leg2"); !sl[0].Valid {
+			t.Fatalf("leg2 before the create: %+v", sl)
+		}
+		mtErrorLegs(t, c, "leg1")
+		if err := c.BdevErrorInjectError(ctx, tgt.BdevErrorInjectErrorParams{Name: "EE_leg1",
+			IoType: "write", ErrorType: "failure", Num: 1}); err != nil {
+			t.Fatal(err)
+		}
+		legs := []string{"leg0", "EE_leg1", "leg2"}
+		_, err := c.DnvMirrorCreate(ctx, tgt.DnvMirrorCreateParams{Name: "m", Legs: legs,
+			RegionSize: mtRegion, Term: 2, LeaseGroup: mtGroup, Wipe: true})
+		mtWant(t, "slot A", err, -int(syscall.EIO), "zeroing superblock slot A failed on leg EE_leg1")
+		if sl := mtSuperblocks(t, c, "leg2"); sl[0].Valid {
+			t.Fatalf("leg2's slot A after the create: %+v", sl)
+		}
+		if _, err := c.DnvMirrorCreate(ctx, tgt.DnvMirrorCreateParams{Name: "m", Legs: legs,
+			RegionSize: mtRegion, Term: 2, LeaseGroup: mtGroup, Wipe: true}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestMirrorSavedMapHoldsOnlyBelowItsBound(t *testing.T) {
@@ -1454,6 +1543,52 @@ func TestMirrorSavedMapHoldsOnlyBelowItsBound(t *testing.T) {
 	}
 }
 
+// A clean start gives no saved map to a given out leg with an unread slot:
+// that slot may hold a superblock of another lineage, so the leg's history
+// is unknown and its re-add, which probes nothing, compares. Read in full,
+// the leg gets its map.
+func TestMirrorCleanStartGivenLegWithAnUnreadSlotHasNoMap(t *testing.T) {
+	for _, unread := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unread %v", unread), func(t *testing.T) {
+			f, c := mtFake(t, 2)
+			ctx := context.Background()
+			mtErrorLegs(t, c, "leg0", "leg1")
+			const e0, e1 = "EE_leg0", "EE_leg1"
+			mtCreate(t, c, "m", 1, e0, e1)
+			if err := c.DnvMirrorFailLeg(ctx, "m", e1); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.SetMirrorMissed("m", e1, 6); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.DnvMirrorStop(ctx, "m"); err != nil {
+				t.Fatal(err)
+			}
+			if unread {
+				mtArmRead(t, c, e1, 1)
+			}
+			st, err := c.DnvMirrorStart(ctx, tgt.DnvMirrorStartParams{Name: "m", Legs: []string{e0, e1}, Term: 1,
+				LeaseGroup: mtGroup})
+			if err != nil || !st.CleanStart || st.Legs[1].State != tgt.LegOut || st.Legs[1].Bdev != e1 ||
+				st.Legs[1].MissedRegions.Unknown != unread || !unread && st.Legs[1].MissedRegions.Count != 6 {
+				t.Fatalf("%+v %v", st, err)
+			}
+			f.HoldMirrorProgress(true)
+			defer f.HoldMirrorProgress(false)
+			if err := c.DnvMirrorReaddLeg(ctx, "m", e1); err != nil {
+				t.Fatal(err)
+			}
+			want := tgt.FillCatchup
+			if unread {
+				want = tgt.FillCompare
+			}
+			if st = mtStatus(t, c, "m"); st.Legs[1].Fill == nil || st.Legs[1].Fill.Mode != want {
+				t.Fatalf("%+v", st.Legs[1])
+			}
+		})
+	}
+}
+
 func TestMirrorHoldMirrorProgressKeepsNoFake(t *testing.T) {
 	f := New(Options{})
 	f.HoldMirrorProgress(true)
@@ -1479,5 +1614,611 @@ func TestMirrorHoldMirrorProgressKeepsNoFake(t *testing.T) {
 		if time.Now().After(end) {
 			t.Fatal("the entry of a fake that is gone is left")
 		}
+	}
+}
+
+// The test lever SetMirrorListedState changes the state the mirror lists
+// and nothing else.
+func TestMirrorSetListedState(t *testing.T) {
+	f, c := mtFake(t, 2)
+	mtCreate(t, c, "m", 1, "leg0", "leg1")
+	if err := f.SetMirrorListedState("m", tgt.MirrorStopping); err != nil {
+		t.Fatal(err)
+	}
+	if st := mtStatus(t, c, "m"); st.State != tgt.MirrorStopping || st.Term != 1 ||
+		len(st.Legs) == 0 {
+		t.Fatalf("%+v", st)
+	}
+	if err := f.SetMirrorListedState("m", ""); err != nil {
+		t.Fatal(err)
+	}
+	if st := mtStatus(t, c, "m"); st.State != tgt.MirrorRunning {
+		t.Fatalf("%+v", st)
+	}
+	if err := f.SetMirrorListedState("none", tgt.MirrorStopping); err == nil {
+		t.Fatal("a lever on no mirror")
+	}
+}
+
+// mtStart starts mirror "m" of mtGroup over legs with p's other params.
+func mtStart(c *tgt.Client, p tgt.DnvMirrorStartParams, legs ...string) (*tgt.MirrorStatus, error) {
+	p.Name, p.Legs, p.LeaseGroup = "m", legs, mtGroup
+	return c.DnvMirrorStart(context.Background(), p)
+}
+
+// mtDelete deletes mirror name.
+func mtDelete(t *testing.T, c *tgt.Client, name string) {
+	t.Helper()
+	if err := c.DnvMirrorDelete(context.Background(), name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A start given the array UUID refuses the first given leg of another
+// array, whatever the other legs carry; without it the array is the one most
+// legs carry. A uuid that is not one is a param refusal; the null UUID is
+// the start's refusal.
+func TestMirrorStartExpectedUUID(t *testing.T) {
+	_, c := mtFake(t, 4)
+	ctx := context.Background()
+	mtCreate(t, c, "m", 1, "leg0", "leg1")
+	mtDelete(t, c, "m")
+	if _, err := c.DnvMirrorCreate(ctx, tgt.DnvMirrorCreateParams{Name: "o", Legs: []string{"leg2", "leg3"},
+		RegionSize: mtRegion, Term: 1, LeaseGroup: "other", UUID: mtArrayUUID2}); err != nil {
+		t.Fatal(err)
+	}
+	mtDelete(t, c, "o")
+	x := tgt.DnvMirrorStartParams{Term: 2, UUID: mtArrayUUID}
+	foreign := func(leg string) string { return "start refused: leg belongs to another array: leg " + leg }
+	_, err := mtStart(c, x, "leg0", "leg1", "leg2")
+	mtWant(t, "two of X, one of Y", err, -int(syscall.EINVAL), foreign("leg2"))
+	_, err = mtStart(c, x, "leg0", "leg2", "leg3")
+	mtWant(t, "one of X, two of Y", err, -int(syscall.EINVAL), foreign("leg2"))
+	_, err = mtStart(c, tgt.DnvMirrorStartParams{Term: 2}, "leg0", "leg2", "leg3")
+	mtWant(t, "one of X, two of Y, no uuid", err, -int(syscall.EINVAL), foreign("leg0"))
+	_, err = mtStart(c, x, "leg3", "leg2")
+	mtWant(t, "every leg of Y", err, -int(syscall.EINVAL), foreign("leg3"))
+	err = c.Call(ctx, tgt.MethodDnvMirrorStart, map[string]any{"name": "m", "legs": []string{"leg0"},
+		"term": 2, "lease_group": mtGroup, "uuid": "x-1"}, nil)
+	mtWant(t, "not a uuid", err, codeInvalidParams, "dnv_mirror_start: 'uuid' is not a UUID: x-1")
+	_, err = mtStart(c, tgt.DnvMirrorStartParams{Term: 2, UUID: nullUUID}, "leg0", "leg1")
+	mtWant(t, "null uuid", err, -int(syscall.EINVAL), "nothing written: uuid must not be the null uuid")
+	st, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 2, UUID: strings.ToUpper(mtArrayUUID)}, "leg0", "leg1")
+	if err != nil || st.UUID != mtArrayUUID || st.State != tgt.MirrorRunning {
+		t.Fatalf("every leg of X: %+v %v", st, err)
+	}
+}
+
+// min_term: an ordinary start whose newest superblock is older is refused
+// with ERANGE, naming no leg, after the refusals that name a leg; a forced
+// start ignores it.
+func TestMirrorStartMinTerm(t *testing.T) {
+	_, c := mtFake(t, 3)
+	mtCreate(t, c, "m", 7, "leg0", "leg1")
+	mtDelete(t, c, "m")
+	_, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 9, MinTerm: 9}, "leg0", "leg1")
+	mtWant(t, "below", err, -int(syscall.ERANGE), "nothing written: start refused: the newest superblock "+
+		"among the given legs is of term 7, below the group's forced-start term 9")
+	_, err = mtStart(c, tgt.DnvMirrorStartParams{Term: 9, MinTerm: 9}, "leg0")
+	mtWant(t, "below, a leg missing", err, -int(syscall.ERANGE), "below the group's forced-start term 9")
+	for _, min := range []uint64{7, 0} {
+		if _, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 9, MinTerm: min}, "leg0", "leg1"); err != nil {
+			t.Fatalf("min_term %d: %v", min, err)
+		}
+		mtDelete(t, c, "m")
+	}
+	st, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 10, MinTerm: 20}, "leg0", "leg1")
+	mtWant(t, "below", err, -int(syscall.ERANGE), "of term 9, below the group's forced-start term 20")
+	st, err = mtStart(c, tgt.DnvMirrorStartParams{Term: 10, Force: true, MinTerm: 20}, "leg0")
+	if err != nil || !st.Forced {
+		t.Fatalf("forced: %+v %v", st, err)
+	}
+	// A removed leg is refused as removed first.
+	mtDelete(t, c, "m")
+	if _, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 10}, "leg0", "leg1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DnvMirrorRemoveLeg(context.Background(), "m", "leg1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DnvMirrorStop(context.Background(), "m"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = mtStart(c, tgt.DnvMirrorStartParams{Term: 10, MinTerm: 20}, "leg0", "leg1")
+	mtWant(t, "removed first", err, -int(syscall.ENOENT), "leg was removed from the array: leg leg1")
+}
+
+// mtErrorLegs puts an error bdev over each leg.
+func mtErrorLegs(t *testing.T, c *tgt.Client, legs ...string) {
+	t.Helper()
+	for _, l := range legs {
+		if err := c.BdevErrorCreate(context.Background(), tgt.BdevErrorCreateParams{BaseName: l}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// mtArmRead arms n read errors on error bdev name.
+func mtArmRead(t *testing.T, c *tgt.Client, name string, n uint32) {
+	t.Helper()
+	if err := c.BdevErrorInjectError(context.Background(), tgt.BdevErrorInjectErrorParams{Name: name,
+		IoType: "read", ErrorType: "failure", Num: n}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A slot whose read fails is unread: the read call answers it so and the
+// other slot; a start refuses a leg it would keep healthy with one, unless
+// it is a forced start that keeps that leg alone; a create, an add, a
+// re-add and a replace refuse it; both slots failing is a leg unreadable.
+func TestMirrorSlotUnread(t *testing.T) {
+	_, c := mtFake(t, 3)
+	ctx := context.Background()
+	mtErrorLegs(t, c, "leg0", "leg1", "leg2")
+	const e0, e1, e2 = "EE_leg0", "EE_leg1", "EE_leg2"
+	mtCreate(t, c, "m", 1, e0, e1)
+	if err := c.DnvMirrorStop(ctx, "m"); err != nil {
+		t.Fatal(err)
+	}
+	mtArmRead(t, c, e0, 1)
+	sl := mtSuperblocks(t, c, e0)
+	if !sl[0].Unread || sl[0].Valid || sl[0].Reason != "read error" || !sl[1].Valid || sl[1].Unread {
+		t.Fatalf("%+v", sl)
+	}
+	const unread = "start refused: leg has a superblock slot that could not be read; only a forced start " +
+		"from this leg alone may use it: leg EE_leg0"
+	mtArmRead(t, c, e0, 1)
+	_, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 2}, e0, e1)
+	mtWant(t, "ordinary", err, -int(syscall.EIO), "nothing written: "+unread)
+	mtArmRead(t, c, e0, 1)
+	_, err = mtStart(c, tgt.DnvMirrorStartParams{Term: 2, Force: true}, e0, e1)
+	mtWant(t, "forced, both kept", err, -int(syscall.EIO), unread)
+	mtArmRead(t, c, e0, 1)
+	st, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 2, Force: true}, e0)
+	if err != nil || !st.Forced || st.Legs[0].State != tgt.LegHealthy || st.Legs[1].State != tgt.LegOut {
+		t.Fatalf("forced from the leg alone: %+v %v", st, err)
+	}
+	// The leg operations refuse a leg with an unread slot.
+	const slotNotRead = "a superblock slot could not be read"
+	mtArmRead(t, c, e1, 1)
+	mtWant(t, "re-add", c.DnvMirrorReaddLeg(ctx, "m", e1), -int(syscall.EIO), slotNotRead)
+	mtArmRead(t, c, e2, 1)
+	mtWant(t, "add", c.DnvMirrorAddLeg(ctx, tgt.DnvMirrorAddLegParams{Name: "m", Bdev: e2, Wipe: true}),
+		-int(syscall.EIO), slotNotRead)
+	mtArmRead(t, c, e2, 1)
+	mtWant(t, "replace", c.DnvMirrorReplaceLeg(ctx, tgt.DnvMirrorReplaceLegParams{Name: "m", Old: st.Legs[1].UUID,
+		New: e2, Wipe: true}), -int(syscall.EIO), slotNotRead)
+	if st := mtStatus(t, c, "m"); st.Legs[1].State != tgt.LegOut || st.Legs[2].State != tgt.LegEmpty {
+		t.Fatalf("%+v", st.Legs)
+	}
+	if err := c.DnvMirrorStop(ctx, "m"); err != nil {
+		t.Fatal(err)
+	}
+	// The newest superblock calls the leg out: an ordinary start runs, clean
+	// as the healthy leg alone decides.
+	mtArmRead(t, c, e1, 1)
+	st, err = mtStart(c, tgt.DnvMirrorStartParams{Term: 2}, e0, e1)
+	if err != nil || !st.CleanStart || st.Legs[1].State != tgt.LegOut {
+		t.Fatalf("an out leg with an unread slot: %+v %v", st, err)
+	}
+	if err := c.DnvMirrorStop(ctx, "m"); err != nil {
+		t.Fatal(err)
+	}
+	// The one healthy leg with an unread slot, no force.
+	mtArmRead(t, c, e0, 1)
+	_, err = mtStart(c, tgt.DnvMirrorStartParams{Term: 2}, e0, e1)
+	mtWant(t, "the one healthy leg", err, -int(syscall.EIO), unread)
+	// Both slots unread: the leg is unreadable.
+	mtArmRead(t, c, e0, 2)
+	_, err = mtStart(c, tgt.DnvMirrorStartParams{Term: 2}, e0, e1)
+	mtWant(t, "both", err, -int(syscall.EIO), "nothing written: start refused: leg unreadable (read error, "+
+		"no valid superblock, or newer major version): leg EE_leg0")
+	mtArmRead(t, c, e0, 2)
+	mtWant(t, "read both", c.Call(ctx, tgt.MethodDnvMirrorReadSuperblock, map[string]any{"bdev": e0}, nil),
+		-int(syscall.EIO), "the reads of both superblock slots of EE_leg0 failed")
+	// A create over a leg with an unread slot, wipe or not.
+	mtArmRead(t, c, e2, 1)
+	_, err = c.DnvMirrorCreate(ctx, tgt.DnvMirrorCreateParams{Name: "n", Legs: []string{e2}, RegionSize: mtRegion,
+		Term: 1, LeaseGroup: "n", Wipe: true})
+	mtWant(t, "create", err, -int(syscall.EIO), "cannot read the superblock area of leg EE_leg2: "+slotNotRead)
+}
+
+// A dry run answers what the start would decide, as a result: it registers
+// nothing, claims no leg, writes nothing, and a leg another mirror holds
+// reads too.
+func TestMirrorStartDryRun(t *testing.T) {
+	f, c := mtFake(t, 3)
+	ctx := context.Background()
+	cr := mtCreate(t, c, "m", 1, "leg0", "leg1")
+	mtDelete(t, c, "m")
+	dry := func(p tgt.DnvMirrorStartParams, legs ...string) *tgt.MirrorStartDryRun {
+		t.Helper()
+		p.Name, p.Legs, p.LeaseGroup = "m", legs, mtGroup
+		r, err := c.DnvMirrorStartDryRun(ctx, p)
+		if err != nil || !r.DryRun || r.Name != "m" || r.Term != p.Term || r.Force != p.Force ||
+			len(r.Legs) != len(legs) {
+			t.Fatalf("dry run: %+v %v", r, err)
+		}
+		mtWant(t, "nothing registered", c.Call(ctx, tgt.MethodDnvMirrorGet, map[string]any{"name": "m"}, nil),
+			-int(syscall.ENODEV), "no mirror named m")
+		for _, l := range legs {
+			if b := getBdev(t, c, l); b != nil && b.Claimed {
+				t.Fatalf("%s claimed by a dry run", l)
+			}
+		}
+		return r
+	}
+	// It equals the real start: a healthy leg missing.
+	before := [2]string{string(mtSuperblocks(t, c, "leg0")[0].Raw), string(mtSuperblocks(t, c, "leg0")[1].Raw)}
+	r := dry(tgt.DnvMirrorStartParams{Term: 2, UUID: mtArrayUUID}, "leg0")
+	after := mtSuperblocks(t, c, "leg0")
+	if before != [2]string{string(after[0].Raw), string(after[1].Raw)} {
+		t.Fatal("a dry run wrote a superblock")
+	}
+	_, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 2, UUID: mtArrayUUID}, "leg0")
+	if r.WouldStart || r.Refusal == nil || r.Refusal.Errno != -int(syscall.EAGAIN) ||
+		r.Refusal.Verdict != "healthy legs missing" || r.Refusal.Bdev != "" ||
+		"nothing written: "+r.Refusal.Message != asTgtError(t, err).Message ||
+		len(r.LeftOut) != 1 || r.LeftOut[0] != cr.Legs[1].UUID || r.ArrayUUID != mtArrayUUID ||
+		r.Newest == nil || r.Newest.Bdev != "leg0" || r.Legs[0].Read != "ok" || r.Legs[0].Slot != nil {
+		t.Fatalf("missing: %+v %+v", r, r.Refusal)
+	}
+	if !tgt.IsErrno(r.RefusalError(), syscall.EAGAIN) {
+		t.Fatalf("%v", r.RefusalError())
+	}
+	// A start that runs.
+	r = dry(tgt.DnvMirrorStartParams{Term: 2}, "leg1", "leg0")
+	if !r.WouldStart || r.Refusal != nil || r.Clean || len(r.LeftOut) != 0 || *r.Legs[0].Slot != 1 ||
+		r.Legs[0].State != tgt.LegHealthy || *r.Legs[1].Slot != 0 || r.Legs[1].LegUUID != cr.Legs[0].UUID {
+		t.Fatalf("runs: %+v", r)
+	}
+	st, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 2}, "leg1", "leg0")
+	if err != nil || st.Legs[0].State != tgt.LegHealthy || st.Legs[1].State != tgt.LegHealthy {
+		t.Fatalf("%+v %v", st, err)
+	}
+	// While the mirror holds the legs, a dry run under another name reads
+	// them; under its own name it is refused, the legs read all the same.
+	r2, err := c.DnvMirrorStartDryRun(ctx, tgt.DnvMirrorStartParams{Name: "m2", Legs: []string{"leg0", "leg1"},
+		Term: 3, LeaseGroup: mtGroup, Force: true})
+	if err != nil || !r2.WouldStart || r2.Legs[0].Read != "ok" {
+		t.Fatalf("held legs: %+v %v", r2, err)
+	}
+	r2, err = c.DnvMirrorStartDryRun(ctx, tgt.DnvMirrorStartParams{Name: "m", Legs: []string{"leg0", "leg1"},
+		Term: 3, LeaseGroup: mtGroup})
+	if err != nil || r2.WouldStart || r2.Refusal.Errno != -int(syscall.EEXIST) || r2.Legs[1].Read != "ok" {
+		t.Fatalf("name taken: %+v %v", r2, err)
+	}
+	// A removed leg.
+	if err := c.DnvMirrorAddLeg(ctx, tgt.DnvMirrorAddLegParams{Name: "m", Bdev: "leg2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DnvMirrorSetDataRegions(ctx, "m", 1, mtRegions, mtBitmap(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DnvMirrorRemoveLeg(ctx, "m", "leg2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DnvMirrorStop(ctx, "m"); err != nil {
+		t.Fatal(err)
+	}
+	r = dry(tgt.DnvMirrorStartParams{Term: 2}, "leg0", "leg1", "leg2")
+	_, err = mtStart(c, tgt.DnvMirrorStartParams{Term: 2}, "leg0", "leg1", "leg2")
+	if r.WouldStart || r.Refusal.Errno != -int(syscall.ENOENT) || r.Refusal.Bdev != "leg2" ||
+		r.Refusal.Verdict != "leg was removed from the array" ||
+		"nothing written: "+r.Refusal.Message != asTgtError(t, err).Message {
+		t.Fatalf("removed: %+v %+v %v", r, r.Refusal, err)
+	}
+	// A leg that is not there, and one with no superblock.
+	f.Media().AddFile("/fresh", mtLegSize, 4096)
+	if _, err := c.BdevAioCreate(ctx, tgt.BdevAioCreateParams{Name: "fresh", Filename: "/fresh"}); err != nil {
+		t.Fatal(err)
+	}
+	r = dry(tgt.DnvMirrorStartParams{Term: 2}, "leg0", "fresh")
+	if r.WouldStart || r.Legs[1].Read != "none" || r.Refusal.Bdev != "fresh" ||
+		r.Refusal.Errno != -int(syscall.EIO) {
+		t.Fatalf("fresh: %+v %+v", r, r.Refusal)
+	}
+	r, err = c.DnvMirrorStartDryRun(ctx, tgt.DnvMirrorStartParams{Name: "m", Legs: []string{"leg0", "nosuch"},
+		Term: 2, LeaseGroup: mtGroup})
+	if err != nil || r.WouldStart || r.Legs[1].Read != "open_failed" || r.Refusal.Bdev != "nosuch" ||
+		r.Refusal.Message != "cannot open and claim leg nosuch: No such device" {
+		t.Fatalf("absent: %+v %v", r, err)
+	}
+	// The params are refused as a start's.
+	err = c.Call(ctx, tgt.MethodDnvMirrorStart, map[string]any{"name": "m", "legs": []string{"leg0"},
+		"term": 2, "lease_group": mtGroup, "uuid": "nope", "dry_run": true}, nil)
+	mtWant(t, "params", err, codeInvalidParams, "dnv_mirror_start: 'uuid' is not a UUID: nope")
+}
+
+// Every refusal of a start before its first superblock write begins with
+// "nothing written: "; a start whose start superblock write fails does not.
+func TestMirrorStartMarksNothingWritten(t *testing.T) {
+	_, c := mtFake(t, 4)
+	ctx := context.Background()
+	mtErrorLegs(t, c, "leg3")
+	mtCreate(t, c, "m", 1, "leg0", "leg1")
+	mtDelete(t, c, "m")
+	unwritten := func(what string, err error) {
+		t.Helper()
+		if e := asTgtError(t, err); !strings.HasPrefix(e.Message, "nothing written: start refused: ") &&
+			!strings.HasPrefix(e.Message, "nothing written: ") {
+			t.Fatalf("%s: %q", what, e.Message)
+		}
+	}
+	for _, tc := range []struct {
+		what string
+		p    tgt.DnvMirrorStartParams
+		legs []string
+	}{
+		{"missing", tgt.DnvMirrorStartParams{Term: 1}, []string{"leg0"}},
+		{"no superblock", tgt.DnvMirrorStartParams{Term: 1}, []string{"leg0", "leg2"}},
+		{"old term", tgt.DnvMirrorStartParams{Term: 0}, []string{"leg0", "leg1"}},
+		{"forced same term", tgt.DnvMirrorStartParams{Term: 1, Force: true}, []string{"leg0"}},
+		{"floor", tgt.DnvMirrorStartParams{Term: 2, MinTerm: 2}, []string{"leg0", "leg1"}},
+		{"another array", tgt.DnvMirrorStartParams{Term: 2, UUID: mtArrayUUID2}, []string{"leg0", "leg1"}},
+		{"no such leg", tgt.DnvMirrorStartParams{Term: 2}, []string{"leg0", "nosuch"}},
+		{"the mirror itself", tgt.DnvMirrorStartParams{Term: 2}, []string{"leg0", "m"}},
+	} {
+		_, err := mtStart(c, tc.p, tc.legs...)
+		unwritten(tc.what, err)
+	}
+	if _, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 2}, "leg0", "leg1"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 2}, "leg2")
+	unwritten("name taken", err)
+	mtDelete(t, c, "m")
+	if err := c.DnvMirrorFreeze(ctx, tgt.DnvMirrorFreezeParams{LeaseGroup: mtGroup, Term: tgt.Ptr(uint64(2))}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = mtStart(c, tgt.DnvMirrorStartParams{Term: 2}, "leg0", "leg1")
+	unwritten("lease lost", err)
+	// A write that fails: the start may have written.
+	if _, err := c.DnvMirrorCreate(ctx, tgt.DnvMirrorCreateParams{Name: "w", Legs: []string{"EE_leg3"},
+		RegionSize: mtRegion, Term: 1, LeaseGroup: "w"}); err != nil {
+		t.Fatal(err)
+	}
+	mtDelete(t, c, "w")
+	if err := c.BdevErrorInjectError(ctx, tgt.BdevErrorInjectErrorParams{Name: "EE_leg3", IoType: "write",
+		ErrorType: "failure", Num: 1}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.DnvMirrorStart(ctx, tgt.DnvMirrorStartParams{Name: "w", Legs: []string{"EE_leg3"}, Term: 2,
+		LeaseGroup: "w"})
+	mtWant(t, "write failed", err, -int(syscall.EIO), "start failed: the start superblock could not be written "+
+		"to leg EE_leg3")
+	if text, unwritten := tgt.StartRefusal(err); unwritten || !strings.HasPrefix(text, "start failed: ") {
+		t.Fatalf("%q %v", text, unwritten)
+	}
+}
+
+// StopMirrorFill plays a fill that stops for want of a readable source: the
+// leg goes out with the failure fill_io (a replace's new leg is dropped),
+// and the status's fill_stop names the leg, the source slot and the region,
+// counting the stops of the instance; a mirror with none answers null.
+func TestMirrorStopMirrorFill(t *testing.T) {
+	f, c := mtFake(t, 3)
+	ctx := context.Background()
+	mtCreate(t, c, "m", 1, "leg0", "leg1")
+	var raw []json.RawMessage
+	if err := c.Call(ctx, tgt.MethodDnvMirrorGet, map[string]any{"name": "m"}, &raw); err != nil ||
+		!strings.Contains(string(raw[0]), `"fill_stop":null`) {
+		t.Fatalf("%s %v", raw, err)
+	}
+	if k := mtKeys(t, raw[0]); !strings.Contains(strings.Join(k, " "), "scrub fill_stop lease") {
+		t.Fatalf("keys %v", k)
+	}
+	f.HoldMirrorProgress(true)
+	defer f.HoldMirrorProgress(false)
+	if err := f.FailMirrorLeg("m", "leg1"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		if err := c.DnvMirrorReaddLeg(ctx, "m", "leg1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.StopMirrorFill("m", "leg1", 0, 5); err != nil {
+			t.Fatal(err)
+		}
+		st := mtStatus(t, c, "m")
+		if l := st.Legs[1]; l.State != tgt.LegOut || l.Failure == nil ||
+			l.Failure.Reason != mirrorFailFillIO || st.Legs[0].State != tgt.LegHealthy {
+			t.Fatalf("stop %d: %+v", i, st.Legs)
+		}
+		if fs := st.FillStop; fs == nil || fs.Target != "leg1" || fs.SourceSlot != 0 ||
+			fs.Region != 5 || fs.Count != uint64(i) || fs.Time == 0 {
+			t.Fatalf("stop %d: %+v", i, fs)
+		}
+	}
+	if err := c.DnvMirrorReplaceLeg(ctx, tgt.DnvMirrorReplaceLegParams{Name: "m", Old: "leg1",
+		New: "leg2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.StopMirrorFill("m", "leg2", 0, 9); err != nil {
+		t.Fatal(err)
+	}
+	st := mtStatus(t, c, "m")
+	if st.Legs[2].State != tgt.LegEmpty || st.FillStop.Target != "leg2" || st.FillStop.Count != 3 ||
+		st.FillStop.Region != 9 {
+		t.Fatalf("the replace's new leg: %+v %+v", st.Legs, st.FillStop)
+	}
+	mtWant(t, "not filling", f.StopMirrorFill("m", "leg0", 1, 1), -int(syscall.EINVAL),
+		"mirror m has no filling leg leg0")
+	// A new instance has none.
+	if err := c.DnvMirrorStop(ctx, "m"); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := mtStart(c, tgt.DnvMirrorStartParams{Term: 1}, "leg0", "leg1"); err != nil ||
+		st.FillStop != nil {
+		t.Fatalf("%+v %v", st, err)
+	}
+}
+
+// A superblock write that fails on one leg is retried at a generation whose
+// slot is not the durable superblock's: the other legs keep the durable one.
+func TestMirrorRetriedWriteKeepsTheDurableSlot(t *testing.T) {
+	f, c := mtFake(t, 3)
+	ctx := context.Background()
+	mtErrorLegs(t, c, "leg0")
+	if _, err := c.DnvMirrorCreate(ctx, tgt.DnvMirrorCreateParams{Name: "m", Legs: []string{"EE_leg0", "leg1"},
+		RegionSize: mtRegion, Term: 1, LeaseGroup: mtGroup}); err != nil {
+		t.Fatal(err)
+	}
+	f.HoldMirrorProgress(true)
+	defer f.HoldMirrorProgress(false)
+	if err := c.DnvMirrorAddLeg(ctx, tgt.DnvMirrorAddLegParams{Name: "m", Bdev: "leg2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DnvMirrorSetDataRegions(ctx, "m", 1, mtRegions, mtBitmap(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.BdevErrorInjectError(ctx, tgt.BdevErrorInjectErrorParams{Name: "EE_leg0", IoType: "write",
+		ErrorType: "failure", Num: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// The add superblock: generation 2 fails on EE_leg0, which is excluded;
+	// the retry is generation 4, to slot A, not 3 to slot B where the
+	// durable generation 1 is.
+	if err := f.FinishMirrorWork("m"); err != nil {
+		t.Fatal(err)
+	}
+	st := mtStatus(t, c, "m")
+	if st.DurableGeneration != 4 || st.Legs[0].State != tgt.LegOut || st.Legs[2].State != tgt.LegHealthy {
+		t.Fatalf("%+v %+v", st.DurableGeneration, st.Legs)
+	}
+	sl := mtSuperblocks(t, c, "leg1")
+	if !sl[1].Valid || sl[1].Generation != 1 || !sl[0].Valid || sl[0].Generation != 4 {
+		t.Fatalf("leg1's slots: %d %d", sl[0].Generation, sl[1].Generation)
+	}
+}
+
+// A fill ends with its IO on the filling leg: a read for a compare, a write
+// for a copy, none for a fill with no region. When that IO fails, the fill
+// stops with the reason fill_io and the leg is out with its regions missed,
+// no member; a replace's new leg is dropped and the old one kept; and
+// FailMirrorLeg gives a filling leg the same reason.
+func TestMirrorFillIOOnTheFillingLeg(t *testing.T) {
+	f, c := mtFake(t, 3)
+	ctx := context.Background()
+	mtErrorLegs(t, c, "leg1", "leg2")
+	arm := func(name, io string) {
+		t.Helper()
+		if err := c.BdevErrorInjectError(ctx, tgt.BdevErrorInjectErrorParams{Name: name, IoType: io,
+			ErrorType: "failure", Num: 1000}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add := func(bdev string) uint64 {
+		t.Helper()
+		if err := c.DnvMirrorAddLeg(ctx, tgt.DnvMirrorAddLegParams{Name: "m", Bdev: bdev,
+			Wipe: true}); err != nil {
+			t.Fatal(err)
+		}
+		return mtStatus(t, c, "m").DataBitmap.Token
+	}
+	remove := func(bdev string) {
+		t.Helper()
+		arm(bdev, "clear")
+		if err := c.DnvMirrorRemoveLeg(ctx, "m", bdev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A compare reads the leg: with writes failing its fill ends, and the
+	// add superblock is what fails on the leg; with reads failing the fill
+	// stops.
+	compare := func(term uint64) uint64 {
+		t.Helper()
+		if err := c.DnvMirrorDelete(ctx, "m"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.DnvMirrorStart(ctx, tgt.DnvMirrorStartParams{Name: "m", Legs: []string{"leg0"},
+			Term: term, LeaseGroup: mtGroup, Force: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.DnvMirrorReaddLeg(ctx, "m", "EE_leg1"); err != nil {
+			t.Fatal(err)
+		}
+		st := mtStatus(t, c, "m")
+		if l := st.Legs[1]; l.State != tgt.LegFilling || l.Fill.Mode != tgt.FillCompare || !st.DataBitmap.Wanted {
+			t.Fatalf("%+v %+v", l, st.DataBitmap)
+		}
+		return st.DataBitmap.Token
+	}
+	mtCreate(t, c, "m", 1, "leg0", "EE_leg1")
+	tok := compare(2)
+	arm("EE_leg1", "write")
+	if err := c.DnvMirrorSetDataRegions(ctx, "m", tok, mtRegions, mtBitmap(0, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if l := mtStatus(t, c, "m").Legs[1]; l.State != tgt.LegOut || l.Failure == nil ||
+		l.Failure.Reason != mirrorFailSBWrite {
+		t.Fatalf("a compare with writes failing: %+v", l)
+	}
+	arm("EE_leg1", "clear")
+	tok = compare(3)
+	arm("EE_leg1", "read")
+	if err := c.DnvMirrorSetDataRegions(ctx, "m", tok, mtRegions, mtBitmap(0, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if l := mtStatus(t, c, "m").Legs[1]; l.State != tgt.LegOut || l.Failure == nil ||
+		l.Failure.Reason != mirrorFailFillIO || l.Fill != nil || l.MissedRegions.Unknown ||
+		l.MissedRegions.Count != 2 {
+		t.Fatalf("a compare with reads failing: %+v", l)
+	}
+	remove("EE_leg1")
+
+	// A copy writes the leg: its fill stops, and the leg is no member.
+	tok = add("EE_leg1")
+	arm("EE_leg1", "write")
+	if err := c.DnvMirrorSetDataRegions(ctx, "m", tok, mtRegions, mtBitmap(0, 5, 9)); err != nil {
+		t.Fatal(err)
+	}
+	st := mtStatus(t, c, "m")
+	if l := st.Legs[1]; l.State != tgt.LegOut || l.Failure == nil || l.Failure.Reason != mirrorFailFillIO ||
+		l.Fill != nil || l.MissedRegions.Count != 3 || st.Legs[0].State != tgt.LegHealthy {
+		t.Fatalf("a copy with writes failing: %+v", st.Legs)
+	}
+	if sb := mtNewest(mtSuperblocks(t, c, "leg0")); sb.Members[1].State != "empty" {
+		t.Fatalf("%+v", sb.Members)
+	}
+	remove("EE_leg1")
+
+	// No region to copy: no fill IO; the add superblock is what fails on
+	// the leg.
+	tok = add("EE_leg1")
+	arm("EE_leg1", "write")
+	if err := c.DnvMirrorSetDataRegions(ctx, "m", tok, mtRegions, mtBitmap()); err != nil {
+		t.Fatal(err)
+	}
+	if l := mtStatus(t, c, "m").Legs[1]; l.State != tgt.LegOut || l.Failure == nil ||
+		l.Failure.Reason != mirrorFailSBWrite {
+		t.Fatalf("a copy of no region: %+v", l)
+	}
+	remove("EE_leg1")
+
+	// The lever on a filling leg.
+	add("EE_leg1")
+	if err := f.FailMirrorLeg("m", "EE_leg1"); err != nil {
+		t.Fatal(err)
+	}
+	if l := mtStatus(t, c, "m").Legs[1]; l.State != tgt.LegOut || l.Failure == nil ||
+		l.Failure.Reason != mirrorFailFillIO || l.Fill != nil {
+		t.Fatalf("FailMirrorLeg of a filling leg: %+v", l)
+	}
+	remove("EE_leg1")
+
+	// A replace's new leg whose copy fails is dropped; the old leg stays.
+	if err := c.DnvMirrorReplaceLeg(ctx, tgt.DnvMirrorReplaceLegParams{Name: "m", Old: "leg0",
+		New: "EE_leg2", Wipe: true}); err != nil {
+		t.Fatal(err)
+	}
+	tok = mtStatus(t, c, "m").DataBitmap.Token
+	arm("EE_leg2", "write")
+	if err := c.DnvMirrorSetDataRegions(ctx, "m", tok, mtRegions, mtBitmap(1)); err != nil {
+		t.Fatal(err)
+	}
+	st = mtStatus(t, c, "m")
+	if st.Legs[0].State != tgt.LegHealthy || st.Legs[0].Bdev != "leg0" || st.Legs[1].State != tgt.LegEmpty {
+		t.Fatalf("a replace whose copy fails: %+v", st.Legs)
 	}
 }

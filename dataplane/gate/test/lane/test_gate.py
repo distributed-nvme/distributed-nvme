@@ -7,8 +7,9 @@ One dnv_tgt ("mod" of python/dnv_lane.py's layout: cores 0-1, auto-examine off) 
 chain under the gate, as in DESIGN 13: an AIO file (fallocate), a one-leg dnv_mirror "m0" (8 MiB
 regions, lease group "gate_pool" term 1), an error bdev "EE_m0" over it (failures, NVMe statuses
 and pending IO), a passthru "pt0" over that; a swap makes a second passthru "pt1" over EE_m0 (the
-same data, another bdev). Every bdev of the chain reports no write cache. The gate is "g0", with
-4096-byte blocks and the chain's 64 MiB.
+same data, another bdev). Every bdev above the AIO bdev reports no write cache; the AIO bdev, the
+mirror's leg, reports one, as every AIO bdev does. The gate is "g0", with 4096-byte blocks and the
+chain's 64 MiB.
 
 In-process cases drive IO with dnvtest_io on g0 (async while it waits in the gate) and check exact
 NVMe statuses (sct/sc); they are the mutants' catchers (DESIGN 12; run_mutants.py). Host cases
@@ -31,6 +32,9 @@ it catches):
   attach_refused       a smaller mirror, 512-byte blocks, metadata, a write cache, a gate, a
                        claimed bdev, a writer elsewhere, read-only in mode pass: refused, the gate
                        unchanged
+  shared_base          two gates attached read-write to pt0 under one shared claim: written
+                       through one, read through the other; a suspend or a delete of one leaves
+                       the other serving                                     shared base
   drain_stuck          a write pending below: the suspend waits for it, pt0 stays claimed
                                                                         mutant gate_early_release
   replay_order         two held writes, the first one sent to the base fails: the older one
@@ -47,6 +51,10 @@ it catches):
                        3/0x02 and leaves fail_all, ended by set_mode pass or by resume
                                                                     hold-on-error; gate_error_up
   no_space             Capacity Exceeded from below passes through, no hold
+  no_space_hold        with the hold on no-space on, Capacity Exceeded holds (reason no_space);
+                       resume replays it; its deadline fails the queue with 0/0x81, the mode
+                       stays; a base error during it turns it into a hold on error; off again,
+                       it passes through
   queue_limit          limit 8: 12 held writes, 4 fail at once with the hold's fail status
   resume_geometry      a resume onto a smaller mirror is refused, the queue kept
                                                                     mutant gate_no_geometry
@@ -545,9 +553,11 @@ def no_base(ctx):
 def attach_refused(ctx):
     """Attach refusals on real bdevs (DESIGN 6): a missing bdev (-ENODEV); a smaller one-leg
     mirror, 512-byte blocks, per-block metadata, a malloc bdev (a write cache), another gate,
-    read-only in mode pass (-EINVAL); a mirror's leg, claimed, and pt0 while dnvtest holds it open
-    for writing (-EPERM). After each the gate is still no_base, the bdev unclaimed and IO fails
-    3/0x02. Then pt0 attaches, and a second attach is refused while active."""
+    read-only in mode pass (-EINVAL); the mirror m0, which the error bdev claims and which passes
+    every check before the claim (no write cache, the gate's size), and pt0 while dnvtest holds it
+    open for writing (-EPERM, "cannot claim"). After each the gate is still no_base, m0 still
+    claimed by the error bdev, every other bdev unclaimed, and IO fails 3/0x02. Then pt0
+    attaches, and a second attach is refused while active."""
     w = World(ctx, base=None)
     c = w.c
     w.mirror('ms', SMALL)
@@ -566,7 +576,10 @@ def attach_refused(ctx):
         st = gate_st(c)
         check(st.get('state') == 'no_base' and st.get('base') is None and not st.get('attaching'),
               'after the refused attach of %s: %s' % (base, describe_gate(st)))
-        if bdev_info(c, base) is not None and not owned_elsewhere:
+        if owned_elsewhere:
+            check(claimed(c, base), '%s lost its claim by another module after a refused attach'
+                  % base)
+        elif bdev_info(c, base) is not None:
             check(not claimed(c, base), '%s is claimed after a refused attach' % base)
         expect_io(c, 'read', 0, 1, ANA_INACCESSIBLE, 'after the refused attach of %s' % base)
 
@@ -577,7 +590,14 @@ def attach_refused(ctx):
     refused(errno.EINVAL, 'mw', 'a malloc bdev: a volatile write cache', ['write cache'])
     refused(errno.EINVAL, 'g1', 'another gate', ['dnv_gate'])
     refused(errno.EINVAL, PT0, 'read-only in mode pass', ['read-only'], read_only=True)
-    refused(errno.EPERM, 'm0_leg', 'a mirror\'s leg, claimed by the mirror', ['cannot open'],
+    # Another module's claim: the error bdev claims the mirror for writing. The mirror reports no
+    # write cache (DESIGN 13) and has the gate's geometry, so the attach reaches the claim.
+    info = bdev_info(c, MIRROR)
+    check(info is not None and info.get('claimed') and int(info.get('num_blocks', 0)) == NBLK
+          and int(info.get('block_size', 0)) == BS,
+          'the premise, %s claimed by %s with the gate\'s %d blocks of %d bytes: %r'
+          % (MIRROR, ERR, NBLK, BS, info))
+    refused(errno.EPERM, MIRROR, 'the mirror, claimed by the error bdev', ['cannot claim'],
             owned_elsewhere=True)
     seed = SEEDS.one()
     expect_result(io(c, 'write', 0, 1, seed, bdev=PT0), None, 'a direct write to %s' % PT0)
@@ -594,6 +614,112 @@ def attach_refused(ctx):
     check(st.get('state') == 'active' and (st.get('base') or {}).get('name') == PT0
           and not claimed(c, 'ms'), 'after the refused second attach: %s' % describe_gate(st))
     log('attach_refused: every refusal left the gate without a base and the bdev unclaimed')
+
+
+# ---------------------------------------------------------------------------
+# 2b. shared_base
+# ---------------------------------------------------------------------------
+
+SHARED_CLAIM = 'read_many_write_shared'
+
+
+def claim_type(c, name):
+    info = bdev_info(c, name)
+    check(info is not None, 'bdev %s does not exist' % name)
+    return info.get('claim_type') if info.get('claimed') else None
+
+
+@S.case('shared_base')
+def shared_base(ctx):
+    """Two gates on one base (DESIGN 6): a second gate g1 of g0's size attaches pt0 read-write
+    beside g0, and bdev_get_bdevs shows pt0 claimed read_many_write_shared. A block written
+    through g0 reads through g1 and the reverse. g0 suspended: IO queues in g0 and passes through
+    g1, pt0 stays claimed; g0 resumed: the queue replays. A direct write to pt0 by dnvtest_io is
+    refused (-EPERM) while the gates claim it. Both suspended: pt0 unclaimed; both resumed. g1
+    deleted: g0 serves on its own claim."""
+    w = World(ctx)
+    c = w.c
+    ios = Ios(c)
+    g1 = 'g1'
+    # The premise: g0 alone on pt0, with the gate's shared claim.
+    st = gate_st(c)
+    check(st.get('state') == 'active' and (st.get('base') or {}).get('name') == PT0
+          and claim_type(c, PT0) == SHARED_CLAIM, 'the premise, g0 active on %s with the shared '
+          'claim: %s; %s claimed %r' % (PT0, describe_gate(st), PT0, claim_type(c, PT0)))
+
+    check(c.dnv_gate_create(g1, NBLK, block_size=BS) == g1, 'the second gate %s was not made' % g1)
+    check(c.dnv_gate_attach(g1, PT0) is True, 'dnv_gate_attach %s %s did not answer true'
+          % (g1, PT0))
+    st1 = gate_st(c, g1)
+    base1 = st1.get('base') or {}
+    check(st1.get('state') == 'active' and base1.get('name') == PT0
+          and base1.get('read_only') is False, 'the second gate on %s: %s'
+          % (PT0, describe_gate(st1)))
+    check(gate_st(c).get('state') == 'active' and claim_type(c, PT0) == SHARED_CLAIM,
+          'with both gates on %s: g0 %s; %s claimed %r'
+          % (PT0, describe_gate(gate_st(c)), PT0, claim_type(c, PT0)))
+
+    # Written through one, read through the other.
+    s0 = write_ok(c, 600, 8, 'a write through g0')
+    expect_seeds(c, 600, 8, s0, 'g0\'s write read through g1', bdev=g1)
+    s1 = SEEDS.one()
+    expect_result(io(c, 'write', 700, 8, s1, bdev=g1), None, 'a write through g1')
+    expect_seeds(c, 700, 8, s1, 'g1\'s write read through g0')
+
+    # g0 suspended: its IO queues, g1's passes, pt0 stays claimed by g1.
+    suspend(c, 15000, 'resume')
+    st = gate_st(c)
+    check(st.get('state') == 'suspended' and st.get('base') is None,
+          'g0 after its suspend: %s' % describe_gate(st))
+    check(claim_type(c, PT0) == SHARED_CLAIM, '%s lost g1\'s claim at g0\'s suspend: %r'
+          % (PT0, claim_type(c, PT0)))
+    sq = SEEDS.one()
+    ios.start('q', 'write', 800, 8, sq)
+    wait_queued(c, 1, what='a write through the suspended g0 to queue')
+    s2 = SEEDS.one()
+    expect_result(io(c, 'write', 900, 8, s2, bdev=g1), None,
+                  'a write through g1 while g0 is suspended')
+    expect_seeds(c, 900, 8, s2, 'g1\'s write while g0 is suspended', bdev=g1)
+    check(not ios.done('q'), 'the write queued in the suspended g0 ended: %r' % ios.res.get('q'))
+    resume(c, want=1)
+    ios.wait(['q'], 10, 'the write queued in g0 to end after the resume')
+    ios.expect('q', None, 'the write queued in g0, replayed')
+    expect_seeds(c, 800, 8, sq, 'g0\'s replayed write read through g1', bdev=g1)
+    expect_seeds(c, 900, 8, s2, 'g1\'s write read through g0')
+
+    # A writer without a claim is refused while the gates claim pt0.
+    msg = expect_error(errno.EPERM, 'a direct write to %s while the gates claim it' % PT0, io, c,
+                       'write', 1000, 1, SEEDS.one(), bdev=PT0)
+    check('cannot open' in msg, 'the refusal of the direct write: %r' % msg)
+
+    # Both suspended: pt0 unclaimed; both resumed: claimed again.
+    suspend(c, 15000, 'resume')
+    ans = c.dnv_gate_suspend(g1, 15000, 'resume')
+    check(isinstance(ans, dict) and int(ans.get('queued', -1)) == 0,
+          'dnv_gate_suspend %s answered %r' % (g1, ans))
+    check(claim_type(c, PT0) is None, '%s is claimed (%r) with both gates suspended'
+          % (PT0, claim_type(c, PT0)))
+    resume(c, want=0)
+    ans = c.dnv_gate_resume(g1)
+    check(isinstance(ans, dict) and int(ans.get('replayed', -1)) == 0,
+          'dnv_gate_resume %s answered %r' % (g1, ans))
+    check(claim_type(c, PT0) == SHARED_CLAIM and gate_st(c, g1).get('state') == 'active',
+          'after both resumes: %s claimed %r, g1 %s' % (PT0, claim_type(c, PT0),
+                                                       describe_gate(gate_st(c, g1))))
+
+    # g1 deleted: g0 serves on its own claim.
+    check(c.call('dnvtest_close', {'bdev': g1}) is True, 'dnvtest had no descriptor of %s' % g1)
+    check(c.dnv_gate_delete(g1) is True, 'dnv_gate_delete %s did not answer true' % g1)
+    names = [g.get('name') for g in c.dnv_gate_get()]
+    check(names == [GATE], 'the gates after the delete of %s: %r' % (g1, names))
+    check(claim_type(c, PT0) == SHARED_CLAIM and gate_st(c).get('state') == 'active',
+          'after the delete of %s: %s claimed %r, g0 %s' % (g1, PT0, claim_type(c, PT0),
+                                                           describe_gate(gate_st(c))))
+    s3 = write_ok(c, 1100, 8, 'g0 after g1 went')
+    expect_seeds(c, 1100, 8, s3, 'g0 after g1 went')
+    expect_seeds(c, 700, 8, s1, 'g1\'s first write, read through g0 after g1 went')
+    log('shared_base: two gates served one base under one shared claim; each one\'s suspend '
+        'and delete left the other serving')
 
 
 # ---------------------------------------------------------------------------
@@ -1020,6 +1146,139 @@ def no_space(ctx):
     s = write_ok(c, 1200, 8, 'after the injection')
     expect_seeds(c, 1200, 8, s, 'after the injection')
     log('no_space: 0/0x81 passed through, no hold')
+
+
+# ---------------------------------------------------------------------------
+# 10b. no_space_hold
+# ---------------------------------------------------------------------------
+
+@S.case('no_space_hold')
+def no_space_hold(ctx):
+    """The hold on no-space, off by default. On: a Capacity Exceeded (0/0x81) injected on a write
+    in EE_m0 does not fail the write; the gate is held with reason no_space, fail status 0/0x81 and
+    that first error; holds_no_space counts it, holds does not; a read sent meanwhile queues;
+    resume replays both, and they succeed with the write's data. With hold_deadline_ms 3000 and no
+    resume the held write answers exactly 0/0x81 at the deadline, the gate is active in mode pass
+    by rpc on pt0, the write never landed, and the next write passes. A read in flight below (held
+    pending in EE_m0) that fails during a hold on no-space turns it into a hold on error (fail
+    status 3/0x02); resume replays both. Off again: 0/0x81 reaches dnvtest_io at once, no hold."""
+    w = World(ctx)
+    c = w.c
+    ios = Ios(c)
+    st = gate_st(c)
+    check(st.get('hold_on_no_space') is False, 'the hold on no-space must be off by default: %r'
+          % st.get('hold_on_no_space'))
+    set_options(c, hold_on_no_space=True)
+    st = gate_st(c)
+    check(st.get('hold_on_no_space') is True, 'set_options did not switch the hold on no-space '
+          'on: %r' % st.get('hold_on_no_space'))
+    cnt0 = st.get('counters') or {}
+    holds0, ns0 = int(cnt0.get('holds', -1)), int(cnt0.get('holds_no_space', -1))
+    lba_a, lba_b = 1300, 1400
+    write_ok(c, lba_a, 8, 'before the hold')
+    sb = write_ok(c, lba_b, 8, 'before the hold')
+
+    def held_on(what):
+        wait_until(lambda: gate_st(c).get('state') == 'held', 10, 0.02,
+                   'the gate to hold on %s' % what)
+        return gate_st(c)
+
+    # A hold on no-space, ended by a resume.
+    inject(c, 'write', 'nvme_failure', *CAPACITY_EXCEEDED)
+    sa = SEEDS.one()
+    ios.start('w', 'write', lba_a, 8, sa)
+    wait_until(lambda: ios.done('w') or gate_st(c).get('state') == 'held', 10, 0.02,
+               'the gate to hold on the injected Capacity Exceeded')
+    check(not ios.done('w'), 'the injected no-space error reached dnvtest_io (%s) instead of '
+          'holding the gate' % checker.describe_io(ios.res.get('w') or {}))
+    st = gate_st(c)
+    hold = st.get('hold') or {}
+    err = hold.get('error') or {}
+    log('held: %s', describe_gate(st))
+    check(st.get('state') == 'held' and hold.get('reason') == 'no_space'
+          and hold.get('action') == 'fail'
+          and (hold.get('nvme_sct'), hold.get('nvme_sc')) == CAPACITY_EXCEEDED
+          and 5000 < int(hold.get('deadline_in_ms', 0)) <= 10000, 'the hold: %r' % hold)
+    check((err.get('nvme_sct'), err.get('nvme_sc')) == CAPACITY_EXCEEDED
+          and err.get('io_type') == 'write' and int(err.get('offset_blocks', -1)) == lba_a
+          and int(err.get('num_blocks', -1)) == 8, 'the hold\'s first error: %r' % err)
+    expect_counters(st, {'holds': holds0, 'holds_no_space': ns0 + 1}, 'the hold on no-space')
+    ios.start('r', 'read', lba_b, 8)
+    wait_queued(c, 2, what='the write and a later read to queue')
+    resume(c, want=2)
+    ios.wait(['w', 'r'], 10, 'the replayed IO to end')
+    ios.expect('w', None, 'the write that met no space, replayed')
+    ios.expect('r', None, 'the read held behind it')
+    got = checker.seeds_of(checker.expand_runs(ios.res['r'].get('runs', []), lba_b, 8))
+    check(got == [sb] * 8, 'the held read returned %s, expected seed %d'
+          % (checker.summarize_seeds(got), sb))
+    expect_seeds(c, lba_a, 8, sa, 'the replayed write')
+
+    # Its deadline: the queue fails with 0/0x81, the mode stays pass by rpc.
+    set_options(c, hold_deadline_ms=3000)
+    base_seed = write_ok(c, lba_a, 8, 'before the deadline\'s hold')
+    inject(c, 'write', 'nvme_failure', *CAPACITY_EXCEEDED)
+    t0 = time.monotonic()
+    ios.start('d', 'write', lba_a, 8, SEEDS.one())
+    held_on('the second injected Capacity Exceeded')
+    check(not ios.done('d'), 'the second no-space error reached dnvtest_io')
+    ios.wait(['d'], 12, 'the held write to fail at the hold on no-space\'s deadline (3 s)')
+    el = ios.t_done['d'] - t0
+    ios.expect('d', CAPACITY_EXCEEDED, 'the queue at the hold on no-space\'s deadline')
+    check(2.5 <= el <= 8.0, 'the held write failed %.2f s after a 3 s hold' % el)
+    st = gate_st(c)
+    mode = st.get('mode') or {}
+    check(st.get('state') == 'active' and st.get('hold') is None
+          and mode.get('mode') == 'pass' and mode.get('by') == 'rpc'
+          and (st.get('base') or {}).get('name') == PT0 and claimed(c, PT0),
+          'after the hold on no-space\'s deadline: %s' % describe_gate(st))
+    expect_counters(st, {'holds': holds0, 'holds_no_space': ns0 + 2, 'failed_deadline': 1},
+                    'after the deadline')
+    expect_seeds(c, lba_a, 8, base_seed, 'the write failed at the deadline never landed')
+    write_ok(c, lba_a, 8, 'after the hold on no-space\'s deadline')
+
+    # A base error during a hold on no-space turns it into a hold on error.
+    set_options(c, hold_deadline_ms=10000)
+    inject(c, 'read', 'pending')
+    ios.start('p', 'read', lba_b, 8)
+    wait_until(lambda: int(gate_st(c).get('in_flight') or 0) >= 1, 10, 0.02,
+               'the read to wait in EE_m0')
+    inject(c, 'write', 'nvme_failure', *CAPACITY_EXCEEDED)
+    ios.start('t', 'write', lba_a, 8, SEEDS.one())
+    st = held_on('the third injected Capacity Exceeded')
+    check((st.get('hold') or {}).get('reason') == 'no_space', 'the third hold: %s'
+          % describe_gate(st))
+    inject(c, 'read', 'failure')
+    c.call('bdev_error_resume_pending', {'name': ERR})
+    wait_until(lambda: (gate_st(c).get('hold') or {}).get('reason') == 'error', 10, 0.02,
+               'the read\'s failure to turn the hold into a hold on error')
+    st = gate_st(c)
+    hold = st.get('hold') or {}
+    log('turned: %s', describe_gate(st))
+    check(st.get('state') == 'held'
+          and (hold.get('nvme_sct'), hold.get('nvme_sc')) == ANA_INACCESSIBLE,
+          'the turned hold: %r' % hold)
+    expect_counters(st, {'holds': holds0 + 1, 'holds_no_space': ns0 + 3}, 'the turned hold')
+    check(not ios.done('p') and not ios.done('t'), 'an IO of the turned hold ended: %r'
+          % ios.res)
+    resume(c, want=2)
+    ios.wait(['p', 't'], 10, 'the replayed IO to end')
+    ios.expect('p', None, 'the read that failed below, replayed')
+    ios.expect('t', None, 'the write that met no space, replayed')
+
+    # Off again: no-space passes through at once.
+    set_options(c, hold_on_no_space=False)
+    old = write_ok(c, 1500, 8, 'before the last injection')
+    inject(c, 'write', 'nvme_failure', *CAPACITY_EXCEEDED)
+    expect_io(c, 'write', 1500, 8, CAPACITY_EXCEEDED, 'Capacity Exceeded with the hold off')
+    st = gate_st(c)
+    check(st.get('state') == 'active' and st.get('hold') is None
+          and st.get('hold_on_no_space') is False, 'with the hold off: %s' % describe_gate(st))
+    expect_counters(st, {'holds_no_space': ns0 + 3}, 'with the hold off')
+    expect_seeds(c, 1500, 8, old, 'the write failed with no space')
+    log('no_space_hold: 0/0x81 held the gate; resume replayed it; the deadline failed the queue '
+        'with 0/0x81 and left the mode; a base error turned it into a hold on error; off, it '
+        'passed through')
 
 
 # ---------------------------------------------------------------------------

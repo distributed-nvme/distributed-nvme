@@ -164,15 +164,24 @@ func exportedAt(t *testing.T, h *harness, n int, term uint64) {
 }
 
 // bringUpOne is the worker's bring-up of side 1: the disk node's request,
-// the side's before its flip, then the flipped one with the fence of term 1.
+// then the side's provisioning with the fence of term 1 (provision): the
+// request before the flip, and the flipped one once a reply said ready.
 func bringUpOne(h *harness) {
 	if len(h.sides) == 0 {
 		h.addSides(1)
 	}
 	h.dnReq = h.dnRequest(false)
 	h.srv.SyncupDn(context.Background(), h.dnReq)
-	h.srv.SyncupSide(context.Background(), h.sideReq(1, false, 0, 0))
-	h.srv.SyncupSide(context.Background(), h.sideReq(1, true, 0, 1))
+	h.provision(1, 1)
+}
+
+// bringUpAgain is the worker's next round after an ended bring-up: the disk
+// node's request, and side 1's request before the flip while the worker's
+// record holds no flip (beforeFlip).
+func bringUpAgain(h *harness) {
+	h.dnReq = h.dnRequest(false)
+	h.srv.SyncupDn(context.Background(), h.dnReq)
+	h.beforeFlip(1)
 }
 
 var walkScenarios = []walkScenario{
@@ -180,22 +189,16 @@ var walkScenarios = []walkScenario{
 		name:     "bring-up",
 		setup:    func(h *harness) {},
 		converge: bringUpOne,
-		again: func(h *harness) {
-			h.dnReq = h.dnRequest(false)
-			h.srv.SyncupDn(context.Background(), h.dnReq)
-		},
-		check: func(t *testing.T, h *harness) { exportedAt(t, h, 1, 1) },
+		again:    bringUpAgain,
+		check:    func(t *testing.T, h *harness) { exportedAt(t, h, 1, 1) },
 	},
 	{
 		name:     "bring-up with blk4k",
 		opts:     harnessOpts{blk4k: true},
 		setup:    func(h *harness) {},
 		converge: bringUpOne,
-		again: func(h *harness) {
-			h.dnReq = h.dnRequest(false)
-			h.srv.SyncupDn(context.Background(), h.dnReq)
-		},
-		check: func(t *testing.T, h *harness) { exportedAt(t, h, 1, 1) },
+		again:    bringUpAgain,
+		check:    func(t *testing.T, h *harness) { exportedAt(t, h, 1, 1) },
 	},
 	{
 		name: "fence of a new term",
@@ -351,6 +354,10 @@ func walk(t *testing.T, sc walkScenario, method string, nth int, applied bool) {
 	h.srv.WaitBackground()
 	h.stop = nil
 	ref.Remove()
+	// The held call, and any call the process sent with it, goes on in
+	// dnv_tgt after the process ended: the next process starts once
+	// dnv_tgt is done with them.
+	fakeIdle(t, h.fake)
 	if applied {
 		// An applied call left unanswered is no refusal of the walk.
 		seq = -1

@@ -169,6 +169,8 @@ dnv_gate_reason_str(enum dnv_gate_reason reason)
 		return "error";
 	case DNV_GATE_REASON_BASE_REMOVED:
 		return "base_removed";
+	case DNV_GATE_REASON_NO_SPACE:
+		return "no_space";
 	default:
 		return "suspend";
 	}
@@ -220,6 +222,7 @@ dnv_gate_publish(struct dnv_gate *g)
 	g->pub.mode = g->mode;
 	g->pub.mode_st = g->mode_st;
 	g->pub.hold_on_error = g->hold_on_error;
+	g->pub.hold_on_no_space = g->hold_on_no_space;
 	g->pub.queue_limit = g->queue_limit;
 	g->pub.lease = g->lease;
 	g->pub.lease_until = g->lease_until;
@@ -259,6 +262,28 @@ gate_walk(struct dnv_gate *g, enum dnv_gate_walk_kind kind, dnv_gate_walk_done d
 	w->cb_arg = cb_arg;
 	dnv_gate_walk_start(w);
 	return true;
+}
+
+/*
+ * The walk of a drain or of a release (DESIGN 3): the gate's own object
+ * obj. A drain ends only with its walk's own count, a release reaches
+ * no_base only after its walk's end, and a drain that was called off is
+ * followed by the call-off's walk before the gate is active or held again;
+ * the walks of one gate visit the threads in one order, a message for each
+ * hop, so a walk started later ends later. Only a channel destroyed under
+ * an earlier walk's message lets a later walk pass that thread first, and
+ * obj can then still be busy: the walk is allocated instead (NULL without
+ * memory).
+ */
+static struct dnv_gate_walk *
+gate_walk_obj(struct dnv_gate *g, struct dnv_gate_walk *obj, enum dnv_gate_walk_kind kind,
+	      dnv_gate_walk_done done)
+{
+	if (!obj->busy) {
+		dnv_gate_walk_init(obj, g, kind, done);
+		return obj;
+	}
+	return dnv_gate_walk_new(g, kind, done);
 }
 
 /* A walk whose end answers its caller with success. */
@@ -359,10 +384,12 @@ gate_open_base(struct dnv_gate *g, const char *name, bool read_only,
 	}
 	b->g = g;
 	b->read_only = read_only;
-	rc = spdk_bdev_open_ext(name, !read_only, gate_base_event, b, &b->desc);
+	/* Read-only always: a read-write base is made writable by the shared
+	 * claim below, which a write open of a claimed bdev would not reach
+	 * (DESIGN 6). Nothing reaches the base before this function returns. */
+	rc = spdk_bdev_open_ext(name, false, gate_base_event, b, &b->desc);
 	if (rc != 0) {
-		gate_fmt(msg, len, "cannot open %s%s: %s", name, read_only ? "" : " for writing",
-			 spdk_strerror(-rc));
+		gate_fmt(msg, len, "cannot open %s: %s", name, spdk_strerror(-rc));
 		gate_base_free(b);
 		*rc_out = rc;
 		return NULL;
@@ -406,10 +433,14 @@ gate_open_base(struct dnv_gate *g, const char *name, bool read_only,
 		goto fail;
 	}
 	if (!read_only) {
+		/* The shared claim promotes the descriptor to read-write. Other
+		 * gates may share the base; any other claim, a shared one with
+		 * another key, or a writer without a claim refuses it (-EPERM). */
 		spdk_bdev_claim_opts_init(&opts, sizeof(opts));
 		snprintf(opts.name, sizeof(opts.name), "dnv_gate");
-		rc = spdk_bdev_module_claim_bdev_desc(b->desc, SPDK_BDEV_CLAIM_READ_MANY_WRITE_ONE, &opts,
-						      &dnv_gate_if);
+		opts.shared_claim_key = DNV_GATE_SHARED_CLAIM_KEY;
+		rc = spdk_bdev_module_claim_bdev_desc(b->desc, SPDK_BDEV_CLAIM_READ_MANY_WRITE_SHARED,
+						      &opts, &dnv_gate_if);
 		if (rc != 0) {
 			gate_fmt(msg, len, "cannot claim %s: %s", name, spdk_strerror(-rc));
 			goto fail;
@@ -525,22 +556,26 @@ static void
 gate_drain_walked(struct dnv_gate_walk *w)
 {
 	struct dnv_gate *g = w->g;
+	uint32_t id = (uint32_t)w->drain_id;
 
 	if (w->kind == DNV_GATE_WALK_RELEASE) {
 		gate_release_walked(g);
 	}
 	/* The walk's own count (DESIGN 5.1: the count starts at 1 for it). */
-	if (dnv_gate_drain_unref(g, (uint32_t)w->drain_id)) {
+	if (dnv_gate_drain_unref(g, id)) {
 		gate_drain_check(g);
 	}
 }
 
-/* A drain walk (DRAIN, or RELEASE with its queue failure). */
+/* A drain walk (DRAIN, or RELEASE with its queue failure), on the gate's
+ * own object of its kind (gate_walk_obj). */
 static bool
 gate_drain_walk(struct dnv_gate *g, enum dnv_gate_walk_kind kind, uint16_t st, uint64_t *counter)
 {
-	struct dnv_gate_walk *w = dnv_gate_walk_new(g, kind, gate_drain_walked);
+	struct dnv_gate_walk *w;
 
+	w = gate_walk_obj(g, kind == DNV_GATE_WALK_RELEASE ? &g->release_walk : &g->drain_walk, kind,
+			  gate_drain_walked);
 	if (w == NULL) {
 		SPDK_ERRLOG("gate %s: no memory for a drain walk\n", g->name);
 		assert(false);
@@ -652,7 +687,7 @@ gate_release(struct dnv_gate *g, uint16_t st, uint64_t *counter, void (*walked)(
 	if (g->drain_running) {
 		gate_drain_abandon(g);
 	}
-	w = dnv_gate_walk_new(g, DNV_GATE_WALK_RELEASE, gate_release_nodrain_walked);
+	w = gate_walk_obj(g, &g->release_walk, DNV_GATE_WALK_RELEASE, gate_release_nodrain_walked);
 	if (w == NULL) {
 		SPDK_ERRLOG("gate %s: no memory for the release walk\n", g->name);
 		assert(false);
@@ -798,6 +833,55 @@ gate_hold_begin(struct dnv_gate *g, const struct dnv_gate_error *err)
 	gate_walk(g, DNV_GATE_WALK_SYNC, NULL, NULL, NULL);
 }
 
+/* The hold on no-space (DESIGN 5.2): the gate's hold deadline, the queue
+ * failed with Capacity Exceeded at it. It does not read hold_on_no_space: a
+ * channel that queued a no-space IO gets its hold even if the option went
+ * off meanwhile, or its IO would wait for the age cap. */
+static void
+gate_hold_begin_no_space(struct dnv_gate *g, const struct dnv_gate_error *err)
+{
+	gate_hold_start(g, DNV_GATE_REASON_NO_SPACE, g->hold_deadline_ms, DNV_GATE_ACTION_FAIL,
+			DNV_GATE_ST_CAPACITY_EXCEEDED);
+	memset(&g->hold.error, 0, sizeof(g->hold.error));
+	gate_record_error(&g->hold.error, err);
+	dnv_gate_cnt_inc(&g->cnt.holds_no_space);
+	g->state = DNV_GATE_HELD;
+	SPDK_NOTICELOG("gate %s: held on no-space %d/0x%02x (IO type %u at block %" PRIu64
+		       "), deadline %u ms\n", g->name, err->sct, err->sc, err->io_type,
+		       err->offset_blocks, g->hold_deadline_ms);
+	gate_pub_admit(g, DNV_GATE_ADMIT_QUEUE);
+	gate_pub_over(g, DNV_GATE_ST_CAPACITY_EXCEEDED);
+	gate_walk(g, DNV_GATE_WALK_SYNC, NULL, NULL, NULL);
+}
+
+/* An error other than no-space during a hold on no-space turns it into a
+ * hold on error (DESIGN 5.2): the hold's status and the over-limit status
+ * become 3/hold_sc, its first error the one that turned it; its deadline
+ * and its start stay. */
+static void
+gate_hold_turn_error(struct dnv_gate *g)
+{
+	g->hold.reason = DNV_GATE_REASON_ERROR;
+	g->hold.fail_st = gate_hold_st(g);
+	memset(&g->hold.error, 0, sizeof(g->hold.error));
+	dnv_gate_cnt_inc(&g->cnt.holds);
+	SPDK_NOTICELOG("gate %s: a base error during a hold on no-space: held on error\n",
+		       g->name);
+	gate_pub_over(g, gate_hold_st(g));
+	gate_walk(g, DNV_GATE_WALK_SYNC, NULL, NULL, NULL);
+}
+
+/* Begin the hold a base error asks for: on error, or on no-space. */
+static void
+gate_hold_begin_kind(struct dnv_gate *g, bool no_space, const struct dnv_gate_error *err)
+{
+	if (no_space) {
+		gate_hold_begin_no_space(g, err);
+	} else {
+		gate_hold_begin(g, err);
+	}
+}
+
 void
 dnv_gate_on_hold(void *arg)
 {
@@ -805,6 +889,19 @@ dnv_gate_on_hold(void *arg)
 	struct dnv_gate *g = m->g;
 
 	DNV_GATE_ASSERT_APP();
+	/* The turn applies wherever the hold's deadline does: in held, and in
+	 * resuming while a resume onto another base drains the old base, or
+	 * calls that drain off at the deadline (the deadline has fired), whose
+	 * held row then applies the hold (DESIGN 5.2, 5.4). Not in R0 once the
+	 * old base has drained: no deadline applies there, and R1 replays the
+	 * IO with the rest. */
+	if (!m->no_space && g->hold.active && g->hold.reason == DNV_GATE_REASON_NO_SPACE &&
+	    (g->state == DNV_GATE_HELD ||
+	     (g->state == DNV_GATE_RESUMING && g->rsm != NULL &&
+	      (g->rsm->draining_old || g->hold.fired))) &&
+	    !g_gate_shutdown && !g->deleting) {
+		gate_hold_turn_error(g);
+	}
 	if (g->hold.active && g->state != DNV_GATE_ACTIVE) {
 		gate_record_error(&g->hold.error, &m->error);
 	}
@@ -816,7 +913,7 @@ dnv_gate_on_hold(void *arg)
 	case DNV_GATE_ACTIVE:
 		/* A gate whose mode fails every IO has nothing to hold. */
 		if (g->mode != DNV_GATE_MODE_FAIL_ALL) {
-			gate_hold_begin(g, &m->error);
+			gate_hold_begin_kind(g, m->no_space, &m->error);
 		}
 		break;
 	case DNV_GATE_RESUMING:
@@ -825,11 +922,16 @@ dnv_gate_on_hold(void *arg)
 		 * replayed IO fails, mostly, after R3 has visited its channel), or
 		 * on a channel created after R1 started, whose queue R1 never
 		 * collects. An IO that failed before is in the replay already: so
-		 * is one that failed while an old base drained or a drain was
-		 * called off, before R1 started. */
+		 * is one that failed while an old base drained, a drain was called
+		 * off or R0 ran, before R1 started. */
 		if (g->rsm != NULL && g->rsm->r1_started && m->r1_gen == g->resume_gen) {
 			g->rsm->kept_hold = true;
-			gate_record_error(&g->rsm->kept_error, &m->error);
+			if (m->no_space) {
+				gate_record_error(&g->rsm->kept_no_space_error, &m->error);
+			} else {
+				g->rsm->kept_error_seen = true;
+				gate_record_error(&g->rsm->kept_error, &m->error);
+			}
 		}
 		break;
 	case DNV_GATE_NO_BASE:
@@ -837,7 +939,12 @@ dnv_gate_on_hold(void *arg)
 		 * the attach ends (DESIGN 5.2). */
 		if (g->attaching) {
 			g->attach_kept = true;
-			gate_record_error(&g->attach_error, &m->error);
+			if (m->no_space) {
+				gate_record_error(&g->attach_no_space_error, &m->error);
+			} else {
+				g->attach_kept_error = true;
+				gate_record_error(&g->attach_error, &m->error);
+			}
 		}
 		break;
 	default:
@@ -852,7 +959,7 @@ dnv_gate_on_hold(void *arg)
 
 static void gate_resume_r1(struct dnv_gate *g);
 static void gate_removed(struct dnv_gate *g);
-static void gate_hold_deadline_fail(struct dnv_gate *g);
+static bool gate_hold_deadline_fail(struct dnv_gate *g);
 
 /* End the mode a hold's deadline set: back to the mode set_mode gave
  * before it (DESIGN 15 point 13). */
@@ -868,9 +975,12 @@ gate_end_deadline_mode(struct dnv_gate *g)
 }
 
 /* After a transition: what waited for it (a delete or shutdown, a REMOVE,
- * a hold kept during a replay). */
+ * a hold kept during a replay or an attach's walk). A kept hold begins as a
+ * hold on error when an error other than no-space was seen (kept_error, its
+ * first in kept), else as a hold on no-space (its first in kept_no_space). */
 static void
-gate_after_transition(struct dnv_gate *g, bool kept_hold, const struct dnv_gate_error *kept)
+gate_after_transition(struct dnv_gate *g, bool kept_hold, bool kept_error,
+		      const struct dnv_gate_error *kept, const struct dnv_gate_error *kept_no_space)
 {
 	if (g->release_pending) {
 		g->release_pending = false;
@@ -889,7 +999,7 @@ gate_after_transition(struct dnv_gate *g, bool kept_hold, const struct dnv_gate_
 	}
 	if (kept_hold && g->state == DNV_GATE_ACTIVE && !g_gate_shutdown &&
 	    g->mode != DNV_GATE_MODE_FAIL_ALL) {
-		gate_hold_begin(g, kept);
+		gate_hold_begin_kind(g, !kept_error, kept_error ? kept : kept_no_space);
 	}
 }
 
@@ -905,8 +1015,8 @@ gate_resume_end(struct dnv_gate *g)
 {
 	struct dnv_gate_rsm *rsm = g->rsm;
 	struct dnv_gate_answer ans = {};
-	struct dnv_gate_error kept;
-	bool kept_hold;
+	struct dnv_gate_error kept, kept_no_space;
+	bool kept_hold, kept_error;
 
 	g->rsm = NULL;
 	g->state = DNV_GATE_ACTIVE;
@@ -914,12 +1024,14 @@ gate_resume_end(struct dnv_gate *g)
 	ans.replayed = rsm->replayed;
 	__atomic_fetch_add(&g->cnt.replayed, rsm->replayed, __ATOMIC_RELAXED);
 	kept_hold = rsm->kept_hold;
+	kept_error = rsm->kept_error_seen;
 	kept = rsm->kept_error;
+	kept_no_space = rsm->kept_no_space_error;
 	SPDK_NOTICELOG("gate %s: resumed on %s; %" PRIu64 " IO replayed\n", g->name,
 		       g->base != NULL ? g->base->name : "(none)", rsm->replayed);
 	gate_answer(rsm->cb, rsm->cb_arg, 0, NULL, &ans);
 	gate_rsm_free(rsm);
-	gate_after_transition(g, kept_hold, &kept);
+	gate_after_transition(g, kept_hold, kept_error, &kept, &kept_no_space);
 	gate_maybe_gone(g);
 }
 
@@ -929,14 +1041,14 @@ gate_r3_walked(struct dnv_gate_walk *w)
 	gate_resume_end(w->g);
 }
 
-/* R3 (DESIGN 5.3). */
+/* R3 (DESIGN 5.3), on the resume's walk: R1's has ended, or R2's runs
+ * follow it. */
 static void
 gate_resume_r3(struct dnv_gate *g)
 {
 	gate_pub_admit(g, DNV_GATE_ADMIT_PASS);
-	if (!gate_walk(g, DNV_GATE_WALK_R3, gate_r3_walked, NULL, NULL)) {
-		assert(false);
-	}
+	dnv_gate_walk_init(&g->rsm->walk, g, DNV_GATE_WALK_R3, gate_r3_walked);
+	dnv_gate_walk_start(&g->rsm->walk);
 }
 
 /* R2: the next run, or R3. */
@@ -993,28 +1105,22 @@ gate_r1_walked(struct dnv_gate_walk *w)
 	gate_r2_next(g);
 }
 
-/* R1 (DESIGN 5.3). Every resume ends a mode a hold deadline set. The new
+/* R1 (DESIGN 5.3), on the resume's walk: first, or after R0's or the
+ * call-off's. Every resume ends a mode a hold deadline set. The new
  * generation is published first: a channel created from now on takes it,
  * since R1 does not collect its queue (DESIGN 5.2). */
 static void
 gate_resume_r1(struct dnv_gate *g)
 {
-	struct dnv_gate_walk *w;
-
 	gate_end_deadline_mode(g);
 	g->resume_gen++;
 	spdk_spin_lock(&g->lock);
 	g->pub.r1_gen = g->resume_gen;
 	spdk_spin_unlock(&g->lock);
 	g->rsm->r1_started = true;
-	w = dnv_gate_walk_new(g, DNV_GATE_WALK_R1, gate_r1_walked);
-	if (w == NULL) {
-		SPDK_ERRLOG("gate %s: no memory for the replay walk\n", g->name);
-		assert(false);
-		return;
-	}
-	w->last_seq = g->resume_gen;
-	dnv_gate_walk_start(w);
+	dnv_gate_walk_init(&g->rsm->walk, g, DNV_GATE_WALK_R1, gate_r1_walked);
+	g->rsm->walk.last_seq = g->resume_gen;
+	dnv_gate_walk_start(&g->rsm->walk);
 }
 
 static void
@@ -1023,16 +1129,16 @@ gate_r0_walked(struct dnv_gate_walk *w)
 	gate_resume_r1(w->g);
 }
 
-/* R0: publish the base; a walk gives each channel a base channel. */
+/* R0: publish the base; a walk, the resume's first, gives each channel a
+ * base channel. */
 static void
 gate_resume_r0(struct dnv_gate *g)
 {
 	gate_pub_base(g, g->base);
 	gate_pub_hold_ok(g, true, DNV_GATE_ST_ANA_INACCESSIBLE);
 	gate_pub_admit(g, DNV_GATE_ADMIT_QUEUE);
-	if (!gate_walk(g, DNV_GATE_WALK_BASE, gate_r0_walked, NULL, NULL)) {
-		assert(false);
-	}
+	dnv_gate_walk_init(&g->rsm->walk, g, DNV_GATE_WALK_BASE, gate_r0_walked);
+	dnv_gate_walk_start(&g->rsm->walk);
 }
 
 static void
@@ -1047,7 +1153,7 @@ gate_resume_old_drained(struct dnv_gate *g)
 static struct dnv_gate_rsm *
 gate_rsm_new(dnv_gate_cb cb, void *cb_arg)
 {
-	struct dnv_gate_rsm *rsm = calloc(1, sizeof(*rsm));
+	struct dnv_gate_rsm *rsm = dnv_gate_zalloc(sizeof(*rsm));
 
 	if (rsm != NULL) {
 		rsm->cb = cb;
@@ -1224,28 +1330,23 @@ gate_calloff_walked(struct dnv_gate_walk *w)
 	gate_resume_r1(g);
 }
 
-/* Call the drain off (DESIGN 5.4): publish the base again; a walk clears
- * the drain and gives base channels back where they were put. The drain is
- * abandoned first: a visit of its walk that comes later does nothing, and
- * its end closes nothing. */
+/* Call the drain off (DESIGN 5.4): publish the base again; a walk, the
+ * resume's first, clears the drain and gives base channels back where they
+ * were put. The drain is abandoned first: a visit of its walk that comes
+ * later does nothing, and its end closes nothing. */
 static void
 gate_calloff(struct dnv_gate *g)
 {
-	struct dnv_gate_walk *w;
-	enum gate_calloff_then then = g->rsm != NULL && !g->rsm->from_suspending ?
-				      GATE_CALLOFF_HELD : GATE_CALLOFF_REPLAY;
+	struct dnv_gate_rsm *rsm = g->rsm;
+	enum gate_calloff_then then = !rsm->from_suspending ? GATE_CALLOFF_HELD :
+				      GATE_CALLOFF_REPLAY;
 
 	gate_drain_abandon(g);
 	gate_pub_base(g, g->base);
 	gate_pub_admit(g, DNV_GATE_ADMIT_QUEUE);
-	w = dnv_gate_walk_new(g, DNV_GATE_WALK_BASE, gate_calloff_walked);
-	if (w == NULL) {
-		SPDK_ERRLOG("gate %s: no memory for the call-off walk\n", g->name);
-		assert(false);
-		return;
-	}
-	w->sum = then;
-	dnv_gate_walk_start(w);
+	dnv_gate_walk_init(&rsm->walk, g, DNV_GATE_WALK_BASE, gate_calloff_walked);
+	rsm->walk.sum = then;
+	dnv_gate_walk_start(&rsm->walk);
 }
 
 static void
@@ -1253,23 +1354,39 @@ gate_hold_deadline_walked(struct dnv_gate_walk *w)
 {
 	struct dnv_gate *g = w->g;
 
-	gate_after_transition(g, false, NULL);
+	gate_after_transition(g, false, false, NULL, NULL);
 	gate_maybe_gone(g);
 }
 
 /* The held row (DESIGN 5.4; 15 point 3): the queue fails with 3/hold_sc,
  * mode fail_all by the deadline (unless the agent's mode is fail_all
- * already), base kept, active. */
-static void
+ * already), base kept, active. A hold on no-space fails its queue with
+ * Capacity Exceeded and leaves the mode as it is: the next write that
+ * needs space starts a new hold. The fail walk is the gate's own object:
+ * while the fail walk of an earlier deadline has not ended, nothing changes
+ * and the gate stays held with its hold and its poller, which fires the
+ * deadline again at its next tick (false). */
+static bool
 gate_hold_deadline_fail(struct dnv_gate *g)
 {
-	struct dnv_gate_walk *w;
+	struct dnv_gate_walk *w = &g->deadline_walk;
 	uint16_t st = g->hold.fail_st;
+	bool no_space = g->hold.reason == DNV_GATE_REASON_NO_SPACE;
 
-	SPDK_NOTICELOG("gate %s: the hold's deadline passed; %u held IO fail with %d/0x%02x; mode "
-		       "fail_all until a resume or set_mode\n", g->name, dnv_gate_queued(g),
-		       DNV_GATE_SCT(st), DNV_GATE_SC(st));
-	if (g->mode != DNV_GATE_MODE_FAIL_ALL) {
+	if (w->busy) {
+		g->hold.fired = false;
+		return false;
+	}
+	if (no_space) {
+		SPDK_NOTICELOG("gate %s: the hold on no-space's deadline passed; %u held IO fail "
+			       "with %d/0x%02x; the mode stays\n", g->name, dnv_gate_queued(g),
+			       DNV_GATE_SCT(st), DNV_GATE_SC(st));
+	} else {
+		SPDK_NOTICELOG("gate %s: the hold's deadline passed; %u held IO fail with "
+			       "%d/0x%02x; mode fail_all until a resume or set_mode\n", g->name,
+			       dnv_gate_queued(g), DNV_GATE_SCT(st), DNV_GATE_SC(st));
+	}
+	if (!no_space && g->mode != DNV_GATE_MODE_FAIL_ALL) {
 		/* A fail_all the agent set stays as it is (DESIGN 15 point 13). */
 		g->mode_before = g->mode;
 		g->mode_st_before = g->mode_st;
@@ -1281,15 +1398,11 @@ gate_hold_deadline_fail(struct dnv_gate *g)
 	gate_pub_admit(g, DNV_GATE_ADMIT_PASS);
 	g->state = DNV_GATE_ACTIVE;
 	gate_hold_end(g);
-	w = dnv_gate_walk_new(g, DNV_GATE_WALK_FAIL, gate_hold_deadline_walked);
-	if (w == NULL) {
-		SPDK_ERRLOG("gate %s: no memory for the deadline walk\n", g->name);
-		assert(false);
-		return;
-	}
+	dnv_gate_walk_init(w, g, DNV_GATE_WALK_FAIL, gate_hold_deadline_walked);
 	w->st = st;
 	w->counter = &g->cnt.failed_deadline;
 	dnv_gate_walk_start(w);
+	return true;
 }
 
 /* A suspended gate's resume action: reopen the old base (by name, same
@@ -1480,15 +1593,19 @@ gate_attach_walked(struct dnv_gate_walk *w)
 	struct dnv_gate *g = w->g;
 	struct dnv_gate_answer ans = {};
 	struct dnv_gate_error kept = g->attach_error;
+	struct dnv_gate_error kept_no_space = g->attach_no_space_error;
 	bool kept_hold = g->attach_kept;
+	bool kept_error = g->attach_kept_error;
 
 	g->attaching = false;
 	g->attach_kept = false;
+	g->attach_kept_error = false;
 	memset(&g->attach_error, 0, sizeof(g->attach_error));
+	memset(&g->attach_no_space_error, 0, sizeof(g->attach_no_space_error));
 	g->state = DNV_GATE_ACTIVE;
 	gate_answer(w->cb, w->cb_arg, 0, NULL, &ans);
 	/* A base error during the walk holds the gate now (DESIGN 5.2). */
-	gate_after_transition(g, kept_hold, &kept);
+	gate_after_transition(g, kept_hold, kept_error, &kept, &kept_no_space);
 	gate_maybe_gone(g);
 }
 
@@ -1538,7 +1655,9 @@ dnv_gate_attach(const char *name, const char *base, bool read_only, dnv_gate_cb 
 	g->base = b;
 	g->attaching = true;
 	g->attach_kept = false;
+	g->attach_kept_error = false;
 	memset(&g->attach_error, 0, sizeof(g->attach_error));
+	memset(&g->attach_no_space_error, 0, sizeof(g->attach_no_space_error));
 	free(g->last_name);
 	g->last_name = NULL;
 	gate_pub_base(g, b);
@@ -1710,6 +1829,9 @@ gate_apply_opts(struct dnv_gate *g, const struct dnv_gate_opts *o)
 {
 	if (o->has_hold_on_error) {
 		g->hold_on_error = o->hold_on_error;
+	}
+	if (o->has_hold_on_no_space) {
+		g->hold_on_no_space = o->hold_on_no_space;
 	}
 	if (o->has_hold_deadline_ms) {
 		g->hold_deadline_ms = o->hold_deadline_ms;
@@ -1998,6 +2120,8 @@ dnv_gate_create(const struct dnv_gate_create_args *a, struct dnv_gate **out, cha
 		gate_fmt(msg, msg_len, "num_blocks is too large");
 		return -EINVAL;
 	}
+	o.has_hold_on_no_space = a->has_hold_on_no_space;
+	o.hold_on_no_space = a->hold_on_no_space;
 	o.has_hold_deadline_ms = a->hold_deadline_ms != 0;
 	o.hold_deadline_ms = a->hold_deadline_ms;
 	o.has_hold_sc = a->has_hold_sc;

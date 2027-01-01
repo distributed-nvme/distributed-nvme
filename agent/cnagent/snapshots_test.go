@@ -449,16 +449,20 @@ func TestSnapshotsTakeWaits(t *testing.T) {
 }
 
 // An origin that is an esnap clone is not snapshotted: a clone that
-// hydrates still waits for its detach.
+// hydrates still, or that is latched for deletion, waits for its detach.
 func TestSnapshotsOfAHydratingCloneWaitForItsDetach(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		record bool
-		text   string
+		name     string
+		record   bool
+		deleting bool
+		text     string
 	}{
-		{"a clone hydrating", true, "its origin is a clone that hydrates " +
-			"still: the take waits for its detach"},
-		{"an esnap clone", false, "its origin is an esnap clone in slice 0"},
+		{"a clone hydrating", true, false, "its origin is a clone that " +
+			"hydrates still: the take waits for its detach"},
+		{"a clone being deleted", true, true, "its origin is a clone being " +
+			"deleted: the take waits for its detach"},
+		{"an esnap clone", false, false, "its origin is an esnap clone in " +
+			"slice 0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := volsReq(1, 64<<20)
@@ -472,7 +476,8 @@ func TestSnapshotsOfAHydratingCloneWaitForItsDetach(t *testing.T) {
 			p.volumes()
 			req = snapsReq(1, false)
 			if tc.record {
-				req.CloneList = []*pb.Clone{{CloneId: 0x70, DstTdId: testTd}}
+				req.CloneList = []*pb.Clone{{CloneId: 0x70, DstTdId: testTd,
+					Deleting: tc.deleting}}
 			}
 			r.set(req)
 			p = r.pass()

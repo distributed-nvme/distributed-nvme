@@ -2511,11 +2511,11 @@ test_lvs_load(void)
 	CU_ASSERT(g_lvol_store == NULL);
 	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
 
-	/* Fail on getting uuid */
+	/* Fail on getting uuid: the create never completed */
 	g_lvserrno = 0;
 	super_blob->open_status = 0;
 	spdk_lvs_load(&dev.bs_dev, lvol_store_op_with_handle_complete, req);
-	CU_ASSERT(g_lvserrno == -EINVAL);
+	CU_ASSERT(g_lvserrno == -EILSEQ);
 	CU_ASSERT(g_lvol_store == NULL);
 	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
 
@@ -2629,8 +2629,11 @@ lvs_load_failure_abandons(void)
 	ut_lvs_load_fails_abandoned(&dev, -ENODEV);
 	super_blob->open_status = 0;
 
-	/* No uuid, then a uuid that does not parse (close_super_blob_with_error_cb()) */
-	ut_lvs_load_fails_abandoned(&dev, -EINVAL);
+	/*
+	 * No uuid (a create that never completed), then a uuid that does not parse
+	 * (close_super_blob_with_error_cb())
+	 */
+	ut_lvs_load_fails_abandoned(&dev, -EILSEQ);
 	spdk_blob_set_xattr(super_blob, "uuid", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
 			    SPDK_UUID_STRING_LEN);
 	ut_lvs_load_fails_abandoned(&dev, -EINVAL);
@@ -2693,6 +2696,66 @@ lvs_load_failure_abandons(void)
 	CU_ASSERT(g_lvserrno == 0);
 	CU_ASSERT(g_bs_unload_count == 1);
 	CU_ASSERT(g_bs_unload_abandoned_count == 0);
+	g_lvol_store = NULL;
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+	free_dev(&dev);
+}
+
+/*
+ * A store whose create never completed: the blobstore's super block names no super blob, or
+ * the super blob carries neither the uuid nor the name. Its load answers -EILSEQ, as for a
+ * base without a valid store, and abandons the blobstore as every failed load does. A super
+ * blob that does not open keeps -ENODEV, whatever the open's errno. Once both xattrs are
+ * there, the store loads.
+ */
+static void
+lvs_load_create_cut_short(void)
+{
+	struct lvol_ut_bs_dev dev;
+	struct spdk_bs_opts bs_opts;
+	struct spdk_blob *super_blob;
+	int rc;
+
+	init_dev(&dev);
+	spdk_bs_opts_init(&bs_opts, sizeof(bs_opts));
+	snprintf(bs_opts.bstype.bstype, sizeof(bs_opts.bstype.bstype), "LVOLSTORE");
+	spdk_bs_init(&dev.bs_dev, &bs_opts, null_cb, NULL);
+	SPDK_CU_ASSERT_FATAL(dev.bs != NULL);
+
+	/* The super block names no super blob: spdk_bs_get_super() answers -ENOENT */
+	dev.bs->get_super_status = -ENOENT;
+	ut_lvs_load_fails_abandoned(&dev, -EILSEQ);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+	dev.bs->get_super_status = 0;
+
+	/* The super blob is named and carries neither xattr */
+	super_blob = calloc(1, sizeof(*super_blob));
+	SPDK_CU_ASSERT_FATAL(super_blob != NULL);
+	super_blob->id = 0x100;
+	TAILQ_INSERT_TAIL(&dev.bs->blobs, super_blob, link);
+	dev.bs->super_blobid = 0x100;
+	ut_lvs_load_fails_abandoned(&dev, -EILSEQ);
+	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
+
+	/* The same super blob does not open, with -ENOENT: a damaged store, not this case */
+	super_blob->open_status = -ENOENT;
+	ut_lvs_load_fails_abandoned(&dev, -ENODEV);
+	super_blob->open_status = 0;
+
+	/* Both xattrs: the store loads */
+	spdk_blob_set_xattr(super_blob, "uuid", uuid, SPDK_UUID_STRING_LEN);
+	spdk_blob_set_xattr(super_blob, "name", "lvs", strlen("lvs") + 1);
+	dev.bs->abandoned = false;
+	g_lvserrno = -1;
+	spdk_lvs_load(&dev.bs_dev, lvol_store_op_with_handle_complete, NULL);
+	CU_ASSERT(g_lvserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_lvol_store != NULL);
+	CU_ASSERT(!dev.bs->abandoned);
+	g_lvserrno = -1;
+	rc = spdk_lvs_unload(g_lvol_store, op_complete, NULL);
+	CU_ASSERT(rc == 0);
+	CU_ASSERT(g_lvserrno == 0);
 	g_lvol_store = NULL;
 	CU_ASSERT(TAILQ_EMPTY(&g_lvol_stores));
 
@@ -5463,6 +5526,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, lvol_set_read_only);
 	CU_ADD_TEST(suite, test_lvs_load);
 	CU_ADD_TEST(suite, lvs_load_failure_abandons);
+	CU_ADD_TEST(suite, lvs_load_create_cut_short);
 	CU_ADD_TEST(suite, lvs_set_abandoned);
 	CU_ADD_TEST(suite, lvols_load);
 	CU_ADD_TEST(suite, lvol_open);

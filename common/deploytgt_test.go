@@ -168,10 +168,14 @@ func tgtTransportCap(t *testing.T, role string) int {
 // it starts the program with the role's start-up config, a socket in a runtime
 // directory of the instance's own, the core mask and the memory of the role's
 // settings and the unbraced PCI word, which systemd splits into its words;
-// it pulls in and orders itself after the node preparation without requiring
-// it; it hides no /var/tmp, where SPDK keeps the locks and the loader's
-// socket that the two roles' processes share; and its start limit leaves an
-// instance that keeps failing failed, within reach of its automatic restarts.
+// it pulls in and orders itself after the node preparation and the online
+// network without requiring either, so that at a stop of the machine the
+// process stops before the network; no shipped unit ties another's life to
+// its own, by a key of [Unit] or by the reverse form of [Install] (the keys
+// of unitBindings), blanks around the key or not; it hides no /var/tmp, where
+// SPDK keeps the locks and the loader's socket that the two roles' processes
+// share; and its start limit leaves an instance that keeps failing failed,
+// within reach of its automatic restarts.
 func TestShippedTgtUnitStartsTheRoleProcess(t *testing.T) {
 	u := readShippedUnit(t, "dnv-tgt@.service")
 	execStart := u["Service.ExecStart"]
@@ -193,10 +197,14 @@ func TestShippedTgtUnitStartsTheRoleProcess(t *testing.T) {
 			strings.Join(want, " "))
 	}
 	for _, key := range []string{"Unit.After", "Unit.Wants"} {
-		if !slices.Contains(strings.Fields(strings.Join(u[key], " ")),
-			"dnv-node-prep.service") {
-			t.Errorf("dnv-tgt@.service: %s=%q lacks dnv-node-prep.service",
-				key, u[key])
+		for _, dep := range []string{
+			"network-online.target", "dnv-node-prep.service",
+		} {
+			if !slices.Contains(strings.Fields(strings.Join(u[key], " ")),
+				dep) {
+				t.Errorf("dnv-tgt@.service: %s=%q lacks %s", key, u[key],
+					dep)
+			}
 		}
 	}
 	for key, want := range map[string]string{
@@ -250,6 +258,32 @@ func TestShippedTgtUnitStartsTheRoleProcess(t *testing.T) {
 			t.Errorf("dnv-tgt@.service sets %s=%q", banned, v)
 		}
 	}
+	// No shipped unit binds another: Wants= and After= alone, so that the
+	// restart of one unit never restarts or stops another. The scan reads a
+	// key as systemd does, with the blanks around it cut, and finds the
+	// reverse forms of [Install], which enable writes as the named unit's
+	// bindings.
+	const sample = "[Unit]\nRequires = a.service\nWants=b.service\n" +
+		"# PartOf=c.service\n[Install]\nRequiredBy=d.service\n"
+	if got, want := unitBindings(sample), []string{
+		"Requires = a.service", "RequiredBy=d.service",
+	}; !slices.Equal(got, want) {
+		t.Errorf("unitBindings(%q) = %q, want %q", sample, got, want)
+	}
+	units, err := filepath.Glob(filepath.Join("..", "deploy", "systemd",
+		"*.service"))
+	if err != nil || len(units) == 0 {
+		t.Fatalf("deploy/systemd: no units (%v)", err)
+	}
+	for _, path := range units {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range unitBindings(string(data)) {
+			t.Errorf("%s: %s", filepath.Base(path), line)
+		}
+	}
 	// Each role ships its config and its settings, and the settings define
 	// every variable the command line names.
 	for _, role := range tgtRoles {
@@ -266,6 +300,124 @@ func TestShippedTgtUnitStartsTheRoleProcess(t *testing.T) {
 			if _, ok := env[name]; !ok {
 				t.Errorf("dnv-tgt-%s.env does not set %s", role, name)
 			}
+		}
+	}
+}
+
+// unitBindings returns the lines of a unit file that tie the life of one unit
+// to another's: Requires=, Requisite=, BindsTo=, PartOf=, Upholds=,
+// PropagatesStopTo= and StopPropagatedFrom= of [Unit], and RequiredBy= and
+// UpheldBy= of [Install]. systemd cuts the blanks around a key, and so does
+// the scan. Some units continue a line, so every line is read as a setting;
+// a comment's key starts with its marker and matches none.
+func unitBindings(data string) []string {
+	var out []string
+	for _, line := range strings.Split(data, "\n") {
+		line = strings.TrimSpace(line)
+		key, _, _ := strings.Cut(line, "=")
+		switch strings.TrimSpace(key) {
+		case "Requires", "Requisite", "BindsTo", "PartOf", "Upholds",
+			"PropagatesStopTo", "StopPropagatedFrom", "RequiredBy",
+			"UpheldBy":
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// TestReleaseCarriesTheNotices pins the license notices of the code dnv_tgt
+// links statically: the release recipe of the repository's Makefile copies
+// the tracked dataplane/THIRD_PARTY_NOTICES to the top of the archive, beside
+// LICENSE, and the file holds a part for each of SPDK, DPDK and ISA-L with
+// the conditions of their licenses and their copyright notices, which SPDK
+// and DPDK keep in their source files. The data plane's make check holds the
+// file to the SPDK tree (check-notices); a release build has no SPDK tree.
+func TestReleaseCarriesTheNotices(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recipe []string
+	in := false
+	for _, line := range strings.Split(string(data), "\n") {
+		switch {
+		case line == "release:":
+			in = true
+		case in && strings.HasPrefix(line, "\t"):
+			recipe = append(recipe, strings.Fields(line)...)
+			recipe = append(recipe, "\n")
+		case in:
+			in = false
+		}
+	}
+	if len(recipe) == 0 {
+		t.Fatal("Makefile: no recipe of the target release")
+	}
+	want := []string{
+		"cp", "dataplane/THIRD_PARTY_NOTICES", "$(RELEASE_OUT)/$(RELEASE_DIR)/",
+		"\n",
+	}
+	found := false
+	for i := range recipe {
+		if slices.Equal(recipe[i:min(i+len(want), len(recipe))], want) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Makefile: the release recipe does not run %q",
+			strings.Join(want[:3], " "))
+	}
+
+	notices, err := os.ReadFile(filepath.Join("..", "dataplane",
+		"THIRD_PARTY_NOTICES"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(notices), "\n")
+	names := []string{"SPDK", "DPDK", "ISA-L"}
+	starts := make([]int, len(names))
+	for i, name := range names {
+		starts[i] = slices.IndexFunc(lines, func(l string) bool {
+			v, ok := strings.CutPrefix(l, name+" ")
+			return ok && v != "" && !strings.Contains(v, " ")
+		})
+		if starts[i] < 0 {
+			t.Errorf("THIRD_PARTY_NOTICES: no part \"%s <version>\"", name)
+		}
+	}
+	// Each part reproduces copyright notices, not only the conditions: ISA-L
+	// in its license file, SPDK and DPDK, which keep theirs in the header of
+	// each source file, in a section of the notices of their sources.
+	const sourcesHeading = "Copyright notices of the source files"
+	if slices.IsSorted(starts) && starts[0] >= 0 {
+		for i, name := range names {
+			end := len(lines)
+			if i+1 < len(names) {
+				end = starts[i+1]
+			}
+			part := lines[starts[i]:end]
+			if !slices.ContainsFunc(part, func(l string) bool {
+				l = strings.TrimSpace(l)
+				return strings.HasPrefix(l, "Copyright") && l != sourcesHeading
+			}) {
+				t.Errorf("THIRD_PARTY_NOTICES: the part of %s holds no "+
+					"copyright notice", name)
+			}
+			if name != "ISA-L" && !slices.Contains(part, sourcesHeading) {
+				t.Errorf("THIRD_PARTY_NOTICES: the part of %s has no "+
+					"section of its sources' copyright notices", name)
+			}
+		}
+	} else {
+		t.Errorf("THIRD_PARTY_NOTICES: the parts are not in the order %v",
+			names)
+	}
+	for _, text := range []string{
+		"Redistribution and use in source and binary forms",
+		"Redistributions in binary form must reproduce the above copyright notice",
+	} {
+		if !strings.Contains(string(notices), text) {
+			t.Errorf("THIRD_PARTY_NOTICES does not hold %q", text)
 		}
 	}
 }

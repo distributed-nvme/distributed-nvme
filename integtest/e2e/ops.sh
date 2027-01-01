@@ -902,7 +902,7 @@ ops_inspect() {
 	done
 	assert_field "$d" '.dn_info.lvstore.cluster_size' "$EXTENT_SIZE" \
 		"the disk node's store's cluster is the cluster's extent"
-	assert_field "$d" '.dn_info.data_plane.api_version' 1 "the disk node's dnv_tgt speaks api_version 1"
+	assert_field "$d" '.dn_info.data_plane.api_version' 2 "the disk node's dnv_tgt speaks api_version 2"
 	free=$(jq_of "$d" '.dn_info.disk_counts.free_ext_cnt')
 	ctl_ok dn get --addr "$OPS_SIDE_ADDR"
 	assert_field "$CTL_OUT" '.dn_conf.free_ext_cnt' "$free" \
@@ -913,7 +913,7 @@ ops_inspect() {
 	for v in listener_info local_store_info; do
 		assert_field "$CTL_OUT" ".cn_info.$v.status" RES_STATUS_OK "cn$PRIMARY_CN's $v"
 	done
-	assert_field "$CTL_OUT" '.cn_info.data_plane.api_version' 1 "the controller node's dnv_tgt speaks api_version 1"
+	assert_field "$CTL_OUT" '.cn_info.data_plane.api_version' 2 "the controller node's dnv_tgt speaks api_version 2"
 
 	ca_inspect "$PRIMARY_CNTLR_ID" || die "cntlr inspect of the primary failed"
 	d=$CTL_OUT

@@ -8,7 +8,10 @@
  * dnvtest's test RPCs (dnvtest.c), and may leave out the dnv_mirror module
  * (WITH_MIRROR=0); the product build links an explicit list of SPDK
  * libraries and every dnv module, without dnvtest. DNV_TGT_VERSION, the
- * repository's "git describe", comes from the Makefile.
+ * repository's "git describe", comes from the Makefile. No macro tells the
+ * builds apart (both compile the same objects; the product link leaves
+ * dnvtest.o out): dnv_tgt_build() tells them by the weak reference to
+ * dnvtest_shutdown, which only the test build resolves.
  */
 
 #include "spdk/stdinc.h"
@@ -18,6 +21,7 @@
 
 #include "dnv_mirror.h"
 #include "dnv_gate.h"
+#include "dnv_tgt.h"
 #include "dnvtest.h"
 
 /* Weak, so that the app also links without the module (WITH_MIRROR=0). */
@@ -71,12 +75,18 @@ dnv_tgt_save_pid(const char *path)
 	return 0;
 }
 
+/* dnv_tgt.h. */
+const char *
+dnv_tgt_build(void)
+{
+	return dnvtest_shutdown != NULL ? "test" : "product";
+}
+
 static void
 dnv_tgt_started(void *arg)
 {
 	SPDK_NOTICELOG("dnv_tgt %s started (%s build, dnv_mirror module %s)\n", DNV_TGT_VERSION,
-		       dnvtest_shutdown != NULL ? "test" : "product",
-		       dnv_mirror_lease_flag != NULL ? "linked" : "not linked");
+		       dnv_tgt_build(), dnv_mirror_lease_flag != NULL ? "linked" : "not linked");
 }
 
 static void
@@ -98,6 +108,8 @@ dnv_tgt_shutdown(void)
 	if (dnvtest_shutdown != NULL) {
 		dnvtest_shutdown();
 	}
+	/* Answer the probes whose reads still run (both builds). */
+	dnv_tgt_probe_shutdown();
 	spdk_app_stop(0);
 }
 

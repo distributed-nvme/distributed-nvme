@@ -74,6 +74,10 @@ struct dnv_cs_ctx {
 	char				msg[512];
 	bool				has_okmsg;
 	char				okmsg[512];
+	/* A start submitted a superblock write (set just before its first
+	 * dnv_batch_go, nowhere else): its error answers then lack
+	 * DNV_START_UNWRITTEN. */
+	bool				wrote;
 
 	/* create */
 	struct dnv_sb			sb;
@@ -610,6 +614,8 @@ struct dnv_probe_ctx {
 	struct spdk_io_channel		*ch;
 	struct spdk_poller		*timer;
 	struct spdk_bdev_io_wait_entry	wait;
+	int				slot;		/* superblock slot being read: 0 A, 1 B */
+	uint32_t			deadline_ms;
 	bool				read_outstanding;
 	bool				reset_outstanding;
 	bool				timed_out;
@@ -664,6 +670,9 @@ dnv_probe_maybe_finish(struct dnv_probe_ctx *pc)
 	dnv_defer(dnv_probe_deliver, pc);
 }
 
+static int dnv_probe_timer(void *arg);
+static void dnv_probe_submit(void *arg);
+
 static void
 dnv_probe_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 {
@@ -673,12 +682,40 @@ dnv_probe_read_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	spdk_bdev_free_io(bdev_io);
 	pc->read_outstanding = false;
 	if (pc->timed_out) {
+		/* DESIGN 5.7: past the deadline the leg was reset; no second
+		 * read. */
 		p->read_rc = -ETIMEDOUT;
-	} else if (!success) {
-		p->read_rc = -EIO;
-	} else {
-		p->read_rc = 0;
-		p->pick_rc = dnv_sb_pick(p->buf, &p->sb);	/* DESIGN 3.2 */
+		dnv_probe_maybe_finish(pc);
+		return;
+	}
+	p->slot_rc[pc->slot] = success ? 0 : -EIO;
+	if (!success) {
+		SPDK_WARNLOG("mirror %s: superblock slot %c of leg %s could not be read\n",
+			     pc->m->name, pc->slot == 0 ? 'A' : 'B', p->bdev_name);
+	}
+	if (pc->slot == 0) {
+		/* DESIGN 7.2 step 1: slot B with a read of its own, and a
+		 * deadline of its own. */
+		pc->slot = 1;
+		spdk_poller_unregister(&pc->timer);
+		pc->timer = SPDK_POLLER_REGISTER(dnv_probe_timer, pc,
+						 (uint64_t)pc->deadline_ms * 1000u);
+		if (pc->timer == NULL) {
+			/* No leg IO without its deadline (DESIGN 5.7). */
+			p->read_rc = -ENOMEM;
+			dnv_probe_maybe_finish(pc);
+			return;
+		}
+		pc->read_outstanding = true;
+		dnv_probe_submit(pc);
+		return;
+	}
+	/* DESIGN 3.2, DESIGN_ISSUES.md 25: a slot that was not read counts as
+	 * no superblock; the leg is unread only when neither slot was read. */
+	p->read_rc = p->slot_rc[0] != 0 && p->slot_rc[1] != 0 ? -EIO : 0;
+	p->slot_unread = p->read_rc == 0 && (p->slot_rc[0] != 0 || p->slot_rc[1] != 0);
+	if (p->read_rc == 0) {
+		p->pick_rc = dnv_sb_pick_slots(p->buf, p->slot_rc, &p->sb);
 	}
 	dnv_probe_maybe_finish(pc);
 }
@@ -690,7 +727,10 @@ dnv_probe_submit(void *arg)
 	struct dnv_leg_probe *p = pc->p;
 	int rc;
 
-	rc = spdk_bdev_read_blocks(p->desc, pc->ch, p->buf, 0, DNV_PROBE_BLOCKS,
+	/* One 4 KiB read of slot pc->slot (leg block pc->slot). */
+	rc = spdk_bdev_read_blocks(p->desc, pc->ch,
+				   (uint8_t *)p->buf + (size_t)pc->slot * DNV_MIRROR_SB_SIZE,
+				   (uint64_t)pc->slot, DNV_MIRROR_SB_SIZE / DNV_MIRROR_BLOCK_SIZE,
 				   dnv_probe_read_done, pc);
 	if (rc == -ENOMEM) {
 		/* DESIGN 5.8 */
@@ -841,7 +881,7 @@ dnv_leg_probe(struct dnv_mirror *m, const char *bdev_name, dnv_leg_probe_cb cb, 
 		return;
 	}
 
-	/* One 8 KiB read of both slots through a temporary channel. */
+	/* One 4 KiB read per slot, A then B, through a temporary channel. */
 	pc->ch = spdk_bdev_get_io_channel(p->desc);
 	if (pc->ch == NULL) {
 		SPDK_ERRLOG("mirror %s: no IO channel for leg %s\n", m->name, bdev_name);
@@ -850,6 +890,8 @@ dnv_leg_probe(struct dnv_mirror *m, const char *bdev_name, dnv_leg_probe_cb cb, 
 		return;
 	}
 	deadline_ms = m->deadline_ms != 0 ? m->deadline_ms : DNV_DEFAULT_DEADLINE_MS;
+	pc->deadline_ms = deadline_ms;
+	pc->slot = 0;
 	pc->timer = SPDK_POLLER_REGISTER(dnv_probe_timer, pc, (uint64_t)deadline_ms * 1000u);
 	if (pc->timer == NULL) {
 		/* No leg IO without its deadline (DESIGN 5.7). */
@@ -1551,10 +1593,19 @@ dnv_core_release(void *arg)
 	}
 	ctx = cp->cctx;
 	if (ctx != NULL) {
-		/* A create/start that failed: reply now that the legs are closed. */
+		/* A create/start that failed: reply now that the legs are closed.
+		 * DESIGN 13: a start that wrote nothing says so first. */
+		char text[sizeof(ctx->msg) + sizeof(DNV_START_UNWRITTEN)];
+		const char *msg;
+
 		cp->cctx = NULL;
 		rc = ctx->rc != 0 ? ctx->rc : -EIO;
-		ctx->cb(ctx->cb_arg, rc, ctx->msg[0] != '\0' ? ctx->msg : spdk_strerror(-rc));
+		msg = ctx->msg[0] != '\0' ? ctx->msg : spdk_strerror(-rc);
+		if (ctx->is_start && !ctx->wrote) {
+			snprintf(text, sizeof(text), "%s%s", DNV_START_UNWRITTEN, msg);
+			msg = text;
+		}
+		ctx->cb(ctx->cb_arg, rc, msg);
 		dnv_cs_ctx_free_app(ctx);
 	}
 	cp->released = true;
@@ -1908,7 +1959,8 @@ dnv_cs_fail(struct dnv_cs_ctx *ctx, int rc, const char *fmt, ...)
 
 /*
  * Owner thread. DESIGN 11.1: the lease flag is read again right before the
- * create/start writes (slot-A zeros, the first superblock), after each of those
+ * create/start writes (a create's zeroing of the start of the data area and
+ * its slot-A zeros, the first superblock), after each of those
  * writes, and before it goes RUNNING. If the group lost its lease meanwhile,
  * the create/start fails with -EPERM (also when the freeze message got here
  * first) and nothing more is written. Once RUNNING, the lease check
@@ -2159,8 +2211,9 @@ dnv_create_zero_done(struct dnv_batch *b)
 	dnv_create_write_sb(ctx);
 }
 
-/* DESIGN_ISSUES 5: zero slot A of every leg first, so that an old
- * superblock left there (wipe) can never be taken for the leg's own. */
+/* DESIGN_ISSUES 5: zero slot A of every leg before generation 1 goes to
+ * slot B, so that an old superblock left there (wipe) can never be taken
+ * for the leg's own. */
 static void
 dnv_create_write_zero(struct dnv_cs_ctx *ctx)
 {
@@ -2169,7 +2222,7 @@ dnv_create_write_zero(struct dnv_cs_ctx *ctx)
 	int i;
 
 	if (!dnv_cs_lease_held(ctx)) {
-		return;	/* lease lost: the create writes nothing */
+		return;	/* lease lost: no superblock slot written */
 	}
 	b = dnv_batch_alloc(m, dnv_create_zero_done, ctx);
 	if (b == NULL) {
@@ -2179,6 +2232,57 @@ dnv_create_write_zero(struct dnv_cs_ctx *ctx)
 	for (i = 0; i < ctx->nlegs; i++) {
 		memset(m->legs[i].sb_buf, 0, DNV_MIRROR_SB_SIZE);
 		dnv_batch_add(b, (uint8_t)i, DNV_LEGIO_WRITE, m->legs[i].sb_buf, 0 /* slot A */, 1);
+	}
+	dnv_batch_go(b);
+}
+
+static void
+dnv_create_zero_data_done(struct dnv_batch *b)
+{
+	struct dnv_cs_ctx *ctx = b->arg;
+	int s;
+
+	if (!dnv_cs_lease_held(ctx)) {
+		return;	/* lease lost: no superblock written */
+	}
+	if (dnv_run_state(ctx->m) != DNV_RUN_STARTING) {
+		dnv_cs_fail(ctx, -ECANCELED, "mirror frozen during the create");
+		return;
+	}
+	if (b->failed_mask != 0) {
+		s = dnv_first_slot(b->failed_mask);
+		/* DESIGN 7.1 step 3: no superblock slot of any leg is written yet. */
+		dnv_cs_fail(ctx, -EIO, "zeroing the start of the data area failed on leg %s",
+			    dnv_leg_label(&ctx->m->legs[s]));
+		return;
+	}
+	dnv_create_write_zero(ctx);
+}
+
+/* DESIGN 7.1 step 3, DESIGN_ISSUES 27: the create's first write zeroes the
+ * start of the data area of every leg (one Write Zeroes each), so that the
+ * layer above reads no bytes the legs held before where it puts its own
+ * record. It goes first: a leg that carries this array's superblock proves
+ * that the zeroing ended on every leg. */
+static void
+dnv_create_zero_data(struct dnv_cs_ctx *ctx)
+{
+	struct dnv_mirror *m = ctx->m;
+	struct dnv_batch *b;
+	int i;
+
+	if (!dnv_cs_lease_held(ctx)) {
+		return;	/* lease lost: the create writes nothing */
+	}
+	b = dnv_batch_alloc(m, dnv_create_zero_data_done, ctx);
+	if (b == NULL) {
+		dnv_cs_fail(ctx, -ENOMEM, "out of memory");
+		return;
+	}
+	for (i = 0; i < ctx->nlegs; i++) {
+		/* A Write Zeroes carries no buffer (dnv_legio_issue). */
+		dnv_batch_add(b, (uint8_t)i, DNV_LEGIO_WRITE_ZEROES, NULL, m->data_offset_blocks,
+			      dnv_create_zero_blocks(m->data_blocks));
 	}
 	dnv_batch_go(b);
 }
@@ -2251,6 +2355,14 @@ dnv_create_probed(struct dnv_cs_ctx *ctx)
 				    spdk_strerror(-p->read_rc));
 			return;
 		}
+		/* DESIGN 7.1 step 1, DESIGN_ISSUES.md 25: a slot that was not read
+		 * may hold a superblock; the leg is refused as one that cannot be
+		 * read, wipe or not. */
+		if (p->slot_unread) {
+			dnv_cs_fail(ctx, -EIO, "cannot read the superblock area of leg %s: a "
+				    "superblock slot could not be read", p->bdev_name);
+			return;
+		}
 		/* DESIGN 7.1 step 1: no valid superblock, unless wipe. */
 		if (!ctx->creq.wipe && p->pick_rc != -ENOENT) {
 			dnv_cs_fail(ctx, -EEXIST, "leg %s holds a dnv_mirror superblock; pass "
@@ -2304,7 +2416,7 @@ dnv_create_probed(struct dnv_cs_ctx *ctx)
 	if (dnv_cs_setup_io(ctx) != 0) {
 		return;
 	}
-	dnv_create_write_zero(ctx);
+	dnv_create_zero_data(ctx);
 }
 
 /* --- start (DESIGN 7.2-7.4) --- */
@@ -2383,18 +2495,18 @@ dnv_start_maps_read_next(struct dnv_cs_ctx *ctx)
 }
 
 /*
- * DESIGN 3.4, 9.3, DESIGN_ISSUES.md 16: true when slot is one of the legs given
- * to this start and its own superblock's key is not below (term, generation),
- * the key of the orderly stop that saved its map: another lineage wrote it
- * after that stop. The start rule makes this impossible for a given leg (S has
- * the largest key of the given legs and marks the leg out, so the orderly
- * superblock never reached it); checked anyway, since a given leg is re-added
- * without a new probe. Legs not given are checked at re-add against
- * leg->map_bound.
+ * DESIGN 3.4, 7.2 step 8, 9.3, DESIGN_ISSUES.md 16, 25: true when slot is one
+ * of the legs given to this start and its history after the orderly stop that
+ * saved its map, of key (term, generation), is not known to be empty: its own
+ * superblock's key is not below that key (another lineage wrote it after that
+ * stop), or one of its slots could not be read (that slot may hold such a
+ * superblock: a forced start from the leg alone writes it to that leg only).
+ * A given leg is re-added without a new probe, so this is its only check.
+ * Legs not given are checked at re-add against leg->map_bound.
  */
 static bool
-dnv_start_given_not_older(const struct dnv_cs_ctx *ctx, int slot, uint64_t term,
-			  uint64_t generation)
+dnv_start_given_history_unknown(const struct dnv_cs_ctx *ctx, int slot, uint64_t term,
+				uint64_t generation)
 {
 	const struct dnv_sb *own;
 	int i;
@@ -2402,6 +2514,9 @@ dnv_start_given_not_older(const struct dnv_cs_ctx *ctx, int slot, uint64_t term,
 	for (i = 0; i < ctx->nlegs; i++) {
 		if (ctx->res.leg_slot[i] != slot) {
 			continue;
+		}
+		if (ctx->sl[i].slot_unread) {
+			return true;
 		}
 		own = &ctx->sl[i].sb;
 		return own->term > term || (own->term == term && own->generation >= generation);
@@ -2451,11 +2566,13 @@ dnv_start_maps_done(struct dnv_cs_ctx *ctx, bool ok)
 			    leg->todo != NULL) {
 				continue;
 			}
-			if (dnv_start_given_not_older(ctx, s, mr->key.term, mr->key.generation)) {
-				/* Written by another lineage: history unknown, so
-				 * no map (a compare at re-add). */
-				SPDK_WARNLOG("mirror %s: slot %d was written after the orderly stop "
-					     "that saved its map; ignoring that map\n", m->name, s);
+			if (dnv_start_given_history_unknown(ctx, s, mr->key.term,
+							    mr->key.generation)) {
+				/* Written by another lineage, or a slot not read:
+				 * history unknown, so no map (a compare at re-add). */
+				SPDK_WARNLOG("mirror %s: slot %d may have been written after the "
+					     "orderly stop that saved its map; ignoring that map\n",
+					     m->name, s);
 				continue;
 			}
 			/* DESIGN 7.2 step 8: missed maps become the todo bitmaps of
@@ -2670,18 +2787,29 @@ dnv_start_write_sb(struct dnv_cs_ctx *ctx)
 		dnv_batch_add(b, (uint8_t)s, DNV_LEGIO_WRITE, m->legs[s].sb_buf,
 			      dnv_sb_slot_of_gen(ssb->generation), 1);
 	}
+	/* From here on a leg may hold the start superblock: no error answer of
+	 * this start says "nothing written" (DESIGN 13). */
+	ctx->wrote = true;
 	dnv_batch_go(b);
 }
 
-static void
-dnv_start_refused(struct dnv_cs_ctx *ctx, int rc)
+/*
+ * The answer of a start that dnv_start_decide refused (DESIGN 7.2 steps 2-4,
+ * 7.4), shared by the start and its dry run: writes the message (without
+ * DNV_START_UNWRITTEN) and returns the errno. rc is dnv_start_decide's.
+ */
+static int
+dnv_start_refusal(const struct dnv_start_result *res, int rc, const struct dnv_start_leg *sl,
+		  int nlegs, bool force, uint64_t term, uint64_t min_term, char *msg, size_t len)
 {
-	struct dnv_start_result *res = &ctx->res;
 	char list[DNV_MIRROR_MAX_SLOTS * SPDK_UUID_STRING_LEN + 8];
 	char u[SPDK_UUID_STRING_LEN];
 	size_t used = 0;
 	int i;
 
+	if (rc == 0) {
+		rc = -EINVAL;
+	}
 	if (res->verdict == DNV_START_REFUSE_MISSING) {
 		list[0] = '\0';
 		for (i = 0; i < res->nmissing && i < DNV_MIRROR_MAX_SLOTS && used < sizeof(list);
@@ -2691,25 +2819,42 @@ dnv_start_refused(struct dnv_cs_ctx *ctx, int rc)
 						 i > 0 ? "," : "", u);
 		}
 		/* DESIGN 7.2 step 4: refuse, naming the missing leg UUIDs. */
-		dnv_cs_fail(ctx, -EAGAIN, "start refused: healthy legs missing: %s", list);
-		return;
+		snprintf(msg, len, "start refused: healthy legs missing: %s", list);
+		return -EAGAIN;
 	}
-	if (res->verdict == DNV_START_REFUSE_TERM && ctx->sreq.force && res->bad_leg >= 0 &&
-	    res->bad_leg < ctx->nlegs) {
+	if (res->verdict == DNV_START_REFUSE_TERM && force && res->bad_leg >= 0 &&
+	    res->bad_leg < nlegs) {
 		/* DESIGN 7.4, 3.2, DESIGN_ISSUES.md 15: say what the agent must do. */
-		dnv_cs_fail(ctx, rc, "start refused: a forced start needs a fresh term, larger than "
-			    "every term on its legs (and taken from etcd, larger than any term "
-			    "ever used): term %" PRIu64 " given, leg %s holds term %" PRIu64,
-			    ctx->m->term, ctx->leg_names[res->bad_leg],
-			    ctx->sl[res->bad_leg].sb.term);
-		return;
+		snprintf(msg, len, "start refused: a forced start needs a fresh term, larger than "
+			 "every term on its legs (and taken from etcd, larger than any term ever "
+			 "used): term %" PRIu64 " given, leg %s holds term %" PRIu64, term,
+			 sl[res->bad_leg].bdev_name, sl[res->bad_leg].sb.term);
+		return rc;
 	}
-	if (res->bad_leg >= 0 && res->bad_leg < ctx->nlegs) {
-		dnv_cs_fail(ctx, rc, "start refused: %s: leg %s",
-			    dnv_start_verdict_str(res->verdict), ctx->leg_names[res->bad_leg]);
+	if (res->verdict == DNV_START_REFUSE_FLOOR) {
+		/* DESIGN 7.2 step 3a: name both terms. */
+		snprintf(msg, len, "start refused: the newest superblock among the given legs is of "
+			 "term %" PRIu64 ", below the group's forced-start term %" PRIu64,
+			 res->S.term, min_term);
+		return rc;
+	}
+	if (res->bad_leg >= 0 && res->bad_leg < nlegs) {
+		snprintf(msg, len, "start refused: %s: leg %s", dnv_start_verdict_str(res->verdict),
+			 sl[res->bad_leg].bdev_name);
 	} else {
-		dnv_cs_fail(ctx, rc, "start refused: %s", dnv_start_verdict_str(res->verdict));
+		snprintf(msg, len, "start refused: %s", dnv_start_verdict_str(res->verdict));
 	}
+	return rc;
+}
+
+static void
+dnv_start_refused(struct dnv_cs_ctx *ctx, int rc)
+{
+	char msg[sizeof(ctx->msg)];
+
+	rc = dnv_start_refusal(&ctx->res, rc, ctx->sl, ctx->nlegs, ctx->sreq.force, ctx->m->term,
+			       ctx->sreq.min_term, msg, sizeof(msg));
+	dnv_cs_fail(ctx, rc, "%s", msg);
 }
 
 static void
@@ -2721,9 +2866,11 @@ dnv_start_probed(struct dnv_cs_ctx *ctx)
 	struct dnv_start_input in;
 	const struct dnv_sb *S;
 	char lost[DNV_MIRROR_MAX_SLOTS * SPDK_UUID_STRING_LEN + 8];
-	uint64_t need_blocks, now_ms;
+	char msg[256];
+	uint64_t leg_blocks[DNV_MIRROR_MAX_SLOTS], now_ms;
+	const char *leg_names[DNV_MIRROR_MAX_SLOTS];
 	uint8_t align = 0, left_out;
-	int i, s, rc;
+	int i, s, rc, bad;
 
 	for (i = 0; i < ctx->nlegs; i++) {
 		struct dnv_leg_probe *p = ctx->probes[i];
@@ -2736,7 +2883,10 @@ dnv_start_probed(struct dnv_cs_ctx *ctx)
 		ctx->sl[i].bdev_name = p->bdev_name;
 		ctx->sl[i].read_rc = p->read_rc;
 		ctx->sl[i].pick_rc = p->pick_rc;
+		ctx->sl[i].slot_unread = p->slot_unread;
 		ctx->sl[i].sb = p->sb;
+		leg_blocks[i] = p->num_blocks;
+		leg_names[i] = p->bdev_name;
 	}
 	memset(&in, 0, sizeof(in));
 	in.legs = ctx->sl;
@@ -2744,6 +2894,9 @@ dnv_start_probed(struct dnv_cs_ctx *ctx)
 	in.term = m->term;
 	in.force = ctx->sreq.force;
 	spdk_uuid_copy(&in.new_instance, &m->instance);	/* 7.2 step 6: a new instance */
+	in.has_uuid = ctx->sreq.has_uuid;
+	spdk_uuid_copy(&in.uuid, &ctx->sreq.uuid);
+	in.min_term = ctx->sreq.min_term;
 
 	/* DESIGN 7.2 steps 2-6, 7.4; DESIGN_ISSUES 2, 3. */
 	rc = dnv_start_decide(&in, res);
@@ -2752,42 +2905,25 @@ dnv_start_probed(struct dnv_cs_ctx *ctx)
 		return;
 	}
 
-	/* Geometry from S (DESIGN 3.1). */
-	S = &res->S;
-	if (S->block_size != DNV_MIRROR_BLOCK_SIZE || S->region_blocks == 0 ||
-	    S->region_blocks > UINT32_MAX || S->data_blocks == 0 ||
-	    S->data_blocks % S->region_blocks != 0) {
-		dnv_cs_fail(ctx, -EINVAL, "start refused: the superblock's geometry is invalid");
+	/* Geometry from S (DESIGN 3.1), the saved-map area, each leg's slot and
+	 * size: the checks the dry run makes too. */
+	rc = dnv_start_layout_check(res, leg_blocks, leg_names, ctx->nlegs, &bad, msg,
+				    sizeof(msg));
+	if (rc != 0) {
+		dnv_cs_fail(ctx, rc, "%s", msg);
 		return;
 	}
+	S = &res->S;
 	m->block_size = S->block_size;
 	m->region_blocks = S->region_blocks;
 	m->data_blocks = S->data_blocks;
 	m->region_count = S->data_blocks / S->region_blocks;
 	m->data_offset_blocks = S->data_offset_blocks;
 	m->map_area_bytes = S->map_area_bytes;
-	if (dnv_maparea_block(dnv_map_blocks_per_map(m->region_count), DNV_MAP_POSITIONS_RUN, 0) >=
-	    m->data_offset_blocks) {
-		dnv_cs_fail(ctx, -EINVAL, "start refused: the data offset leaves no room for the "
-			    "saved-map area");
-		return;
-	}
-	need_blocks = m->data_offset_blocks + m->data_blocks;
+	assert(dnv_maparea_block(dnv_map_blocks_per_map(m->region_count), DNV_MAP_POSITIONS_RUN, 0) <
+	       m->data_offset_blocks);
 	for (i = 0; i < ctx->nlegs; i++) {
-		struct dnv_leg_probe *p = ctx->probes[i];
-
-		s = res->leg_slot[i];
-		if (s < 0 || s >= DNV_MIRROR_MAX_SLOTS) {
-			dnv_cs_fail(ctx, -EINVAL, "start refused: leg %s has no slot",
-				    p->bdev_name);
-			return;
-		}
-		if (p->num_blocks < need_blocks) {
-			dnv_cs_fail(ctx, -EINVAL, "start refused: leg %s is smaller than the "
-				    "mirror's layout", p->bdev_name);
-			return;
-		}
-		align = spdk_max(align, p->required_alignment);
+		align = spdk_max(align, ctx->probes[i]->required_alignment);
 	}
 	spdk_uuid_copy(&m->uuid, &S->array_uuid);
 	m->forced = ctx->sreq.force;
@@ -2974,15 +3110,10 @@ dnv_cs_check_legs(const char *name, const char (*legs)[DNV_MAX_NAME], int nlegs,
 	return 0;
 }
 
-/* App thread: new mirror object, registry, then probe on the owner. */
+/* App thread: the checks dnv_cs_begin makes before it opens anything. */
 static int
-dnv_cs_begin(struct dnv_cs_ctx *ctx, const char *name, uint64_t term, const char *group,
-	     uint32_t lease_ms, uint32_t deadline_ms, uint64_t rate_mib_s, char *msg, size_t len)
+dnv_cs_check_name(const char *name, const char *group, char *msg, size_t len)
 {
-	struct dnv_lease *lease;
-	struct dnv_mirror *m;
-	int rc;
-
 	if (g_num_owner_threads == 0) {
 		snprintf(msg, len, "the dnv_mirror module is not initialized");
 		return -ENODEV;
@@ -2994,6 +3125,22 @@ dnv_cs_begin(struct dnv_cs_ctx *ctx, const char *name, uint64_t term, const char
 	if (dnv_registry_has_name(name) || spdk_bdev_get_by_name(name) != NULL) {
 		snprintf(msg, len, "a bdev or mirror named %s already exists", name);
 		return -EEXIST;
+	}
+	return 0;
+}
+
+/* App thread: new mirror object, registry, then probe on the owner. */
+static int
+dnv_cs_begin(struct dnv_cs_ctx *ctx, const char *name, uint64_t term, const char *group,
+	     uint32_t lease_ms, uint32_t deadline_ms, uint64_t rate_mib_s, char *msg, size_t len)
+{
+	struct dnv_lease *lease;
+	struct dnv_mirror *m;
+	int rc;
+
+	rc = dnv_cs_check_name(name, group, msg, len);
+	if (rc != 0) {
+		return rc;
 	}
 	lease = dnv_lease_get(group, term);
 	if (lease == NULL) {
@@ -3089,6 +3236,39 @@ dnv_api_create(const struct dnv_create_req *req, dnv_api_cb cb, void *cb_arg)
 	}
 }
 
+/* An answer of dnv_api_start before anything was opened: DESIGN 13, it
+ * says that nothing was written. */
+static void
+dnv_start_answer_unwritten(dnv_api_cb cb, void *cb_arg, int rc, const char *msg)
+{
+	char text[256 + sizeof(DNV_START_UNWRITTEN)];
+
+	snprintf(text, sizeof(text), "%s%s", DNV_START_UNWRITTEN, msg);
+	cb(cb_arg, rc, text);
+}
+
+/* App thread: the checks of a start's parameters that need no leg (the
+ * start and its dry run). Returns 0 or -EINVAL with msg. */
+static int
+dnv_start_check_req(const struct dnv_start_req *req, char *msg, size_t len)
+{
+	int rc;
+
+	if (dnv_check_str(req->name, DNV_MAX_NAME) != 0) {
+		snprintf(msg, len, "invalid mirror name");
+		return -EINVAL;
+	}
+	rc = dnv_cs_check_legs(req->name, req->legs, req->nlegs, DNV_MIRROR_MAX_SLOTS, msg, len);
+	if (rc != 0) {
+		return rc;
+	}
+	if (req->has_uuid && spdk_uuid_is_null(&req->uuid)) {
+		snprintf(msg, len, "uuid must not be the null uuid");
+		return -EINVAL;
+	}
+	return 0;
+}
+
 void
 dnv_api_start(const struct dnv_start_req *req, dnv_api_cb cb, void *cb_arg)
 {
@@ -3098,21 +3278,14 @@ dnv_api_start(const struct dnv_start_req *req, dnv_api_cb cb, void *cb_arg)
 
 	DNV_ASSERT_APP();
 	msg[0] = '\0';
-	if (dnv_check_str(req->name, DNV_MAX_NAME) != 0) {
-		snprintf(msg, sizeof(msg), "invalid mirror name");
-		rc = -EINVAL;
-	}
-	if (rc == 0) {
-		rc = dnv_cs_check_legs(req->name, req->legs, req->nlegs, DNV_MIRROR_MAX_SLOTS, msg,
-				       sizeof(msg));
-	}
+	rc = dnv_start_check_req(req, msg, sizeof(msg));
 	if (rc != 0) {
-		cb(cb_arg, rc, msg);
+		dnv_start_answer_unwritten(cb, cb_arg, rc, msg);
 		return;
 	}
 	ctx = calloc(1, sizeof(*ctx));
 	if (ctx == NULL) {
-		cb(cb_arg, -ENOMEM, "out of memory");
+		dnv_start_answer_unwritten(cb, cb_arg, -ENOMEM, "out of memory");
 		return;
 	}
 	ctx->is_start = true;
@@ -3131,7 +3304,7 @@ dnv_api_start(const struct dnv_start_req *req, dnv_api_cb cb, void *cb_arg)
 			  req->deadline_ms, req->rate_mib_s, msg, sizeof(msg));
 	if (rc != 0) {
 		free(ctx);
-		cb(cb_arg, rc, msg);
+		dnv_start_answer_unwritten(cb, cb_arg, rc, msg);
 	}
 }
 
@@ -3400,7 +3573,7 @@ dnv_stop_round(struct dnv_stop_ctx *sc)
 	/* DESIGN 3.4: the key of the orderly superblock that will follow. */
 	sc->key.term = m->term;
 	spdk_uuid_copy(&sc->key.instance, &m->instance);
-	sc->key.generation = dnv_sbw_planned_gen(m);
+	sc->key.generation = dnv_sbw_next_gen(m);
 
 	/* DESIGN 10 step 3: the todo bitmap of each out or filling member that
 	 * has one (DESIGN_ISSUES 10: members only), the unverified bitmap if a
@@ -3972,6 +4145,8 @@ dnv_mirror_status_fill(struct dnv_mirror *m, struct dnv_mirror_status *st)
 	st->scrub.nrecorded = spdk_min(m->scrub_nrecorded, (uint32_t)DNV_SCRUB_MAX_RECORDED);
 	memcpy(st->scrub.recorded, m->scrub_recorded,
 	       (size_t)st->scrub.nrecorded * sizeof(st->scrub.recorded[0]));
+	/* DESIGN 9.3, 13: the last fill stopped for want of a readable source. */
+	st->fill_stop = m->fill_stop;
 
 	if (m->lease != NULL) {
 		uint64_t until = dnv_lease_valid_until(m->lease);
@@ -4187,19 +4362,36 @@ dnv_api_set_options(const char *name, bool has_rate, uint64_t rate_mib_s, bool h
 /* Superblock read of any bdev (DESIGN 13, app thread)                  */
 /* ------------------------------------------------------------------ */
 
-/* One dnv_api_read_superblock: its descriptor lives only while its one
- * read runs. */
+struct dnv_sbread;
+
+/*
+ * The end of one superblock read: rc 0 with both slots tried (slot_rc of
+ * each, the 8 KiB in buf); -EIO both reads failed; -ETIMEDOUT a read passed
+ * its deadline; another negative errno with msg when the bdev could not be
+ * opened or checked (opened false) or a read not submitted. Runs once; r is
+ * valid only during the call.
+ */
+typedef void (*dnv_sbread_fn)(void *arg, int rc, const char *msg, const struct dnv_sbread *r);
+
+/* One read of a bdev's two superblock slots, a read per slot: its
+ * descriptor lives only while its reads run. */
 struct dnv_sbread {
 	char				bdev_name[DNV_MAX_NAME];
 	struct spdk_bdev_desc		*desc;
 	struct spdk_bdev		*bdev;
 	struct spdk_io_channel		*ch;
 	void				*buf;
-	uint64_t			num_blocks;	/* the 8 KiB in the bdev's blocks */
+	uint64_t			slot_blocks;	/* one slot in the bdev's blocks */
+	uint64_t			num_blocks;	/* the bdev's size in its blocks */
+	uint32_t			block_size;
+	uint32_t			deadline_ms;
+	int				slot;		/* the slot being read: 0 A, 1 B */
+	int				slot_rc[2];
+	bool				opened;		/* opened and checked; reads started */
 	struct spdk_poller		*timer;
 	struct spdk_bdev_io_wait_entry	wait;
-	dnv_api_sb_cb			cb;
-	void				*cb_arg;
+	dnv_sbread_fn			fn;
+	void				*fn_arg;
 	bool				answered;
 };
 
@@ -4207,7 +4399,7 @@ static void
 dnv_sbread_event_cb(enum spdk_bdev_event_type type, struct spdk_bdev *bdev, void *ctx)
 {
 	/* Nothing to do on any event: the descriptor closes as soon as its
-	 * read ends, and a removal waits for that. */
+	 * reads end, and a removal waits for that. */
 	(void)type;
 	(void)bdev;
 	(void)ctx;
@@ -4220,7 +4412,7 @@ dnv_sbread_answer(struct dnv_sbread *r, int rc, const char *msg)
 		return;
 	}
 	r->answered = true;
-	r->cb(r->cb_arg, rc, msg, rc == 0 ? r->buf : NULL);
+	r->fn(r->fn_arg, rc, msg, r);
 }
 
 static void
@@ -4256,18 +4448,46 @@ dnv_sbread_end(struct dnv_sbread *r, int rc, const char *fmt, ...)
 	dnv_sbread_release(r);
 }
 
+static int dnv_sbread_timer(void *arg);
+static void dnv_sbread_submit(void *arg);
+
+/* Start the read of slot r->slot, with a deadline of its own. */
+static void
+dnv_sbread_slot(struct dnv_sbread *r)
+{
+	spdk_poller_unregister(&r->timer);
+	r->timer = SPDK_POLLER_REGISTER(dnv_sbread_timer, r, (uint64_t)r->deadline_ms * 1000u);
+	if (r->timer == NULL) {
+		dnv_sbread_end(r, -ENOMEM, "no memory to read %s", r->bdev_name);
+		return;
+	}
+	dnv_sbread_submit(r);
+}
+
 static void
 dnv_sbread_done(struct spdk_bdev_io *bdev_io, bool success, void *arg)
 {
 	struct dnv_sbread *r = arg;
 
 	spdk_bdev_free_io(bdev_io);
-	if (success) {
-		dnv_sbread_answer(r, 0, NULL);
+	if (r->answered) {
+		/* Answered at the deadline: no further read; close now. */
 		dnv_sbread_release(r);
 		return;
 	}
-	dnv_sbread_end(r, -EIO, "the read of the superblock slots of %s failed", r->bdev_name);
+	r->slot_rc[r->slot] = success ? 0 : -EIO;
+	if (r->slot == 0) {
+		r->slot = 1;
+		dnv_sbread_slot(r);
+		return;
+	}
+	if (r->slot_rc[0] != 0 && r->slot_rc[1] != 0) {
+		dnv_sbread_end(r, -EIO, "the reads of both superblock slots of %s failed",
+			       r->bdev_name);
+		return;
+	}
+	dnv_sbread_answer(r, 0, NULL);
+	dnv_sbread_release(r);
 }
 
 /* The deadline: answer now, keep the read (it is never reset, since the
@@ -4280,7 +4500,7 @@ dnv_sbread_timer(void *arg)
 
 	spdk_poller_unregister(&r->timer);
 	snprintf(msg, sizeof(msg), "the read of the superblock slots of %s did not end within "
-		 "%u ms", r->bdev_name, (unsigned int)DNV_DEFAULT_DEADLINE_MS);
+		 "%u ms", r->bdev_name, (unsigned int)r->deadline_ms);
 	SPDK_WARNLOG("%s\n", msg);
 	dnv_sbread_answer(r, -ETIMEDOUT, msg);
 	return SPDK_POLLER_BUSY;
@@ -4292,7 +4512,15 @@ dnv_sbread_submit(void *arg)
 	struct dnv_sbread *r = arg;
 	int rc;
 
-	rc = spdk_bdev_read_blocks(r->desc, r->ch, r->buf, 0, r->num_blocks, dnv_sbread_done, r);
+	if (r->answered) {
+		/* The deadline passed while the read waited for memory. */
+		dnv_sbread_release(r);
+		return;
+	}
+	rc = spdk_bdev_read_blocks(r->desc, r->ch,
+				   (uint8_t *)r->buf + (size_t)r->slot * DNV_MIRROR_SB_SIZE,
+				   (uint64_t)r->slot * r->slot_blocks, r->slot_blocks,
+				   dnv_sbread_done, r);
 	if (rc == -ENOMEM) {
 		/* DESIGN 5.8 */
 		r->wait.bdev = r->bdev;
@@ -4309,22 +4537,31 @@ dnv_sbread_submit(void *arg)
 	}
 }
 
-void
-dnv_api_read_superblock(const char *bdev_name, dnv_api_sb_cb cb, void *cb_arg)
+/*
+ * App thread: open bdev_name read-only and without a claim (any bdev, also
+ * one a mirror or another module has claimed: spdk-26.09/lib/bdev/bdev.c:8949),
+ * then read slot A, then slot B, each with deadline_ms. leg_checks adds the
+ * checks of a leg probe (DESIGN 2, DESIGN_ISSUES 4: 4096-byte blocks, no
+ * per-block metadata, room for both slots, with the probe's errnos); without
+ * it any block size that divides a slot is read. fn runs exactly once,
+ * possibly before the call returns.
+ */
+static void
+dnv_sbread_begin(const char *bdev_name, uint32_t deadline_ms, bool leg_checks, dnv_sbread_fn fn,
+		 void *fn_arg)
 {
 	struct dnv_sbread *r;
-	uint32_t block_size;
 	size_t align;
 	int rc;
 
-	DNV_ASSERT_APP();
 	r = calloc(1, sizeof(*r));
 	if (r == NULL) {
-		cb(cb_arg, -ENOMEM, spdk_strerror(ENOMEM), NULL);
+		fn(fn_arg, -ENOMEM, spdk_strerror(ENOMEM), NULL);
 		return;
 	}
-	r->cb = cb;
-	r->cb_arg = cb_arg;
+	r->fn = fn;
+	r->fn_arg = fn_arg;
+	r->deadline_ms = deadline_ms != 0 ? deadline_ms : DNV_DEFAULT_DEADLINE_MS;
 	if (dnv_check_str(bdev_name, DNV_MAX_NAME) != 0) {
 		dnv_sbread_end(r, -EINVAL, "a bdev name of 1 to %d characters is needed",
 			       DNV_MAX_NAME - 1);
@@ -4332,8 +4569,6 @@ dnv_api_read_superblock(const char *bdev_name, dnv_api_sb_cb cb, void *cb_arg)
 	}
 	snprintf(r->bdev_name, sizeof(r->bdev_name), "%s", bdev_name);
 
-	/* Read-only and no claim: any bdev, also one a mirror or another
-	 * module has claimed (spdk-26.09/lib/bdev/bdev.c:8949). */
 	rc = spdk_bdev_open_ext(bdev_name, false, dnv_sbread_event_cb, r, &r->desc);
 	if (rc != 0) {
 		r->desc = NULL;
@@ -4345,28 +4580,307 @@ dnv_api_read_superblock(const char *bdev_name, dnv_api_sb_cb cb, void *cb_arg)
 		return;
 	}
 	r->bdev = spdk_bdev_desc_get_bdev(r->desc);
-	block_size = spdk_bdev_get_block_size(r->bdev);
-	if (block_size == 0 || DNV_PROBE_BYTES % block_size != 0 ||
-	    spdk_bdev_get_num_blocks(r->bdev) < DNV_PROBE_BYTES / block_size) {
-		dnv_sbread_end(r, -EINVAL, "%s (%" PRIu64 " blocks of %u bytes) cannot hold "
-			       "the two %u-byte superblock slots", bdev_name,
-			       spdk_bdev_get_num_blocks(r->bdev), block_size, DNV_MIRROR_SB_SIZE);
+	r->block_size = spdk_bdev_get_block_size(r->bdev);
+	r->num_blocks = spdk_bdev_get_num_blocks(r->bdev);
+	if (leg_checks && r->block_size != DNV_MIRROR_BLOCK_SIZE) {
+		dnv_sbread_end(r, -EINVAL, "leg %s has %u-byte blocks; only %u is accepted",
+			       bdev_name, r->block_size, DNV_MIRROR_BLOCK_SIZE);
 		return;
 	}
-	r->num_blocks = DNV_PROBE_BYTES / block_size;
+	if (leg_checks && spdk_bdev_get_md_size(r->bdev) != 0) {
+		dnv_sbread_end(r, -ENOTSUP, "leg %s has per-block metadata, which the mirror does "
+			       "not carry", bdev_name);
+		return;
+	}
+	if (leg_checks && r->num_blocks < DNV_PROBE_BLOCKS) {
+		dnv_sbread_end(r, -ENOSPC, "leg %s is too small", bdev_name);
+		return;
+	}
+	if (r->block_size == 0 || DNV_MIRROR_SB_SIZE % r->block_size != 0 ||
+	    r->num_blocks < DNV_PROBE_BYTES / r->block_size) {
+		dnv_sbread_end(r, -EINVAL, "%s (%" PRIu64 " blocks of %u bytes) cannot hold "
+			       "the two %u-byte superblock slots", bdev_name, r->num_blocks,
+			       r->block_size, DNV_MIRROR_SB_SIZE);
+		return;
+	}
+	r->slot_blocks = DNV_MIRROR_SB_SIZE / r->block_size;
 
 	align = spdk_max(spdk_bdev_get_buf_align(r->bdev), (size_t)DNV_MIRROR_BLOCK_SIZE);
 	r->buf = spdk_dma_zmalloc(DNV_PROBE_BYTES, align, NULL);
 	r->ch = r->buf != NULL ? spdk_bdev_get_io_channel(r->desc) : NULL;
-	if (r->ch != NULL) {
-		r->timer = SPDK_POLLER_REGISTER(dnv_sbread_timer, r,
-						(uint64_t)DNV_DEFAULT_DEADLINE_MS * 1000u);
-	}
-	if (r->timer == NULL) {
+	if (r->ch == NULL) {
 		dnv_sbread_end(r, -ENOMEM, "no memory or IO channel to read %s", bdev_name);
 		return;
 	}
-	dnv_sbread_submit(r);
+	r->opened = true;
+	r->slot = 0;
+	dnv_sbread_slot(r);
+}
+
+/* dnv_api_read_superblock's end of the read. */
+static void
+dnv_sbread_api_done(void *arg, int rc, const char *msg, const struct dnv_sbread *r)
+{
+	struct {
+		dnv_api_sb_cb	cb;
+		void		*cb_arg;
+	} *a = arg;
+	uint8_t unread = 0;
+
+	if (rc == 0) {
+		unread = (uint8_t)((r->slot_rc[0] != 0 ? 1u : 0u) | (r->slot_rc[1] != 0 ? 2u : 0u));
+	}
+	a->cb(a->cb_arg, rc, msg, rc == 0 ? r->buf : NULL, unread);
+	free(a);
+}
+
+void
+dnv_api_read_superblock(const char *bdev_name, dnv_api_sb_cb cb, void *cb_arg)
+{
+	struct {
+		dnv_api_sb_cb	cb;
+		void		*cb_arg;
+	} *a;
+
+	DNV_ASSERT_APP();
+	a = calloc(1, sizeof(*a));
+	if (a == NULL) {
+		cb(cb_arg, -ENOMEM, spdk_strerror(ENOMEM), NULL, 0);
+		return;
+	}
+	a->cb = cb;
+	a->cb_arg = cb_arg;
+	dnv_sbread_begin(bdev_name, DNV_DEFAULT_DEADLINE_MS, false, dnv_sbread_api_done, a);
+}
+
+/* ------------------------------------------------------------------ */
+/* The dry run of a start (DESIGN 7.2, 13, app thread)                  */
+/* ------------------------------------------------------------------ */
+
+/* One leg of a dry run, as its read ended. */
+struct dnv_dry_rd {
+	struct dnv_dry		*d;
+	bool			opened;
+	int			rc;		/* the read's end (dnv_sbread_fn) */
+	char			msg[256];
+	struct dnv_start_leg	sl;
+	uint64_t		num_blocks;	/* 4096-byte blocks */
+};
+
+struct dnv_dry {
+	struct dnv_start_req	req;
+	dnv_api_dry_cb		cb;
+	void			*cb_arg;
+	int			pending;	/* legs whose read has not ended, + 1 */
+	int			pre_rc;		/* a refusal before any leg (name, module) */
+	char			pre_msg[256];
+	struct dnv_dry_rd	rd[DNV_MIRROR_MAX_SLOTS];
+	struct dnv_start_result	res;
+	struct dnv_dry_result	out;
+};
+
+static void
+dnv_dry_refuse(struct dnv_dry_result *out, int rc, const char *verdict, int bad_leg,
+	       const char *msg)
+{
+	out->would_start = false;
+	out->rc = rc;
+	out->verdict = verdict;
+	out->bad_leg = bad_leg;
+	snprintf(out->message, sizeof(out->message), "%s", msg);
+}
+
+/* Every leg's read ended: decide as dnv_start_probed does. */
+static void
+dnv_dry_finish(struct dnv_dry *d)
+{
+	struct dnv_dry_result *out = &d->out;
+	struct dnv_start_result *res = &d->res;
+	struct dnv_start_leg sl[DNV_MIRROR_MAX_SLOTS];
+	struct dnv_start_input in;
+	uint64_t leg_blocks[DNV_MIRROR_MAX_SLOTS];
+	const char *leg_names[DNV_MIRROR_MAX_SLOTS];
+	char msg[512];
+	int i, rc, bad, slot;
+
+	out->bad_leg = -1;
+	out->s_leg = -1;
+	for (i = 0; i < d->req.nlegs; i++) {
+		struct dnv_dry_rd *rd = &d->rd[i];
+		struct dnv_dry_leg *l = &out->legs[i];
+
+		l->slot = -1;
+		if (!rd->opened) {
+			l->read = "open_failed";
+		} else if (rd->sl.read_rc != 0) {
+			l->read = "unread";
+		} else if (rd->sl.slot_unread) {
+			l->read = "slot_unread";
+		} else if (rd->sl.pick_rc == 0) {
+			l->read = "ok";
+		} else if (rd->sl.pick_rc == -ENOTSUP) {
+			l->read = "unsupported";
+		} else if (rd->sl.pick_rc == -EEXIST) {
+			l->read = "fork";
+		} else {
+			l->read = "none";
+		}
+		if (rd->opened && rd->sl.read_rc == 0 && rd->sl.pick_rc == 0) {
+			l->has_sb = true;
+			l->leg_uuid = rd->sl.sb.leg_uuid;
+			l->term = rd->sl.sb.term;
+			l->generation = rd->sl.sb.generation;
+		}
+		sl[i] = rd->sl;
+		sl[i].bdev_name = d->req.legs[i];
+		leg_blocks[i] = rd->num_blocks;
+		leg_names[i] = d->req.legs[i];
+	}
+
+	/* The refusals in the order the start meets them: its name, then each
+	 * leg's probe in the order given, then the start rule, then the
+	 * layout. */
+	if (d->pre_rc != 0) {
+		dnv_dry_refuse(out, d->pre_rc, NULL, -1, d->pre_msg);
+		goto done;
+	}
+	for (i = 0; i < d->req.nlegs; i++) {
+		if (!d->rd[i].opened) {
+			snprintf(msg, sizeof(msg), "cannot open and claim leg %s: %s", d->req.legs[i],
+				 spdk_strerror(-d->rd[i].rc));
+			dnv_dry_refuse(out, d->rd[i].rc, NULL, i, msg);
+			goto done;
+		}
+	}
+	memset(&in, 0, sizeof(in));
+	in.legs = sl;
+	in.nlegs = d->req.nlegs;
+	in.term = d->req.term;
+	in.force = d->req.force;
+	in.has_uuid = d->req.has_uuid;
+	in.uuid = d->req.uuid;
+	in.min_term = d->req.min_term;
+	/* new_instance stays zero: nothing is written. */
+	rc = dnv_start_decide(&in, res);
+	if (res->s_leg >= 0 && res->s_leg < d->req.nlegs) {
+		out->has_s = true;
+		out->array_uuid = res->S.array_uuid;
+		out->s_leg = res->s_leg;
+		out->s_term = res->S.term;
+		out->s_generation = res->S.generation;
+	}
+	if (res->verdict == DNV_START_OK || res->verdict == DNV_START_REFUSE_MISSING) {
+		for (i = 0; i < res->nmissing && i < DNV_MIRROR_MAX_SLOTS; i++) {
+			out->left_out[out->nleft_out++] = res->missing_uuids[i];
+		}
+	}
+	if (rc != 0 || res->verdict != DNV_START_OK) {
+		rc = dnv_start_refusal(res, rc, sl, d->req.nlegs, d->req.force, d->req.term,
+				       d->req.min_term, msg, sizeof(msg));
+		dnv_dry_refuse(out, rc, dnv_start_verdict_str(res->verdict),
+			       res->bad_leg >= 0 && res->bad_leg < d->req.nlegs ? res->bad_leg : -1,
+			       msg);
+		goto done;
+	}
+	rc = dnv_start_layout_check(res, leg_blocks, leg_names, d->req.nlegs, &bad, msg,
+				    sizeof(msg));
+	if (rc != 0) {
+		dnv_dry_refuse(out, rc, NULL, bad, msg);
+		goto done;
+	}
+	out->would_start = true;
+	out->clean = res->clean;
+	for (i = 0; i < d->req.nlegs; i++) {
+		slot = res->leg_slot[i];
+		out->legs[i].slot = slot;
+		out->legs[i].state = (res->healthy_mask & (1u << slot)) != 0 ? "healthy" : "out";
+	}
+done:
+	d->cb(d->cb_arg, out);
+	free(d);
+}
+
+static void
+dnv_dry_leg_done(void *arg, int rc, const char *msg, const struct dnv_sbread *r)
+{
+	struct dnv_dry_rd *rd = arg;
+	struct dnv_dry *d = rd->d;
+	uint8_t buf[DNV_PROBE_BYTES];
+
+	rd->rc = rc;
+	snprintf(rd->msg, sizeof(rd->msg), "%s", msg != NULL ? msg : "");
+	rd->opened = r != NULL && r->opened;
+	if (rd->opened) {
+		rd->num_blocks = r->num_blocks;
+		/* As the probe ends (dnv_probe_read_done): the leg is unread
+		 * when no slot was read or a read did not end. */
+		if (rc != 0) {
+			rd->sl.read_rc = rc;
+		} else {
+			memcpy(buf, r->buf, sizeof(buf));
+			rd->sl.read_rc = 0;
+			rd->sl.slot_unread = r->slot_rc[0] != 0 || r->slot_rc[1] != 0;
+			rd->sl.pick_rc = dnv_sb_pick_slots(buf, r->slot_rc, &rd->sl.sb);
+		}
+	}
+	if (--d->pending == 0) {
+		dnv_dry_finish(d);
+	}
+}
+
+void
+dnv_api_start_dry_run(const struct dnv_start_req *req, dnv_api_dry_cb cb, void *cb_arg)
+{
+	struct dnv_dry *d;
+	int i;
+
+	DNV_ASSERT_APP();
+	d = calloc(1, sizeof(*d));
+	if (d == NULL) {
+		struct dnv_dry_result out;
+
+		memset(&out, 0, sizeof(out));
+		snprintf(out.name, sizeof(out.name), "%s", req->name);
+		out.force = req->force;
+		out.term = req->term;
+		out.s_leg = -1;
+		dnv_dry_refuse(&out, -ENOMEM, NULL, -1, "out of memory");
+		cb(cb_arg, &out);
+		return;
+	}
+	d->req = *req;
+	d->cb = cb;
+	d->cb_arg = cb_arg;
+	snprintf(d->out.name, sizeof(d->out.name), "%s", req->name);
+	d->out.force = req->force;
+	d->out.term = req->term;
+
+	/* The start's parameter checks: nothing is read when they fail. */
+	d->pre_rc = dnv_start_check_req(req, d->pre_msg, sizeof(d->pre_msg));
+	if (d->pre_rc != 0) {
+		d->out.s_leg = -1;
+		dnv_dry_refuse(&d->out, d->pre_rc, NULL, -1, d->pre_msg);
+		d->cb(d->cb_arg, &d->out);
+		free(d);
+		return;
+	}
+	d->out.nlegs = req->nlegs;
+	for (i = 0; i < req->nlegs; i++) {
+		snprintf(d->out.legs[i].bdev, sizeof(d->out.legs[i].bdev), "%s", req->legs[i]);
+		d->rd[i].d = d;
+		d->rd[i].sl.read_rc = -EIO;
+		d->rd[i].sl.pick_rc = -ENOENT;
+	}
+	/* The name as dnv_cs_begin checks it; the legs are read all the same,
+	 * so that the result shows them. */
+	d->pre_rc = dnv_cs_check_name(req->name, req->lease_group, d->pre_msg, sizeof(d->pre_msg));
+	d->pending = req->nlegs + 1;
+	for (i = 0; i < req->nlegs; i++) {
+		dnv_sbread_begin(req->legs[i], req->deadline_ms, true, dnv_dry_leg_done, &d->rd[i]);
+	}
+	if (--d->pending == 0) {
+		dnv_dry_finish(d);
+	}
 }
 
 /* ------------------------------------------------------------------ */

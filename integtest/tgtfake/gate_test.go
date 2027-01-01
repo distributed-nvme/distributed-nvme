@@ -55,7 +55,7 @@ func TestGateCreateAndGet(t *testing.T) {
 		g.HoldOnError.Sc != gateScInaccessible {
 		t.Fatalf("%+v", g)
 	}
-	if b := getBdev(t, c, "vol"); !b.Claimed || b.ClaimType != claimReadManyWriteOne || g.Base.UUID != b.UUID {
+	if b := getBdev(t, c, "vol"); !b.Claimed || b.ClaimType != claimReadManyWriteShared || g.Base.UUID != b.UUID {
 		t.Fatalf("base %+v", b)
 	}
 	b := getBdev(t, c, "g")
@@ -88,8 +88,20 @@ func TestGateCreateRefusals(t *testing.T) {
 	mtAio(t, f, c, "b512", 16<<20, 512)
 	mtAio(t, f, c, "small", 1<<20, 4096)
 	mtAio(t, f, c, "wc", 16<<20, 4096)
+	// A base another module claims (exclusive_write) refuses the gate's
+	// shared claim.
+	ncBdev(t, f, c, "owned", 16<<20)
+	f.w.mu.Lock()
+	od, err := f.openBdev("owned", true, "test", nil)
+	if err == nil {
+		err = od.claim(claimExclWrite, "test")
+	}
+	f.w.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	const decodeMsg = "expected name (string), num_blocks and optional uuid, block_size, base, hold_on_error, " +
-		"hold_deadline_ms, hold_sc, queue_limit, lease_group, lease_term"
+		"hold_on_no_space, hold_deadline_ms, hold_sc, queue_limit, lease_group, lease_term"
 	for _, tc := range []struct {
 		name   string
 		params any
@@ -122,8 +134,8 @@ func TestGateCreateRefusals(t *testing.T) {
 			"no bdev named x"},
 		{"gate base", map[string]any{"name": "h", "num_blocks": 1, "base": "g"}, -int(syscall.EINVAL),
 			"g is a dnv_gate; a gate cannot be the base of a gate"},
-		{"claimed base", map[string]any{"name": "h", "num_blocks": 1, "base": "vol"}, -int(syscall.EPERM),
-			"cannot open vol for writing: Operation not permitted"},
+		{"claimed base", map[string]any{"name": "h", "num_blocks": 1, "base": "owned"}, -int(syscall.EPERM),
+			"cannot claim owned: Operation not permitted"},
 		{"block size base", map[string]any{"name": "h", "num_blocks": 1, "base": "b512"}, -int(syscall.EINVAL),
 			"b512 has 512-byte blocks, the gate 4096"},
 		{"small base", map[string]any{"name": "h", "num_blocks": 4096, "base": "small"}, -int(syscall.EINVAL),
@@ -140,6 +152,9 @@ func TestGateCreateRefusals(t *testing.T) {
 			t.Fatalf("a refused base %s stays claimed", n)
 		}
 	}
+	if b := getBdev(t, c, "owned"); b.ClaimType != claimExclWrite {
+		t.Fatalf("the refused gate changed the claim of owned: %+v", b)
+	}
 	// Without a base, with a lease and options.
 	if _, err := c.DnvGateCreate(ctx, tgt.DnvGateCreateParams{Name: "h", NumBlocks: 8, BlockSize: 512,
 		LeaseGroup: "p", LeaseTerm: tgt.Ptr(uint64(3)), HoldOnError: tgt.Ptr(false), HoldDeadlineMs: 500,
@@ -151,6 +166,126 @@ func TestGateCreateRefusals(t *testing.T) {
 		h.Lease.Lost || h.HoldOnError.Enabled || h.HoldOnError.DeadlineMs != 500 || h.HoldOnError.Sc != 0 ||
 		h.QueueLimit != 7 || h.BlockSize != 512 || len(h.UUID) != 36 {
 		t.Fatalf("%+v", h)
+	}
+}
+
+// gtClaimers is the number of descriptors that hold bdev name's claim.
+func gtClaimers(t *testing.T, f *Fake, name string) int {
+	t.Helper()
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	b := f.lookupBdev(name)
+	if b == nil {
+		t.Fatalf("no bdev %s", name)
+	}
+	n := 0
+	for _, d := range b.descs {
+		if d.claimed {
+			n++
+		}
+	}
+	return n
+}
+
+// Two gates on one base, as dnv_gate shares one: both attach read-write
+// under the shared claim and pass IO; a suspend of one closes its
+// descriptor alone, the other keeps the claim and passes IO; its resume
+// claims again; a write open with no claim is refused while claimed; a
+// writer with no claim refuses both attaches; a read-only gate takes no
+// claim; the last delete releases the claim.
+func TestGateTwoOnOneBase(t *testing.T) {
+	f, c := gtFake(t)
+	ctx := context.Background()
+	if _, err := c.DnvGateCreate(ctx, tgt.DnvGateCreateParams{Name: "g2", NumBlocks: 4096,
+		Base: "vol"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []string{"g", "g2"} {
+		if st := gtStatus(t, c, g); st.State != tgt.GateActive || st.Base == nil || st.Base.Name != "vol" ||
+			st.Base.ReadOnly {
+			t.Fatalf("%s: %+v", g, st)
+		}
+		if err := f.BdevPasses(g, true); err != nil {
+			t.Fatalf("a write through %s: %v", g, err)
+		}
+	}
+	if b := getBdev(t, c, "vol"); !b.Claimed || b.ClaimType != claimReadManyWriteShared ||
+		gtClaimers(t, f, "vol") != 2 {
+		t.Fatalf("base %+v, %d claimers", b, gtClaimers(t, f, "vol"))
+	}
+	// A suspend of g closes its descriptor alone.
+	if _, err := c.DnvGateSuspend(ctx, tgt.DnvGateSuspendParams{Name: "g", DeadlineMs: 5000,
+		Action: tgt.GateActionResume}); err != nil {
+		t.Fatal(err)
+	}
+	if b := getBdev(t, c, "vol"); !b.Claimed || gtClaimers(t, f, "vol") != 1 {
+		t.Fatalf("after g's suspend: %+v", b)
+	}
+	if err := f.BdevPasses("g", true); tgt.ErrnoOf(err) != syscall.EIO {
+		t.Fatalf("a write through the suspended g: %v", err)
+	}
+	if err := f.BdevPasses("g2", true); err != nil {
+		t.Fatalf("a write through g2 while g is suspended: %v", err)
+	}
+	if _, err := c.DnvGateResume(ctx, tgt.DnvGateResumeParams{Name: "g"}); err != nil {
+		t.Fatal(err)
+	}
+	if gtClaimers(t, f, "vol") != 2 || f.BdevPasses("g", true) != nil {
+		t.Fatalf("after g's resume: %d claimers", gtClaimers(t, f, "vol"))
+	}
+	// A write open with no claim is refused while the gates claim the base.
+	f.w.mu.Lock()
+	_, err := f.openBdev("vol", true, "test", nil)
+	f.w.mu.Unlock()
+	if rpcCode(err) != -int(syscall.EPERM) {
+		t.Fatalf("a write open of the claimed base: %v", err)
+	}
+	// With a writer with no claim open first, neither gate claims.
+	ncBdev(t, f, c, "vol3", 16<<20)
+	f.w.mu.Lock()
+	wd, err := f.openBdev("vol3", true, "test", nil)
+	f.w.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []string{"h3", "h4"} {
+		_, err := c.DnvGateCreate(ctx, tgt.DnvGateCreateParams{Name: g, NumBlocks: 4096, Base: "vol3"})
+		mtWant(t, g, err, -int(syscall.EPERM), "cannot claim vol3: Operation not permitted")
+	}
+	if b := getBdev(t, c, "vol3"); b.Claimed {
+		t.Fatalf("vol3 claimed by a refused gate: %+v", b)
+	}
+	f.w.mu.Lock()
+	wd.close()
+	f.w.mu.Unlock()
+	// A read-only gate on the base takes no claim.
+	if _, err := c.DnvGateCreate(ctx, tgt.DnvGateCreateParams{Name: "ro", NumBlocks: 4096}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DnvGateSetMode(ctx, tgt.DnvGateSetModeParams{Name: "ro", Mode: tgt.GateModeFailWrites}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DnvGateAttach(ctx, tgt.DnvGateAttachParams{Name: "ro", Base: "vol", ReadOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if gtClaimers(t, f, "vol") != 2 || f.BdevPasses("ro", false) != nil {
+		t.Fatalf("a read-only gate on the base: %d claimers", gtClaimers(t, f, "vol"))
+	}
+	if err := c.DnvGateDelete(ctx, "ro"); err != nil {
+		t.Fatal(err)
+	}
+	// A delete of g2 leaves g serving; the last delete releases the claim.
+	if err := c.DnvGateDelete(ctx, "g2"); err != nil {
+		t.Fatal(err)
+	}
+	if b := getBdev(t, c, "vol"); !b.Claimed || gtClaimers(t, f, "vol") != 1 || f.BdevPasses("g", true) != nil {
+		t.Fatalf("after g2's delete: %+v", b)
+	}
+	if err := c.DnvGateDelete(ctx, "g"); err != nil {
+		t.Fatal(err)
+	}
+	if b := getBdev(t, c, "vol"); b.Claimed || gtClaimers(t, f, "vol") != 0 {
+		t.Fatalf("after both deletes: %+v", b)
 	}
 }
 
@@ -424,7 +559,10 @@ func TestGateHoldOnErrorAndItsDeadline(t *testing.T) {
 	// At the deadline: fail_all by the deadline, the base kept, active; a
 	// resume ends that mode.
 	gtEventually(t, "deadline", func() bool { return gtStatus(t, c, "g").State == tgt.GateActive })
-	if g = gtStatus(t, c, "g"); g.Mode.Mode != tgt.GateModeFailAll || g.Mode.By != "hold_deadline" || g.Base == nil {
+	// After the deadline the hold is told by the mode and the counter alone:
+	// no hold is listed, counters.holds stays 1.
+	if g = gtStatus(t, c, "g"); g.Mode.Mode != tgt.GateModeFailAll || g.Mode.By != tgt.GateModeByDeadline ||
+		g.Base == nil || g.Hold != nil || g.Counters.Holds != 1 {
 		t.Fatalf("%+v", g)
 	}
 	if _, err := c.DnvGateResume(ctx, tgt.DnvGateResumeParams{Name: "g"}); err != nil {
@@ -433,14 +571,17 @@ func TestGateHoldOnErrorAndItsDeadline(t *testing.T) {
 	if g = gtStatus(t, c, "g"); g.Mode.Mode != tgt.GateModePass || g.Mode.By != "rpc" {
 		t.Fatalf("%+v", g.Mode)
 	}
-	// A held gate resumes on its base.
+	// A held gate resumes on its base; a second hold counts 2.
 	if err := f.FailGateIO("g", 0, 6); err != nil {
 		t.Fatal(err)
+	}
+	if g = gtStatus(t, c, "g"); g.State != tgt.GateHeld || g.Counters.Holds != 2 {
+		t.Fatalf("%+v", g)
 	}
 	if _, err := c.DnvGateResume(ctx, tgt.DnvGateResumeParams{Name: "g"}); err != nil {
 		t.Fatal(err)
 	}
-	if g = gtStatus(t, c, "g"); g.State != tgt.GateActive || g.Hold != nil {
+	if g = gtStatus(t, c, "g"); g.State != tgt.GateActive || g.Hold != nil || g.Counters.Holds != 2 {
 		t.Fatalf("%+v", g)
 	}
 	for _, tc := range []struct {
@@ -454,8 +595,12 @@ func TestGateHoldOnErrorAndItsDeadline(t *testing.T) {
 		mtWant(t, tc.name, c.Call(ctx, tgt.MethodDnvGateSetOptions, tc.params, nil), -int(syscall.EINVAL), tc.msg)
 	}
 	mtWant(t, "decode", c.Call(ctx, tgt.MethodDnvGateSetOptions, map[string]any{"hold_sc": 1}, nil),
-		codeInvalidParams, "expected name, optional hold_on_error, hold_deadline_ms, hold_sc and queue_limit")
+		codeInvalidParams, gateSetOptionsDecode)
 }
+
+// gateSetOptionsDecode is dnv_gate_set_options' decode text.
+const gateSetOptionsDecode = "expected name, optional hold_on_error, hold_on_no_space, hold_deadline_ms, " +
+	"hold_sc and queue_limit"
 
 func TestGateBaseRemoved(t *testing.T) {
 	_, c := gtFake(t)
@@ -638,6 +783,54 @@ func TestGateResumeOntoAnotherBaseTimesOut(t *testing.T) {
 	}
 }
 
+// A hold on no-space resumed onto another base keeps its deadline while the
+// old base drains: an error then turns it into a hold on error, so the held
+// row at the deadline fails the queue with the gate's hold status and sets
+// fail_all by the deadline.
+func TestGateNoSpaceHoldTurnsWhileTheOldBaseDrains(t *testing.T) {
+	f, c := gtFake(t)
+	ctx := context.Background()
+	ncBdev(t, f, c, "vol2", 16<<20)
+	if err := c.DnvGateSetOptions(ctx, tgt.DnvGateSetOptionsParams{Name: "g", HoldOnNoSpace: tgt.Ptr(true),
+		HoldDeadlineMs: 300}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.FailGateIO("g", 0, 0x81); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetGateInFlight("g", 1); err != nil {
+		t.Fatal(err)
+	}
+	resumed := make(chan error, 1)
+	go func() {
+		_, err := c.DnvGateResume(ctx, tgt.DnvGateResumeParams{Name: "g", Base: "vol2"})
+		resumed <- err
+	}()
+	gtEventually(t, "resuming", func() bool { return gtStatus(t, c, "g").State == tgt.GateResuming })
+	g := gtStatus(t, c, "g")
+	if g.Hold == nil || g.Hold.Reason != tgt.GateHoldNoSpace || g.Counters.HoldsNoSpace != 1 {
+		t.Fatalf("resuming %+v %+v", g, g.Hold)
+	}
+	before := g.Hold.DeadlineInMs
+	if err := f.FailGateIO("g", 0, 6); err != nil {
+		t.Fatal(err)
+	}
+	g = gtStatus(t, c, "g")
+	if g.State != tgt.GateResuming || g.Hold == nil || g.Hold.Reason != tgt.GateHoldError ||
+		*g.Hold.NvmeSct != gateSctPath || *g.Hold.NvmeSc != gateScInaccessible || g.Hold.Error == nil ||
+		g.Hold.Error.NvmeSc != 6 || g.Hold.Error.Count != 1 || g.Hold.DeadlineInMs > before ||
+		g.Counters.Holds != 1 || g.Counters.HoldsNoSpace != 1 {
+		t.Fatalf("turned %+v %+v", g, g.Hold)
+	}
+	mtWant(t, "resume", <-resumed, -int(syscall.ETIMEDOUT), "the hold's deadline passed while the old base drained")
+	g = gtStatus(t, c, "g")
+	if g.State != tgt.GateActive || g.Base == nil || g.Base.Name != "vol" || g.Hold != nil ||
+		g.Mode.Mode != tgt.GateModeFailAll || g.Mode.By != tgt.GateModeByDeadline ||
+		*g.Mode.NvmeSct != gateSctPath || *g.Mode.NvmeSc != gateScInaccessible {
+		t.Fatalf("after the deadline %+v %+v", g, g.Mode)
+	}
+}
+
 func TestGateRemoveWhileResumingWaitsForTheEnd(t *testing.T) {
 	f, c := gtFake(t)
 	ctx := context.Background()
@@ -665,5 +858,134 @@ func TestGateRemoveWhileResumingWaitsForTheEnd(t *testing.T) {
 	}
 	if getBdev(t, c, "vol").Claimed {
 		t.Fatal("the old base is still claimed")
+	}
+}
+
+// The hold on no-space: off by default, a Capacity Exceeded answer passes
+// up; on (by set_options or create), an active gate holds on no-space with
+// Capacity Exceeded as its fail status, counted apart from the holds on
+// error; another error during it turns it into a hold on error (the gate's
+// hold status, the deadline kept); a no-space answer during a hold on error
+// only counts; its deadline leaves the mode as it is.
+func TestGateHoldOnNoSpace(t *testing.T) {
+	f, c := gtFake(t)
+	ctx := context.Background()
+	g := gtStatus(t, c, "g")
+	if g.HoldOnNoSpace || g.Counters.HoldsNoSpace != 0 {
+		t.Fatalf("default %+v", g)
+	}
+	// Off: Capacity Exceeded passes up.
+	if err := f.FailGateIO("g", 0, 0x81); err != nil {
+		t.Fatal(err)
+	}
+	if g = gtStatus(t, c, "g"); g.State != tgt.GateActive || g.Hold != nil || g.Counters.HoldsNoSpace != 0 ||
+		g.Counters.Holds != 0 {
+		t.Fatalf("off %+v", g)
+	}
+	// On: a hold on no-space.
+	if err := c.DnvGateSetOptions(ctx, tgt.DnvGateSetOptionsParams{Name: "g",
+		HoldOnNoSpace: tgt.Ptr(true), HoldDeadlineMs: 40}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.FailGateIO("g", 0, 0x81); err != nil {
+		t.Fatal(err)
+	}
+	g = gtStatus(t, c, "g")
+	if !g.HoldOnNoSpace || g.State != tgt.GateHeld || g.Hold == nil || g.Hold.Reason != tgt.GateHoldNoSpace ||
+		g.Hold.Action != tgt.GateActionFail || *g.Hold.NvmeSct != 0 || *g.Hold.NvmeSc != 0x81 ||
+		g.Hold.Error == nil || g.Hold.Error.NvmeSc != 0x81 || g.Counters.HoldsNoSpace != 1 || g.Counters.Holds != 0 {
+		t.Fatalf("held %+v %+v", g, g.Hold)
+	}
+	// Its deadline: active in the mode it had, by rpc, the base kept.
+	gtEventually(t, "deadline", func() bool { return gtStatus(t, c, "g").State == tgt.GateActive })
+	if g = gtStatus(t, c, "g"); g.Mode.Mode != tgt.GateModePass || g.Mode.By != "rpc" || g.Base == nil ||
+		g.Hold != nil {
+		t.Fatalf("after the deadline %+v", g)
+	}
+	// Another error during it turns it into a hold on error, its deadline
+	// kept; at the deadline the mode is fail_all by the deadline.
+	if err := c.DnvGateSetOptions(ctx, tgt.DnvGateSetOptionsParams{Name: "g", HoldDeadlineMs: 300}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.FailGateIO("g", 0, 0x81); err != nil {
+		t.Fatal(err)
+	}
+	before := gtStatus(t, c, "g").Hold.DeadlineInMs
+	if err := f.FailGateIO("g", 0, 6); err != nil {
+		t.Fatal(err)
+	}
+	g = gtStatus(t, c, "g")
+	if g.State != tgt.GateHeld || g.Hold.Reason != tgt.GateHoldError || *g.Hold.NvmeSct != gateSctPath ||
+		*g.Hold.NvmeSc != gateScInaccessible || g.Hold.Error.NvmeSc != 6 || g.Hold.DeadlineInMs > before ||
+		g.Counters.Holds != 1 || g.Counters.HoldsNoSpace != 2 {
+		t.Fatalf("turned %+v %+v", g, g.Hold)
+	}
+	// A no-space answer during a hold on error only counts.
+	if err := f.FailGateIO("g", 0, 0x81); err != nil {
+		t.Fatal(err)
+	}
+	g = gtStatus(t, c, "g")
+	if g.Hold.Reason != tgt.GateHoldError || g.Hold.Error.Count != 2 || g.Counters.Holds != 1 ||
+		g.Counters.HoldsNoSpace != 2 {
+		t.Fatalf("counted %+v %+v", g, g.Hold)
+	}
+	gtEventually(t, "deadline of the turned hold", func() bool { return gtStatus(t, c, "g").State == tgt.GateActive })
+	if g = gtStatus(t, c, "g"); g.Mode.Mode != tgt.GateModeFailAll || g.Mode.By != tgt.GateModeByDeadline {
+		t.Fatalf("after the turned hold %+v", g.Mode)
+	}
+	if _, err := c.DnvGateResume(ctx, tgt.DnvGateResumeParams{Name: "g"}); err != nil {
+		t.Fatal(err)
+	}
+	// A resume of a hold on no-space; off again: Capacity Exceeded passes.
+	if err := f.FailGateIO("g", 0, 0x81); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := c.DnvGateResume(ctx, tgt.DnvGateResumeParams{Name: "g"}); err != nil || res.Replayed != 0 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if err := c.DnvGateSetOptions(ctx, tgt.DnvGateSetOptionsParams{Name: "g",
+		HoldOnNoSpace: tgt.Ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.FailGateIO("g", 0, 0x81); err != nil {
+		t.Fatal(err)
+	}
+	if g = gtStatus(t, c, "g"); g.State != tgt.GateActive || g.HoldOnNoSpace || g.Counters.HoldsNoSpace != 3 {
+		t.Fatalf("off again %+v", g)
+	}
+	// The option at the create; a number in its place is refused.
+	if _, err := c.DnvGateCreate(ctx, tgt.DnvGateCreateParams{Name: "h", NumBlocks: 8,
+		HoldOnNoSpace: tgt.Ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if h := gtStatus(t, c, "h"); !h.HoldOnNoSpace {
+		t.Fatalf("created %+v", h)
+	}
+	mtWant(t, "decode", c.Call(ctx, tgt.MethodDnvGateSetOptions,
+		map[string]any{"name": "g", "hold_on_no_space": 1}, nil), codeInvalidParams, gateSetOptionsDecode)
+	// A mode that fails writes gives the write its status: with the option
+	// on, no-space starts no hold; an error on fail_writes is a read's, held.
+	if err := c.DnvGateSetOptions(ctx, tgt.DnvGateSetOptionsParams{Name: "g",
+		HoldOnNoSpace: tgt.Ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{tgt.GateModeFailAll, tgt.GateModeFailWrites} {
+		if err := c.DnvGateSetMode(ctx, tgt.DnvGateSetModeParams{Name: "g", Mode: mode,
+			NvmeSct: tgt.Ptr[uint32](gateSctPath), NvmeSc: tgt.Ptr[uint32](gateScInaccessible)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.FailGateIO("g", 0, 0x81); err != nil {
+			t.Fatal(err)
+		}
+		if g = gtStatus(t, c, "g"); g.State != tgt.GateActive || g.Hold != nil || g.Counters.HoldsNoSpace != 3 {
+			t.Fatalf("no-space in %s %+v %+v", mode, g, g.Hold)
+		}
+	}
+	if err := f.FailGateIO("g", 0, 6); err != nil {
+		t.Fatal(err)
+	}
+	if g = gtStatus(t, c, "g"); g.State != tgt.GateHeld || g.Hold.Reason != tgt.GateHoldError ||
+		g.Hold.Error.IoType != "read" || g.Counters.Holds != 2 || g.Counters.HoldsNoSpace != 3 {
+		t.Fatalf("error in fail_writes %+v %+v", g, g.Hold)
 	}
 }

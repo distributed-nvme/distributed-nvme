@@ -367,7 +367,7 @@ func TestFinishRepair(t *testing.T) {
 	revBefore := env.spRev()
 
 	done, err := FinishRepair(env.ctx, env.cli, env.cid, opsShard, opsSpId,
-		opsSpName, noExpectRev, opsRepName, env.cc)
+		opsSpName, noExpectRev, opsRepName, repId, env.cc)
 	if err != nil {
 		t.Fatalf("FinishRepair: %v", err)
 	}
@@ -511,9 +511,55 @@ func TestFinishRepairPreconditions(t *testing.T) {
 			}
 			before := env.storeRev()
 			_, err := FinishRepair(env.ctx, env.cli, env.cid, opsShard,
-				opsSpId, opsSpName, tc.expect, name, env.cc)
+				opsSpId, opsSpName, tc.expect, name, repId, env.cc)
 			env.wantNoWrite(err, opFinishRepair, tc.reason, before)
 		})
+	}
+}
+
+// TestFinishRepairPinsTheRepairId: the finish takes the rep_id its caller
+// read. A repair cancelled and created again under its name between the
+// caller's read and the finish is another record, so the finish with the
+// first rep_id is refused with "repair id changed", ahead of the stage, and
+// writes nothing; with the new rep_id, once the new repair is STARTED, it is
+// taken.
+func TestFinishRepairPinsTheRepairId(t *testing.T) {
+	env := newOpsEnv(t)
+	env.chargeFixture()
+	firstId, _ := env.createRepair()
+	env.toStage(opsRepName, firstId, pb.RepStage_REP_STAGE_ABORTED)
+	if _, err := CancelRepair(env.ctx, env.cli, env.cid, opsShard, opsSpId,
+		opsSpName, noExpectRev, opsRepName, env.cc); err != nil {
+		t.Fatalf("CancelRepair: %v", err)
+	}
+	secondId, _ := env.createRepair()
+	if secondId == firstId {
+		t.Fatalf("the repair made again kept rep_id %d", firstId)
+	}
+
+	// The new repair is CREATED: the changed id is refused ahead of the
+	// stage.
+	before := env.storeRev()
+	_, err := FinishRepair(env.ctx, env.cli, env.cid, opsShard, opsSpId,
+		opsSpName, noExpectRev, opsRepName, firstId, env.cc)
+	env.wantNoWrite(err, opFinishRepair, "repair id changed", before)
+
+	env.toStage(opsRepName, secondId, pb.RepStage_REP_STAGE_STARTED)
+	before = env.storeRev()
+	_, err = FinishRepair(env.ctx, env.cli, env.cid, opsShard, opsSpId,
+		opsSpName, noExpectRev, opsRepName, firstId, env.cc)
+	env.wantNoWrite(err, opFinishRepair, "repair id changed", before)
+
+	done, err := FinishRepair(env.ctx, env.cli, env.cid, opsShard, opsSpId,
+		opsSpName, noExpectRev, opsRepName, secondId, env.cc)
+	if err != nil {
+		t.Fatalf("FinishRepair with the new rep_id: %v", err)
+	}
+	if done != secondId {
+		t.Errorf("rep_id %d, want %d", done, secondId)
+	}
+	if env.exists(RepairKey(env.cid, opsSpId, opsRepName)) {
+		t.Errorf("the repair's record survived the finish")
 	}
 }
 
@@ -536,7 +582,7 @@ func TestRepairOpsAtAnyLevel(t *testing.T) {
 			env.toStage(opsRepName, repId, pb.RepStage_REP_STAGE_STARTED)
 			disable(env)
 			_, err := FinishRepair(env.ctx, env.cli, env.cid, opsShard,
-				opsSpId, opsSpName, noExpectRev, opsRepName, env.cc)
+				opsSpId, opsSpName, noExpectRev, opsRepName, repId, env.cc)
 			return err
 		}},
 		{"CancelRepair", func(env *opsEnv) error {
@@ -593,6 +639,7 @@ func TestRepairOpsAtAnyLevel(t *testing.T) {
 				opsShard, opsSpId, opsSpName, ForcedStartRef{
 					SliceId: opsSliceId, GrpId: opsDataGrpId,
 					LegId: opsDataLegA, Revision: revision,
+					ActedTerm: revision,
 				})
 			if err == nil && !cleared {
 				env.t.Errorf("the clear skipped the mark")

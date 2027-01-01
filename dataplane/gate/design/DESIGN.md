@@ -26,8 +26,8 @@ while its base is closed, swapped or lost. A pass-through (template:
 arrival order; a count of IO in flight per channel; holds that always carry a deadline and an
 action; an age cap of 20 s on every held IO; modes that fail IO with a chosen NVMe status; the lease
 flag and the lease's expiry, read on every IO and again when it comes back from the base; a hold on
-base errors; a reset that empties the queue. No `spdk_bdev_quiesce`. Reservations are not built
-(10).
+base errors, and, with its option on, on no-space; a reset that empties the queue. No
+`spdk_bdev_quiesce`. Reservations are not built (10).
 
 ## 1. Contract
 
@@ -43,9 +43,10 @@ base errors; a reset that empties the queue. No `spdk_bdev_quiesce`. Reservation
    the Volatile Write Cache bit if any namespace bdev reports one, and recomputes it only while no
    controller is connected (`spdk-26.09/lib/nvmf/subsystem.c:2216-2236`,
    `spdk-26.09/lib/nvmf/subsystem.c:2769-2770`; CONTRACTS 6 item 2).
-4. **Attach** opens and claims a base by name and refuses one that is smaller, has another block
-   size, metadata or DIF, reports a volatile write cache, lacks a native IO type it needs, or is a
-   gate (6).
+4. **Attach** opens a base by name, claims it unless the attach is read-only, and refuses one
+   that is smaller, has another block size, metadata or DIF, reports a volatile write cache, lacks
+   a native IO type it needs, or is a gate (6). The claim is shared among gates: any number of
+   gates may stand on one base, each writing through it.
 5. **Suspend(deadline, action)** stops admitting IO and queues it, waits until the IO in flight on
    every channel has ended, then closes the base, which releases the claim. The action at the
    deadline is "resume on the old base" or "fail the queue with a given NVMe status". A suspend
@@ -66,7 +67,10 @@ base errors; a reset that empties the queue. No `spdk_bdev_quiesce`. Reservation
 9. **Hold on error** (row 27), on by default: a base error other than no-space holds the gate with a
    deadline (10 s by default); the failed IO and later IO are queued and the status says why.
    Resume replays them. At the deadline the queue fails with a path status (ANA Inaccessible by
-   default). Capacity Exceeded, the stack's no-space status, always passes through.
+   default). Capacity Exceeded, the stack's no-space status (or an AIO -ENOSPC), passes through
+   unless the option `hold_on_no_space` is on (off by default): then it holds the gate too, with the
+   same deadline, and at the deadline the queue fails with Capacity Exceeded and the mode stays as
+   it was (5.2, 5.4).
 10. **Reset** is completed by the gate and fails what is queued; it is never passed down (an lvol
     fails every reset: fork, `vbdev_lvol.c`, `lvol_reset()`).
 11. **Bounds**: suspend deadlines 1 to 20000 ms; hold-on-error deadlines 1 to 19000 ms; every held IO
@@ -115,12 +119,17 @@ base errors; a reset that empties the queue. No `spdk_bdev_quiesce`. Reservation
 - `spdk_bdev_quiesce` is for the registering module only and has no timeout or cancel
   (`spdk-26.09/lib/bdev/bdev.c:11189-11192`, `spdk-26.09/include/spdk/bdev_module.h:1899-1916`).
 - Claims (`spdk-26.09/include/spdk/bdev_module.h:173-203`): a claim taken on a descriptor is released
-  when it closes (`spdk-26.09/include/spdk/bdev_module.h:239-258`, `spdk-26.09/lib/bdev/bdev.c:9375-9377`);
-  `READ_MANY_WRITE_ONE` lets claimless readers open (`spdk-26.09/include/spdk/bdev_module.h:186-187`);
-  a claim of another type is refused (`spdk-26.09/lib/bdev/bdev.c:9827-9832`), and a
-  `READ_MANY_WRITE_ONE` claim also while the bdev has another descriptor open for writing
-  (`spdk-26.09/lib/bdev/bdev.c:9663-9678`), such as dnvtest's cached write descriptor. A claimed bdev
-  refuses a new writer (`spdk-26.09/lib/bdev/bdev.c:8949-8952`). Close on the opening thread
+  when it closes, and the bdev stays claimed while another descriptor holds one
+  (`spdk-26.09/include/spdk/bdev_module.h:239-258`, `spdk-26.09/lib/bdev/bdev.c:9375-9377`).
+  `READ_MANY_WRITE_SHARED` admits any number of writers that give the same non-zero key; a later
+  writer opens read-only and the claim promotes its descriptor to read-write
+  (`spdk-26.09/include/spdk/bdev_module.h:196-202`, `spdk-26.09/include/spdk/bdev_module.h:214-218`,
+  `spdk-26.09/lib/bdev/bdev.c:9796-9798`). A claim of another type is refused
+  (`spdk-26.09/lib/bdev/bdev.c:9827-9832`); a shared claim is refused with another key, and on an
+  unclaimed bdev while another descriptor is open for writing (`spdk-26.09/lib/bdev/bdev.c:9721-9762`),
+  such as dnvtest's cached write descriptor; each is -EPERM. A claimed bdev, whatever the claim's
+  type, refuses a new writer and admits readers without a claim
+  (`spdk-26.09/lib/bdev/bdev.c:8949-8952`). Close on the opening thread
   (`spdk-26.09/include/spdk/bdev.h:574-579`, `spdk-26.09/lib/bdev/bdev.c:9419`); REMOVE arrives there
   and the owner must close (`spdk-26.09/include/spdk/bdev.h:510-514`).
 - `spdk_for_each_channel` visits channels one at a time and runs its completion on the starting
@@ -167,6 +176,35 @@ base errors; a reset that empties the queue. No `spdk_bdev_quiesce`. Reservation
   exists when the walk starts is visited; one created later reads the new value at create
   (`spdk-26.09/lib/thread/thread.c:2655-2673`). So "set_mode returned" means that no channel admits
   under the old mode.
+- **No allocation in a transition.** Once a suspend, a resume, a release or a hold's deadline has
+  moved the state, no allocation of the module can keep the gate from its next state, but for the
+  race below in which a drain or a release finds its walk busy. The walks of a drain, of a release
+  and of a hold deadline's fail are parts of the gate; the walks of a resume (R0, R1, R3 and the
+  call-off of 5.4) are a part of the running resume, which is allocated before any state moves
+  (without memory a resume RPC fails and the gate stays as it was; a deadline's resume action
+  releases with 3/0x02 instead). Each such object is busy from its walk's start to its end. A
+  resume's walks run one after the other, each started at the end of the one before. The walks of
+  one gate visit the threads in one order, a message for each hop
+  (`spdk-26.09/lib/thread/thread.c:2715-2719`, `spdk-26.09/lib/thread/thread.c:2766-2769`), so a
+  drain's or a release's walk has ended before the next of its kind starts, but for a channel
+  destroyed under an earlier walk's message, which lets a later walk pass that thread
+  (`spdk-26.09/lib/thread/thread.c:2664-2672`): a drain or a release that finds its object busy then
+  allocates its walk, and when that allocation fails it logs and asserts, and in the release build
+  starts no walk, so that the gate can stay in the transition as under a walk SPDK cannot start
+  (below); a hold's deadline that finds its fail walk busy fires again at the next tick (5.4). R1's
+  list of entries and R2's run messages are allocated: without memory the rest of the replay goes
+  per channel at R3 (5.3). Under every walk SPDK allocates its own iterator, and
+  `spdk_for_each_channel` logs, asserts and returns without its completion when it cannot
+  (`spdk-26.09/lib/thread/thread.c:2682-2687`): in the release build that walk never ends, which no
+  module can handle ([open_questions.md](../../open_questions.md) B33; the report for SPDK is
+  [docs/upstream/24-thread-for-each-channel-iterator-alloc.md](../../docs/upstream/24-thread-for-each-channel-iterator-alloc.md));
+  when it is a hold deadline's fail walk, the gate is `active` with its queue held and its fail walk
+  busy for good, so every later hold of the gate fires its deadline again at each tick of the gate
+  poller and never fails its queue, and its IO waits for a resume or the age cap. A channel that
+  cannot allocate the hold message of a base error (5.2) keeps it, one for all its errors until it
+  is sent (a hold on error once one of them is not no-space), and its age poller (5.4) sends it
+  again every 100 ms while the channel holds IO; a channel that holds nothing any more, or whose
+  queue an R1 collects, drops it.
 - **Sequence.** An IO that enters a queue takes `seq = next_seq++` (atomic, on the slow path only).
   Held IO were all outstanding at the host at once, so their order means nothing to the host; the
   gate keeps it anyway, so that a replay is deterministic and testable (5.3).
@@ -210,8 +248,11 @@ A reset goes to 5.6. Every other IO records its arrival tick, then is admitted i
 
 Base completion (`inflight--`, then the drain check of 5.1): a success completes with success
 while the flag reads 0 and the expiry is ahead, else with 3/0x02 (lost, not serving, or the expiry
-come). No-space (0/0x81 Capacity Exceeded, or an AIO error -ENOSPC) completes with the base's
-status. Any other error, in this order:
+come). No-space (0/0x81 Capacity Exceeded, or an AIO error -ENOSPC) with `hold_on_no_space` off
+completes with the base's status, before any other check. With it on, a no-space is checked as
+steps 1 and 2 below say; then, with `hold_ok` clear, it completes with the base's status (an IO that
+fails after a release never queues); otherwise it is queued as in step 5 and the "hold" message says
+no-space (5.2). Any other error, in this order:
 
 1. Lease lost (1), or 0 with the expiry come: 3/0x02. Not serving (2) does not fail it here: steps
    2 to 5 apply as usual, so a hold queues it and its replay checks the flag again.
@@ -238,7 +279,7 @@ the expiry ahead lets it through.
 | State | Base | Channels | Left by |
 |---|---|---|---|
 | `no_base` | none | PASS; IO fails 3/0x02 (4, step 2) | attach, delete |
-| `active` | open, claimed | PASS | suspend, a hold (5.2), REMOVE, delete |
+| `active` | open, claimed (read-write) | PASS | suspend, a hold (5.2), REMOVE, delete |
 | `held` | open; IO in flight runs on | QUEUE | resume, suspend, deadline, REMOVE, delete |
 | `suspending` | open, draining | QUEUE | drain done (`suspended`), deadline, delete |
 | `suspended` | closed | QUEUE | resume, deadline, delete |
@@ -288,6 +329,28 @@ channels their base one by one, and an IO it let through may fail before it ends
 it only updates the counters and the first error.
 `#ifdef DNV_MUTANT_GATE_ERROR_UP` passes the error up instead of queueing it.
 
+A "hold" message carries its kind: no-space or another error. A no-space message in `active` (mode
+not `fail_all`) starts a hold on no-space (`gate_hold_begin_no_space`): reason `no_space`, the same
+deadline, action fail with 0/0x81 Capacity Exceeded, which is the over-limit status too (5.7); it
+counts in `holds_no_space`, not in `holds`. It does not read `hold_on_no_space`: a channel that
+queued a no-space IO gets its hold even if the option went off meanwhile, or its IO would wait for
+the age cap. An error message during a hold on no-space turns the hold into a hold on error: reason
+`error`, fail status 3/`hold_sc` (the over-limit status with it), the first error the one that
+turned it, `holds` one more, the deadline and the start unchanged. It does so wherever that hold's
+deadline applies: in `held`, and in `resuming` while a resume onto another base drains the old base
+or calls that drain off at the deadline (5.4), whose `held` row then fails the queue with
+3/`hold_sc`; an IO that failed there is still replayed with the rest if the resume ends (above).
+Once the old base has drained, in R0 (5.3), no deadline applies: an error there, such as the old
+base's last IO's, whose message comes after its "drained", leaves the hold as it is, and R1 replays
+the IO with the rest. A no-space message during a hold on error, or during a suspend, queues and
+changes nothing else. A hold kept for the end of a resume or of an attach's walk keeps its kind: it
+begins as a hold on error when an error message was seen (`kept_error_seen`, `attach_kept_error`),
+else as a hold on no-space (`kept_no_space_error`, `attach_no_space_error`). The replay order is
+the gate's own: a held IO takes its `seq` when it enters a queue, so the write that met no-space is
+replayed first among what its hold queued; a write that crossed a cluster boundary or several
+stripe members may have been applied in part, and its replay writes the same blocks with the same
+data.
+
 ### 5.3 Resume and replay
 
 From `held` or `suspended`. Every resume also ends a mode that a hold-on-error deadline set (5.4);
@@ -311,7 +374,8 @@ already open and claimed. Then:
   run's last `seq` and acks once each of them is at the base or completed (an IO waiting for memory
   delays the ack). The next run goes after the ack. So the base receives the held IO strictly in
   arrival order, at two thread messages per run. An IO the run no longer finds (failed by a reset or
-  by the age cap) is skipped.
+  by the age cap) is skipped. Without memory for R1's array or for a run's message, R3 re-admits the
+  rest on each channel, in order per channel only (3).
 - R3 flip: a walk; each channel re-admits what queued since R1, in order, sets PASS and drops R1's
   reference.
 
@@ -330,8 +394,12 @@ actions (`#ifdef DNV_MUTANT_GATE_NO_DEADLINE` never fires them). At the deadline
 |---|---|---|
 | `suspending` | call the drain off: publish the base; a walk clears `draining` and gives `base_ch` back where it was put (the descriptor is still open); R1-R3; the suspend RPC answers -ETIMEDOUT (a removed base: release with 3/0x02, 15 point 14) | release with s (5.5): the queue fails with s, the drain goes on, then `no_base`; the suspend RPC answers -ETIMEDOUT |
 | `suspended` | reopen the old base (by name, same UUID, attach's checks), R0-R3; if that fails, release with 3/0x02 | release with s |
-| `held` | - | a walk fails the queue with 3/`hold_sc` and sets PASS; mode `fail_all(3/hold_sc)`, marked as set by the deadline; base kept; `active` until `set_mode` or `resume` (15, points 3 and 13) |
-| `resuming`, draining a different old base | the resume fails with -ETIMEDOUT: the new base is closed, the old one's drain called off as above, and the `held` row applies | |
+| `held` | - | a walk fails the queue with 3/`hold_sc` and sets PASS; mode `fail_all(3/hold_sc)`, marked as set by the deadline; base kept; `active` until `set_mode` or `resume` (15, points 3 and 13). A hold on no-space: the walk fails the queue with 0/0x81 and sets PASS; the mode is not touched; base kept; `active` |
+| `resuming`, draining a different old base | the resume fails with -ETIMEDOUT: the new base is closed, the old one's drain called off as above, and the `held` row applies, for the hold as it is when the call-off ends (an error during the drain or the call-off has turned a hold on no-space into one on error, 5.2) | |
+
+The `held` row's walk is the gate's own (3). While the fail walk of an earlier deadline has not
+ended, a deadline in `held` changes nothing: the gate stays `held` with its hold and its poller, and
+the deadline fires again at the poller's next tick.
 
 **The age cap.** Every held IO keeps its arrival tick (4). A channel that holds IO runs an age
 poller on its thread, every 100 ms, which fails with 3/0x02 each IO of its `queue` and `replay` that
@@ -384,19 +452,25 @@ channel sends it to the gate thread; a walk fails every channel's `queue` and `r
 wait for IO at the base, which is bounded below (the mirror's leg deadline). The state stays: a hold
 goes on with an empty queue, and R2's remaining runs find nothing. So a host's controller reset
 during a hold releases the queue after the target's 10 s if the host's admin queue is still
-connected then (2); otherwise the deadline or the age cap does.
+connected then (2); otherwise the deadline or the age cap does. The walk fails the held IO of every
+host of the namespace, not only the resetting host's: one host that resets or disconnects its
+controller during a hold, and whose teardown waits for its held IO, makes the target reset the gate
+after those 10 s, and every other host's held IO then completes ABORTED, which a Linux host sends
+again in place and counts against its retry limit, so several such resets inside one hold can fail
+an IO of a host that did nothing.
 
 ### 5.7 Queue limit and memory
 
 `queued` counts the gate's held IO (limit 1024 by default, 1 to 65535). An IO that would exceed it
-completes at once with the hold's fail status (the suspend's s when its action is fail, else
-3/`hold_sc`) and counts in `overflowed`; it is never handed back with NOMEM (15, point 2). A held IO
+completes at once with the hold's fail status (the suspend's s when its action is fail, 0/0x81
+during a hold on no-space, else 3/`hold_sc`) and counts in `overflowed`; it is never handed back with NOMEM (15, point 2). A held IO
 keeps its bdev IO and its data buffer, reads too, since the target takes the buffer before it
 submits. IO of 128 KiB take large iobuf buffers, of which a process has 1024 by default (2), as many
 as the default limit. A lab case that sizes the pools for the gates' limits passes
 `iobuf_set_options` at start-up (the lab's `--cn-iobuf-large` and `--cn-iobuf-small`); otherwise a
 CN keeps SPDK's pools. What a held busy volume does to the pools of the other volumes is not
-measured ([open_questions.md](../../open_questions.md) C2).
+measured ([open_questions.md](../../open_questions.md) C2); a hold on no-space keeps up to the
+limit of one namespace's IO, with their buffers, for up to the gate hold on each try.
 
 ## 6. Attach checks and claims
 
@@ -407,11 +481,21 @@ own size); no volatile write cache (`spdk_bdev_has_write_cache`, `spdk-26.09/inc
 (`spdk-26.09/include/spdk/bdev_module.h:450`): read, write, unmap and Write Zeroes for a read-write
 attach, read for a read-only one, because the public check says yes to Write Zeroes for any bdev that
 writes and the base's layer would emulate it with writes (`spdk-26.09/lib/bdev/bdev.c:4133-4140`,
-`spdk-26.09/lib/bdev/bdev.c:6923-6937`); not a `dnv_gate` (a gate over a gate could loop). A
-read-write attach claims `READ_MANY_WRITE_ONE` (claim name `dnv_gate`); the close releases it.
+`spdk-26.09/lib/bdev/bdev.c:6923-6937`); not a `dnv_gate` (a gate over a gate could loop). The open
+is read-only always. A read-write attach then claims `READ_MANY_WRITE_SHARED` (claim name
+`dnv_gate`) with the module's key, `DNV_GATE_SHARED_CLAIM_KEY` (the bytes of "dnv_gate"), which
+promotes the descriptor to read-write (2); a write open would be refused on a base another gate
+claims. So several gates may hold one base, each with its own descriptor and claim: two namespaces
+of one volume are two gates over its stripe or its lvol, and a suspend, a hold or a release of one
+touches no other. No other module of `dnv_tgt` takes a shared claim, so the key admits gates only;
+a base that another module claims, or that a descriptor without a claim has open for writing, is
+refused with -EPERM ("cannot claim"). Nothing reaches the base between the open and the claim: the
+base is published to the channels only after both. The close releases that gate's claim alone;
+the base stays claimed while another gate holds it.
 
 A read-only attach (`read_only`) opens read-only and takes no claim: the transfer gate reads the
-origin's stripe while the origin's parked gate keeps its claim (9; 2). It requires mode
+origin's stripe while the origin's parked gate keeps its shared claim, which admits readers without
+a claim (9; 2). It requires mode
 `fail_writes` or `fail_all` (for a resume, the mode the resume ends with, 5.3), and `set_mode pass`
 is refused while the base is read-only; a write or Write Zeroes on a read-only descriptor would
 fail with -EBADF anyway (`spdk-26.09/lib/bdev/bdev.c:6290-6292`,
@@ -430,12 +514,14 @@ the lane's AIO legs bounce others themselves (concat DESIGN 7).
 | `fail_writes`: write, unmap, Write Zeroes | as given; 0/0x06 Internal Device Error by default |
 | suspend action fail(s): the queue at the deadline | s |
 | hold-on-error deadline; REMOVE with hold-on-error, at its deadline | 3/`hold_sc`, 0x02 by default |
+| hold on no-space: the queue at its deadline | 0/0x81 Capacity Exceeded |
 | over the queue limit | the hold's fail status (5.7) |
 | base error after a release (`hold_ok` clear) | that release's status |
 | delete, REMOVE without hold-on-error, shutdown: the queue | 3/0x02 |
 | reset: the queue | ABORTED, 0/0x07 at the host |
 | base error, hold-on-error off | the base's status, unchanged |
-| base no-space (0/0x81; AIO -ENOSPC) | unchanged, always |
+| base no-space (0/0x81; AIO -ENOSPC), `hold_on_no_space` off | unchanged |
+| base no-space, `hold_on_no_space` on, after a release (`hold_ok` clear) | unchanged |
 | host Abort | "not aborted" (2) |
 
 ## 8. RPCs
@@ -447,8 +533,9 @@ geometry, a call the state does not allow), -ENODEV (no such gate or base), -EEX
 (5.5), -ENOTSUP (`set_lease` in a build without the mirror, 14).
 
 1. `dnv_gate_create` `{"name":"g-v1","uuid":"…","num_blocks":262144,"block_size":4096,"base":"v1",
-   "hold_on_error":true,"hold_deadline_ms":10000,"hold_sc":2,"queue_limit":1024,
-   "lease_group":"pool1","lease_term":7}`; only `name` and `num_blocks` are required; `base`
+   "hold_on_error":true,"hold_on_no_space":false,"hold_deadline_ms":10000,"hold_sc":2,
+   "queue_limit":1024,"lease_group":"pool1","lease_term":7}`; only `name` and `num_blocks` are
+   required; `hold_on_no_space` is false unless given; `base`
    attaches read-write; the UUID is generated if not given; `lease_group` and `lease_term` go
    together, as in `set_lease` → `"g-v1"`.
 2. `dnv_gate_delete` `{"name"}` → `true`, after destruct.
@@ -461,8 +548,9 @@ geometry, a call the state does not allow), -ENODEV (no such gate or base), -EEX
    (a status is required for `fail_all`) → `true` once every channel has it.
 7. `dnv_gate_set_lease` `{"name","lease_group","lease_term"}` or `{"name","clear":true}` →
    `{"lost":bool}`.
-8. `dnv_gate_set_options` `{"name","hold_on_error"?,"hold_deadline_ms"?,"hold_sc"?,"queue_limit"?}` →
-   `true`; for later holds.
+8. `dnv_gate_set_options` `{"name","hold_on_error"?,"hold_on_no_space"?,"hold_deadline_ms"?,
+   "hold_sc"?,"queue_limit"?}` → `true`; for later holds. A `hold_on_error` or `hold_on_no_space`
+   that is no bool is refused with -32602 and the decode text, as every decode failure.
 9. `dnv_gate_get` `{"name"?}` → a list of:
 
 ```json
@@ -472,15 +560,16 @@ geometry, a call the state does not allow), -ENODEV (no such gate or base), -EEX
  "hold":{"reason":"error","since_ms":1200,"deadline_in_ms":8800,"action":"fail","nvme_sct":3,
          "nvme_sc":2,"error":{"nvme_sct":0,"nvme_sc":6,"io_type":"write","offset_blocks":4096,
          "num_blocks":8,"count":3}},
- "hold_on_error":{"enabled":true,"deadline_ms":10000,"sc":2},
+ "hold_on_error":{"enabled":true,"deadline_ms":10000,"sc":2},"hold_on_no_space":false,
  "lease":{"group":"pool1","term":7,"lost":false},
- "counters":{"suspends":4,"holds":1,"replayed":912,"failed_deadline":0,"failed_age":0,
-             "failed_reset":0,"overflowed":0}}
+ "counters":{"suspends":4,"holds":1,"holds_no_space":0,"replayed":912,"failed_deadline":0,
+             "failed_age":0,"failed_reset":0,"overflowed":0}}
 ```
 
 `in_flight` is summed by a walk, so the answer is asynchronous (null for a gate whose delete has
-unregistered its io_device, which no walk may reach); `hold` is null without a hold; the
-mode's `by` is `rpc` or `hold_deadline`. Nothing goes into the saved configuration, as with the
+unregistered its io_device, which no walk may reach); `hold` is null without a hold, and a hold
+on no-space shows `"reason":"no_space"`, `"action":"fail","nvme_sct":0,"nvme_sc":129` and its first
+error; the mode's `by` is `rpc` or `hold_deadline`. Nothing goes into the saved configuration, as with the
 mirror. The implementation adds a few fields for diagnosis: `attaching` (an attach's walk runs),
 `removed` in a base (REMOVE seen), `old_base` (the base a resume drains), `closed_base` (the base a
 suspended gate closed and a resume reopens), and the counters `failed_lease` and `failed_release`.
@@ -512,8 +601,8 @@ The calls of the CN agent, by procedure; why each procedure runs so is the agent
   IO, drains the IO in flight and closes the base, its mode unchanged; then the store unloads clean
   and the rest of the stack goes. The flip, once the new primary serves: the listener goes ANA
   inaccessible, then per gate `set_mode fail_all` 3/0x02, which fails the queue at once, so that the
-  hosts retry on the new path; the gate ends with no base at its suspend's deadline. No moment has
-  every path inaccessible.
+  hosts retry on the new path; the gate ends with no base at its suspend's deadline. A host that
+  keeps its path to the old primary sees no moment with every path inaccessible.
 - **Deposed primary:** `dnv_mirror_freeze` {lease_group, term} sets the flag to 1 (mirror,
   `dnv_mirror_core.c`, `dnv_api_freeze()`), and gates fail IO from the next IO on; then the listener
   inaccessible and per gate the release: `set_mode fail_all` 3/0x02, then `suspend` {deadline, fail
@@ -531,11 +620,23 @@ The calls of the CN agent, by procedure; why each procedure runs so is the agent
   base and queues new IO, then `resume` onto the new base, which replays the queue there.
 - **Transfer:** park the origin, or use a snapshot volume; then a second gate on the origin's
   stripe: `create`, `set_mode fail_writes`, `attach` {read_only}, in this order (6), exported in a
-  second subsystem.
-- **Hold on error:** each pass reads `dnv_gate_get`; a gate `held` on its base is resumed (`resume`
-  {}), which replays its queue; one whose base keeps failing holds again, and its rows count
-  against the primary's health, by which the worker fails the pool over. After the deadline (mode
-  `fail_all` by `hold_deadline`) the next pass sets the level's mode again.
+  second subsystem. The origin's gate keeps its shared claim, which admits that reader without a
+  claim.
+- **Two namespaces of one volume:** a gate each, both attached read-write to the volume's stripe
+  or lvol under the shared claim (6); the snapshot barrier suspends both, and a park, a release or
+  a delete of one leaves the other serving.
+- **Hold on error:** the agent's gate watch, once a second, and each pass both read `dnv_gate_get`;
+  a gate `held` on its base is resumed (`resume` {}), which replays its queue. The watch resumes
+  once per hold: a hold that starts within the gate hold of its resume (the replayed IO failed
+  again) is left to the next pass, which the agent's check read asks for, and to the deadline.
+  After the deadline (mode `fail_all` by `hold_deadline`) the watch or the next pass sets the
+  level's mode again.
+- **Hold on no-space:** the agent sets `set_options` {`hold_on_no_space`} on every unparked
+  namespace's gate of a primary while a slice of the pool can still grow and no slice store is
+  stuck, and off otherwise. A gate held on no-space is resumed once every slice's store has room
+  (the pass that grows the store resumes it in the same pass, or the watch), or, with the option
+  switched off, at once, so that the write that needs space in a stuck store fails with Capacity
+  Exceeded.
 - **Rules while a gate holds IO:** no `nvmf_subsystem_remove_ns`, no host removal, no ANA group
   change (they pause for the namespace's IO, 2); setting the listener's ANA state is fine. The gate
   does not know the lease length, so the gateway keeps a pool's lease plus its hold below the host's
@@ -543,16 +644,26 @@ The calls of the CN agent, by procedure; why each procedure runs so is the agent
   the gate's maximum, suits a lease of up to 10 s. After a hold's deadline the host gets a path
   status while the listener may still be optimized; the target's retry delay (`nvmf_set_crdt`)
   would space the host's retries, which no role's start-up config sets (the lab sends it only when a
-  case asks, `--cn-crdt`). Teardown: release the gate (`set_mode`, then `suspend` with a fail
-  action) before the stack below goes; remove the namespace only when the gate holds nothing; then
-  `delete`.
+  case asks, `--cn-crdt`). A gate that fails IO with a path status while its listener reads
+  optimized makes the host send each such IO again at once, in a loop at the speed of its ANA log
+  reads, for as long as that lasts: after a hold's deadline until the agent sets the level's mode
+  again, for an IO over the queue limit (5.7), and longest in a takeover whose old primary still
+  answers hosts, from its lease's end (4) until the new primary is optimized. It costs processor
+  time on the host and on the old primary's threads, and no error. Teardown: release the gate
+  (`set_mode`, then `suspend` with a fail action) before the stack below goes; remove the namespace
+  only when the gate holds nothing; then `delete`.
 
 ## 10. Reservations: not built
 
 Reservation commands are handled in the target and never reach a bdev: they are checked against IO
 (`spdk-26.09/lib/nvmf/ctrlr.c:5254-5258`) and executed on the subsystem thread
 (`spdk-26.09/lib/nvmf/ctrlr.c:5320-5328`). The custom hooks (`spdk-26.09/include/spdk/nvmf.h:1702-1726`)
-cover persistence only and return synchronously. Two routes for later:
+cover persistence only and return synchronously. The target still advertises and executes
+reservations, in each process on its own: the controller node's transport keeps SPDK's default
+ONCS, every bit set (`spdk-26.09/lib/nvmf/transport.c:862`), so each controller reports
+reservations supported (`spdk-26.09/lib/nvmf/ctrlr.c:489`); a standby knows nothing of a reservation
+taken through the primary, and a failover, a planned handover or a restart of `dnv_tgt` drops it
+(the repository's `doc/human/scope.md`, section 5.4). Two routes for later:
 
 1. **A passthrough subsystem** (`spdk-26.09/include/spdk/nvmf.h:228-229`): every IO command reaches
    the namespace bdev as a raw NVMe command (`spdk-26.09/lib/nvmf/ctrlr.c:5280-5283`,
@@ -575,12 +686,16 @@ channels), with time moved by `spdk_delay_us` (`spdk-26.09/test/common/lib/test_
 the concat's tests do. The base is a fake io_device: it records the order of submits, completes
 each with the status the test picks, refuses a submit with -ENOMEM on request, and can fire REMOVE.
 `dnv_mirror_lease_flag` and `dnv_mirror_lease_valid_until` are stubs that return a flag and an
-expiry the test sets (the expiry never comes unless a test moves it).
+expiry the test sets (the expiry never comes unless a test moves it). The module allocates its
+walks, resumes and messages through `dnv_gate_zalloc`, which in the unit build alone has a counter,
+`g_dnv_gate_ut_alloc_fail`, that makes the next calls answer NULL (unit tests 26 and 27 below);
+SPDK's mock of `calloc` would fail `spdk_for_each_channel`'s own iterator too, which asserts
+(`spdk-26.09/lib/thread/thread.c:2682-2687`).
 
 | # | Program | Test | Checks |
 |---|---|---|---|
 | 1 | io | types | the five IO types (not flush, abort, compare, NVMe IO); no write cache; no base: 3/0x02 in every mode, also while a release drains |
-| 2 | io | pass | each type forwarded unchanged; base statuses (FAILED, 0/0x81, a path status) copied with hold-on-error off; no-space (0/0x81, AIO -ENOSPC) passed without a hold with it on, also while `held` |
+| 2 | io | pass | each type forwarded unchanged; base statuses (FAILED, 0/0x81, a path status) copied with hold-on-error off; no-space (0/0x81, AIO -ENOSPC) passed without a hold with hold-on-error on and `hold_on_no_space` off, also while `held` |
 | 3 | io | nomem | -ENOMEM: retry through the wait entry; later IO of the channel behind it; the retried IO checks the lease and the mode again |
 | 4 | io | modes | `fail_all` exact; `fail_writes` passes reads and fails write, unmap and Write Zeroes with 0/0x06 or the given status; `set_mode` answers only after every channel has it; held IO the new mode fails complete in its walk; `set_mode pass` refused on a read-only base |
 | 5 | io | lease | none; held; lost at submit, while queued (the poller), before a replay; a base error after the loss |
@@ -593,18 +708,22 @@ expiry the test sets (the expiry never comes unless a test moves it).
 | 9 | io | queue limit | the IO over the limit fails at once with the hold's fail status (a suspend's s, else 3/`hold_sc`); counter; a base error over the limit leaves its channel no hold of its own, so it passes again after the hold |
 | 10 | io | age cap | an IO held, replayed, failing again and held again fails 3/0x02 20 s after its arrival though the second hold's deadline is later; the same across a suspend during a hold |
 | 11 | ctl | create | geometry; parameter refusals; UUID given or generated; a register that fails after registering: the base released, no second unregister, the layer's destruct frees the gate |
-| 12 | ctl | attach | refusals: smaller, another block size, metadata, a write cache, no native Write Zeroes, a gate, a claim conflict, read-only in mode `pass`; success gives every channel a base channel, also one created later; a base error during the walk: `held` once it ends |
+| 12 | ctl | attach | refusals: smaller, another block size, metadata, a write cache, no native Write Zeroes, a gate, a writer without a claim open (-EPERM), read-only in mode `pass`; success opens read-only and takes the shared claim, and gives every channel a base channel, also one created later; a base error during the walk: `held` once it ends, a hold on error (reason, 3/`hold_sc`, `holds` counted and `holds_no_space` not); with `hold_on_no_space` on, a 0/0x81 during the walk: a hold on no-space (0/0x81, `holds_no_space` counted and `holds` not), and with an error after it in the same walk a hold on error; the resume replays what the walk's IO left |
 | 13 | ctl | suspend drain | three threads: held IO not submitted; the close only after the last IO in flight; the RPC after the close; claim released; a channel created while `suspending` or `suspended` queues and has no base channel |
 | 14 | ctl | replay order | IO interleaved on three threads reach the base in `seq` order, also with -ENOMEM inside a run; IO arriving during the replay follow every held IO of their channel; a channel whose replay IO a reset failed during R2 is skipped and kept until R3 |
 | 15 | ctl | another base | from `suspended`: refused when smaller (queue intact), accepted when equal; from `held`: the new base opened and checked before the old one drains; a refusal leaves `held`, the old base open and the queue intact; an IO of the old base that fails during its drain is replayed with the rest, no new hold |
 | 16 | ctl | deadline resume | from `suspending` with a stuck drain: base kept, base channels back, a late "drained" message ignored; an IO that fails during the call-off is replayed, no new hold; from `suspended`: reopened, UUID checked, a mismatch releases with 3/0x02 |
 | 17 | ctl | deadline fail | from `suspending`: the queue gets s, the close after the last IO in flight, RPC -ETIMEDOUT; from `suspended`: `no_base`, later IO 3/0x02 |
-| 18 | ctl | hold deadline | the queue fails 3/`hold_sc`, mode `fail_all` by `hold_deadline`, base kept; `resume` and `set_mode pass` each end it; a deadline during a `resuming` that drains the old base; a resume onto a read-only base refused while it would end in `pass` |
+| 18 | ctl | hold deadline | the queue fails 3/`hold_sc`, mode `fail_all` by `hold_deadline`, base kept; `resume` and `set_mode pass` each end it; a deadline during a `resuming` that drains the old base; a resume onto a read-only base refused while it would end in `pass`; a hold on no-space resumed onto another base, an error of the old base during its drain or during the call-off at the deadline: a hold on error, whose deadline fails the queue 3/`hold_sc` and sets `fail_all` by the deadline; an error of the old base's last IO, whose message reaches the gate in R0 after the drain ended: the hold stays on no-space (`holds` not counted), and the resume ends on the new base with that IO replayed |
 | 19 | ctl | limits | no action, no deadline, 0 and 20001 ms refused; `hold_deadline_ms` 0 and 19001 refused; a success status refused; `queue_limit` 0 and 65536 refused |
 | 20 | ctl | REMOVE | in `active` with hold-on-error: a suspend with reason `base_removed`, the close after the drain, the deadline fails 3/`hold_sc` (`hold_sc` 3, not a release's 3/0x02); without: release with 3/0x02; during `resuming`: acted on after it |
 | 21 | ctl | delete | refused while claimed; during a hold the queue fails 3/0x02 before `spdk_bdev_unregister`; during `suspending` it takes over the drain; a destruct the layer starts; every destroy callback finds its lists empty |
 | 22 | ctl | shutdown | a waiting suspend and resume answered -ESHUTDOWN; queues failed 3/0x02; later RPCs refused; no hold starts afterwards |
-| 23 | ctl | status | the JSON of `dnv_gate_get` in each state, also between a delete's io_device unregister and its end (`in_flight` null, no walk); the parameter errors of each RPC, `lease_group` and `lease_term` alone among them |
+| 23 | ctl | status | the JSON of `dnv_gate_get` in each state, also between a delete's io_device unregister and its end (`in_flight` null, no walk); the parameter errors of each RPC, `lease_group` and `lease_term` alone among them; `hold_on_no_space` in create, in set_options and in the JSON with `holds_no_space` and a hold on no-space, a number in its place refused with the decode texts |
+| 24 | io | no-space hold | `hold_on_no_space` off: 0/0x81 and AIO -ENOSPC pass with the base's status; on: a write answered 0/0x81 gives `held`, reason `no_space`, fail status 0/0x81, it and a later read of another thread queued, `holds_no_space` counted and `holds` not, the resume sends the write first; AIO -ENOSPC the same; at the deadline the queue fails 0/0x81, `active`, the mode not by the deadline, base kept, and a new write reaches the base; a FAILED during it turns it into a hold on error with the same deadline, whose end is `fail_all` by the deadline; a 0/0x81 during a hold on error queues and the reason stays; after a release a 0/0x81 gets the base's status; over the queue limit 0/0x81 at once; a write the mode fails gets the mode's status; a replayed write answered 0/0x81 again after R3, the resume running: a kept hold on no-space; the age cap still gives 3/0x02 |
+| 25 | ctl | shared base | two gates attach one base read-write: both `active`, two claims of the module's key, a descriptor each, both gates' channels on the base's one channel per thread; a write through each reaches the base; a suspend of one closes its descriptor alone, the other keeps its claim and passes IO, the suspended one queues; its resume claims again and replays; a write open without a claim refused while claimed; with a writer without a claim open first, both attaches -EPERM; a read-only attach of a third gate takes no claim; a delete of one leaves the other serving; the last close releases the claim |
+| 26 | ctl | alloc failure | every allocation of the module's walks, resumes and messages failing once a transition has started (a counter of the unit build, `g_dnv_gate_ut_alloc_fail`; a resume's allocation and the start of its first walk are one call): a suspend with IO in flight on two threads ends `suspended` and answers; a fail action at its deadline from `suspended`, and from `suspending` with a stuck IO, fails the queue and ends `no_base`; a resume from `held`, from `suspended` and a suspend's resume action at its deadline end `active` with every held IO at the base, in order per channel; so does a resume onto another base from `held` with an IO of the old base stuck, whose R0 starts once that IO ended; a hold's deadline while the old base drains fails the resume, calls the drain off on the resume's walk and fails the queue 3/`hold_sc`, `fail_all` by the deadline; a hold's deadline in `held` the same; with its fail walk busy the deadline leaves the gate `held` and fires at the next tick |
+| 27 | io | hold message retry | a base error whose hold message cannot be allocated: the IO queued, later IO of its channel behind it, the gate `active`; once memory is back, within one period of the age poller, `held` with the kept error, and the resume replays it first; a no-space answer the same, as a hold on no-space; a message still kept when R1 collects its channel's queue is dropped, and no hold follows the resume |
 
 ## 12. Mutants
 
@@ -630,11 +749,13 @@ The unit tests of the last column fail too when built with the define.
 chain: an AIO file, a one-leg mirror `m0`, an error bdev `EE_m0` (failures, NVMe statuses and
 pending IO, `spdk-26.09/module/bdev/error/vbdev_error.c:374-382`, released by
 `bdev_error_resume_pending`, `spdk-26.09/module/bdev/error/vbdev_error_rpc.c:159`), a passthru `pt0`;
-a swap makes a second passthru `pt1` over `EE_m0` (same data, another bdev). Every bdev of the chain
-reports no write cache: the mirror none (mirror, `dnv_mirror_core.c`), the error bdev and the
-passthru their base's (`spdk-26.09/lib/bdev/part.c:581`,
-`spdk-26.09/module/bdev/passthru/vbdev_passthru.c:674`). The gate is `g0`, with 4096-byte blocks and
-the chain's size.
+a swap makes a second passthru `pt1` over `EE_m0` (same data, another bdev). Every bdev above the
+AIO bdev reports no write cache: the mirror none (mirror, `dnv_mirror_core.c`), the error bdev and
+the passthru their base's (`spdk-26.09/lib/bdev/part.c:581`,
+`spdk-26.09/module/bdev/passthru/vbdev_passthru.c:674`). The AIO bdev under the mirror, the
+mirror's leg, reports one, as every AIO bdev does (`spdk-26.09/module/bdev/aio/bdev_aio.c:1049`),
+so the gate refuses it for that before it would try a claim. The gate is `g0`, with 4096-byte
+blocks and the chain's size.
 
 - **In-process cases** drive IO with `dnvtest_io` on `g0` (async while it waits in the gate), which
   reports `nvme_sct` and `nvme_sc` exactly; `dnvtest_io` has an op `reset` (`spdk_bdev_reset`, in
@@ -659,7 +780,8 @@ Each case prints `DNV-RESULT gate.<case> PASS|FAIL`. The recorded cases, in orde
 | Case | Kind | Checks |
 |---|---|---|
 | `no_base` | in-process | created without base: IO 3/0x02; attach, IO passes; the demote (`set_mode fail_all` 3/0x02, `suspend` {1000 ms, fail 3/0x02}) answers with `pt0` unclaimed, IO gets 3/0x02, `no_base` after the deadline; attach again, `set_mode pass`, IO passes |
-| `attach_refused` | in-process | a smaller one-leg mirror, a 512-byte bdev, one with metadata, a malloc bdev (a write cache, `spdk-26.09/module/bdev/malloc/bdev_malloc.c:957`), another gate, read-only in mode `pass` (-EINVAL); a missing bdev (-ENODEV); a mirror's leg and `pt0` while dnvtest holds it open for writing (-EPERM): each refused, the gate unchanged, the bdev unclaimed |
+| `attach_refused` | in-process | a smaller one-leg mirror, a 512-byte bdev, one with metadata, a malloc bdev (a write cache, `spdk-26.09/module/bdev/malloc/bdev_malloc.c:957`), another gate, read-only in mode `pass` (-EINVAL); a missing bdev (-ENODEV); the mirror `m0`, which the error bdev `EE_m0` claims for writing and which passes every check before the claim, and `pt0` while dnvtest holds it open for writing (-EPERM, "cannot claim"): each refused, the gate unchanged, `m0` still claimed by the error bdev and every other bdev unclaimed |
+| `shared_base` | in-process | a second gate `g1` attached read-write to `pt0` beside `g0`: `pt0` claimed `read_many_write_shared`; a block written through either reads through the other; `g0` suspended: IO queues in it and passes through `g1`, `pt0` stays claimed; `g0` resumed: its queue replays; a direct write to `pt0` by `dnvtest_io` refused (-EPERM) while claimed; both suspended: `pt0` unclaimed; both resumed; `g1` deleted: `g0` serves, `pt0` still claimed |
 | `drain_stuck` | in-process | a write pending in `EE_m0`: the suspend stays unanswered and `pt0` claimed until `bdev_error_resume_pending`; then the suspend answers |
 | `replay_order` | in-process | `hold_on_error` off; one write failure injected in `EE_m0` (`bdev_error_inject_error`, one write); suspend; writes a, then b, from one thread to two LBAs; resume: a gets the injected 0/0x06, b succeeds; `hold_on_error` on. The error bdev fails the first write it is sent, so the replay's order decides which; two writes to one LBA would depend on the order in which both, in flight together, land below the gate |
 | `deadline_resume` | in-process | suspend {3 s, resume}, a write queued, no RPC: the write succeeds after about 3 s, state `active` |
@@ -668,6 +790,7 @@ Each case prints `DNV-RESULT gate.<case> PASS|FAIL`. The recorded cases, in orde
 | `lease_loss` | in-process | `hold_on_error` off; `set_lease`; a suspend holds a write; `dnv_mirror_freeze` by group: the held write fails 3/0x02 at once (the gate poller), the state stays; after a resume IO fails 3/0x02 at once, `holds` unchanged; `hold_on_error` on, the same. With it on from the start, an IO let through to the frozen mirror would be held and fail 3/0x02 at the hold's deadline, the status this case expects |
 | `hold_on_error` | in-process | one injected failure on a write: `held` with the error, a later read queued; resume; both succeed. Twice with `hold_deadline_ms` 3000 and no resume: the queue fails 3/0x02, mode `fail_all` by `hold_deadline`, base kept; `set_mode pass` ends it, then `resume` |
 | `no_space` | in-process | an injected 0/0x81 reaches `dnvtest_io` unchanged, no hold |
+| `no_space_hold` | in-process | `hold_on_no_space` off by default, then on: an injected 0/0x81 on a write holds (reason `no_space`, fail 0/0x81, `holds_no_space` counted, `holds` not), a later read queued; resume: both succeed, the data is the write's. With `hold_deadline_ms` 3000 and no resume: the write answers exactly 0/0x81 after the deadline, mode `pass` by `rpc`, base kept, the next write passes. A read held pending in `EE_m0` that fails during a hold on no-space turns it into a hold on error (3/0x02); resume replays both. Off again: 0/0x81 at once, `holds_no_space` unchanged |
 | `queue_limit` | in-process | limit 8, 12 writes queued: 4 fail at once with the hold's fail status (3/0x02), 8 succeed after the resume; again under a suspend {fail 3/0x00}: the IO over the limit get 3/0x00 |
 | `resume_geometry` | in-process | resume onto a smaller one-leg mirror (no write cache, so only the geometry check refuses it) refused, still `suspended` with its queue; resume {pt0} works |
 | `reset` | in-process | a `dnvtest_io` reset during a hold: held IO 0/0x07, the reset succeeds, the hold stays, the resume is clean |
@@ -680,11 +803,13 @@ Each case prints `DNV-RESULT gate.<case> PASS|FAIL`. The recorded cases, in orde
 What the cases cover: suspend, swap and resume under load (`host_suspend_resume`,
 `host_suspend_swap`); each deadline action (`deadline_resume`, `deadline_fail`, `hold_on_error`);
 park and fail-writes (`modes`); no-base (`no_base`); lease loss (`lease_loss`); hold-on-error
-(`hold_on_error`, `host_hold_on_error`); every mutant caught (12). The flag's 2 (not serving) is
-not a case of this suite: unit test 5a checks it, and on a running stack the performance kit's
-hazard case `x_stale_read` (`lab/dnvlab/hazard.py`, part 3). Nor is the lease's expiry: unit tests
-5b and 5c check it, and on a running stack the mirror harness's module test 30 (`lease_expiry`: a
-read below the gate when the lease ends fails 3/0x02) and `x_stale_read`, part 1.
+(`hold_on_error`, `host_hold_on_error`); the hold on no-space (`no_space_hold`; `no_space` pins
+the pass-through with it off); two gates on one base (`shared_base`); every mutant caught (12).
+The flag's 2 (not serving) is not a case of this suite: unit test 5a checks it, and on a running
+stack the performance kit's hazard case `x_stale_read` (`lab/dnvlab/hazard.py`, part 3). Nor is
+the lease's expiry: unit tests 5b and 5c check it, and on a running stack the mirror harness's
+module test 30 (`lease_expiry`: a read below the gate when the lease ends fails 3/0x02) and
+`x_stale_read`, part 1.
 
 ## 14. Files and build
 
@@ -702,7 +827,7 @@ Built like the concat: `build/lib/libdnv_gate.a`, linked into `dnv_tgt` and ever
 mirror links; `set_lease` then answers -ENOTSUP. The top `Makefile` lists the module in
 `DNV_NEW_MODULES` and sets `CHECK_APP_RPCS_gate := 9`,
 `CHECK_APP_BDEV_MODULES_gate := dnv_gate`, `DNV_MUTANTS_gate` (the seven of 12),
-`UNIT_EXPECT_gate_io_ut := 13` and `UNIT_EXPECT_gate_ctl_ut := 13`; `dnv_tgt.c` makes the weak call
+`UNIT_EXPECT_gate_io_ut := 15` and `UNIT_EXPECT_gate_ctl_ut := 15`; `dnv_tgt.c` makes the weak call
 of `dnv_gate_rpc_shutdown()`, with the include folder of `dnv_gate.h`. The cases of 13 are in
 `LANE_CASES` of `scripts/vm-run.sh`, the lane folder in `scripts/stage-files.txt`, the gate's rows
 in `run_mutants.py` (module `gate`, suite `gate`), the nine calls in `python/dnv_rpc.py`, and the
@@ -747,9 +872,10 @@ the conservative option.
    3/0x02 whatever the mode, and the action does not change the mode. Delete, a REMOVE without
    hold-on-error and shutdown fail the queue with 3/0x02 too, so a host with another path retries
    there.
-8. **Hold on error is on by default** (row 27: "The gate holds IO on errors from below (other than
-   no-space) with a default deadline of 10 s"). No-space (Capacity Exceeded, or an AIO -ENOSPC)
-   always passes through.
+8. **Hold on error is on by default** (row 27: "The gate holds IO on errors from below, and, while
+   the pool can grow, on no-space, for the pool's gate hold, 10 s by default"). No-space (Capacity Exceeded,
+   or an AIO -ENOSPC) passes through unless `hold_on_no_space` is set, which is off by default and
+   which the agent sets per pool (9).
 9. **The mutant catchers are in-process lane cases** (`dnvtest_io` on the gate, exact statuses), not
    the kernel host: the Linux host retries a generic error and would hide `gate_error_up`. The host
    cases check that the host sees no error and that nothing is lost or reordered.

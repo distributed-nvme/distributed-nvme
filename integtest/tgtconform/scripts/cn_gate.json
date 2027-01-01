@@ -1,6 +1,6 @@
 {
   "name": "cn_gate",
-  "doc": "A CN agent's namespace gate: create with no base and the pool's lease, the refusal of a base with a volatile write cache (an aio bdev), attach to the volume's lvol (in a slice store on the group's one-leg mirror, as the product stacks it), suspend and resume, the modes, the options, set_lease (lost false while the group's mirror runs, true once the group's lease is lost by a freeze), and the release a resume ends with ENODEV when the closed base is gone (its store abandoned, as the deposed teardown does), which counts as released; the refusals of create and of a lookup.",
+  "doc": "A CN agent's namespace gate: create with no base and the pool's lease, the refusal of a base with a volatile write cache (an aio bdev), attach to the volume's lvol (in a slice store on the group's one-leg mirror, as the product stacks it), a second namespace's gate attached to the same lvol under the gates' shared claim (read_many_write_shared), which stays while either gate holds it, suspend and resume, the modes, the options, set_lease (lost false while the group's mirror runs, true once the group's lease is lost by a freeze), and the release a resume ends with ENODEV when the closed base is gone (its store abandoned, as the deposed teardown does), which counts as released; the refusals of create (a name taken, a uuid another bdev carries) and of a lookup.",
   "role": "cn",
   "setup": {"files": [{"name": "leg", "size_mib": 33}, {"name": "wc", "size_mib": 16}]},
   "steps": [
@@ -40,6 +40,7 @@
             "mode": {"mode": "pass", "by": "rpc"},
             "base": null,
             "hold": null,
+            "hold_on_no_space": false,
             "lease": {"group": "dnv-0000000000000001-0000000000000007", "term": 3, "lost": false}
           }
         ]
@@ -61,6 +62,28 @@
         "num_blocks": 4096
       },
       "expect": {"error": {"errno": "EEXIST"}}
+    },
+    {
+      "note": "another namespace's gate with the first one's uuid: SPDK registers no second bdev of one uuid, and nothing of the gate is left",
+      "method": "dnv_gate_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000013",
+        "num_blocks": 4096,
+        "block_size": 4096,
+        "uuid": "0d8b0c1e-7e4b-4c43-9b5e-2b8f3a1c6d71"
+      },
+      "expect": {
+        "error": {
+          "code": -17,
+          "errno": "EEXIST",
+          "message": "cannot register bdev dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000013: File exists"
+        }
+      }
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000013"},
+      "expect": {"error": {"code": -19, "class": "not_found"}}
     },
     {
       "method": "dnv_gate_get",
@@ -147,6 +170,42 @@
       }
     },
     {
+      "note": "a second namespace's gate on the same volume: gates share a base under one shared claim",
+      "method": "dnv_gate_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000012",
+        "num_blocks": 4096,
+        "block_size": 4096,
+        "uuid": "5a0e7c2d-9b3f-4e61-8d4a-1c7f2e9b6a35"
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000012"}
+    },
+    {
+      "method": "dnv_gate_attach",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000012",
+        "base": "dnv-0000000000000001-0000000000000007-0000000000000001/c3-0000000000000011"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000012"},
+      "expect": {
+        "result": [
+          {
+            "state": "active",
+            "base": {"name": "dnv-0000000000000001-0000000000000007-0000000000000001/c3-0000000000000011", "read_only": false}
+          }
+        ]
+      }
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-0000000000000007-0000000000000001/c3-0000000000000011"},
+      "expect": {"result": [{"claimed": true, "claim_type": "read_many_write_shared"}]}
+    },
+    {
       "method": "dnv_gate_suspend",
       "params": {
         "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
@@ -167,6 +226,12 @@
           }
         ]
       }
+    },
+    {
+      "note": "the first gate closed its descriptor: the second gate's claim stays",
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-0000000000000007-0000000000000001/c3-0000000000000011"},
+      "expect": {"result": [{"claimed": true, "claim_type": "read_many_write_shared"}]}
     },
     {
       "method": "dnv_gate_resume",
@@ -234,6 +299,36 @@
       }
     },
     {
+      "note": "the hold on no-space: a bool option of its own, shown with its counter",
+      "method": "dnv_gate_set_options",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "hold_on_no_space": true
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_gate_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
+      "expect": {
+        "result": [
+          {
+            "hold_on_error": {"enabled": true, "deadline_ms": 10000, "sc": 2},
+            "hold_on_no_space": true,
+            "counters": {"holds_no_space": 0}
+          }
+        ]
+      }
+    },
+    {
+      "method": "dnv_gate_set_options",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011",
+        "hold_on_no_space": false
+      },
+      "expect": {"result": true}
+    },
+    {
       "note": "the group's mirror runs: the lease is not lost",
       "method": "dnv_gate_set_lease",
       "params": {
@@ -278,6 +373,12 @@
       "method": "dnv_gate_get",
       "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"},
       "expect": {"result": [{"lease": null}]}
+    },
+    {
+      "note": "the second namespace's gate goes before the release",
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000012"},
+      "expect": {"result": true}
     },
     {
       "note": "a release: the base closed by a suspend",
@@ -328,6 +429,10 @@
     {
       "method": "dnv_gate_delete",
       "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000011"}
+    },
+    {
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c6-0000000000000007-0000000000000012"}
     },
     {
       "method": "bdev_lvol_unload_lvstore",

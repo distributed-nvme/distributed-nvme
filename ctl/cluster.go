@@ -245,20 +245,23 @@ func clusterAdvanceIdsCmd() *cobra.Command {
 
 // clusterGetCapacityCmd drives GetClusterCapacity, the capacity read of
 // architecture.md, Clusters: every node's recorded extent counts and flags,
-// and the space answer for the pool shape the three counts name, each sent
-// as typed, so a zero takes the gateway's default as `sp create` does. A
-// read, so it carries no token (CT3); like `cluster get` it names its
-// cluster with --name and falls back to the global --cluster.
+// and the space answer for the pool shape the three counts and
+// --max-data-groups name, each sent as typed, so a zero takes the gateway's
+// default as `sp create` does (for --max-data-groups the max_data_groups of
+// the cluster's stored bdev_conf). A read, so it carries no token (CT3);
+// like `cluster get` it names its cluster with --name and falls back to the
+// global --cluster.
 func clusterGetCapacityCmd() *cobra.Command {
 	cmd := leaf("get-capacity",
 		"read every node's recorded extent counts and flags, and what "+
 			"pools of one shape can still place (GetClusterCapacity)",
 		func() (job, error) {
 			req := &pb.GetClusterCapacityRequest{
-				ClusterName: clusterNameOf(),
-				LegCnt:      u32Of("leg-cnt"),
-				CntlrCnt:    u32Of("cntlr-cnt"),
-				SliceCnt:    u32Of("slice-cnt"),
+				ClusterName:   clusterNameOf(),
+				LegCnt:        u32Of("leg-cnt"),
+				CntlrCnt:      u32Of("cntlr-cnt"),
+				SliceCnt:      u32Of("slice-cnt"),
+				MaxDataGroups: u32Of("max-data-groups"),
 			}
 			return func(
 				ctx context.Context, client pb.GatewayClient,
@@ -282,6 +285,10 @@ func clusterGetCapacityCmd() *cobra.Command {
 	flags.Uint32("slice-cnt", 0,
 		fmt.Sprintf("slice_cnt — slices a pool has (0 = the gateway "+
 			"default, %d)", common.DefaultSliceCntPerSp))
+	flags.Uint32("max-data-groups", 0,
+		fmt.Sprintf("max_data_groups — data groups a slice of the pools "+
+			"may hold, %d to %d, which size its metadata group (0 = the "+
+			"cluster's)", common.MinMaxDataGroups, common.MaxMaxDataGroups))
 	return cmd
 }
 

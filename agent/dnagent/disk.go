@@ -25,7 +25,7 @@ import (
 // address. The disk's block size is 4096 bytes, or 512 under --blk4k, which
 // puts dnv_blk4k's adapter of 4096-byte blocks between the disk and the store;
 // any other block size is the disk row's error and nothing is made on the
-// disk. There is no check of the drive itself.
+// disk. A read pass also probes the disk bdev (probeDisk, DN50).
 
 // ResTracker keys of a disk node's rows.
 const (
@@ -193,10 +193,15 @@ func adapterProblems(a *tgt.Bdev, base *tgt.Bdev) []string {
 // ensureDisk (DN28) is the disk step of a disk node's converge, or with mutate
 // false its judge alone: the disk bdev, made if absent, and under --blk4k the
 // adapter over it. It answers the disk row and the bdev the store sits on; ok
-// is false when no store may be loaded or made this pass.
+// is false when no store may be loaded or made this pass. A disk that passes
+// every other test is probed (probeDisk, DN50): a failed probe makes the row
+// an error and keeps ok true, so that the store is judged, the counts are
+// reported and the lvols stay listed as before. A disk bdev made in this pass
+// starts with no probe verdict.
 func (s *DnAgentServer) ensureDisk(
 	ctx context.Context,
 	t *agent.ResTracker,
+	st *dnState,
 	d dnIds,
 	l *listing,
 	mutate bool,
@@ -226,6 +231,7 @@ func (s *DnAgentServer) ensureDisk(
 				false
 		}
 		made = true
+		s.clearProbe(st)
 	}
 	if problems := s.diskProblems(b); len(problems) > 0 {
 		return t.Err(resKeyDisk, name, strings.Join(problems, "; ")+
@@ -250,6 +256,10 @@ func (s *DnAgentServer) ensureDisk(
 	base, why := s.storeBaseOf(ctx, d, l, base, mutate)
 	if why != "" {
 		return t.Err(resKeyDisk, name, why), "", false
+	}
+	if failure := s.probeDisk(ctx, st, d, name, mutate); failure != "" {
+		return t.Err(resKeyDisk, name, "probe: "+failure+"; "+text), base,
+			true
 	}
 	return t.Ok(resKeyDisk, name, text), base, true
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // Media is the persistent side of a node: its disks, which outlive every
@@ -58,10 +59,22 @@ type Disk struct {
 	BlockSize  uint32
 	WriteCache bool
 	medium     *Medium
+	// failReads says every read of the disk fails (FailReads).
+	failReads atomic.Bool
 }
 
 // Medium is what the disk stores.
 func (d *Disk) Medium() *Medium { return d.medium }
+
+// FailReads makes every read of the disk fail with an IO error while on is
+// true, through an aio bdev over the file and the namespace bdev of the
+// drive alike, as a disk whose backing device fails its reads; writes are
+// not failed. Unlike RemoveFile it is undone: FailReads(false) makes the
+// disk read again, its content kept.
+func (d *Disk) FailReads(on bool) { d.failReads.Store(on) }
+
+// readsFail says whether FailReads is on.
+func (d *Disk) readsFail() bool { return d.failReads.Load() }
 
 // AddFile registers a file of size bytes that an aio bdev opens with
 // blockSize-byte blocks unless its call names another block size; a file

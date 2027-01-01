@@ -43,16 +43,16 @@ of an area's cases carries the same suffix (`flows.M4_FLOWS`, `flows_m5.M5_FLOWS
 | `_m6` | leg operations: fail and re-add, the leg deadline, replace, repair, scrub, the forced starts | `flows_m6.py`, `faults_m6.py`; `test_flows_m6.py`, `test_record_m6.py`, `test_world_m6.py` |
 | `_m7` | snapshots | `flows_m7.py`; `test_flows_m7.py` |
 | `_m8` | several slices: the flows at four slices, the stripe, `stripe_no_space` | `flows_m8.py`; `test_flows_m8.py` |
-| `_m10` | clone and transfer, live migration | `flows_m10.py` |
+| `_m10` | clone and transfer, a clone deleted with force, live migration | `flows_m10.py` |
 | `_m11` | a Linux host on a single path | `flows_m11.py` |
-| `_go` | the agents' own rules on the data plane: an agent's restart and the data plane's, the reply codes, the planned handover's hold and flip, the non-destructive creation, the served term before a handover, the forced start's one attempt; the faults under them (a DN process shared by several disks, a full local store, disk errors, a held side, a silent DN, long group cuts, damaged store metadata, a lost volume, an agent restart in mid-hydration, a partition as a disk); the suite's list of cases and of those at one slice only | `flows_go.py`; `test_flows_go.py` |
+| `_go` | the agents' own rules on the data plane: an agent's restart and the data plane's, the reply codes, the planned handover's hold and flip, the non-destructive creation, the served term before a handover, the forced start's one attempt; the faults under them (a DN process shared by several disks, a full local store, disk errors, a held side, a silent DN, long group cuts, damaged store metadata, a lost volume, an agent restart in mid-hydration, a partition as a disk); two namespaces of one volume; the suite's list of cases and of those at one slice only | `flows_go.py`; `test_flows_go.py` |
 
 **Failover** (`dnvlab/flows_m5.py`, nine cases): the faults (`dnvlab/faults.py`), the inspection
 (`dnvlab/inspect.py`), the host check (`dnvlab/hostcheck.py`) and the worker's failover steps
 (`dnvlab/failover.py`), with park, an added cntlr and the timeline events in the record and the CN
 agent.
 
-**Leg operations** (`dnvlab/flows_m6.py`, nine cases, at one slice only): the legs' roles in the
+**Leg operations** (`dnvlab/flows_m6.py`, ten cases, at one slice only): the legs' roles in the
 record, the CN agent's leg step (`agent/cnagent`: re-add, add, replace, remove, fail, the forced
 start, the scrub), test wrappers the DN agent makes itself, the lease wait counted from the legs a
 start was given, the worker's leg operations (`dnvlab/legflows.py`, `dnvlab/faults_m6.py`) and the
@@ -74,10 +74,11 @@ release, the deposed teardown, the ladder's `no_thinpool` rung, a re-stack). Sna
 every slice under one barrier, the snapshot volume a stripe over its clones. At one slice there is
 no stripe and no `dnv_stripe` call. The flows run at 1, 2 or 4 slices (`flows.FLOW_SLICES`;
 [stripe/design/DESIGN.md](../stripe/design/DESIGN.md) section 13.4): the cases of `flows.py`,
-`flows_m5.py` and `flows_m7.py`, and `clone` and `clone_takeover`, keep their names with `--slices
-4` and check per slice what they check of the one slice, predicted only by the stripe's map
-(`flows.locate_cluster` and its kin); `stripe_no_space` (always four slices) fills one slice of four
-and wants Capacity Exceeded at both hosts, also for a write across a unit end into the next member.
+`flows_m5.py` and `flows_m7.py`, and `clone`, `clone_takeover` and `clone_force_delete`, keep their
+names with `--slices 4` and check per slice what they check of the one slice, predicted only by the
+stripe's map (`flows.locate_cluster` and its kin); `stripe_no_space` (always four slices) fills one
+slice of four and wants Capacity Exceeded at both hosts, also for a write across a unit end into
+the next member.
 "The cases at four slices" says what each case checks there.
 
 **The lease skip and the timers**: the slice stores' metadata ratio is 10 (`--md-ratio`; decision
@@ -114,20 +115,24 @@ kit's matrix `failover` (`x_failover`, `x_unclean`, `x_stale_read`) runs these r
 its layout for a 2-vCPU machine ([perf/layouts/tiny-2cpu.json](../perf/layouts/tiny-2cpu.json)) has
 not been run on dnv's Go agents ([open_questions.md](../open_questions.md) C1).
 
-**Clone and transfer** (`dnvlab/flows_m10.py`, six cases): the record's transfers and clones
+**Clone and transfer** (`dnvlab/flows_m10.py`, seven cases): the record's transfers and clones
 (`dnvlab/model.py`: a transfer is a subsystem of the source pool that exports one volume under the
 name and identity of the repository's `XferNqn` and `XferNsIdentity`; a clone is a volume of the
-destination pool with its source and its has-data clusters), the CN agent's transfer export (its
-host side, `agent/cnagent`: on every cntlr of the source pool a gate in fail-writes mode, read-only
-on the primary's base, with a bdev UUID of its own) and its clones (on the destination's primary:
-the source's `bdev_nvme` controller and, over several slices, the member views before any store
-loads; each slice's lvol an esnap clone, served at once; a hydrator that copies the has-data
-clusters in batches, whose call is also the source's keep-alive probe: a silent source's connections
-are reset at 10 s; the final check and the detach under the suspend of every gate on the clone's
-lvols; the views and the source dropped; a clone that loaded degraded opened by a re-stack once its
-source is there), the park's drain of the writes in flight, and a snapshot of a hydrating clone
-deferred until its detach. The cases are `transfer`, `clone`, `clone_takeover`, `clone_source`,
-`clone_snapshot` and `live_migration`, at one slice, `clone` and `clone_takeover` also at four
+destination pool with its source and its has-data clusters, marked `parented` by the scripted
+worker once the primary reports its copy started, and `deleting` once deleted with force), the CN
+agent's transfer export (its host side, `agent/cnagent`: on every cntlr of the source pool a gate in
+fail-writes mode, read-only on the primary's base, with a bdev UUID of its own) and its clones (on
+the destination's primary: the source's `bdev_nvme` controller and, over several slices, the member
+views before any store loads; each slice's lvol an esnap clone, served at once; a hydrator that
+copies the has-data clusters in batches, whose call is also the source's keep-alive probe: a silent
+source's connections are reset at 10 s; the final check and the detach under the suspend of every
+gate on the clone's lvols, only for a clone whose record says its copy started; a clone deleted
+with force detached without the final check before its record goes; the views and the source
+dropped; a clone that loaded degraded opened by a re-stack once its source is there; a volume left
+an esnap clone of a source no clone of the request names refused as degraded), the park's drain of
+the writes in flight, and a snapshot of a hydrating clone deferred until its detach. The cases are
+`transfer`, `clone`, `clone_takeover`, `clone_force_delete`, `clone_source`, `clone_snapshot` and
+`live_migration`, at one slice, `clone`, `clone_takeover` and `clone_force_delete` also at four
 (through member views); "The cases" says what each does and checks.
 
 **The lineage rule, the single path and the campaign**: the lineage rule in the CN agent's leg
@@ -138,18 +143,25 @@ lane's kernel host on one path waits, and never fails, at a deposed primary and 
 level); and the suite `campaign` (`dnvlab/campaign.py`, `campaign/run_campaign.py`: thirteen
 scenarios of faults under load with one oracle; below, "The consistency campaign").
 
-**The agents' own rules** (`dnvlab/flows_go.py`, eighteen cases, at one slice only), each on the
+**The agents' own rules** (`dnvlab/flows_go.py`, twenty-one cases, all at one slice only but
+`shared_volume`, at four slices too), each on the
 lane's processes: an agent killed and started again while its `dnv_tgt` serves, and a `dnv_tgt`
 killed and started again while its agent runs (`DATA_PLANE_RESTARTED`, the takeover or the same
 cntlr promoted again); every reply code of the agents; the planned handover that holds the old
 path, then flips; the creation that never builds over what may exist (`VOLUME_NOT_ADOPTED`, a
 mirror started before it is created, a store loaded before it is made); the handover that waits
 for a served term and the release under an unserved one; the forced start tried once per group
-and term; and the faults the agents meet: several DN agents on one DN process, a full local
+and term once it may have written, and again at every converge while the mirror refuses it before
+any write; and the faults the agents meet: several DN agents on one DN process, a full local
 store, errors under a DN's disk, a side the data plane refuses to delete, a DN silent to new
 connections, every leg of a group cut for 2, 8 and 20 s, a damaged store super block on every
 metadata leg (`STORE_LOAD_FAILED`), a created volume's lvol deleted by hand (`VOLUME_LOST`), the
-destination's agent killed in mid-hydration, and a partition of a loop device as a DN's disk.
+destination's agent killed in mid-hydration, and a partition of a loop device as a DN's disk;
+a new slice over a crafted store super block that a deleted pool left on reused extents,
+which the new metadata mirror's create zeroes before the first load; a gate held on an error
+of its base, which the primary's own gate watch resumes with no syncup; and two namespaces of one
+volume, in two subsystems, served from the volume's one bdev by two gates under their shared
+claim.
 "The agents' own rules" in "The cases" says what each shows.
 
 The lab's processes are held to strict checks (the mirror harness's `spdk_proc.py`): a planned
@@ -181,14 +193,15 @@ through [python/dnv_lane.py](../python/dnv_lane.py), which re-executes it as roo
 without the test-VM marker, gives every case its own folder and processes, and prints one
 `DNV-RESULT lab.<case> PASS|FAIL reps=<K> failed=<n>` line per case; the run passes when exactly
 the recorded cases pass. `lab-<case>` runs one of them (`--only <case>`). With `--slices` above 1
-(`--slices=4` or `--slices 4`) the cases recorded at one slice only are left out (the nine
+(`--slices=4` or `--slices 4`) the cases recorded at one slice only are left out (the ten
 leg-operation cases, `transfer`, `clone_source`, `clone_snapshot`, `live_migration`,
-`single_path` and the eighteen cases of `flows_go.py`): `scripts/vm-run.sh` expects every other
+`single_path` and twenty of the cases of `flows_go.py`, all but `shared_volume`):
+`scripts/vm-run.sh` expects every other
 recorded case (its `LAB_ONE_SLICE`), gives a run without `--only` the `--only` of those, and
 refuses a run whose `--only` names a one-slice case; `run_lab.py` itself fails such a case at once
 at several slices, before any process starts.
 
-The pure unit tests (704) run on the build host (no SPDK, no socket, no device), after
+The pure unit tests (749) run on the build host (no SPDK, no socket, no device), after
 `make pb` (the schema's Python classes in `build/pb/`; `make pyunit` runs both and the kit's unit
 tests):
 
@@ -211,25 +224,27 @@ run on the Go agents by the scripted worker:
 |---|---|---|
 | `flows.M4_FLOWS` | the core | `dn_role pool_create_delete volume_create_delete host_io growth data_bitmap discard no_space status converge_idempotent auto_grow converge_sweep` |
 | `flows_m5.M5_FLOWS` | failover | `standby planned_handover takeover deposed_primary host_acl host_cut park read_only teardown_ladder` |
-| `flows_m6.M6_FLOWS` | leg operations | `md_leg_fail_readd data_leg_fail_readd leg_deadline md_leg_replace data_leg_replace leg_repair scrub md_forced_start data_forced_start` (one slice only) |
+| `flows_m6.M6_FLOWS` | leg operations | `md_leg_fail_readd data_leg_fail_readd leg_deadline md_leg_replace data_leg_replace leg_repair leg_repair_restart scrub md_forced_start data_forced_start` (one slice only) |
 | `flows_m7.M7_FLOWS` | snapshots | `snapshot snapshot_diverge snapshot_torn snapshot_delete_order` |
 | `flows_m8.M8_FLOWS` | several slices | `stripe_no_space` (four slices whatever `--slices` says) |
-| `flows_m10.M10_FLOWS` | clone and transfer | `transfer clone clone_takeover clone_source clone_snapshot live_migration` (all but `clone` and `clone_takeover` at one slice only) |
+| `flows_m10.M10_FLOWS` | clone and transfer | `transfer clone clone_takeover clone_force_delete clone_source clone_snapshot live_migration` (all but `clone`, `clone_takeover` and `clone_force_delete` at one slice only) |
 | `flows_m11.M11_FLOWS` | a host on a single path | `single_path` (one slice only) |
-| `flows_go.GO_FLOWS` | the agents' own rules | `agent_restart data_plane_restart reply_codes hold_flip_handover non_destructive_create shared_dn_process store_full dn_disk_error dn_side_held attach_silent_dn group_cut_long metadata_damage volume_lost handover_waits_served release_unserved forced_start_once clone_agent_restart dn_partition` (one slice only) |
+| `flows_go.GO_FLOWS` | the agents' own rules | `agent_restart data_plane_restart reply_codes hold_flip_handover non_destructive_create shared_dn_process store_full dn_disk_error dn_side_held attach_silent_dn group_cut_long metadata_damage volume_lost handover_waits_served release_unserved forced_start_once clone_agent_restart dn_partition crafted_store_image gate_hold_resumed shared_volume` (one slice only but `shared_volume`) |
 
 `dn_role`'s 512-byte refusal runs a probe DN agent (not in the record) beside the DN's
 `dnv_tgt`, and the sweeps (`converge_sweep`, the sweep parts of the core cases) wait the agents'
 own 30 s grace.
 
-At one slice the suite has 60 cases: 12 of the core, 9 of failover, 9 leg operations, 4
-snapshot cases, `stripe_no_space`, 6 of clone and transfer, `single_path` and the 18 of the
-agents' own rules. At `--slices 4` it has 28, with the same names: those of `M4_FLOWS`,
-`M5_FLOWS`, `M7_FLOWS` and `M8_FLOWS`, and `clone` and `clone_takeover`. The expected result is
-every case PASS (60 of 60 at one slice, 28 of 28 at four), with no sanitizer report and no
-assertion line; one repetition takes about 84 minutes at one slice (the 18 cases of `flows_go.py`
-about 17 of them) and about 54 minutes at four, on the debug stage. The campaign's scenarios are
-cases of their own suite, `campaign` ("The consistency campaign"), not of `lab`: 13 of 13 PASS,
+At one slice the suite has 65 cases: 12 of the core, 9 of failover, 10 leg operations, 4
+snapshot cases, `stripe_no_space`, 7 of clone and transfer, `single_path` and the 21 of the
+agents' own rules. At `--slices 4` it has 30, with the same names: those of `M4_FLOWS`,
+`M5_FLOWS`, `M7_FLOWS` and `M8_FLOWS`, `clone`, `clone_takeover` and `clone_force_delete`, and
+`shared_volume`. The expected result is every case PASS (65 of 65 at one slice, 30 of 30 at four),
+with no sanitizer report and no assertion line; one repetition takes about 84 minutes at one slice
+(17 of them the 18 cases of `flows_go.py` other than `crafted_store_image`, `gate_hold_resumed` and
+`shared_volume`) and about 54 minutes at four, on the debug stage, without what no timed run holds
+(those three cases, `clone_force_delete` and part (e) of `clone_source`). The campaign's scenarios
+are cases of their own suite, `campaign` ("The consistency campaign"), not of `lab`: 13 of 13 PASS,
 with no sanitizer report and no assertion line, every scenario once in about 18 minutes.
 
 ### Options
@@ -255,7 +270,7 @@ Besides the runner's own (`--only`, `--repeat`, `--run-dir`, `--binary`, `--log-
 | `--agent-log-level debug\|info\|warn` | info | the Go agents' `--log-level` (info: every mutating call to `dnv_tgt` logged, which the exact-RPC checks read) |
 | `--dn-disk-gib N` | 4 | DN disk image size |
 | `--dn4` | off | a fourth DN, for repairs and moves across DNs (the leg-operation cases set their own) |
-| `--addrs` | off | one loopback address per process, so that one CN can be cut from the DNs alone (and socket zero copy off); `takeover` always has them |
+| `--addrs` | off | one loopback address per process, so that one CN can be cut from the DNs alone: each CN agent starts with `--leg-src-addr`, its own address, so its leg and clone-source connections leave from it (and socket zero copy off); `takeover` always has them |
 | `--pools N`, `--load-seconds S` | 1, 10 | for the cases that take them |
 | `--stop-s S` | 180 | `converge_sweep`: how long every agent stays stopped under the hosts' writers (several minutes) |
 | `--no-kernel-host`, `--keep-images` | off | skip the kernel host's checks; keep the DN images of a passing case |
@@ -278,7 +293,10 @@ The snapshot cases' own (`dnvlab/flows_m7.py`):
 
 The clone and transfer cases' own (`dnvlab/flows_m10.py`), sent as every clone's `HydrateConf`
 in the `SyncupCntlr` (`clone_takeover` and `clone_source` set 1 cluster per call and a 0.3 s pause
-of their own, and `clone` does for its race rounds, so that the copy lasts):
+of their own, and `clone` does for its race rounds, so that the copy lasts; `clone_source` (b)
+sets a 1.5 s pause, so that its calls cross the handover, and (e) 32 clusters per call over a
+slowed source; `clone_force_delete` sets 1 cluster per call and a 0.05 s pause over a slowed
+source, so that a hydrate call runs at its latch):
 
 | Option | Default | What |
 |---|---|---|
@@ -290,6 +308,77 @@ The campaign's own (`dnvlab/campaign.py`, the suite `campaign` only):
 | Option | Default | What |
 |---|---|---|
 | `--kill-after S` | drawn per run | the kill inside an RPC (`delete_kill`, `snapshot_kill`, `merge_kill`) S seconds after its request, a reproducer |
+
+### The core fault cases on the release variant
+
+The fault suites run the debug variant: the regression's lab and campaign runs deploy
+`build/stage-dnv`. The program a release ships is the product build of the release variant. The
+release variant's stage, `build-rel/stage-dnv` (`make VARIANT=release stage`), also holds a test
+build of `dnv_tgt`, linked against the release SPDK tree, with the `dnvtest` RPCs and the error
+and delay bdevs the lab needs, without the sanitizers and without `DEBUG`. These run on it once
+before a set of changes is done, besides the regression's runs on the debug variant:
+
+- the cases of the core faults: `host_io` (a pool serves IO), `takeover` (a kill of the primary's
+  `dnv_tgt`; its part (d) cuts one CN from the DNs alone), `planned_handover`, `dn_role` (a DN
+  killed and back), `md_leg_fail_readd` and `data_leg_fail_readd` (a leg out and back, and a leg
+  whose controller gave up attached again once its DN answers), `leg_repair`, `md_leg_replace`
+  and `data_leg_replace` (a leg moved to another DN), `snapshot`, `transfer` and `clone`;
+- the lab's other fault cases: `deposed_primary`, `host_cut`, `leg_deadline`, `md_forced_start`,
+  `data_forced_start`, `snapshot_torn`, `clone_takeover`, `agent_restart`, `data_plane_restart`,
+  `store_full`, `dn_disk_error`, `dn_side_held`, `attach_silent_dn`, `group_cut_long`,
+  `metadata_damage`, `volume_lost`, `forced_start_once`, `clone_agent_restart` and
+  `dn_partition`;
+- the cases of four faults that must never stand as a known limit: `crafted_store_image` (a new
+  slice over a crafted store super block that a deleted pool left), `leg_repair_restart` (a start
+  between a repair's remove and its add), `gate_hold_resumed` (a gate held on an error, resumed by
+  the primary's own watch) and `clone_force_delete` (a clone deleted with force while it
+  hydrates);
+- the whole consistency campaign: every crash and fault scenario, judged by one oracle.
+
+On the build host, from the dataplane folder (with the lane described in `local.env`), on a stage
+built from the tree under test (never an older stage):
+
+```
+make VARIANT=release stage
+scripts/regression.sh --release-hugepages \
+  "--stage build-rel/stage-dnv preflight" \
+  "--timeout 2400 --variant release campaign" \
+  "--timeout 6000 --variant release lab --only host_io,takeover,planned_handover,dn_role,md_leg_fail_readd,data_leg_fail_readd,leg_repair,md_leg_replace,data_leg_replace,snapshot,transfer,clone,deposed_primary,host_cut,leg_deadline,md_forced_start,data_forced_start,snapshot_torn,clone_takeover,agent_restart,data_plane_restart,store_full,dn_disk_error,dn_side_held,attach_silent_dn,group_cut_long,metadata_damage,volume_lost,forced_start_once,clone_agent_restart,dn_partition,crafted_store_image,leg_repair_restart,gate_hold_resumed,clone_force_delete"
+```
+
+The run passes when every `SUITE` line has `exit=0` (the preflight's verdict is `-`, the other
+two `PASS`), the last line starts `TOTAL suites=3 failed=0`, and each of the 35 cases named has
+its `DNV-RESULT lab.<case> PASS` line in the regression's log, the file `regression.sh`'s first
+line names after `log` (the suites' own output goes there, not to the terminal), and in the
+`summary.txt` of the lab run's results folder, which its `SUITE` line names under `results=`.
+Every case runs at one slice, the lab's default; the campaign's 13 scenarios run once each. The
+preflight checks that every binary of the stage finds its libraries on the lane. The CSI driver's
+path from a provision to a mount, a core case of the system, is no lab case: the repository's
+Kubernetes suite runs it, on the debug variant.
+
+What differs between the variants:
+
+- the debug variant runs under the sanitizers and is several times slower, so a pause it measures
+  is longer, and a race it loses the release variant can win (a kill placed in mid-copy can come
+  after the copy has ended there, and the case's own check of the kill's effect then fails, such
+  as `lab.data_leg_replace`'s replace that drops its new leg);
+- SPDK compiles some constants by variant; one of them touches dnv: the bound on an NVMe-oF
+  Fabrics Connect, absent under `DEBUG` and half a second otherwise. The agents give it on every
+  attach of a leg or a clone's source as the pool's leg deadline, so it is the same in both
+  variants;
+- `assert()` is compiled out of the release variant, so a state a debug run stops on goes on
+  there.
+
+A case that passes on one variant and fails on the other is a finding, never noise: the program
+that ships behaves otherwise than the build the suites prove. The failure is fixed: in the product
+when the release `dnv_tgt` or an agent misbehaves, in the case when its timing assumed the debug
+build (a bound read from a debug run, a kill placed by a sleep). A case of the core faults and the
+four cases above are never recorded as a difference: the work stays on them. For another case of
+the list that cannot be fixed, the difference is recorded under "Known differences" below: the
+case and its part, what the release variant does, and why. The case stays in the list and stays
+green on the debug variant.
+
+**Known differences.** None recorded.
 
 ## The cases
 
@@ -315,7 +404,7 @@ that holds them:
 - `lab.transfer` to `lab.live_migration`, clone and transfer: `flows_m10.<flow>` of
   [dnvlab/flows_m10.py](dnvlab/flows_m10.py), after a part of their own (their world);
 - `lab.single_path` ([dnvlab/flows_m11.py](dnvlab/flows_m11.py));
-- the eighteen cases of the agents' own rules ([dnvlab/flows_go.py](dnvlab/flows_go.py));
+- the twenty-one cases of the agents' own rules ([dnvlab/flows_go.py](dnvlab/flows_go.py));
 - and the consistency campaign, the suite `campaign` of its own
   ([dnvlab/campaign.py](dnvlab/campaign.py)).
 
@@ -581,19 +670,40 @@ need not survive (the CN agent's sweep acts at once on what a syncup change drop
 
 ### `lab.no_space`
 
-- **What it does:** a pool with a 64 MiB data mirror and a 256 MiB volume, served to both hosts; the
-  store filled through the host process (one block per free cluster). Then a write into a new
-  cluster through the host process, an overwrite of an allocated block, and a write into another
-  new cluster through the kernel host; then a growth (`lab.growth`) and the same writes again.
-- **Checked:** the host process's write completes at once with NVMe status 0/0x81 (Capacity
-  Exceeded) in under 5 s, below the gate's 10 s hold; the gate stays active and holds nothing
-  (its `counters.holds` unchanged); the overwrite succeeds; the kernel host's write fails with
-  ENOSPC, and the kernel log since the step shows no path or I/O error line (its no-space lines
-  are `I/O Cmd(0x1) ... (sct 0x0 / sc 0x81)` and `critical space allocation error`); after the
-  growth both writes succeed.
-- **Shows:** A full store fails a write that needs a new cluster at once with Capacity Exceeded, at
-  both hosts, and queues nothing: the gate holds nothing and the host logs no path error; an
-  overwrite succeeds, and after a growth new writes do too.
+- **What it does:** a pool with a 64 MiB data mirror, `max_data_groups` 2 and a gate hold of 15 s
+  (it outlasts a grow, about 6 s on the lane), and a 256 MiB volume per slice, served to both
+  hosts. (1) Slice 0's store filled through the host process (one block per free cluster), then an
+  async write of the host process into a new cluster of slice 0 (its own bound 120 s: the host
+  process sends a write that failed with Capacity Exceeded again three times, each try one gate
+  hold). (2) The same write again, then a growth of slice 0 (`lab.growth`). (3) At several slices
+  only: slice 0, now at its ceiling, filled again while the others can still grow, and a write into
+  a new cluster of it, then the next. (4) Every other slice grown to its ceiling, every slice
+  filled; then a write into a new cluster through the host process, an overwrite of an allocated
+  block, and a write into another new cluster through the kernel host. Then, since no grow can
+  give a store room any more, an unmap through the host process of the last cluster the fills
+  wrote in each slice, so that every store has room for the end every case shares.
+- **Checked:** (1) the gate's hold on no-space is on; the write waits: the gate `held` with reason
+  `no_space`, `holds_no_space` one more and `holds` unchanged, the store's row OK with
+  `RES_REASON_NO_SPACE`, a check read of the primary clean (code 0); the write answers 0/0x81 no
+  sooner than the hold less 200 ms, and the gate is `active` in `pass` by `rpc` on its base.
+  (2) The write is held, then completes without error once the grow lands, and the agent's log
+  shows `bdev_lvol_grow_lvstore` before the gate's `dnv_gate_resume` in that pass, and no
+  `gate_watch_resumed` event of the gate. (3) The write answers 0/0x81 in less than the gate
+  hold: the agent's log shows `dnv_gate_set_options` with `hold_on_no_space` false and a
+  `dnv_gate_resume` of the gate with no syncup sent; the gate's `failed_deadline` unchanged since
+  the start of (3); the next write answers under 5 s. (4) The gate's hold on no-space is off;
+  the host process's write completes at once with 0/0x81 in under 5 s; the gate stays active and
+  holds nothing (its counters unchanged); the overwrite succeeds; the kernel host's write fails with ENOSPC, and the
+  kernel log since the step shows no path or I/O error line (its no-space lines are `I/O Cmd(0x1)
+  ... (sct 0x0 / sc 0x81)` and `critical space allocation error`). The end: each unmapped cluster
+  was allocated before and is not after, and its store lists one free cluster where it listed
+  none.
+- **Shows:** A write that needs a new cluster of a full store waits in the gate while the pool can
+  grow: for the gate hold at most, after which it fails with Capacity Exceeded, or until the grow
+  lands, the pass that grows the store resuming it; a stuck store in a pool whose other slices can
+  grow fails it within about a second (the gate watch switches the hold off); with no slice able to
+  grow it fails at once at both hosts and queues nothing, the host logging no path error, and an
+  overwrite succeeds.
 
 ### `lab.status`
 
@@ -734,7 +844,8 @@ host's longest IO and the host process's longest time without a successful IO be
 timeout (30 s) plus the time the case itself holds the failover (an inspection, a held fence, a
 silence window and its snapshots, a park, a level held; recorded as `pause_guard_s` with each part).
 `lab.takeover`'s world gives every process a loopback address of its own (127.0.0.11 for `cn_a`, .12
-for `cn_b`, .21 to .23 for the DNs: the flow's `world_needs`, the option `--addrs`), so that its
+for `cn_b`, .21 to .23 for the DNs: the flow's `world_needs`, the option `--addrs`), and each CN agent
+starts with `--leg-src-addr`, its own address, so that its legs leave from that address and its
 part (d) can cut one CN from the DNs alone; those processes start with socket zero copy off (below).
 The lab waits for each controller the host process detached to go before it stops that process
 (`host.SpdkHost.close`), against a stock race in the process's shutdown
@@ -900,22 +1011,40 @@ turns zero copy on by design ([open_questions.md](../open_questions.md) C3).
      margin after its receipt of them.
   4. (d) Three pools and one CN cut, in the case's world with an address per process: two more pools
      made, each served to both hosts, with primaries on both CNs (`p2` on the other CN, `p3` on the
-     cut one), each under a host check of its own (`p1`'s goes on from (a) to (c)). Every packet of
-     the primary of `p1` dropped (nftables: its listener, its address and port, both ways, and its
-     address to each DN's port, both ways); the two pools it served promoted to the other CN, each
-     its own term and lease group, and converged there (the fence round, attach, unclean starts, a
-     dirty load for each pool, then each pool's lease wait from its own receipt of its
-     confirmations); at the host process's keep-alive timeout (10 s) the worker resets the host
-     process's own connections to the cut listener (SPDK's initiator acts on no missed keep-alive:
-     the finding above). Checks: each moved pool's promotion (its lease wait, from the agent's
-     timeline and from the DNs' confirmations, and its legs' attaches after the fence) and its pause
-     guard (the takeover's, 30 s); every host check clean (no host IO error, the journals verified
-     twice); the pool the other CN served paused under 1 s at both hosts, with its mirrors running,
-     its lease held and no leg out. Then the drops restored (the table checked gone): the cut CN's
-     fence watch freezes the two lease groups, tears the two stacks down (abandon unload) and its
-     gates release at their deadline (`no_base`); the host process's connects still backing off are
-     reset and its paths to the cut CN must be back within 30 s; the CN converges back as their
-     standby.
+     cut one), each under a host check of its own (`p1`'s goes on from (a) to (c)). Before the cut,
+     the CN to be cut lists one leg controller for each leg of each pool it serves, every path of
+     each leaving from its own address (`host.addr`: its agent's `--leg-src-addr`;
+     `flows_m5.source_problems`), and reads through each such pool's gate from its own process
+     (`dnvtest_io` of block 0, one after the other, 0.1 s apart, until the checks during the cut)
+     succeed. Every packet of the primary of `p1` dropped (nftables: its listener, its address and
+     port, both ways, and its address to each DN's port, both ways, these last rules counting what
+     they drop); the two pools it served promoted to the other CN, each its own term and lease
+     group, and converged there (the fence round, attach, unclean starts, a dirty load for each
+     pool, then each pool's lease wait from its own receipt of its confirmations); at the host
+     process's keep-alive timeout (10 s) the worker resets the host process's own connections to the
+     cut listener (SPDK's initiator acts on no missed keep-alive: the finding above). Checks: each
+     moved pool's promotion (its lease wait, from the agent's timeline and from the DNs'
+     confirmations, and its legs' attaches after the fence) and its pause guard (the takeover's,
+     30 s); every host check clean (no host IO error, the journals verified twice); the pool the
+     other CN served paused under 1 s at both hosts, with its mirrors running, its lease held and no
+     leg out. While the drops still stand: both pair rules of each DN of a moved pool dropped
+     packets (`Firewall.hits`: the cut CN's to the DN, the DN's to the cut CN); every leg export of
+     a moved pool admits the new primary's host of the new term alone and lists no controller of the
+     cut CN's host of the old term; the cut CN, which no call of the worker reaches, froze each
+     moved pool's lease group by its own fence watch (its timeline event `frozen`) within one lease,
+     the leg deadline and 3 s of the cut, and starts the teardown there: every mirror of the pool on
+     it is frozen with its lease lost, or gone; every read through its gate that started later than
+     that bound after the cut failed with a path status (status code type 3), none that started
+     after the new primary's listener turned optimized succeeded and at least one started after it
+     (`flows_m5.cut_read_problems`), and the gate's lease reads lost or the gate has no base; every
+     leg attach of the new primary carries its own address (`hostaddr`) and the pool's leg deadline
+     as its Fabrics Connect bound (`fabrics_connect_timeout_us`). Then the drops restored (the table
+     checked gone): the cut CN's teardown ends, its two stacks gone (abandon unload) and its gates
+     released at their deadline (`no_base`); the host process's connects still backing off are reset
+     and its paths to the cut CN must be back within 30 s; the CN converges back as their standby.
+     The part's record (`cut`) holds each rule's dropped packets and, per moved pool, the freeze's
+     time after the cut, the reads' kinds, the end of the last read that succeeded and the start of
+     the first that failed.
 - **Checked** as well: each part's pause guard is the host IO timeout (30 s) plus what the part
   itself holds (the inspection in (a), the DN's restart in (b), the 15 s hold in (c)). A dead
   primary's path is disconnected for the host process, so its ANATT does not fail the IO there.
@@ -925,7 +1054,9 @@ turns zero copy on by design ([open_questions.md](../open_questions.md) C3).
   promotion that outruns the fence attaches nothing over the DN not fenced and serves nothing until
   it confirms: the hosts wait, none fails. A CN that holds several primaries fails over only its own
   pools, each once, each under its own term and lease group, while the other CN's pool pauses under
-  1 s.
+  1 s. A primary cut from every DN while a standby still reaches them stops serving by its lease
+  alone, before the new primary opens: the DNs' fence ends its connections with no word reaching
+  it, and a read through its gate answers a path status.
 
 ### `lab.deposed_primary`
 
@@ -946,7 +1077,16 @@ turns zero copy on by design ([open_questions.md](../open_questions.md) C3).
      deposed teardown: `dnv_mirror_freeze`, the listener inaccessible per group, the gates' release
      (`dnv_gate_suspend` with the fail action; their mode is `fail_all` already),
      `bdev_lvol_unload_lvstore {abandon: true}`, `dnv_concat_delete`, `dnv_mirror_delete` x2 (no
-     stop), `bdev_nvme_detach_controller` x6.
+     stop), `bdev_nvme_detach_controller` x6. Before the freeze the old primary sends nothing but
+     its gate watch's `dnv_gate_resume`, at most one answered per gate of the pool, each with its
+     `gate_watch_resumed` event (why `error`) before the `frozen` event; a resume that failed has
+     the watch's record of it (`cn gate watch failed`, `resume the hold:`), and the next round
+     may send it again; the watch's only other record is a failed listing after an answered
+     resume (`not listed:`); none after the freeze: once its last legs are fenced, its gates
+     hold the IO that fails, and while its lease still reads held the watch resumes each held
+     gate once (`failover.deposed_split`). The same holds in (c). In (b) the old primary sends
+     nothing before its freeze, and its gate watch neither acts nor fails: every leg admits it,
+     so no gate holds.
   2. (e, inside a) A single-path host: a second volume in a subsystem of its own, served only to the
      host process through the old primary's listener; a write in flight on it from the last
      confirmation on: it neither completes nor fails while the old primary is deposed (its ANA
@@ -1111,13 +1251,13 @@ turns zero copy on by design ([open_questions.md](../open_questions.md) C3).
 
 ### The leg-operation cases: what they share
 
-Each of the nine cases runs in phases, (a), (b), ...: a fault or an operation on a leg under the
+Each of the ten cases runs in phases, (a), (b), ...: a fault or an operation on a leg under the
 loads, then the oracle of every operation (below). They run at one slice only (the cases at four
 slices: "The cases at four slices").
 
 **The world.** The failover cases' start (`failover.start_world`: the timer rule, the CNs with
 `restrict_per_listener`), and a topology per case (`flows_m6.M6_WORLD`, the flow's World needs):
-the seven 3-leg cases add `dn4` (port 4424, 768 MB; core 3, `0x8`, or dn3's core `0x40` with
+the eight 3-leg cases add `dn4` (port 4424, 768 MB; core 3, `0x8`, or dn3's core `0x40` with
 `--cn-cores 2`), a DN that holds no leg until a
 replace or a repair moves one there, and make `p1` on `dn1` to `dn3`; `md_forced_start` and
 `data_forced_start` make `p1` with 2-leg mirrors on `dn1` (A) and `dn2` (B), `dn3` the repair
@@ -1199,8 +1339,11 @@ inspection the takeover holds; `failover.pause_guard_s`).
   2. (b) `md2`'s leg export loses its listener on `dn2` (`nvmf_subsystem_remove_listener`, the
      test's) under metadata writes: `md2` goes `out` at the next write; its controller is gone from
      `bdev_nvme_get_controllers` at `ctrlr_loss_timeout_sec` (30 s), the mirror's slot closed by the
-     REMOVE (`bdev` null) with its missed map kept; 40 s after the removal `dn2`'s converge adds
-     the listener back, the primary's converge attaches the controller again and re-adds `md2`
+     REMOVE (`bdev` null) with its missed map kept; a fresh check reply of the primary cntlr reads
+     `md2`'s row `RES_STATUS_MISSING`, and its verdict is the leftover code naming `md2` when a TCP
+     connect from the lab to `dn2`'s listener succeeds (the port stays open for `dn2`'s other
+     exports), clean otherwise: the agent's read dials the listener of a leg with no controller;
+     40 s after the removal `dn2`'s converge adds the listener back, the primary's converge attaches the controller again and re-adds `md2`
      (the probe path, its superblock an older key of the array): `catchup` again.
   3. (c) `md2` failed by an injection and held (`Leg.hold`); `kill -9` of `cn_a`, started again
      and promoted (term 2): every mirror starts unclean with `md2` given and `out`
@@ -1351,6 +1494,25 @@ inspection the takeover holds; `failover.pause_guard_s`).
 - **Shows:** A repair moves a dead DN's legs to a fresh DN under writes, both mirrors at once: at
   three legs the dead leg is removed before the new one is added, and each copy is exactly the
   regions its answer names.
+
+### `lab.leg_repair_restart`
+
+- **What it does:** `md3` and `d03` failed by `dnv_mirror_fail_leg` and held (`out`, `dn3` alive);
+  a new leg of each mirror on `dn4` (`Ym`, `Yd`), held and attached; the worker makes `md3`,
+  `d03` leaving (the record's repair: each request names the old leg as the repair's bad leg, a
+  member, until the new leg is healthy); one `SyncupCntlr` of the primary with `Ym`, `Yd`
+  released, in which the agent removes each old leg first (three legs) and leaves the add to its
+  next pass, then `Ym`, `Yd` held again; the primary's machine killed and the same cntlr
+  promoted (`legflows.takeover_same`); `Ym`, `Yd` released at 8 MiB/s: added and filled.
+- **Checked:** after the one pass, on the primary, each old leg in no slot and its own
+  superblock copy marking it removed (`dnv_mirror_read_superblock`), each new leg in no slot, the
+  record still holding the old legs; the takeover's converge shows no error row and the term is
+  served; among the agent's `dnv_mirror_start` calls of the takeover's term, each mirror's start
+  refused with `ENOENT` naming its old leg (`leg was removed from the array`) and its last start
+  given two legs and answered; the oracle after the fills, with a control region on `Yd`.
+- **Shows:** A primary that starts between a repair's remove and its add leaves out the leg the
+  mirror removed, whatever role the record still gives it, and serves the group from the rest:
+  the group is not held down until the operator ends the repair.
 
 ### `lab.scrub`
 
@@ -1580,12 +1742,13 @@ aborts and the collection of hidden snapshots are timeline events (`snapshot_sus
 
 ### The cases at four slices: what changes
 
-`scripts/vm-run.sh lab --slices=4` runs 28 cases of the suite with the same names, every pool over
+`scripts/vm-run.sh lab --slices=4` runs 30 cases of the suite with the same names, every pool over
 four slices, unit 1 MiB: the cases of `lab.dn_role` to `lab.teardown_ladder` and of `lab.snapshot`
-to `lab.snapshot_delete_order`, `lab.stripe_no_space`, and `lab.clone` and `lab.clone_takeover`
-(whose sections say what changes for them). The leg-operation cases, `lab.transfer`,
-`lab.clone_source`, `lab.clone_snapshot`, `lab.live_migration`, `lab.single_path` and the cases of
-the agents' own rules run at one slice only (`flows_go.ONE_SLICE_FLOWS`: refused at several slices
+to `lab.snapshot_delete_order`, `lab.stripe_no_space`, `lab.clone`, `lab.clone_takeover` and
+`lab.clone_force_delete` (whose sections say what changes for them), and `lab.shared_volume`, whose
+two gates stand on the volume's stripe. The leg-operation cases, `lab.transfer`, `lab.clone_source`,
+`lab.clone_snapshot`, `lab.live_migration`, `lab.single_path` and the other cases of the agents'
+own rules run at one slice only (`flows_go.ONE_SLICE_FLOWS`: refused at several slices
 by `run_lab.py` and left out of a four-slice run's expected cases by `scripts/vm-run.sh`).
 `lab.stripe_no_space` runs at four slices whatever `--slices` says, so the one-slice run of the
 suite runs it too. Each volume is a thin lvol per slice under one `dnv_stripe`
@@ -1620,9 +1783,9 @@ stripe's DESIGN.md section 13.4 lists them:
   aligned 1 MiB frees one cluster of slice 0; a 512 KiB discard frees nothing (F3, F4 and
   `free_clusters` per slice); `fstrim` frees at least the file's whole clusters over the four
   lvols; the deleted 64 MiB volume gives each slice its 16 clusters back.
-- `lab.no_space`: every slice filled; 0/0x81 at once for a new cluster of each slice through the
-  SPDK host and ENOSPC through the kernel host; the gate holds nothing; after a growth of each
-  slice the writes succeed.
+- `lab.no_space`: (1) and (2) on slice 0 alone; (3), the stuck store, runs at four slices only;
+  (4) grows slices 1 to 3 to their ceiling and fills every slice: 0/0x81 at once for a new cluster
+  of each slice through the SPDK host and ENOSPC through the kernel host; the gate holds nothing.
 - `lab.status`, `lab.auto_grow`, `lab.converge_sweep`: the model with the stripes; the full store
   is slice 0's, filled through the volume's stripe; `lab.status`'s sixth break deletes the
   volume's stripe under its suspended gate, named as the stripe missing and the gate's base not
@@ -1657,8 +1820,9 @@ three pools at four slices take DN disks of 8 GiB (its `world_needs`).
 It shows that Capacity Exceeded from one full slice reaches the host (the stripe's DESIGN.md 13.4).
 
 - **What it does** (`flows_m8.stripe_no_space`): pool `p1` of four slices whatever `--slices` says
-  (its `world_needs`), data groups of 64 MiB, unit 1 MiB; a volume of 1 GiB (each slice's lvol
-  256 MiB) served to both hosts.
+  (its `world_needs`), data groups of 64 MiB, unit 1 MiB, `low_water_mark_pct` 101 (auto-grow off,
+  so no slice can grow and the gate's hold on no-space is off, which is checked before the
+  growth); a volume of 1 GiB (each slice's lvol 256 MiB) served to both hosts.
   1. Slice 2 filled alone: one block written through the SPDK host into each volume cluster the
      map puts on member 2 until its store has no free cluster; the other three stores' counts
      unchanged.
@@ -1674,35 +1838,41 @@ It shows that Capacity Exceeded from one full slice reaches the host (the stripe
      an error, no member's `refused` rises (the stripe fails nothing itself); the kernel log shows
      no path or I/O error line (its no-space lines are the I/O error with sct 0x0 / sc 0x81 and
      "critical space allocation error").
-  4. Slice 2 grown by a data group: the other slices' data groups, concats and store sizes
+  4. Slice 2 grown by a data group (the scripted worker's grow): the other slices' data groups, concats and store sizes
      unchanged; the same new-cluster writes through both hosts and the write across the unit end
      succeed.
 
 ### Clone and transfer: what the cases share
 
 **The world** (`flows_m10.setup`). The failover cases' start (`failover.start_world`: the timer
-rule, the CNs with `restrict_per_listener`) and two pools of one slice (`--slices`; `clone` and
-`clone_takeover` also run at four), each with 3-leg mirrors on `dn1` to `dn3`: the source `p1`
-with its primary on `cn_a` and the destination `p2` with its primary on `cn_b`, each with a cntlr
-on both CNs (`live_migration`: one cntlr each, "Working choices of clone and transfer"); the host
-process (not in `clone_snapshot`) and, in `clone` and `live_migration`, the kernel host. Every CN
-agent hydrates at the options (`--hydrate-batch` 4, `--hydrate-pause-s` 0.05), except where a
-case sets its own: 1 cluster per call and a 0.3 s pause in `clone_takeover` and `clone_source`
-throughout, and in `clone` for its race rounds ("Working choices of clone and transfer"): at the
-options the whole has-data set is copied within one poll of a case, so that `clone_takeover`'s
-clone could be detached before its kill. The source volume `v1` of 64 MiB has block 7 of each of
-15 clusters written with a seed on the source's primary through its lvol (or stripe), before any
-transfer: clusters 0 to 3, 5, 8, 13,
-21, 34, 50 to 53, 60 and 63 (the has-data set); 4, 6, 7, 9, 11, 30 and 62 are never written (the
+rule, the CNs with `restrict_per_listener`) and two pools of one slice (`--slices`; `clone`,
+`clone_takeover` and `clone_force_delete` also run at four), each with 3-leg mirrors on `dn1` to
+`dn3`: the source `p1` with its primary on `cn_a` and the destination `p2` with its primary on
+`cn_b`, each with a cntlr on both CNs (`live_migration`: one cntlr each, "Working choices of clone
+and transfer"); the host process (not in `clone_snapshot`) and, in `clone` and `live_migration`,
+the kernel host. Every CN agent hydrates at the options (`--hydrate-batch` 4, `--hydrate-pause-s`
+0.05), except where a case sets its own: 1 cluster per call and a 0.3 s pause in `clone_takeover`,
+in `clone_source` but its parts (b) (a 1.5 s pause) and (e) (32 clusters per call over a slowed
+source), and in `clone` for its race rounds ("Working choices of clone and transfer"), and 1
+cluster per call and a 0.05 s pause over a slowed source in `clone_force_delete`: at the options
+the whole has-data set is copied within one poll of a case, so that `clone_takeover`'s clone could
+be detached before its kill. The source volume
+`v1` of 64 MiB has block 7 of each of 15 clusters written with a seed on the source's primary
+through its lvol (or stripe), before any transfer: clusters 0 to 3, 5, 8, 13, 21, 34, 50 to 53, 60
+and 63 (the has-data set); 4, 6, 7, 9, 11, 30 and 62 are never written (the
 holes). Clusters 48 to 55 are the journaled loads' region, and no case reads its pattern there,
 also the cases that run no load. A case holds the hydration where it acts on clusters not copied
 yet (`flows_m10.hold`: the agents' paused set, a test's switch), and its converges allow the
-hydrator's pending row and a source path not reachable yet (`flows_m10.allow_clone`). After the
-detach (`flows_m10.wait_detached`: converge rounds until the agent's report) every case but
+hydrator's pending row and a source path not reachable yet (`flows_m10.allow_clone`). The agent
+detaches only a clone whose record says its copy started (`parented`), which the scripted worker
+writes once the primary's report shows it (`goagents.apply_cntlr_reply`), as dnv's worker does; so
+every detach of the cases also checks that round trip. After the detach
+(`flows_m10.wait_detached`: converge rounds until the agent's report) every case but
 `clone_snapshot` checks the destination's lvols (`check_detached`: no slice an esnap clone or
 degraded or naming an external snapshot; every has-data cluster allocated; nothing allocated but
-those, the host's writes and the load's region) and reads every pattern block outside the load's
-region; `clone` and `clone_takeover` also compare the destination's legs raw
+those, the host's writes and the load's region; `clone_force_delete` holds its forced detach to its
+own check, `check_force_deleted`) and reads every pattern block outside the load's region; `clone`,
+`clone_takeover` and `clone_force_delete` also compare the destination's legs raw
 (`flows_m10.compare_dst_legs`). Then the transfer goes (`flows_m10.end_transfer`) and
 `flows.finish` ends the case as every case.
 
@@ -1809,6 +1979,63 @@ whose blobstore channel goes before its detach is never freed, a leak LeakSaniti
 - **Shows:** A clone's copy survives a takeover of its primary: the new primary opens the clone with
   its source and copies nothing that was mapped at the kill.
 
+### `lab.clone_force_delete`
+
+- **What it does** (`flows_m10.clone_force_delete`; also at four slices; 1 cluster per call, 0.05 s
+  pause): (a) `c1` served with the hydration held and recorded `parented` (a set-up check: the
+  scripted worker writes it from the primary's report), a journaled load of the host process on
+  clusters 48 to 55, which the load's writes allocate (a set-up wait). A read limit of 1 MiB/s on
+  `v1`'s bdev at `p1`'s primary (`flows_m10.source_read_limit`: `bdev_set_qos_limit`
+  `r_mbytes_per_sec`, a stock RPC), so that each hydrate call takes about a second and one nearly
+  always runs; the hydration let go until the primary has made two hydrate calls since (its rounds
+  run at the 0.05 s pause from the second on) and a quarter of the has-data clusters outside the
+  load's region is allocated, at least 3 of them left (a set-up check: the call running at the
+  latch, and the next one when the forced pass is slower than a call, copy two of them, so one
+  stays not copied). The clone latched for deletion in the record while a hydrate call runs
+  (`flows_m10.wait_hydrate_call`: a read of one of `c1`'s lvols answers `-EBUSY`;
+  `model.Record.latch_clone`, dnv's `DeleteClone` with force: `deleting` in every request until
+  the primary reports it detached), and one converge of the primary's cntlr: its own calls
+  and events hold the timeline event `clone_detached` with `forced` and each slice's
+  `bdev_lvol_detach_parent_bdev` answered before it, and no `source_reset`. The forced pass stops
+  the hydrator and the stop waits for the call in flight, so the final check's reads answer; a
+  pass that left the hydrator running would read that lvol busy, reset the source and detach
+  nothing, or nearly always meet the next call (0.05 s after) at its suspend or its detach (a
+  pass that ends inside that pause is not caught). Then the CNs converged until the record
+  reads it detached, and the limit goes. From the primary's own calls since the
+  latch: its gate suspended (deadline 10 s, action resume) before the detaches and resumed after,
+  no `bdev_lvol_hydrate` from that suspend on (the call running at the stop answers, and is
+  logged, before the stop ends), no `source_reset`, exactly one `bdev_lvol_detach_parent_bdev` per
+  slice naming its source, each answered before the timeline event `clone_detached` with
+  `forced`, then (four slices) every member view deleted and the source's controller detached
+  (`flows_m10.forced_detach_problems`; the case first waits until the primary lists neither, as
+  the next converge's sweep removes one the detach's pass kept). The primary's next reply: every
+  row ok, code 0; the request carries no clone. The load stopped, clean, verified;
+  `check_force_deleted`: no slice an esnap clone, degraded or naming an external snapshot,
+  the has-data clusters copied read the source's seed and the others zeros and unallocated (some of
+  each), the holes zeros and unallocated; the destination's legs compared raw. Then one takeover for
+  the parts (b), (c) and (d). Its set-up: the hydration held again; `c1`'s transfer removed; a third
+  clone `c3` of a new transfer, held, dropped from the record with no detach
+  (`model.Record.forget_clone`: no path of dnv's leads there) and its transfer removed (the
+  converges allow the source controller the sweep keeps, reply code 4), its lvols still esnap
+  clones; a second clone `c2` of another transfer, held, recorded `parented`, still copying, latched
+  in the record with no converge. Kill -9 of `p2`'s primary `cn_b` and the takeover by `cn_a` (no
+  promotion checks: `c3`'s volume never gets a stripe or a gate base (over several slices its
+  stripe's row reads missing, "no stripe")). (c) The new primary attaches
+  `c2`'s source before its first `bdev_lvol_load_lvstore` of `p2`, detaches every slice and reports
+  `c2` detached (its event `clone_detached` with `forced`); `c2`'s lvols plain; its source
+  controller gone. (b) No attach of `c1`'s source on the new primary; `c1`'s lvols plain; its copied
+  clusters read the source's seed and the others zeros through the new primary; the load's journal
+  verified again. (d) Over three converges of the new primary's cntlr, `c3`'s lvol row of every
+  slice reads an error with `RES_REASON_VOLUME_DEGRADED` and its gate's row pending with no base; a
+  fresh read gives the last converge's lvol rows (status, reason and text of each slice); no
+  `dnv_gate_attach` of that gate since the takeover. `cn_b` back as a standby; `c3`'s namespace and
+  volume deleted: no lvol of it on either CN and no clone-source controller of `p2`.
+- **Shows:** A clone deleted with force is detached from its source before its record goes, so its
+  volume keeps the clusters copied and reads zeros in the others, and nothing of the clone is left;
+  a clone latched while its primary dies is detached by the next primary, which attaches its source
+  before its stores load; and a volume left an esnap clone of a source no clone names serves
+  nothing, with an error row and no gate base, until it is deleted.
+
 ### `lab.clone_source`
 
 - **What it does** (`flows_m10.clone_source`, one slice; 1 cluster per call, 0.3 s pause): `c1`
@@ -1834,11 +2061,19 @@ whose blobstore channel goes before its detach is never freed, a leak LeakSaniti
   least two has-data clusters left; the hydrator at a 1.5 s pause, so that its calls cross the
   handover; a planned handover of `p1` (the source) once a call has run; clusters still left when
   it ends; a cluster hydrated after it, through the new source primary. The detach waited for;
-  `check_detached`; every pattern block reads the source's seed.
+  `check_detached`; every pattern block reads the source's seed; the transfer removed. (e) The slow
+  source (`flows_m10.slow_source`): a second source volume `v2` with clusters 0 to 23 written, its
+  transfer, and a read limit of 1 MiB/s on its bdev at `p1`'s primary (`bdev_set_qos_limit`
+  `r_mbytes_per_sec`, a stock RPC); a clone `c2` of it made with the hydration held, then let go at
+  32 clusters per call, so that one hydrate call outlasts its 10 s bound while the source completes
+  a read about every second. The destination's agent logs at least one `source_slow` event and no
+  `source_reset`; the clone detaches; `check_detached`; every cluster of `c2` reads the source's
+  seed on the CN. The limit goes, then the transfer.
 - **Shows:** A source that goes away mid-clone, or goes silent, stops the copy, not the clone:
   copied clusters read at once, reads of the others wait and complete once the source is back (a
   silent source's connections are reset at the hydrate call's timeout), and the copy goes on. A
-  handover of the source pool mid-clone keeps the copy going through the new source primary.
+  handover of the source pool mid-clone keeps the copy going through the new source primary. A
+  source that answers slowly, so that a copy call runs past its bound, is not reset.
 
 ### `lab.clone_snapshot`
 
@@ -1899,7 +2134,9 @@ deposed primary and at a level that keeps no gate base.
 
 ### The agents' own rules
 
-The eighteen cases of `flows_go.py`, at one slice only, start as the failover cases do: pool `p1`
+The twenty-one cases of `flows_go.py`, at one slice only but `shared_volume`, all but
+`crafted_store_image`, `gate_hold_resumed` and `shared_volume` (below) start as the failover
+cases do: pool `p1`
 with three legs on `dn1` to `dn3`, a cntlr on `cn_a` (A, the primary) and one on `cn_b` (B, the
 standby), volume `v1` served to the host process, whose journaled load runs where data matters
 (no acknowledged write lost, nothing read back in time; across a takeover only the SPDK host's ANA
@@ -1923,9 +2160,12 @@ transition timeout may fail IO). Each measures its pauses (`pause_s=` lines, `pa
 | `volume_lost` | a created volume's lvol deleted by hand: `VOLUME_LOST` on the primary and, after a takeover, on the new one, never made again, the other volume served; the volume's delete by the worker clears it |
 | `handover_waits_served` | a planned handover asked while the primary's term is not served yet waits for it (the HOLD only after its lease wait ended); a primary that cannot serve within the bound (a lease longer than it) is taken over instead, with no HOLD and no FLIP |
 | `release_unserved` | a HOLD sent to a primary whose term is not served: its mirrors deleted, none stopped in order; the next primary's start is unclean and waits a lease |
-| `forced_start_once` | a forced start whose call fails is tried once per group and term (the agent's made file), across syncups and an agent restart; the next term's confirmation tries it again; the lost DN's legs come back, or the lineage rule holds them |
-| `clone_agent_restart` | the destination primary's agent killed in mid-hydration with its `dnv_tgt` alive: the host's load on the clone goes on without failure, the new agent's hydration goes on from the lvols' maps (no cluster hydrated twice) and the clone detaches with the source's data |
+| `forced_start_once` | a forced start the mirror refuses before any write (the leg it names cannot be read: its refusal begins with `nothing written: `) is tried again at every converge of its term, and its row says so; one whose call fails after its write is tried once per group and term (the agent's made file), across syncups and an agent restart; the next term's confirmation tries it again; the lost DN's legs come back, or the lineage rule holds them |
+| `clone_agent_restart` | the destination primary's agent killed in mid-hydration with its `dnv_tgt` alive: the host's load on the clone goes on without failure, the new agent's hydration goes on from the lvols' maps (no cluster hydrated twice) and the clone detaches with the source's data; the new agent's log holds a `bdev_lvol_detach_parent_bdev` of every slice's lvol, answered, before its event `clone_detached`, whose report the record reads (`flows_m10.detach_problems`) |
 | `dn_partition` | a probe DN agent over a partition of a loop device of 4096-byte sectors: its size, its store made, and loaded again by the agent started again; a partition of 512-byte sectors refused without the option `blk4k` |
+| `crafted_store_image` | a new slice over what a deleted pool left on reused extents. Pool `p1` (no host process load): a volume over its store's whole free space, and the kernel host writes a crafted store super block (`bsinspect.py craft`: `cluster_size` 0, a valid signature and CRC; `inspect.crafted_super`) at every 4 KiB of it; every data side of data group 0 is checked to hold it at its mirror's data offset, read from the DN's image. `p1` deleted with that volume still in it, so that its controller node abandons the store and no unmap reaches the sides (a volume deleted on its own unmaps its clusters, and the DN's image file then reads zeros there), a thick lvol `lab-spacer` the size of its metadata side made by hand on each DN takes that side's extents, so that pool `p2`'s metadata sides land on the extents `p1`'s data sides had: before they are provisioned each is checked to hold the crafted block at its mirror's data offset (a set-up check, without which the case proves nothing). Then: the metadata mirror's create zeroes the start of its data area, the primary's first `bdev_lvol_load_lvstore` of the slice's concat answers -84 (no valid store) and a `bdev_lvol_create_lvstore` follows; the primary's `dnv_tgt` log since `p2` began holds no `Super block layout:` line, the fork's notice for a super block whose layout it refuses, so the load read zeros and never parsed the crafted block (without the zeroing the fork refuses the block with the same -84); every controller node's `dnv_tgt` keeps the instance it had at the start; `p2` serves the kernel host (a pattern written and read back). The spacers are deleted before the end. It needs the kernel host |
+| `gate_hold_resumed` | the primary's own gate watch. Pool `p1` with one leg per group, a gate hold of 3 s (`setup`'s `hold_ms`), an error bdev under the data group's side (`faults_m6.wrap_sides`), volume `v1` served to the host process and the kernel host and its range written once, so that later writes allocate nothing; the scripted worker sends nothing, and each fault write is one async write of the host process with the journaled load stopped. (a) One injected write failure: the primary's gate counts one more hold (a set-up check: the one-leg mirror passes a write that fails on its last healthy leg up), and with no syncup the write ends without error in less than the gate hold, the gate `active` in `pass` with no hold, the agent's log holding one `dnv_gate_resume` of the gate and one timeline event `gate_watch_resumed` with why `error`, no converge and the pool's revision unchanged; the load, started again, fails nothing. (b) Begun once the gate has read healthy for the gate hold and 1.5 s more: two injected failures; the watch resumes the first, the replayed write fails again and the gate holds again (two more holds); for 2 s no further resume; the hold's deadline counts in `failed_deadline`; within 2 s the agent logs `gate_watch_resumed` with why `hold_deadline` and one `dnv_gate_set_mode` to `pass`, and the gate is `active` in `pass` by `rpc`; the write has ended with 3/0x02 or, sent again by the host process, without error; a new write succeeds; no converge, the revision unchanged; the load, started again, goes on and its journal verifies. Slice 0's concat on the primary counts each failure that went up on the data group's mirror, none at the start (a set-up check), one after (a) and three after (b), and none on another member; at the end the pool's soundness names that count alone, so the case ends with a planned handover to the standby, whose own concat counts none, and the load, started again there, goes on and its journal verifies. The data mirror, whose writes failed on its one leg, carries `no_orderly` (a check before the handover; mirror `DESIGN.md` 5.2 step 8), so its HOLD writes no orderly-stop flag and the new primary waits one lease (the handover's `expect='wait'`) |
+| `shared_volume` | two namespaces of one volume. Pool `p1`, volume `v1` exported by a namespace in each of two subsystems, both served to the host process and the kernel host. Set-up checks of the premise: the two namespaces lie on `v1` with identities and NQNs of their own; each host sees two devices; on the primary both gates are `active`, read-write, on the volume's one bdev (the lvol at one slice, the stripe at four), which bdev_get_bdevs lists claimed `read_many_write_shared`. A pattern written through the first namespace reads back through the second at both hosts, and the reverse. Journaled loads on disjoint ranges: the host process on the first namespace, the kernel host on the second. A snapshot of `v1` under both loads (`flows_m7.Barrier`, `flows_m7.create_snapshot`): its `snapshot_suspended` event names both gates, each gate counts one more suspend, no IO fails, and the snapshot reads each range as its journal had it at the barrier (`flows_m7.cut_journal`, `flows_m7.verify_on_cn`); each load's journal also verifies through the host process's bdev of the other namespace. The first namespace parked: its drain reported (`parked_drained`), its gate `fail_all`, no gate step on the second gate, whose load goes on; unparked, a pattern crosses again. The first namespace deleted, the hosts off its subsystem first: its gate goes, the second serves on the bdev, still claimed |
 
 Every case ends the same way: the "pool sound" check on every pool, then a delete of everything it
 made, which must leave no dnv object of the case on any node and every DN store all free.
@@ -1977,8 +2217,9 @@ The suite `campaign` faults the lab's flows under load and judges every scenario
   checks, [mirror/test/harness/README.md](../mirror/test/harness/README.md)), and each scenario
   checks its own fault's effect (below). A kill inside an RPC (`InFlightKill`: `snapshot_kill`,
   `merge_kill`, `delete_kill`) is drawn per run in a window after the request (`KILL_AFTER`: 0.08 to
-  1.0 s for a snapshot or a merge, over leg writes slowed to 400 ms; 5 % to 45 % of the calibration
-  delete's time for a delete), and the RPC's record must show no answer before it.
+  1.0 s for a snapshot or a merge, over leg writes slowed to 400 ms; up to 10 ms for a delete, over
+  DNs whose `dnv_tgt` is stopped from the CN agent's hold at `gates_attached` until the kill), and
+  the RPC's record must show no answer before it.
 - **The scenarios**, thirteen, most important first (decision row 128; `campaign.SCENARIOS`,
   `LANE_CASES[campaign]` of `scripts/vm-run.sh`):
 
@@ -1992,8 +2233,8 @@ The suite `campaign` faults the lab's flows under load and judges every scenario
   | 6 | `clone_kill` | a clone in mid-hydration (1 cluster per call), a journaled load on its own clusters through the kill | kill -9 of the destination's primary a quarter into the copy: the clone not degraded, no cluster mapped at the kill hydrated again, the detach, the pattern read back; the oracle on the destination pool |
   | 7 | `md_error` | an allocation storm, snapshots, a clone, a merge | one failed metadata write under every metadata leg at once (rather than through a stack of the campaign's own), timed to an allocation, a snapshot create, a clone create and a merge's delete: each failure seen (the metadata mirror's `failed_up`) with the operation it hit (the snapshot, the clone and the merge's delete answer an error); a takeover after each failed operation, a last one with pending rows only; the space counted after that last dirty load |
   | 8 | `dn_kill` | steady writes | kill -9 of a DN, back after the leg deadline and 2 s, its legs re-added |
-  | 9 | `dn_cut` | steady writes | every packet between the primary and each DN dropped for one lease and 5 s: every mirror of the cut primary lost its lease or froze (asserted); the lease losses and the legs out counted; the standby promoted |
-  | 10 | `delete_kill` | the delete of a 128 MiB volume with a block in each cluster | kill -9 inside its `bdev_lvol_delete`, drawn within the time a delete of the same shape took just before (a delete writes only Write Zeroes and Unmaps, which a delay bdev does not slow); the volume gone after the takeover (what the delete left, the sweep removes after its grace for orphans, `--grace-s`, 30 s) |
+  | 9 | `dn_cut` | steady writes | every packet of each DN's listener dropped for one lease and 5 s (every CN cut, the primary the only one connected to the DNs; the cut of one CN alone is `lab.takeover` (d)): every mirror of the cut primary lost its lease or froze (asserted); the lease losses and the legs out counted; the standby promoted |
+  | 10 | `delete_kill` | the delete of a 128 MiB volume with a block in each cluster | kill -9 inside its `bdev_lvol_delete`, with every DN's `dnv_tgt` stopped (SIGSTOP) from the CN agent's hold at `gates_attached`, just before the call, until the kill: a delete writes only Write Zeroes and Unmaps, which a delay bdev does not slow, and can be answered in the RPC server round that first shows its bdev gone, so the delete waits on its first metadata writes; the volume gone after the takeover (what the delete left, the sweep removes after its grace for orphans, `--grace-s`, 30 s) |
   | 11 | `replace_kill` | a replace of data group 0's last leg onto `dn4` at 8 MiB/s | kill -9 of the primary at the first poll that sees the copy (asserted); the takeover; the replace finishes |
   | 12 | `growth_kill` | a data group appended to slice 0 | kill -9 right after the growth's first call is answered; after the takeover the store larger and its concat one member more |
   | 13 | `leg_error` | steady writes and allocations | an error bdev fails every write of a metadata leg, then of a data leg: each goes out and is re-added |
@@ -2058,7 +2299,10 @@ CNs with zero-on-allocate on, `bdev_nvme_set_options` `{timeout_us: 0, action_on
 bdev_retry_count: 0}` ([mirror/design/CONTRACTS.md](../mirror/design/CONTRACTS.md) section 4) and
 a TCP connect bounded at 3 s (`tcp_connect_timeout_ms`, so that an attach to a DN silent to new
 connections ends within a converge), and `dup_host_policy` `restrict_per_listener` too (in every
-case); then its Go agents start beside it. The host process starts with `bdev_retry_count` 3 and
+case); each leg and clone-source attach of a CN's agent carries the Fabrics Connect bound of the
+pool's leg deadline (`fabrics_connect_timeout_us`, which the start-up config does not set:
+[mirror/design/CONTRACTS.md](../mirror/design/CONTRACTS.md) section 4); then its Go agents start
+beside it. The host process starts with `bdev_retry_count` 3 and
 `nvme_error_stat` on (its error completions counted by status). DN disks are sparse image files
 under `/var/tmp/dnvtest/lab/<cluster id>/`, deleted after a passing case (`scripts/vm/clean.sh`
 removes what is left); the DN agents create their AIO bdevs with `fallocate`, so the disks have
@@ -2160,15 +2404,15 @@ failed run keeps them.
 | `dnvlab/names.py` | ids, cluster id, the names and NQNs above, NVMe identities (`DnNsIdentity`, host ids, group UUIDs), cntlid slots; strict parsers |
 | `dnvlab/sizes.py` | the sizes that must agree: mirror data offset, side size, `md_size` from the metadata ratio, the growth limit, what the store reports (`SliceSizes`); the stripe unit (`fit_stripe`) and a volume's size over several slices |
 | `dnvlab/rpc.py` | `RecordingClient`: every call logged; a read-only mode that refuses any method outside `READ_METHODS`; twins for a helper thread; typed calls for lvol, nvmf, `bdev_nvme` and `dnv_gate`; errno helpers; a send hook (`RpcLog.on_send`: a test acts while a call is in flight) |
-| `dnvlab/pbconv.py` | the record -> the schema's requests (`SyncupDn`, `SyncupSide` with the pool's fence, `SyncupCn`, `SyncupCntlr` with the term, the relayed confirmations, the release, scrub and forced-start requests, the lineage confirmations, transfers' clone-source hosts and paths, repairs and migrations for the legs' roles); the `Relay`, the scripted worker's memory beside the record; clone bitmaps |
-| `dnvlab/goagents.py` | the Go agents' gRPC by method path (unary calls, `CheckCntlr` streams; a call bounded at 75 s, at 195 s while the case holds that agent at a timeline event); the typed replies read back into the record (`Dn.formatted`, `Side.provisioned`, `Group.created`, `Slice.store_created`, legs, clones detached, term served, released); the scripted worker's procedures: syncups (`sync_dns`, `sync_cns`), the fence round, waits on typed fields, a fresh read (`fresh_cntlr_info`), has-data, clone chunks, the forced start's dry run (`InspectGrp`) |
-| `dnvlab/model.py` | the control-plane record (`Record`): DNs, CNs, hosts, pools with cntlrs, slices, groups, legs, sides, volumes, subsystems, namespaces; ids, revisions, terms, created flags; transfers (a subsystem with `transfer`), clones (a volume with `clone`), a pool's first cntlid slot and a subsystem with another pool's NQN (a live migration's); a group's lineage confirmation (`confirm_lineage_wipe`, `lineage_ok`) |
+| `dnvlab/pbconv.py` | the record -> the schema's requests (`SyncupDn`, `SyncupSide` with the pool's fence, `SyncupCn`, `SyncupCntlr` with the term, the relayed confirmations, the release, scrub and forced-start requests, each group's forced term, the lineage confirmations, transfers' clone-source hosts and paths, repairs and migrations for the legs' roles); the `Relay`, the scripted worker's memory beside the record; clone bitmaps |
+| `dnvlab/goagents.py` | the Go agents' gRPC by method path (unary calls, `CheckCntlr` streams; a call bounded at 75 s, at 195 s while the case holds that agent at a timeline event); the typed replies read back into the record (`Dn.formatted`, `Side.provisioned`, `Group.created`, `Slice.store_created`, legs, a forced start's mark dropped and the group's forced term raised from `CntlrInfo.grp_id_to_forced_term`, clones detached, term served, released); the scripted worker's procedures: syncups (`sync_dns`, `sync_cns`), the fence round, waits on typed fields, a fresh read (`fresh_cntlr_info`), has-data, clone chunks, the forced start's dry run (`InspectGrp`) |
+| `dnvlab/model.py` | the control-plane record (`Record`): DNs, CNs, hosts, pools with cntlrs, slices, groups, legs, sides, volumes, subsystems, namespaces; ids, revisions, terms, created flags; transfers (a subsystem with `transfer`), clones (a volume with `clone`), a pool's first cntlid slot and a subsystem with another pool's NQN (a live migration's); a group's forced-start confirmation (`confirm_forced_start`, `force`) and the term of its last forced start that acted (`forced_term`); a group's lineage confirmation (`confirm_lineage_wipe`, `lineage_ok`) |
 | `dnvlab/node.py` | atomic JSON files (the record's, the start-up configs, the wrap files, `flow.json`) |
 | `dnvlab/bitmap.py` | a store's used clusters (F3) and an lvol's allocated clusters (F4), paged; clusters to mirror regions through the concat layout (the checks' map of what a copy takes) |
-| `dnvlab/world.py` | the lane topology, each node a machine of its role: `dnv_tgt` started with its role's start-up config (`deploy/dnv`, staged; a case's additions in `<case>/dnv-tgt-<process>.json`) and the check of its `dnv_tgt_get_info` after every start (its API version 1, an instance that is a UUID and new at each start: decision row 145); the Go agents (`dnv-agent-test`) beside it with their ports (gRPC = NVMe/TCP port + 20000), local stores (`<case>/agents/<node>/store`), logs (`<case>/agent-<node>.log`), test hooks (hold folder, wrap file, `DNV_LAB_MUTANT`) and the waits for an agent's start; the faults on a machine (kill, machine_reset, kill_tgt, kill_agent, ...); cores, memory, addresses, disk images, the residue check at close; `--dn-shared`, `--agent-log-level` |
+| `dnvlab/world.py` | the lane topology, each node a machine of its role: `dnv_tgt` started with its role's start-up config (`deploy/dnv`, staged; a case's additions in `<case>/dnv-tgt-<process>.json`) and the check of its `dnv_tgt_get_info` after every start (its API version 2, an instance that is a UUID and new at each start: decision row 145); the Go agents (`dnv-agent-test`) beside it with their ports (gRPC = NVMe/TCP port + 20000), local stores (`<case>/agents/<node>/store`), logs (`<case>/agent-<node>.log`), test hooks (hold folder, wrap file, `DNV_LAB_MUTANT`) and the waits for an agent's start; the faults on a machine (kill, machine_reset, kill_tgt, kill_agent, ...); cores, memory, addresses, disk images, the residue check at close; `--dn-shared`, `--agent-log-level` |
 | `dnvlab/status.py` | status readers, the "pool sound" and "nothing left" predicates (the DNs admit the primary's host NQN of the pool's term; under `--dn-shared` each DN node checks its own store) |
 | `dnvlab/host.py`, `dnvlab/loads.py` | test tools: the kernel and SPDK hosts, journaled loads |
-| `dnvlab/faults.py` | kill -9, SIGSTOP and SIGCONT of a machine (its agents and its `dnv_tgt`), restarts (`World.start`); the agents' logs read (`agent_events`: the CN agent's "cn timeline" records; `agent_rpcs`: "tgt rpc" records); the hold folder's holds (`EventHold`); the wrap file's error and delay wrappers; nftables drops by port, of a listener by its address and port, or between an address and a port (table `inet dnvtest`; a restore that leaves the table is a problem); a TCP reset of the kernel host's own connections to a listener (`ss -K`); a holding bdev; the worker's timeline |
+| `dnvlab/faults.py` | kill -9, SIGSTOP and SIGCONT of a machine (its agents and its `dnv_tgt`), restarts (`World.start`); the agents' logs read (`agent_events`: the CN agent's "cn timeline" records; `agent_rpcs`: "tgt rpc" records); the hold folder's holds (`EventHold`); the wrap file's error and delay wrappers; nftables drops by port, of a listener by its address and port, or between an address and a port (table `inet dnvtest`; the last kind counts what it drops, `Firewall.hits`; a restore that leaves the table is a problem); a TCP reset of the kernel host's own connections to a listener (`ss -K`); a holding bdev; the worker's timeline |
 | `dnvlab/inspect.py` | the DN-side write-silence meter, leg byte hashes, the metadata mirror's source leg, its image and `bsinspect.py`, RPC answers from the logs, process logs |
 | `dnvlab/hostcheck.py` | the host check of a failover ("a pause, not an error"), the fresh-cluster writer, the kernel log's verdict, the path sampler, the host's NVMe parameters, the SPDK host's ANA transition timeout (`anatt_explains`) |
 | `dnvlab/failover.py` | the scripted worker on the protocol: the timer rule and budgets, the takeover timings, the checks of a promotion (per pool: the lease step by the rule the new primary's mirrors call for, the skip or the wait, and the rule its caller expects; the lease and attach checks read the agents' logs: CN "cn timeline" and "tgt rpc" records, DN "dn fence confirmed") and the pause guards; a planned handover holds then flips (the old primary's term served first, else a takeover or the case fails; release HOLD and the typed released; the fence round; the new primary served; the FLIP until the old gates have no base, within the HOLD's deadline, its writes checked); a takeover fences every side first (`goagents.fence_round`) and waits for the term served; a CN cut from the lab (it gets no call); the wait for the agents' own fence watch; the out legs back by the agent's own leg step (`legs_back`: nothing written to a mirror); a held fence; hosts, park, levels |
@@ -2182,7 +2426,7 @@ failed run keeps them.
 | `dnvlab/flows_go.py` | the cases of the agents' own rules (`GO_FLOWS`, declared by `register`): probe agents beside a `dnv_tgt` (not in the record), `dnv_tgt` restarted under a running agent, a fresh read made after a call, a side held as SPDK refuses its delete, a forced start written into the record per group, raw damage of a store on a DN's image |
 | `tests/run_lab.py` | the suite `lab`, one case per flow |
 | `dnvlab/campaign.py`, `campaign/run_campaign.py` | the consistency campaign: its thirteen scenarios, the oracle, the kills inside an RPC (`InFlightKill`: at a hold, or at a deleted lvol's bdev leaving the listing), the agent's log followed as it grows (`AgentTail`), the holds at `store_loaded` and `detaching`, the failed metadata write armed at an RPC (`ArmAt`); the suite `campaign`, one case per scenario |
-| `tests/unit/` | the pure unit tests (704) |
+| `tests/unit/` | the pure unit tests (749) |
 
 Reused unchanged: [python/dnv_rpc.py](../python/dnv_rpc.py) (the client and the mirror and
 concat calls), [python/dnv_lane.py](../python/dnv_lane.py) (the suite runner), and the mirror
@@ -2345,9 +2589,10 @@ Where the stripe's design and the clone's leave a point open, the code does this
 controller stays registered through an outage of the source (`ctrlr_loss_timeout_sec` -1, no
 re-attach verb) and fails IO 1 s after its last path went, so a hydrate call fails and is tried
 again and a host read of a cluster not copied fails up to the destination's gate, which holds it for
-the pool's `hold_ms` (10 s; the agent's converge replays it); a hydrate call with no answer in 10 s
-and no progress makes the agent reset its connections to the source (a silent path, decision row 73;
-with progress, the event `source_slow` and no reset), and no probe runs while no hydrate call does
+the pool's `hold_ms` (10 s; the agent's converge replays it); while a hydrate call with no answer in
+10 s still runs, a source that completes no read for 10 s makes the agent reset its connections to
+it (a silent path, decision row 73) and one that completes reads gets the event `source_slow` and no
+reset, a call that ended late resets nothing, and no probe runs while no hydrate call does
 ([open_questions.md](../open_questions.md) B17); at `no_clone` and `no_thinpool` nothing hydrates or
 detaches, a jump straight below `no_thinpool` stops the hydrator too, and a clone's views and source
 go after the stores; the detach suspends every gate on the clone's lvols or stripe for 10 s and
@@ -2358,11 +2603,14 @@ and keeps the destination parked until the source is; `clone_takeover`'s load st
 a pool with no namespace is judged served by the term the agent reports served
 (`CntlrInfo.term_served`); the refusal of a has-data read while the origin serves writes is the
 worker's (`flows_m10.has_data`), after a park that drains the writes in flight; the record refuses a
-transfer's removal while a clone of it hydrates and the origin's unpark while the transfer exists; a
-snapshot of a hydrating clone waits for the detach; a degraded clone is no base until its source is
+transfer's removal while a clone of it is not detached, latched for deletion or not, and the
+origin's unpark while the transfer exists; the scripted worker writes a clone's `parented` from the
+primary's report and pushes no chunk of a clone latched for deletion; a snapshot of a hydrating
+clone waits for the detach; a degraded clone is no base until its source is
 back, and then the agent re-stacks its slice to open it; the sweep deletes views after the stores
-and keeps a clone's source while a view of its own pool or an esnap clone of its pool is listed. The
-hydration's batch and pause are the clone's `HydrateConf` in the `SyncupCntlr`, and a held hydration
+and keeps a clone's source controller while a view over its bdev, or an lvol of any pool of the
+node whose external snapshot is that bdev, is listed. The hydration's batch and pause are the
+clone's `HydrateConf` in the `SyncupCntlr`, and a held hydration
 (`flows_m10.hold`) is the slowest one (one cluster per call, 10 s apart), not a stop, held in every
 case while the clone is made (the converge that first carries a clone starts its hydrator before the
 has-data chunks can be pushed); a transfer names its origin namespace, so the `transfer` case's

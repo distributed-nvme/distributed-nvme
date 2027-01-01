@@ -763,6 +763,15 @@ func TestFinishSpDeleteRefusesWhileAnythingSurvives(t *testing.T) {
 			conf.RepairNameList = []string{opsRepName}
 			mustPut(env.t, env.cli, SpConfKey(env.cid, opsSpName), conf)
 		}, "repairs remain"},
+		{"migrations remain", func(env *opsEnv) {
+			// Latched with the cntlrs and the slices gone, so only the
+			// migration guard can refuse it.
+			env.latchForDrain()
+			conf := env.spConf()
+			conf.SliceIdList = nil
+			conf.MigrNameList = []string{opsMigrName}
+			mustPut(env.t, env.cli, SpConfKey(env.cid, opsSpName), conf)
+		}, "migrations remain"},
 		{"slices remain", func(env *opsEnv) {
 			env.latchForDrain()
 		}, "slices remain"},
@@ -844,6 +853,14 @@ func TestDrainOpsRefuseAnUnlatchedSp(t *testing.T) {
 			return err
 		}, func(env *opsEnv) {
 			env.createRepair()
+			env.latchForDrain()
+		}},
+		{"DrainSpMigrations", opDrainSpMigrations, func(env *opsEnv) error {
+			_, err := DrainSpMigrations(env.ctx, env.cli, env.cid, opsShard,
+				opsSpId, opsSpName, env.cc)
+			return err
+		}, func(env *opsEnv) {
+			env.createMigration()
 			env.latchForDrain()
 		}},
 		{"DrainSpSlice", opDrainSpSlice, func(env *opsEnv) error {
@@ -972,10 +989,12 @@ func TestDrainStepsAreIdempotent(t *testing.T) {
 // "cntlrs not drained" is the third reason tolerated and the defensive one:
 // the drain only ever empties the cntlr list, so a driver that dispatched on
 // an empty one cannot find it refilled. Anything else is a bug this test must
-// fail on.
+// fail on. The pool holds a migration, so both drivers also race its batch
+// (SPD16), whose new side on dn-c must come back exactly once.
 func TestDrainConcurrentDriversConverge(t *testing.T) {
 	env := newOpsEnv(t)
 	env.chargeFixture()
+	env.createMigration()
 	env.setDeleting()
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
@@ -998,6 +1017,9 @@ func TestDrainConcurrentDriversConverge(t *testing.T) {
 				case len(conf.GetCntlrIdList()) > 0:
 					_, err = DrainSpCntlrs(env.ctx, env.cli, env.cid,
 						opsShard, opsSpId, opsSpName)
+				case len(conf.GetMigrNameList()) > 0:
+					_, err = DrainSpMigrations(env.ctx, env.cli, env.cid,
+						opsShard, opsSpId, opsSpName, env.cc)
 				case len(conf.GetSliceIdList()) > 0:
 					_, _, err = DrainSpSlice(env.ctx, env.cli, env.cid,
 						opsShard, opsSpId, opsSpName, opsSliceId, env.cc)
@@ -1035,6 +1057,7 @@ func TestDrainConcurrentDriversConverge(t *testing.T) {
 		SliceKey(env.cid, opsSpId, opsSliceId),
 		CntlrKey(env.cid, opsSpId, opsCntlrA),
 		CntlrKey(env.cid, opsSpId, opsCntlrB),
+		MigrationKey(env.cid, opsSpId, opsMigrName),
 	} {
 		if env.exists(key) {
 			t.Errorf("%q survived two concurrent drivers", key)
@@ -1042,7 +1065,8 @@ func TestDrainConcurrentDriversConverge(t *testing.T) {
 	}
 	// And the ledgers are exact, not merely non-negative: two drivers releasing
 	// the same side twice is the failure this shape is most likely to produce.
-	for _, addrPort := range []string{opsDnA, opsDnB} {
+	// dn-c holds the migration's new side.
+	for _, addrPort := range []string{opsDnA, opsDnB, opsDnC} {
 		if got := env.dn(addrPort).GetFreeExtCnt(); got != opsDnFree {
 			t.Errorf("dn %q: free_ext_cnt %d, want exactly %d",
 				addrPort, got, opsDnFree)

@@ -136,21 +136,27 @@ func TestGetClusterCapacityResolvesTheCluster(t *testing.T) {
 func TestGetClusterCapacitySpace(t *testing.T) {
 	env := sptNewEnv(t, 4, 2, 500)
 	ext := env.cc.GetDnBinConf().GetExtentSize()
-	capacity := func(legs, cntlrs, slices uint32) *pb.ClusterSpace {
+	capacityOf := func(req *pb.GetClusterCapacityRequest) *pb.ClusterSpace {
 		t.Helper()
-		reply, err := env.srv.GetClusterCapacity(env.ctx,
-			&pb.GetClusterCapacityRequest{
-				ClusterName: env.name,
-				LegCnt:      legs,
-				CntlrCnt:    cntlrs,
-				SliceCnt:    slices,
-			})
+		req.ClusterName = env.name
+		reply, err := env.srv.GetClusterCapacity(env.ctx, req)
 		wantCode(t, err, codes.OK, "GetClusterCapacity")
 		if reply.GetSpace() == nil {
-			t.Fatalf("legs %d, cntlrs %d, slices %d: no space answer",
-				legs, cntlrs, slices)
+			t.Fatalf("%v: no space answer", req)
 		}
 		return reply.GetSpace()
+	}
+	capacity := func(legs, cntlrs, slices uint32) *pb.ClusterSpace {
+		t.Helper()
+		return capacityOf(&pb.GetClusterCapacityRequest{
+			LegCnt:   legs,
+			CntlrCnt: cntlrs,
+			SliceCnt: slices,
+		})
+	}
+	storedGroups := env.cc.GetBdevConf().GetStoreConf().GetMaxDataGroups()
+	if storedGroups == 0 {
+		t.Fatal("the fixture's cluster stores no max_data_groups")
 	}
 
 	// Four disk nodes of 64 free extents, each its own location, and two
@@ -169,6 +175,7 @@ func TestGetClusterCapacitySpace(t *testing.T) {
 		PlaceableBytes:    2 * sptDnFree * ext,
 		LargestInitExtCnt: sptDnFree,
 		Limit:             pb.CapacityLimit_CAPACITY_LIMIT_DN_SPACE,
+		MaxDataGroups:     storedGroups,
 	}, "a pool of two-leg mirrors, two cntlrs and one slice")
 
 	// Zero counts take the legs of the cluster's stored bdev_conf (the
@@ -182,12 +189,33 @@ func TestGetClusterCapacitySpace(t *testing.T) {
 			common.DefaultLegCntPerGrp, common.DefaultCntlrCntPerSp,
 			common.DefaultSliceCntPerSp)
 	}
+	// A zero max_data_groups takes the cluster's stored one, and the answer
+	// echoes it; a value the request names is the one used.
+	if got := zero.GetMaxDataGroups(); got != storedGroups {
+		t.Errorf("a zero max_data_groups resolves to %d, want the "+
+			"cluster's %d", got, storedGroups)
+	}
+	for _, groups := range []uint32{1, 16, common.MaxMaxDataGroups} {
+		got := capacityOf(&pb.GetClusterCapacityRequest{
+			LegCnt: 2, CntlrCnt: 2, SliceCnt: 1, MaxDataGroups: groups,
+		})
+		if got.GetMaxDataGroups() != groups {
+			t.Errorf("max_data_groups %d echoed as %d", groups,
+				got.GetMaxDataGroups())
+		}
+	}
 	three := proto.Clone(env.cc).(*pb.ClusterConf)
 	three.BdevConf.RedundConf.GetRedundMirror().LegCnt = 3
+	three.BdevConf.StoreConf.MaxDataGroups = storedGroups + 3
 	mustPut(t, env.cli, model.ClusterConfKey(env.name), three)
-	if legs := capacity(0, 1, 1).GetLegCnt(); legs != 3 {
+	threeZero := capacity(0, 1, 1)
+	if legs := threeZero.GetLegCnt(); legs != 3 {
 		t.Errorf("a three-leg cluster's zero leg count resolves to %d, "+
 			"want 3", legs)
+	}
+	if got := threeZero.GetMaxDataGroups(); got != storedGroups+3 {
+		t.Errorf("a cluster storing %d data groups: a zero "+
+			"max_data_groups resolves to %d", storedGroups+3, got)
 	}
 
 	// The bounds themselves are shapes a pool create takes: answered, each
@@ -232,6 +260,7 @@ func TestGetClusterCapacitySpace(t *testing.T) {
 		{LegCnt: common.MaxLegCntPerGrp + 1},
 		{CntlrCnt: common.MaxCntlrCntPerSp + 1},
 		{SliceCnt: common.MaxSliceCntPerSp + 1},
+		{MaxDataGroups: common.MaxMaxDataGroups + 1},
 	} {
 		bad.ClusterName = hnodeName("cap-none")
 		_, err := env.srv.GetClusterCapacity(env.ctx, bad)

@@ -146,8 +146,9 @@ func TestCheckRoundsNeverMutate(t *testing.T) {
 	h.addSides(2, 3, 4)
 	h.syncupDn(true, 0)
 	h.syncupSide(h.sideReq(2, false, 0, 0), 0)
+	h.ready(3, 1)
 	h.syncupSide(h.sideReq(3, true, pb.SpLevel_SP_LEVEL_NO_SIDE, 1), 0)
-	h.syncupSide(h.sideReq(4, true, 0, 1), 0)
+	h.ready(4, 1)
 	h.connect(4, 1, true)
 	h.syncupSide(h.sideReq(4, true, 0, 2), 0)
 	h.srv.roundReads = true

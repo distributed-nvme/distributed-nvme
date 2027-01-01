@@ -29,6 +29,20 @@ type harness struct {
 	s      *CnAgentServer
 	// clock is the agent's clock (s.now); advance moves it.
 	clock *testClock
+	// dial answers the agent's DialTcp calls (dialOs); every address
+	// answers unless a test says otherwise.
+	dial *common.FakeDialer
+}
+
+// dialOs is a real OsClient whose DialTcp the test's FakeDialer answers:
+// the local store needs real files, and a dial must reach no real address.
+type dialOs struct {
+	common.OsClient
+	dial *common.FakeDialer
+}
+
+func (o dialOs) DialTcp(ctx context.Context, address string, timeout time.Duration) error {
+	return o.dial.Dial(ctx, address, timeout)
 }
 
 // harnessOpts shape a harness; the zero value is a CN-role fake, a store of
@@ -43,6 +57,12 @@ type harnessOpts struct {
 	reuse *tgtfake.Fake
 	// noStart leaves the agent unstarted (Prepare and Reconcile not run).
 	noStart bool
+	// legSrc is the agent's leg source address (Options.LegSrcAddr); "":
+	// none.
+	legSrc string
+	// callTimeout is the timeout of the agent's calls to dnv_tgt
+	// (tgt.Options.Timeout); zero: 5 s.
+	callTimeout time.Duration
 }
 
 // shortDir is a fresh folder whose path is short enough for a Unix socket.
@@ -73,7 +93,7 @@ func (c *testClock) advance(d time.Duration) { c.off.Add(int64(d)) }
 func newHarness(t *testing.T, o harnessOpts) *harness {
 	t.Helper()
 	h := &harness{t: t, dir: o.dir, fake: o.reuse,
-		clock: &testClock{}}
+		clock: &testClock{}, dial: common.NewFakeDialer()}
 	if h.dir == "" {
 		h.dir = t.TempDir()
 	}
@@ -88,15 +108,23 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 		}
 		t.Cleanup(func() { h.fake.Close() })
 	}
-	h.client = tgt.New(h.fake.Socket(), tgt.Options{Timeout: 5 * time.Second})
+	// The agent's client is the process's: TgtConns connections, the
+	// converges' share half of them (cnagent.md CN64).
+	timeout := o.callTimeout
+	if timeout == 0 {
+		timeout = 5 * time.Second
+	}
+	h.client = tgt.New(h.fake.Socket(), tgt.Options{Conns: TgtConns,
+		Timeout: timeout})
 	h.ctx, h.cancel = context.WithCancel(
 		common.WithTraceId(context.Background(), common.NewTraceId()))
 	h.s = NewCnAgentServer(Options{
-		Oc:         common.NewLimitedOsClient(0),
+		Oc:         dialOs{OsClient: common.NewLimitedOsClient(0), dial: h.dial},
 		LocalStore: h.dir,
 		TrConf:     testTr(),
 		Tgt:        h.client,
 		Capacity:   1 << 40,
+		LegSrcAddr: o.legSrc,
 	})
 	h.s.roundReads = false
 	h.s.tgtRetry = 10 * time.Millisecond
@@ -286,6 +314,32 @@ func (h *harness) pass() *pass {
 		h.t.Fatal("the agent holds no cntlr")
 	}
 	return h.s.newPass(h.s.passCtx(h.ctx), testKey, st)
+}
+
+// runFenceRound runs one round of the fence watch, then waits until the
+// teardowns it handed to tasks of their own have ended (fenceTeardownsEnd).
+func (h *harness) runFenceRound() {
+	h.t.Helper()
+	h.s.fenceRound(h.ctx)
+	h.fenceTeardownsEnd()
+}
+
+// fenceTeardownsEnd waits until no teardown task of the fence watch runs
+// (bgFenceTeardown), and fails the test when one still runs after 10 s. A
+// task leaves the set only once it has released its locks.
+func (h *harness) fenceTeardownsEnd() {
+	h.t.Helper()
+	end := time.Now().Add(10 * time.Second)
+	for {
+		names := h.s.bg.names(bgFenceTeardown)
+		if len(names) == 0 {
+			return
+		}
+		if time.Now().After(end) {
+			h.t.Fatalf("the fence watch's teardown tasks %v do not end", names)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // code is a reply's code.

@@ -71,6 +71,19 @@ const (
 	// over for their controller node's health epoch (AR5, electByNodes),
 	// logged at Warn when that set changes and again at each failover.
 	msgSpStandbySickNode = "standby passed over for its node's health epoch"
+	// msgSpStandbyNoLeg names a standby two of whose reports in a row both
+	// list every leg of the same group unreached (AR5,
+	// cntlrDriver.noteNoLeg), with those groups, logged at Warn when that
+	// set changes;
+	// msgSpStandbyLegsBack is its end, at Info.
+	msgSpStandbyNoLeg    = "standby reaches no leg"
+	msgSpStandbyLegsBack = "standby reaches its legs again"
+	// msgSpStandbyFewerLegs names the standbys the election passes over for
+	// more unreached legs than its candidate's (AR5, logMoreUnreached), with
+	// the counts, logged at Warn when that set changes;
+	// msgSpStandbyLegsEven is its end, at Info.
+	msgSpStandbyFewerLegs = "standby passed over for unreached legs"
+	msgSpStandbyLegsEven  = "no standby passed over for unreached legs"
 	// msgSpSubObjectMissing names the keys MD3 reported missing that the
 	// fan-out drives past: node records, which RW14 leaves to its endpoint
 	// rule, and any record of a latched SP. A live SP's missing listed record
@@ -108,9 +121,11 @@ const (
 	// the same.
 	msgSpSidesUnsynced = "sp sides unsynced"
 	// msgSpDemotionUnsynced is RW22's demotion hold ended by its timer: a
-	// demoted cntlr did not report its demotion applied within the demotion
-	// hold of deps (common.DemotionHoldTimeout in production), and the sides
-	// are sent the fan-out all the same.
+	// demoted cntlr did not report its demotion applied — for a planned
+	// handover's old primary, its release ended — within the hold's bound
+	// (demotionBound: common.DemotionHoldTimeout, or for a release in HOLD
+	// common.HandoverReleaseTimeout, in production), and the sides are sent
+	// the fan-out all the same.
 	msgSpDemotionUnsynced = "sp demotion unsynced"
 	// msgSpDemotionClearFailed is a clear of a demoted cntlr's
 	// demoted_revision, or of a replacement's mark on a primary's record, at
@@ -434,6 +449,12 @@ type cntlrPlan struct {
 	// settling is the loaded record's flag (HL2): the child seeds its
 	// monitor's memo from it whenever it takes this plan.
 	settling bool
+	// primaryEpoch is the loaded record's primary_epoch, which the request
+	// leaves out, and unservedAfter the pool's resolved cntlr_unhealthy:
+	// the bound of a term the primary does not serve (HL10,
+	// cntlrDriver.termNotServed).
+	primaryEpoch  uint64
+	unservedAfter uint32
 	// demotedRev is the loaded record's demoted_revision (RW22), which the
 	// request leaves out.
 	demotedRev uint64
@@ -460,13 +481,15 @@ type cntlrPlan struct {
 	legs map[uint64]planLeg
 }
 
-// planLeg is one leg of a primary's request: its side, its group, and
-// whether it is a member of the group's leg_list or a repair's or a
-// migration's new leg.
+// planLeg is one leg of a primary's request: its side, its group, whether
+// it is a member of the group's leg_list or a repair's or a migration's new
+// leg, and, for a repair's new leg, whether the repair is STARTED (the leg
+// has held a slot of the group's mirror, HL2).
 type planLeg struct {
-	side   sideKey
-	grpId  uint64
-	member bool
+	side    sideKey
+	grpId   uint64
+	member  bool
+	started bool
 }
 
 // spPlan is one whole fan-out (RW14): every child the SP should have, plus the
@@ -723,6 +746,17 @@ type spWorker struct {
 	// sickNodesLogged is the last set of standbys logSickNodes logged as
 	// passed over for their node's health epoch, so it logs only a change.
 	sickNodesLogged []uint64
+	// moreUnreachedLogged is the last set of standbys logMoreUnreached
+	// logged as passed over for more unreached legs than the candidate's,
+	// so it logs only a change. moreUnreachedReplaced is the set a pass's
+	// count before AR5's node test gave, which that test replaced and
+	// logged over, and moreUnreachedReplacing whether it holds one: a pass
+	// whose count gives it again does not log it over the final set, and a
+	// pass that does not come to the node test ends it and logs its own
+	// (endReplacedUnreached).
+	moreUnreachedLogged    []uint64
+	moreUnreachedReplaced  []uint64
+	moreUnreachedReplacing bool
 	// react is the reaction half of the coordinator (AR1-AR16): the model
 	// surface of the automatic reactions, the little memo their log records
 	// need, and the records AR5 and AR7 decide by, of the last failover and the
@@ -745,8 +779,9 @@ type spWorker struct {
 	// request again at its revision (desiredState.resend).
 	resendSeq uint64
 	// phaseWritten is the release_phase each cntlr's record was last moved
-	// to by this coordinator, until a plan shows it (moveReleasePhases): a
-	// report that comes before the bump lands writes nothing again.
+	// to by this coordinator, until a plan shows it, or shows the cntlr
+	// with no handover (dropWrittenPhases): moveReleasePhases moves on from
+	// it, so a report that comes before the bump lands writes nothing again.
 	phaseWritten map[uint64]pb.ReleasePhase
 }
 
@@ -1602,18 +1637,18 @@ func (w *spWorker) buildCntlrPlans(
 	clonePlans := make([]clonePlan, 0, len(conf.GetCloneNameList()))
 	for _, cloneName := range conf.GetCloneNameList() {
 		clone, ok := state.Clones[cloneName]
-		if !ok {
+		if !ok || !cloneInRequests(state, clone) {
 			continue
 		}
+		clones = append(clones, clone)
 		if clone.GetDeleting() {
-			// CLD5: a LATCHED clone is fully absent from every cntlr's
-			// clone_list and from the primary's chunk-push plans, at every
-			// sp_level. Full absence is deliberately distinct from level
-			// suppression: a level-suppressed clone (SP_LEVEL_NO_CLONE) keeps
-			// its local chunk files for a later rebuild, while a deleting one
-			// must lose them — and the cn agent's sweep drops them precisely
-			// when the clone id is absent from the plan. The primary's child
-			// is handed this exclusion when the RW14 sides-first hold the
+			// CLD5: a LATCHED clone stays in every cntlr's clone_list, its
+			// `deleting` set, at every sp_level, for as long as the pool
+			// holds its destination (cloneInRequests): the primary detaches
+			// its volume from the source, and its sweep keeps the clone's
+			// objects and chunk files until the clone leaves the request
+			// (CLD14, CLD9). It is in no chunk-push plan: the primary's child
+			// is handed the latched clone when the RW14 sides-first hold the
 			// latch's fan-out lands in releases the cntlrs, and no push of
 			// the clone is submitted from then on. Until then it drives the
 			// pre-latch plan and can still push from it while a drain batch
@@ -1621,7 +1656,6 @@ func (w *spWorker) buildCntlrPlans(
 			// there, harmlessly (CLD5, BM6).
 			continue
 		}
-		clones = append(clones, clone)
 		clonePlans = append(clonePlans, clonePlan{
 			name:   cloneName,
 			id:     clone.GetCloneId(),
@@ -1646,6 +1680,8 @@ func (w *spWorker) buildCntlrPlans(
 	}
 	cloneHosts := links.cloneHosts(w.cid, state)
 	srcPaths := links.srcPaths(w.cid, state)
+	unservedAfter := model.ResolveEventThreshold(
+		conf.GetEventThreshold()).GetCntlrUnhealthy()
 	for _, cntlrId := range conf.GetCntlrIdList() {
 		cntlr, ok := state.Cntlrs[cntlrId]
 		if !ok {
@@ -1657,15 +1693,17 @@ func (w *spWorker) buildCntlrPlans(
 			continue
 		}
 		out := &cntlrPlan{
-			addr:         cntlr.GetAddrPort(),
-			cnId:         cnId,
-			cntlrId:      cntlrId,
-			primary:      cntlr.GetPrimary(),
-			settling:     cntlr.GetSettling(),
-			demotedRev:   cntlr.GetDemotedRevision(),
-			replacedRev:  cntlr.GetReplacedRevision(),
-			replacedId:   cntlr.GetReplacedCntlrId(),
-			releasePhase: cntlr.GetReleasePhase(),
+			addr:          cntlr.GetAddrPort(),
+			cnId:          cnId,
+			cntlrId:       cntlrId,
+			primary:       cntlr.GetPrimary(),
+			settling:      cntlr.GetSettling(),
+			primaryEpoch:  cntlr.GetPrimaryEpoch(),
+			unservedAfter: unservedAfter,
+			demotedRev:    cntlr.GetDemotedRevision(),
+			replacedRev:   cntlr.GetReplacedRevision(),
+			replacedId:    cntlr.GetReplacedCntlrId(),
+			releasePhase:  cntlr.GetReleasePhase(),
 			req: &pb.SyncupCntlrRequest{
 				ClusterId: w.cid,
 				CnId:      cnId,
@@ -1696,12 +1734,14 @@ func (w *spWorker) buildCntlrPlans(
 		// record's demoted_revision, replaced_revision, replaced_cntlr_id
 		// and release_phase are the worker's alone (RW22): their writes that
 		// change no release bump no revision, and a request that changed
-		// under one revision would restart the child (keepChild).
+		// under one revision would restart the child (keepChild). So is its
+		// primary_epoch (HL10), which no agent reads.
 		out.req = proto.Clone(out.req).(*pb.SyncupCntlrRequest)
 		out.req.Cntlr.DemotedRevision = 0
 		out.req.Cntlr.ReplacedRevision = 0
 		out.req.Cntlr.ReplacedCntlrId = 0
 		out.req.Cntlr.ReleasePhase = pb.ReleasePhase_RELEASE_PHASE_NONE
+		out.req.Cntlr.PrimaryEpoch = 0
 		if out.primary {
 			// BM4: clone chunks go only to the CN hosting the primary.
 			out.clones = clonePlans
@@ -1728,10 +1768,11 @@ func releaseMode(phase pb.ReleasePhase) pb.ReleaseMode {
 
 // planLegs is every leg a primary's request names, with its side and its
 // group: the legs of the slices' groups, and the new legs of the repairs and
-// of the migrations whose group the load holds.
+// of the migrations whose group the load holds, a STARTED repair's new legs
+// marked started.
 func planLegs(state *model.SpState) map[uint64]planLeg {
 	legs := make(map[uint64]planLeg)
-	add := func(leg *pb.Leg, grpId uint64, member bool) {
+	add := func(leg *pb.Leg, grpId uint64, member, started bool) {
 		sides := leg.GetSideList()
 		if len(sides) == 0 {
 			return
@@ -1740,14 +1781,15 @@ func planLegs(state *model.SpState) map[uint64]planLeg {
 			side: sideKey{
 				legId: leg.GetLegId(), sideId: sides[0].GetSideId(),
 			},
-			grpId:  grpId,
-			member: member,
+			grpId:   grpId,
+			member:  member,
+			started: started,
 		}
 	}
 	for _, slice := range state.Slices {
 		for _, grp := range allGroups(slice) {
 			for _, leg := range grp.GetLegList() {
-				add(leg, grp.GetGrpId(), true)
+				add(leg, grp.GetGrpId(), true, false)
 			}
 		}
 	}
@@ -1755,14 +1797,15 @@ func planLegs(state *model.SpState) map[uint64]planLeg {
 		if findSliceGroup(state, rep.GetSliceId(), rep.GetGrpId()) == nil {
 			continue
 		}
+		started := rep.GetRepStage() == pb.RepStage_REP_STAGE_STARTED
 		for _, leg := range rep.GetNewLegList() {
-			add(leg, rep.GetGrpId(), false)
+			add(leg, rep.GetGrpId(), false, started)
 		}
 	}
 	for _, migr := range state.Migrs {
 		if _, grp, _ := migrGroup(state, migr); grp != nil &&
 			migr.GetNewLeg() != nil {
-			add(migr.GetNewLeg(), grp.GetGrpId(), false)
+			add(migr.GetNewLeg(), grp.GetGrpId(), false, false)
 		}
 	}
 	return legs
@@ -1987,23 +2030,26 @@ func (h *cntlrHold) marksOf() map[uint64]uint64 {
 // handed its standby plan at once, so that its agent moves its namespaces to
 // ANA inaccessible before any side fences it, and the side plans and the
 // other cntlr plans wait until each demoted cntlr reports its demotion
-// applied, or the demotion hold of deps (common.DemotionHoldTimeout in
-// production) passes. The worker judges no
-// reachability: an agent that never answers simply uses up the wait, which is
-// what a host following the discovery log needs to drop the path the
-// failover withdrew.
+// applied, or the hold's bound passes (demotionBound): the demotion hold of
+// deps (common.DemotionHoldTimeout in production), or, when a demoted
+// cntlr's plan carries a release in HOLD, the handover's release wait of
+// deps (common.HandoverReleaseTimeout in production), long enough for the
+// old primary's orderly release. The worker judges no reachability: an agent
+// that never answers simply uses up the wait, which is what a host
+// following the discovery log needs to drop the path the failover withdrew.
 //
 // A fan-out during the demotion hold replaces what is held and hands a demoted
 // cntlr its newest plan at once. A further demotion joins the hold and re-arms
-// its timer, so every demoted agent gets the whole wait before its sides are
-// told; demotions come only from failovers and replacements of the primary,
-// so this cannot hold the sides for long. A demoted cntlr that a newer plan makes the primary again leaves the
-// demotion hold and is held like any other cntlr. One the plan no longer names
-// — a cntlr replacement that deleted it — stays in the demotion hold: its agent
-// may still export its namespaces optimized, and with its child gone only the
-// timer ends the wait the hosts need. A demotion found while RW14's barrier
-// holds an earlier fan-out supersedes that barrier: its timer stops, and the
-// barrier begins again when the demotion hold ends.
+// its timer, with the bound the joined hold reads, so every demoted agent
+// gets the whole wait before its sides are told; demotions come only from
+// failovers and replacements of the primary, so this cannot hold the sides
+// for long. A demoted cntlr that a newer plan makes the primary again leaves
+// the demotion hold and is held like any other cntlr. One the plan no longer
+// names — a cntlr replacement that deleted it — stays in the demotion hold:
+// its agent may still export its namespaces optimized, and with its child
+// gone only the timer ends the wait the hosts need. A demotion found while
+// RW14's barrier holds an earlier fan-out supersedes that barrier: its timer
+// stops, and the barrier begins again when the demotion hold ends.
 func (w *spWorker) holdDemotion(plan *spPlan, fresh map[uint64]uint64) {
 	if !w.demoting() {
 		// A demotion found during RW24's fence round takes over the marks
@@ -2020,7 +2066,8 @@ func (w *spWorker) holdDemotion(plan *spPlan, fresh map[uint64]uint64) {
 		if held.timer != nil {
 			held.timer.stop()
 		}
-		held.timer = w.deps.clk.newTimer(w.deps.tmo.demotionHold)
+		held.timer = w.deps.clk.newTimer(
+			w.demotionBound(plan, held.demoted, fresh))
 	}
 	for cntlrId, revision := range fresh {
 		held.demoted[cntlrId] = revision
@@ -2058,6 +2105,30 @@ func (w *spWorker) holdDemotion(plan *spPlan, fresh map[uint64]uint64) {
 		}
 		held.plans[cntlrId] = next
 	}
+}
+
+// demotionBound is the bound RW22's demotion hold arms its timer with for a
+// fan-out: the handover's release wait of deps
+// (common.HandoverReleaseTimeout in production) when a cntlr the hold
+// already waits for, or one the fan-out demotes, is handed a standby's plan
+// that carries a release in HOLD — the old primary of a planned handover,
+// whose agent stops its stack in order inside that SyncupCntlr while its
+// gates hold the hosts' IO; the demotion hold of deps
+// (common.DemotionHoldTimeout in production) otherwise, a takeover's.
+func (w *spWorker) demotionBound(
+	plan *spPlan,
+	demoted ...map[uint64]uint64,
+) time.Duration {
+	for _, ids := range demoted {
+		for cntlrId := range ids {
+			next, ok := plan.cntlrs[cntlrId]
+			if ok && !next.primary && next.req.GetRelease() ==
+				pb.ReleaseMode_RELEASE_MODE_HOLD {
+				return w.deps.tmo.handoverRelease
+			}
+		}
+	}
+	return w.deps.tmo.demotionHold
 }
 
 // heldC is the timer of whatever is held, or nil — a channel that never
@@ -2731,13 +2802,31 @@ func (w *spWorker) applyPlan(ctx context.Context, plan *spPlan) {
 			delete(w.legOwners, legId)
 		}
 	}
-	for cntlrId := range w.phaseWritten {
+	w.dropWrittenPhases()
+	w.idleCnt = plan.unresolved
+}
+
+// dropWrittenPhases is a fan-out's end of the release phases this
+// coordinator wrote (phaseWritten, RW22): a cntlr's written phase goes once
+// the plan the coordinator last decided for it is absent, shows it the
+// primary, shows phase NONE, or shows the written phase, and stays while the
+// plan shows another phase, one loaded before the write. A phase is written
+// only for a cntlr that a plan or the pass's snapshot shows in a handover,
+// so a plan that shows none was loaded after that handover ended, and the
+// memo would steer only a later handover of the cntlr, from a stale phase
+// (moveReleasePhases skips a cntlr whose plan shows no handover). Where
+// such a plan is older than a fresh write (a second handover began between
+// its load and this fan-out), the drop costs one write that
+// model.SetReleasePhase skips, after which the memo is set again.
+func (w *spWorker) dropWrittenPhases() {
+	for cntlrId, written := range w.phaseWritten {
 		p := w.latestCntlrPlan(cntlrId)
-		if p == nil || p.releasePhase == w.phaseWritten[cntlrId] {
+		if p == nil || p.primary ||
+			p.releasePhase == pb.ReleasePhase_RELEASE_PHASE_NONE ||
+			p.releasePhase == written {
 			delete(w.phaseWritten, cntlrId)
 		}
 	}
-	w.idleCnt = plan.unresolved
 }
 
 // startSideChild starts one side child (RW14): an ordinary revision worker
@@ -3060,7 +3149,8 @@ func (w *spWorker) healthSeqs() map[*healthMonitor]uint64 {
 
 // reseedHealth re-seeds every health memo of the SP from the records one load
 // read (HL3): each side and cntlr child is offered its record's err_epoch with
-// the write count healthSeqs read before the load, which the child folds in on
+// the write count healthSeqs read before the load, a cntlr child its
+// record's primary_epoch with it (HL10), which the child folds in on
 // its own goroutine before it judges its next reply or missed round (RW1),
 // and the leg monitors, which are the coordinator's own, are re-seeded at
 // once. The legs and sides are those judgedObjs lists: of the SP's slices,
@@ -3080,7 +3170,10 @@ func (w *spWorker) reseedHealth(
 		if !ok {
 			continue
 		}
-		child.driver.health.offerRecord(cntlr.GetErrEpoch(), seq)
+		// HL10: the record's primary_epoch with its err_epoch, in one
+		// offer.
+		child.driver.health.offerCntlrRecord(cntlr.GetErrEpoch(),
+			cntlr.GetPrimaryEpoch(), seq)
 	}
 	legs, sides := judgedObjs(state)
 	for key, child := range w.sides {
@@ -3935,6 +4028,19 @@ type cntlrDriver struct {
 	// refusal refuses.
 	refusedRev uint64
 	sentRev    uint64
+	// noLegLogged is the last set of groups logNoLeg logged of an enabled
+	// standby that reaches no leg of them; the last report's unreached
+	// legs, ascending, and whether the child has read one are unreachedLast
+	// and unreachedSeen (AR5, noteNoLeg).
+	noLegLogged   []uint64
+	unreachedLast []uint64
+	unreachedSeen bool
+	// unservedRun counts the qualifying replies in a row of a primary that
+	// has not served its term for cntlr_unhealthy since its primary_epoch
+	// (HL10, termNotServed), and unservedEpoch is the plan's primary_epoch
+	// the run counts for.
+	unservedRun   int
+	unservedEpoch uint64
 }
 
 // newCntlrDriver builds one cntlr child's driver.
@@ -4324,6 +4430,9 @@ func (d *cntlrDriver) observe(ctx context.Context, r *replyState) {
 		// AR5: a standby's report that its sweep left a stack takes it out
 		// of the failover's candidates; it moves no health epoch.
 		d.memo.noteStackLeft(d.cntlrId, !plan.primary && info.GetStackLeft())
+		// AR5: what a standby's dials do not reach; it moves no health
+		// epoch either.
+		d.noteNoLeg(ctx, r, plan, info)
 	}
 	obs, res := cntlrObservation(r.code, info)
 	refusing := d.refusing(r, plan)
@@ -4332,6 +4441,20 @@ func (d *cntlrDriver) observe(ctx context.Context, r *replyState) {
 		// rounds from the older one; it is unhealthy, so AR5 fails it over
 		// at the primary threshold.
 		obs, res = healthErrorRow, resSyncupRefused
+	}
+	// HL10: a settling primary that has not served its term for
+	// cntlr_unhealthy since its primary_epoch, by two qualifying replies in
+	// a row, is unhealthy; the epoch written is the promotion's time, so
+	// AR5's threshold is reached at the bound, not one threshold later. The
+	// record the latest pass offered is folded in first, so the verdict reads
+	// the primary_epoch the record holds.
+	d.health.takeOffer()
+	unserved := d.termNotServed(r, plan, info)
+	d.memo.noteUnserved(d.cntlrId, unserved)
+	rowObs, since := obs, uint64(0)
+	if unserved && obs == healthClean {
+		obs, res = healthErrorRow, resTermNotServed
+		since = plan.primaryEpoch
 	}
 	if obs == healthClean && !plan.primary &&
 		r.revision < plan.req.GetRevision() {
@@ -4375,15 +4498,17 @@ func (d *cntlrDriver) observe(ctx context.Context, r *replyState) {
 		// counts a look of the old one's: its loop observes no round whose
 		// observation ended before its own first round (HL7).
 		own, _ := cntlrObservation(r.code, d.roundInfo())
-		d.memo.noteRound(d.cntlrId, own != healthClean || refusing)
+		d.memo.noteRound(d.cntlrId, own != healthClean || refusing ||
+			unserved)
 	}
-	if !r.fromRound && accepted(r.code) && obs == healthErrorRow {
+	if !r.fromRound && accepted(r.code) && rowObs == healthErrorRow {
 		// AR10: an accepted Syncup* reply with an ERROR row is what begins
 		// an uncounted stretch, as a converge that keeps failing one part
-		// of the stack gives at each re-send.
+		// of the stack gives at each re-send; HL10's verdict, which stands
+		// for the run itself, begins none.
 		d.memo.noteSyncupSick(d.cntlrId)
 	}
-	if d.health.observeSettle(ctx, obs, res, canSettle) {
+	if d.health.observeSince(ctx, obs, res, canSettle, since) {
 		slog.InfoContext(ctx, msgCntlrSettled,
 			slog.String("role", common.WorkerRoleSp),
 			slog.Uint64("cluster_id", d.cid),
@@ -4475,6 +4600,157 @@ func gatesNoBase(info *pb.CntlrInfo) bool {
 // record: the agent refuses the SyncupCntlr of the revision its child drives.
 const resSyncupRefused = "SyncupCntlr refused"
 
+// resTermNotServed names HL10's unhealthy verdict in the cntlr's health
+// record: the primary has not served its term for cntlr_unhealthy since its
+// primary_epoch.
+const resTermNotServed = "term not served"
+
+// termNotServed is HL10's verdict on one reply. A reply qualifies when it is
+// accepted, carries a report, answers the plan's revision of a plan that
+// makes the cntlr the primary, the cntlr is settling (its monitor's memo),
+// the plan carries a primary_epoch, a term and a level below
+// SP_LEVEL_NO_STORE, the report's term_served is not the term, and the
+// primary_epoch is at least cntlr_unhealthy old by the driver's clock. A
+// qualifying Syncup* reply, or a round that answers from an observation new
+// to the loop, adds one to the run; an accepted reply at the plan's
+// revision that does not qualify ends it; any other reply leaves it. The
+// verdict is a run of two. A starting reply is not accepted, so the start
+// hold (HL8) gives no verdict.
+//
+// The run is the bound of one primary_epoch: a plan of another ends it, and
+// while the record the latest pass offered holds another primary_epoch than
+// the plan (recordPrimaryEpoch), there is no verdict and no run. A forced
+// start, a re-promotion, a re-enable or a level's return writes a new one
+// and the child drives the old plan until the fan-out hands it the new one,
+// behind the new term's fence round (RW24) or the sides' barrier; a verdict
+// of the old plan's epoch, written over the err_epoch the forced start or
+// the re-promotion cleared, would let AR5 move the role at once, before the
+// agent acts on the new term.
+func (d *cntlrDriver) termNotServed(
+	r *replyState,
+	plan *cntlrPlan,
+	info *pb.CntlrInfo,
+) bool {
+	if plan.primaryEpoch != d.unservedEpoch {
+		d.unservedRun, d.unservedEpoch = 0, plan.primaryEpoch
+	}
+	if epoch, ok := d.health.recordPrimaryEpoch(); ok &&
+		epoch != plan.primaryEpoch {
+		d.unservedRun = 0
+		return false
+	}
+	if !accepted(r.code) || r.revision != plan.req.GetRevision() {
+		return d.unservedRun >= 2
+	}
+	term := plan.req.GetTerm()
+	qualifies := plan.effectivePrimary() && (info != nil || r.fromRound) &&
+		d.health.settlePending && plan.primaryEpoch != 0 && term != 0 &&
+		plan.req.GetSpLevel() < pb.SpLevel_SP_LEVEL_NO_STORE &&
+		info.GetTermServed() != term &&
+		reached(d.deps.clk.nowUnix(), plan.primaryEpoch, plan.unservedAfter)
+	switch {
+	case !qualifies:
+		d.unservedRun = 0
+	case !r.fromRound || r.newObs:
+		d.unservedRun++
+	}
+	return d.unservedRun >= 2
+}
+
+// noteNoLeg reads, from a report of an enabled standby at its plan's
+// revision, the legs it lists unreached (model.UnreachedLegs), and keeps the
+// legs that report and the one before it both list: AR5 compares the
+// standbys by their count, and the cntlr is marked for AR5 while they cover
+// every leg of some group (model.UnreachedGroups of those legs), so that one
+// report can read a group so for a moment, as a dial that met a disk node's
+// restart, and two reports that each miss another group mark nothing. Only
+// a round that answers from an observation new to the loop (newObs) is such
+// a report: each is a read of the agent's, which dials again rather than
+// reuse a result the cntlr's last pass got (cnagent.md CN60), while a
+// Syncup* reply's converge reuses the agent's last dial result and a round
+// that answers from an observation already seen repeats one, so neither is
+// another look, and neither changes anything. A child's first report has
+// none before it, as after a restart of the child: it leaves the mark and
+// the count as they were, unless it reads no group at all, which clears
+// the mark. A reply that is not accepted or answers another revision
+// changes nothing either, and any reply while the plan is a primary's or a
+// disabled cntlr's clears the mark and the count, with no record.
+func (d *cntlrDriver) noteNoLeg(
+	ctx context.Context,
+	r *replyState,
+	plan *cntlrPlan,
+	info *pb.CntlrInfo,
+) {
+	if plan.primary || plan.req.GetCntlr().GetDisabled() {
+		d.noLegLogged = nil
+		d.unreachedLast, d.unreachedSeen = nil, false
+		d.memo.noteNoLeg(d.cntlrId, false)
+		d.memo.noteUnreached(d.cntlrId, 0)
+		return
+	}
+	if !r.fromRound || !r.newObs || !accepted(r.code) ||
+		r.revision != plan.req.GetRevision() {
+		return
+	}
+	grps := planGroups(plan)
+	unreached := model.UnreachedLegs(info, grps)
+	last, seen := d.unreachedLast, d.unreachedSeen
+	d.unreachedLast, d.unreachedSeen = unreached, true
+	if !seen {
+		if len(model.UnreachedGroups(info, grps)) > 0 {
+			return
+		}
+		d.memo.noteNoLeg(d.cntlrId, false)
+		d.logNoLeg(ctx, nil)
+		return
+	}
+	var both []uint64
+	for _, legId := range unreached {
+		if _, ok := slices.BinarySearch(last, legId); ok {
+			both = append(both, legId)
+		}
+	}
+	d.memo.noteUnreached(d.cntlrId, len(both))
+	grpIds := model.UnreachedGroups(
+		&pb.CntlrInfo{UnreachedLegIdList: both}, grps)
+	d.memo.noteNoLeg(d.cntlrId, len(grpIds) > 0)
+	d.logNoLeg(ctx, grpIds)
+}
+
+// logNoLeg logs a standby's groups of which it reaches no leg when that set
+// changes (msgSpStandbyNoLeg), and its end (msgSpStandbyLegsBack).
+func (d *cntlrDriver) logNoLeg(ctx context.Context, grpIds []uint64) {
+	if slices.Equal(grpIds, d.noLegLogged) {
+		return
+	}
+	was := d.noLegLogged
+	d.noLegLogged = slices.Clone(grpIds)
+	attrs := []any{
+		slog.Uint64("cluster_id", d.cid),
+		slog.Uint64("sp_id", d.spId),
+		slog.Uint64("cntlr_id", d.cntlrId),
+	}
+	if len(grpIds) == 0 {
+		slog.InfoContext(ctx, msgSpStandbyLegsBack,
+			append(attrs, slog.Any("grp_ids", was))...)
+		return
+	}
+	slog.WarnContext(ctx, msgSpStandbyNoLeg,
+		append(attrs, slog.Any("grp_ids", grpIds))...)
+}
+
+// planGroups are the groups of a cntlr's request, its slices' meta and data
+// groups, as model.UnreachedGroups reads them.
+func planGroups(plan *cntlrPlan) []*pb.Group {
+	req := plan.req
+	keys := slices.Sorted(maps.Keys(req.GetIdToSlice()))
+	list := make([]*pb.Slice, 0, len(keys))
+	for _, key := range keys {
+		list = append(list, req.GetIdToSlice()[key])
+	}
+	return model.PoolGroups(list)
+}
+
 // noteRefusal is HL9's memory of a refused driven revision: a Syncup* reply
 // that refuses the revision it carried with an invalid conf or a failed
 // save — the agent knows the cntlr and will not apply the request — marks
@@ -4518,14 +4794,16 @@ func (d *cntlrDriver) refusing(r *replyState, plan *cntlrPlan) bool {
 
 // legRows is the PRIMARY's report on every leg its plan names (HL2), the new
 // legs of repairs and migrations included: legObservation of the leg's
-// controller row and its slot of the group's mirror. ERROR sets the leg's
-// err_epoch, OK clears it, everything else neither.
+// controller row and its slot of the group's mirror, a STARTED repair's new
+// leg judged as one that has held a slot. ERROR sets the leg's err_epoch, OK
+// clears it, everything else neither.
 func legRows(info *pb.CntlrInfo, plan *cntlrPlan) []legRow {
 	rows := make([]legRow, 0, len(plan.legs))
 	for _, legId := range sortedKeys(plan.legs) {
 		leg := plan.legs[legId]
 		// The caller has already established an accepted code (HL2).
-		obs, res := legObservation(0, info, legId, leg.grpId, leg.member)
+		obs, res := legObservation(0, info, legId, leg.grpId, leg.member,
+			leg.started)
 		if obs == healthNone {
 			continue
 		}

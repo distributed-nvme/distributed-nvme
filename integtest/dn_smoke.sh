@@ -2,12 +2,20 @@
 #
 # dn_smoke.sh — the lane smoke of the dn agent: one DN-role dnv_tgt of the
 # test build, two dn agents of the test build (dnv-agent-test) beside it,
-# each on an image file of its own, driven over gRPC by integtest/dnagentctl,
-# and the lane's kernel NVMe/TCP host in the place of the cntlr whose host
-# NQN the pool's fence admits.
+# each on an image file of its own, and a third one with no side for the
+# probe stage, driven over gRPC by integtest/dnagentctl, and the lane's
+# kernel NVMe/TCP host in the place of the cntlr whose host NQN the pool's
+# fence admits.
 # What it proves is dnagent.md's (Integration test plan).
 #
-#   integtest/dn_smoke.sh [--no-stage] <ssh destination>
+#   integtest/dn_smoke.sh [--no-stage] [--cleanup-only] <ssh destination>
+#
+# The lane's name may come before or after the flags. --cleanup-only runs
+# nothing of the smoke: it takes the lane, removes what an earlier run left
+# (its processes, by the mark below; its kernel controllers, by address and
+# port; its run folders; SPDK's files of processes gone), gives the hugepage
+# pool back and checks the residue (integtest/lanelib.sh, lane_cleanup_only),
+# and exits 0 when the lane is clean of it.
 #
 # It builds dnv-agent-test (go build -tags dnvtest) and the driver, both
 # CGO_ENABLED=0 so that they run on the lane as they are, stages both builds
@@ -22,9 +30,11 @@
 #             unit starts it; two dn agents, each with its own disk (a 2 GiB
 #             image file, kind aio), gRPC port, NVMe/TCP port and local store
 #   dn        SyncupDn: the disk, the store made on it (one cluster per 64 MiB
-#             extent, the first extent its metadata's), the listener; then the
-#             request with formatted set, as the worker sends it once the
-#             store is reported
+#             extent, the first extent its metadata's), the listener, and the
+#             data plane's API version and build (test, which the agents of
+#             the test build accept, and dnv_tgt_get_info answers the same);
+#             then the request with formatted set, as the worker sends it
+#             once the store is reported
 #   side      SyncupSide with the pool's fence {term 1, the cntlr's host NQN of
 #             term 1}: the side's thick lvol first, then, provisioned, its leg
 #             subsystem with the identity dataplane.md (Names of SPDK objects)
@@ -46,6 +56,16 @@
 #             logged (pause_s), measured, never judged
 #   loglevel  dn2's agent at its start level logs no debug record of a check
 #             round; SIGUSR1 sets debug, SIGUSR2 its start level again
+#   probe     a third dn agent, on an image of its own with a store and no
+#             side, so that no export meets the fault: its image cut to 512
+#             bytes, so that the read of block 0 comes back short and SPDK's
+#             aio module fails it and keeps the bdev; the agent's disk probe
+#             then makes the disk row an error ("probe: ...") within 40 s,
+#             the store row stays OK, the agent logs "dn disk probe failed"
+#             once and sends no mutating call; the image grown back with its
+#             content makes the row OK again and the agent logs "dn disk probe
+#             recovered" once; the agent stopped, its store unloaded and its
+#             disk deleted by hand
 #   teardown  the kernel controllers of this run disconnected; SyncupDn with
 #             no side: the subsystems, the lvols and the side and fence files
 #             go; the agents stopped; the stores unloaded and the disks deleted
@@ -57,11 +77,19 @@
 # script never disconnects another controller, since the lane's kernel may be
 # the build host's too, and never unloads a module) and the agents are
 # stopped, then lanelib.sh's release stops dnv_tgt, gives the hugepage pool
-# back and checks that no SPDK process and no hugepage is left. The logs (the
-# agents', dnv_tgt's, the IO loop's) land in integtest/bin/lane/dn_smoke-<run>/.
+# back and checks that no SPDK process and no hugepage is left. The deploy
+# and the release leave the kernel's NVMe controllers alone
+# (LANE_KEEP_KERNEL_HOST=1). Every process the helper below starts on the
+# lane (the agents, the IO loop, the controllers' watch) carries the mark
+# DNV_LANE_SUITE=dn_smoke in its environment, by which --cleanup-only and
+# integtest/runner.sh's look at the lane find it. A failed stage prints the
+# failure report the runner reads (lanelib.sh, lane_fail_report). The logs
+# (the agents', dnv_tgt's, the IO loop's) land in
+# integtest/bin/lane/dn_smoke-<run>/.
 #
-# Needs go and jq on this machine, and nvme-cli on the lane (which
-# dataplane/scripts/vm/setup.sh installs).
+# Needs go and jq on this machine, where the gojq drop-in of integtest/bin
+# stands in for a missing jq (built there when it is not), and nvme-cli on
+# the lane (which dataplane/scripts/vm/setup.sh installs).
 #
 # Exit status: 0 when every stage passed; 1 when a stage failed, when dnv_tgt
 # did not stop cleanly or reported a sanitizer finding, or when residue is
@@ -72,6 +100,10 @@ shopt -s inherit_errexit
 
 LANE_PROG=dn_smoke.sh
 LANE_SUITE=dn_smoke
+# The deploy's clean steps and the release leave the kernel's NVMe
+# controllers alone, which the lane's kernel shares with the build host: the
+# smoke disconnects its own (smoke_cleanup).
+LANE_KEEP_KERNEL_HOST=1
 # shellcheck source=lanelib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lanelib.sh"
 
@@ -102,11 +134,12 @@ OTHER_CNTLR=0x17
 TERM=1
 ADDR=127.0.0.1
 # Per agent, 1-indexed.
-DN=("" 0xd1 0xd2)
+# The third disk node, of the probe stage, has no side.
+DN=("" 0xd1 0xd2 0xd3)
 LEG=("" 0x12 0x14)
 SIDE=("" 0x13 0x15)
-GRPC_PORT=("" 29571 29572)
-TR_PORT=("" 4571 4572)
+GRPC_PORT=("" 29571 29572 29573)
+TR_PORT=("" 4571 4572 4573)
 # The pattern the io stage writes at the start of each side, and where the
 # agent stage's IO loop writes it again and again.
 PATTERN_MIB=8
@@ -115,25 +148,32 @@ LOOP_SEEK_MIB=32
 LOOP_MAX_S=900
 SYNCUP_TIMEOUT=60
 FRESH_TIMEOUT=30
+# The probe stage: the size the third disk node's image is cut to, below one
+# 4096-byte block and not 0, and the bound of a poll for its disk row.
+SHRUNK_BYTES=512
+PROBE_TIMEOUT=40
 # The bound of a poll that waits for the exports after a restart of dnv_tgt,
 # and of a kernel controller's reconnect (its ctrl-loss-tmo is 120 s).
 EXPORT_TIMEOUT=120
 LIVE_TIMEOUT=110
 # The jq program that keeps, of an agent's log, the method of each call to
 # dnv_tgt that is no read (agent/tgt's IsRead: a method with a "get" word, or
-# one of the two reads named otherwise). Lines that are no JSON are skipped.
+# one of the three reads named otherwise). Lines that are no JSON are skipped.
 JQ_MUTATIONS='fromjson? | select(.msg == "tgt rpc")
 	| select(((.method // "") | split("_") | index("get")) == null)
-	| select(.method != "dnv_mirror_read_superblock" and .method != "dnvtest_read_raw")
+	| select(.method != "dnv_tgt_probe_bdev" and .method != "dnv_mirror_read_superblock"
+		and .method != "dnvtest_read_raw")
 	| .method'
 
-# State.
+# State. STAGE and TRACE are the stage the run is in and its trace id, which
+# lanelib.sh's own failure reports name too (LANE_STAGE_NOW, LANE_TRACE_NOW).
 STAGE="(setup)"
 TRACE=dnsmoke-setup
-DNREV=("" 0 0)
+LANE_STAGE_NOW=$STAGE LANE_TRACE_NOW=$TRACE
+DNREV=("" 0 0 0)
 SIDEREV=("" 0 0)
-AGENT_STARTS=("" 0 0)
-AGENT_LOG=("" "" "")
+AGENT_STARTS=("" 0 0 0)
+AGENT_LOG=("" "" "" "")
 DEV=("" "" "")
 LEG_NQN=("" "" "")
 HOST_NQN=
@@ -146,23 +186,27 @@ PATTERN_SUM=
 ON_LANE=0
 LOOP_STARTED=0
 WATCH_STARTED=0
+# SHRUNK is 1 while the probe stage's image is cut and its content saved
+# aside: the exit handler grows it back before dnv_tgt stops.
+SHRUNK=0
 
 # ---------------------------------------------------------------------------
 # Logging and assertions
 # ---------------------------------------------------------------------------
 
-# stage NAME TEXT names the step for a failure and sets the trace id that
-# every driver call of the step carries, and so every record the agents log
-# for it.
+# stage NAME TEXT names the step for a failure, the smoke's own and
+# lanelib.sh's, and sets the trace id that every driver call of the step
+# carries, and so every record the agents log for it.
 stage() {
 	STAGE="$1: $2"
 	TRACE="dnsmoke-$1"
+	LANE_STAGE_NOW=$STAGE LANE_TRACE_NOW=$TRACE
 	printf '\n=== %s: %s   [trace_id %s]\n' "$1" "$2" "$TRACE"
 }
 
+# fail REASON...: the stage's failure report, as the runner reads it.
 fail() {
-	printf '\n%s: FAILED at stage %s (trace_id %s)\n  %s\n' "$LANE_PROG" \
-		"$STAGE" "$TRACE" "$*" >&2
+	lane_fail_report "$STAGE" "$TRACE" "$*"
 	exit 1
 }
 
@@ -196,6 +240,9 @@ HELPER_TEXT=$(
 #   bash dn_smoke_helper.sh <command> <arg>...
 set -u
 export PATH=$PATH:/usr/sbin:/sbin LC_ALL=C
+# The suite's mark: every process this helper starts carries it, so that a
+# cleanup-only run and the runner's look at the lane find it.
+export DNV_LANE_SUITE=dn_smoke
 [[ -e /etc/dnv-test-vm ]] || { echo "no marker /etc/dnv-test-vm: nothing done" >&2; exit 1; }
 cmd=${1:-}
 shift
@@ -271,6 +318,15 @@ now) # this machine's time, in seconds since the epoch
 	;;
 mkimg) # PATH BYTES: a sparse image file
 	rm -f "$1" && truncate -s "$2" "$1"
+	;;
+shrink) # PATH BYTES SAVE: the file's content saved to SAVE, the file cut to
+	# BYTES; prints its size
+	cp --sparse=always "$1" "$3" && truncate -s "$2" "$1" && stat -c %s "$1"
+	;;
+regrow) # PATH BYTES SAVE: the file grown to BYTES, the content SAVE holds
+	# written back in place, SAVE removed; prints its size
+	truncate -s "$2" "$1" && dd if="$3" of="$1" bs=1M conv=notrunc,sparse status=none &&
+		rm -f "$3" && stat -c %s "$1"
 	;;
 start) # PIDFILE LOG BIN ARG...: BIN in a session of its own, output to LOG
 	pidfile=$1 log=$2 bin=$3
@@ -679,7 +735,7 @@ wait_loop() {
 }
 
 # kernel_ours: the kernel controllers of this run, one line each.
-kernel_ours() { helper ours "$ADDR" "${TR_PORT[*]:1}" "${LEG_NQN[*]:1}"; }
+kernel_ours() { helper ours "$ADDR" "${TR_PORT[*]:1:2}" "${LEG_NQN[*]:1}"; }
 
 # connect I HOSTNQN HOSTID [dup]: the kernel host connects to agent I's leg
 # subsystem as HOSTNQN.
@@ -720,16 +776,24 @@ smoke_cleanup() {
 		helper watch_stop "$LANE_DIR" || lane_say "the controllers' watch did not stop"
 	fi
 	if [[ -n ${LEG_NQN[1]} ]]; then
-		helper disconnect "$ADDR" "${TR_PORT[*]:1}" "${LEG_NQN[*]:1}" ||
+		helper disconnect "$ADDR" "${TR_PORT[*]:1:2}" "${LEG_NQN[*]:1}" ||
 			lane_say "a kernel controller of this run is left"
 	fi
-	for i in 1 2; do
+	if ((SHRUNK)); then
+		helper regrow "$LANE_DIR/dn3.img" "$DISK_BYTES" "$LANE_DIR/dn3.save" > /dev/null ||
+			lane_say "dn3's image is not grown back"
+	fi
+	for i in 1 2 3; do
 		helper stop "$LANE_DIR/agent-dn$i.pid" "$AGENT_BIN" TERM 30 > /dev/null ||
 			helper stop "$LANE_DIR/agent-dn$i.pid" "$AGENT_BIN" KILL 10 > /dev/null ||
 			lane_say "dn$i's agent is left"
 	done
 }
 
+# smoke_on_exit: the cleanup, then lanelib.sh's exit handler, whose stage
+# line names the stage stage() last named when no report in this shell named
+# one (most failure reports come from a command substitution,
+# out=$(ctl_ok ...)).
 smoke_on_exit() {
 	local rc=$?
 	set +e
@@ -745,24 +809,26 @@ smoke_on_exit() {
 # Main
 # ---------------------------------------------------------------------------
 
-no_stage=0
+no_stage=0 cleanup_only=0 words=()
 while (($#)); do
 	case "$1" in
 	--no-stage) no_stage=1 ;;
+	--cleanup-only) cleanup_only=1 ;;
 	-h | --help) usage ;;
 	-*) usage ;;
-	*) break ;;
+	*) words+=("$1") ;;
 	esac
 	shift
 done
-(($# == 1)) || usage
+((${#words[@]} == 1)) || usage
 ((no_stage)) && export LANE_NO_STAGE=1
-command -v jq > /dev/null || {
-	echo "$LANE_PROG: jq is needed on this machine" >&2
-	exit 2
-}
 
-lane_init "$1"
+lane_init "${words[0]}"
+if ((cleanup_only)); then
+	lane_cleanup_only "$ADDR" "${TR_PORT[@]:1}"
+	exit 0
+fi
+lane_need_jq
 trap smoke_on_exit EXIT
 
 lane_role_env dn
@@ -807,7 +873,7 @@ lane_say "the fence's host $HOST_NQN; the refused host $OTHER_NQN"
 left=$(kernel_ours) || fail "cannot list the kernel's controllers"
 if [[ -n $left ]]; then
 	lane_say "kernel controllers of an earlier run of this smoke: $left"
-	helper disconnect "$ADDR" "${TR_PORT[*]:1}" "${LEG_NQN[*]:1}" ||
+	helper disconnect "$ADDR" "${TR_PORT[*]:1:2}" "${LEG_NQN[*]:1}" ||
 		fail "the controllers of an earlier run do not go"
 fi
 lane_tgt_start dn test dn "$TGT_MASK" "$TGT_MEM"
@@ -830,7 +896,8 @@ for i in 1 2; do
 	want "$(jqr "$out" .dn_info.lvstore.cluster_size)" "$EXTENT" "dn$i's store cluster"
 	want "$(jqr "$out" .dn_info.disk_counts.total_ext_cnt)" "$STORE_EXTENTS" \
 		"dn$i's store extents (the disk's but the first)"
-	want "$(jqr "$out" .dn_info.data_plane.api_version)" 1 "dn$i's dnv_tgt API version"
+	want "$(jqr "$out" .dn_info.data_plane.api_version)" 2 "dn$i's dnv_tgt API version"
+	want "$(jqr "$out" .dn_info.data_plane.build)" test "dn$i's dnv_tgt build"
 	INSTANCE[i]=$(jqr "$out" .dn_info.data_plane.instance)
 	STORE_NAME[i]=$(jqr "$out" .dn_info.lvstore_info.res_name)
 	DISK_NAME[i]=$(jqr "$out" .dn_info.disk_info.res_name)
@@ -840,6 +907,7 @@ done
 want "${INSTANCE[2]}" "${INSTANCE[1]}" "the instance the two agents read"
 out=$(rpc dnv_tgt_get_info)
 want "$(jqr "$out" .instance)" "${INSTANCE[1]}" "dnv_tgt_get_info's instance"
+want "$(jqr "$out" .build)" test "dnv_tgt_get_info's build"
 stores=$(rpc bdev_lvol_get_lvstores)
 want "$(jq -r '[.[].name] | sort | join(" ")' <<< "$stores")" "${STORE_NAME[1]} ${STORE_NAME[2]}" \
 	"the stores dnv_tgt lists"
@@ -940,7 +1008,7 @@ want_no_mutation "$log" "dn2's agent, while dn1's restarted,"
 stage tgt "dnv_tgt killed and started again"
 # The kernel controllers' states, sampled from before the kill, measure the
 # legs' pause on the host.
-helper watch_start "$LANE_DIR" "$ADDR" "${TR_PORT[*]:1}" "${LEG_NQN[*]:1}" 300 ||
+helper watch_start "$LANE_DIR" "$ADDR" "${TR_PORT[*]:1:2}" "${LEG_NQN[*]:1}" 300 ||
 	fail "the controllers' watch did not start"
 WATCH_STARTED=1
 out=$(helper tgt_kill "$LANE_DIR" dn "$TGT_BIN") || fail "dnv_tgt was not killed: $out"
@@ -1046,9 +1114,72 @@ signal_level USR2 info debug
 recs=$(round_records dnsmoke-loglevel-back)
 ! grep -q '|DEBUG$' <<< "$recs" || fail "a debug record after SIGUSR2: $recs"
 
+# --- probe -------------------------------------------------------------------
+stage probe "a third disk node whose disk fails its reads: its disk row in error, then OK again"
+# probe_records MSG FROM: the records MSG of dn3's log from line FROM on.
+probe_records() {
+	local log
+	log=$(agent_log 3 "$2")
+	jq -R --arg m "$1" 'fromjson? | select(.msg == $m)' <<< "$log" | jq -s length
+}
+# probe_poll STATUS WHAT: fresh rounds of dn3 until its disk row reads
+# STATUS, within PROBE_TIMEOUT; the last round.
+probe_poll() {
+	local end=$((SECONDS + PROBE_TIMEOUT)) out
+	while :; do
+		out=$(ctl_ok 3 check-dn --fresh --timeout "$FRESH_TIMEOUT")
+		[[ $(jqr "$out" .dn_info.disk_info.status) == "$1" ]] && break
+		((SECONDS < end)) ||
+			fail "$2: dn3's disk row is not $1 within $PROBE_TIMEOUT s: $(jqr "$out" .dn_info.disk_info)"
+		sleep 1
+	done
+	printf '%s\n' "$out"
+}
+helper mkimg "$LANE_DIR/dn3.img" "$DISK_BYTES"
+lane_sudo mkdir -p "$LANE_DIR/store-dn3"
+agent_start 3
+agent_wait 3
+out=$(syncup_dn 3)
+want_ok "$out" "dn3's SyncupDn" .dn_info.disk_info .dn_info.lvstore_info
+STORE_NAME[3]=$(jqr "$out" .dn_info.lvstore_info.res_name)
+DISK_NAME[3]=$(jqr "$out" .dn_info.disk_info.res_name)
+out=$(syncup_dn 3 --formatted)
+want_ok "$out" "dn3's SyncupDn, formatted" .dn_info.disk_info .dn_info.lvstore_info
+# The premise: a read of the whole image probes and reads OK.
+out=$(ctl_ok 3 check-dn --fresh --timeout "$FRESH_TIMEOUT")
+want_ok "$out" "dn3's round before the fault" .dn_info.disk_info .dn_info.lvstore_info
+mark3=$(($(helper lines "${AGENT_LOG[3]}") + 1))
+SHRUNK=1
+size=$(helper shrink "$LANE_DIR/dn3.img" "$SHRUNK_BYTES" "$LANE_DIR/dn3.save") ||
+	fail "dn3's image is not cut: $size"
+want "$size" "$SHRUNK_BYTES" "dn3's image cut"
+out=$(probe_poll RES_STATUS_ERROR "the disk failing its reads")
+details=$(jqr "$out" .dn_info.disk_info.details)
+[[ $details == "probe: "*"the read of block 0 of ${DISK_NAME[3]} failed"* ]] ||
+	fail "dn3's disk row is not the probe's: $details"
+lane_say "dn3's disk row: $details"
+want_ok "$out" "dn3's round with its disk failing reads" .dn_info.lvstore_info
+want "$(jqr "$out" '.agent_reply.code // 0')" 0 "dn3's verdict with its disk failing reads"
+bdev=$(rpc bdev_get_bdevs "{\"name\": \"${DISK_NAME[3]}\"}")
+want "$(jqr "$bdev" '.[0].name')" "${DISK_NAME[3]}" "dn3's disk bdev, kept by the aio module"
+want "$(probe_records "dn disk probe failed" "$mark3")" 1 "dn3's records 'dn disk probe failed'"
+size=$(helper regrow "$LANE_DIR/dn3.img" "$DISK_BYTES" "$LANE_DIR/dn3.save") ||
+	fail "dn3's image is not grown back: $size"
+SHRUNK=0
+want "$size" "$DISK_BYTES" "dn3's image grown back"
+out=$(probe_poll RES_STATUS_OK "the disk reading again")
+want_ok "$out" "dn3's round with its disk reading again" .dn_info.disk_info .dn_info.lvstore_info
+want "$(probe_records "dn disk probe recovered" "$mark3")" 1 "dn3's records 'dn disk probe recovered'"
+want "$(probe_records "dn disk probe failed" "$mark3")" 1 "dn3's records 'dn disk probe failed'"
+log=$(agent_log 3 "$mark3")
+want_no_mutation "$log" "dn3's agent, while its disk failed reads and read again,"
+agent_stop 3 TERM 30
+rpc bdev_lvol_unload_lvstore "{\"lvs_name\": \"${STORE_NAME[3]}\"}" > /dev/null
+rpc bdev_aio_delete "{\"name\": \"${DISK_NAME[3]}\"}" > /dev/null
+
 # --- teardown ----------------------------------------------------------------
 stage teardown "every object of the run goes; dnv_tgt stops cleanly"
-helper disconnect "$ADDR" "${TR_PORT[*]:1}" "${LEG_NQN[*]:1}" ||
+helper disconnect "$ADDR" "${TR_PORT[*]:1:2}" "${LEG_NQN[*]:1}" ||
 	fail "the kernel controllers of this run do not go"
 for i in 1 2; do
 	out=$(syncup_dn "$i" --formatted)

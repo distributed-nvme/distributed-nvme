@@ -33,6 +33,15 @@ const (
 	legFastIoFailTimeoutSec = 0
 )
 
+// connectTimeoutUs is the fabrics_connect_timeout_us of every leg and
+// clone-source attach of the pass: the pool's leg deadline, in
+// microseconds. SPDK's own default differs between its debug build and its
+// other builds, and with no bound a Connect that is never answered keeps a
+// reset from ending (cnagent.md CN10).
+func (p *pass) connectTimeoutUs() uint64 {
+	return uint64(p.req.GetBdevConf().GetLeaseConf().GetDeadlineMs()) * 1000
+}
+
 // The details of the leg rows a reading writes too (rows.go), with the
 // same words, so that a converge's row and a read's row of a leg read
 // alike.
@@ -137,16 +146,18 @@ func (p *pass) attachLeg(l legRef) (bdev string, attached bool) {
 	tr := sides[0].GetNvmeTrConf()
 	_, err := p.tgt.BdevNvmeAttachController(p.ctx,
 		tgt.BdevNvmeAttachControllerParams{
-			Name:                 cname,
-			Trtype:               tr.GetTrType(),
-			Adrfam:               tr.GetAdrFam(),
-			Traddr:               tr.GetTrAddr(),
-			Trsvcid:              tr.GetTrSvcId(),
-			Subnqn:               nqn,
-			Hostnqn:              p.hostNqn(),
-			CtrlrLossTimeoutSec:  tgt.Ptr(int32(legCtrlrLossTimeoutSec)),
-			ReconnectDelaySec:    tgt.Ptr(uint32(legReconnectDelaySec)),
-			FastIoFailTimeoutSec: tgt.Ptr(uint32(legFastIoFailTimeoutSec)),
+			Name:                    cname,
+			Trtype:                  tr.GetTrType(),
+			Adrfam:                  tr.GetAdrFam(),
+			Traddr:                  tr.GetTrAddr(),
+			Trsvcid:                 tr.GetTrSvcId(),
+			Subnqn:                  nqn,
+			Hostnqn:                 p.hostNqn(),
+			Hostaddr:                p.s.hostaddrFor(tr.GetAdrFam()),
+			CtrlrLossTimeoutSec:     tgt.Ptr(int32(legCtrlrLossTimeoutSec)),
+			ReconnectDelaySec:       tgt.Ptr(uint32(legReconnectDelaySec)),
+			FastIoFailTimeoutSec:    tgt.Ptr(uint32(legFastIoFailTimeoutSec)),
+			FabricsConnectTimeoutUs: p.connectTimeoutUs(),
 		})
 	if err != nil {
 		// A call that did not answer may have applied, and a refusal may
@@ -192,6 +203,11 @@ func (p *pass) keepLeg(l legRef, c *tgt.NvmeController, cname, bname,
 	if b == nil {
 		ref.Pending(cname, fmt.Sprintf("no namespace bdev %s (controller %s)",
 			bname, ctrlrStates(c)))
+		p.wait("legbdev/"+idKey(l.leg.GetLegId()), cname,
+			"its namespace bdev "+bname+" is listed", func(rp *pass) bool {
+				b, known := rp.probe.Bdev(bname)
+				return known && b != nil
+			})
 		return ""
 	}
 	switch {
@@ -262,8 +278,13 @@ func ctrlrEnabled(c *tgt.NvmeController) bool {
 // source's); not found counts as done. It waits for the controller to
 // leave the listing (goneBound) and reports whether it is gone.
 func (p *pass) detachCtrlr(name string) bool {
-	err := p.tgt.BdevNvmeDetachController(p.ctx,
-		tgt.BdevNvmeDetachControllerParams{Name: name})
+	return p.detachCtrlrSent(name, p.tgt.BdevNvmeDetachController(p.ctx,
+		tgt.BdevNvmeDetachControllerParams{Name: name}))
+}
+
+// detachCtrlrSent is detachCtrlr once its call answered err: it reports
+// whether the controller left the listing.
+func (p *pass) detachCtrlrSent(name string, err error) bool {
 	if err != nil && !tgt.IsNotFound(err) {
 		slog.WarnContext(p.ctx, "controller not detached",
 			slog.String("ctrlr", name), slog.String("error", err.Error()))

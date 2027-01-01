@@ -2,6 +2,7 @@ package cnagent
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"syscall"
@@ -336,6 +337,40 @@ func TestCtaForcedStartOnce(t *testing.T) {
 	if forces(w.harness) != 0 {
 		t.Fatal("a forced start from an older term's mark")
 	}
+
+	// A refusal that wrote nothing: the attempt is dropped, and the next
+	// converge at the term makes it again.
+	w.admit(9)
+	w.deleteMirrors(n.data)
+	w.fake.AddFault(tgtfake.Fault{Method: tgt.MethodDnvMirrorStart,
+		Match: tgtfake.ParamIs("force", true), Times: 1, Code: -int(syscall.ESTALE),
+		Message: "nothing written: start refused: a forced start needs a fresh term"})
+	w.fake.ResetCalls()
+	ctaSyncup(t, w.harness, ctaForced(9, 9, 9))
+	if forces(w.harness) != 1 || w.pass().made.ForcedTried(testDataGrp, 9) {
+		t.Fatalf("%d forced starts, the attempt kept %v", forces(w.harness),
+			w.pass().made.ForcedTried(testDataGrp, 9))
+	}
+	w.fake.ResetCalls()
+	ctaSyncup(t, w.harness, ctaForced(10, 9, 9))
+	if forces(w.harness) != 1 || !w.pass().made.ForcedActed(testDataGrp, 9) {
+		t.Fatalf("%d forced starts after a refusal that wrote nothing",
+			forces(w.harness))
+	}
+
+	// A refusal after a write: the attempt is kept, never a second one.
+	w.admit(10)
+	w.deleteMirrors(n.data)
+	w.fake.AddFault(tgtfake.Fault{Method: tgt.MethodDnvMirrorStart,
+		Match: tgtfake.ParamIs("force", true), Times: 1, Code: -int(syscall.EIO),
+		Message: "start failed: the start superblock could not be written to leg x"})
+	w.fake.ResetCalls()
+	ctaSyncup(t, w.harness, ctaForced(11, 10, 10))
+	ctaSyncup(t, w.harness, ctaForced(12, 10, 10))
+	if forces(w.harness) != 1 || !w.pass().made.ForcedTried(testDataGrp, 10) {
+		t.Fatalf("%d forced starts after a refusal that may have written",
+			forces(w.harness))
+	}
 }
 
 // The lineage hold: a re-add refused because another start wrote the leg
@@ -546,7 +581,9 @@ func TestCtaInspectGrpDryRun(t *testing.T) {
 	n := ctaNamesOf()
 	lg := common.NewNameFmt("").LeaseGroupName(testCluster, testSp)
 	w := ctaNew(t, 5)
-	ctaUp(t, w.harness, fenceAll(cntlrReq(2, 5, true)))
+	// The pool's revision is past the term 6 the test starts a leg at: the
+	// mirror's dry run judges at a term above it.
+	ctaUp(t, w.harness, fenceAll(cntlrReq(7, 5, true)))
 	inspect := func(leg uint64, over ...pb.ForcedStartOverride) *pb.InspectGrpReply {
 		t.Helper()
 		r, err := w.s.InspectGrp(w.ctx, &pb.InspectGrpRequest{
@@ -817,6 +854,172 @@ func TestCtaStrayLegSlotRemoved(t *testing.T) {
 	}
 }
 
+// The slot of a member that left the request with its bdev gone, as after
+// a forced cancel of a migration (cnagent.md CN43): a two-leg mirror takes a
+// third leg by an add with wipe, whose fill makes it a healthy member, and
+// the leg is failed, out in the durable superblock; the CN's dnv_tgt
+// restarts, and the next request names the first two members only. The
+// start from those two sets the third slot from their superblock, out, with
+// the leg's UUID and no bdev, and the converge removes it by that UUID,
+// leaving two used slots, its leg_remove record naming no leg. A remove
+// that gets no answer leaves the slot, the next read names it, and the
+// converge the worker then sends removes it. While the leg is still healthy
+// at the restart the start is refused for the missing healthy leg and
+// nothing is removed; while it still fills, the superblocks hold its slot
+// empty, the start holds two slots, and nothing is removed.
+func TestCtaForcedCancelSlotRemoved(t *testing.T) {
+	const term = 5
+	n := ctaNamesOf()
+	// third builds the stack with the third leg 0x25 added by hand to the
+	// data mirror, as a migration's replace adds it, through the state:
+	// "filling", "healthy" (its fill ended) or "out" (failed once healthy);
+	// it returns the slot's UUID, then loses the stack to a restart of the
+	// CN's dnv_tgt, the DN admitting the next term.
+	third := func(t *testing.T, state string) (*legsWorld, string) {
+		w := ctaNew(t, term, 0x25)
+		ctaUp(t, w.harness, fenceAll(cntlrReq(2, term, true)))
+		p := w.pass()
+		if _, err := w.client.BdevNvmeAttachController(w.ctx,
+			tgt.BdevNvmeAttachControllerParams{Name: p.legCtrl(0x25),
+				Trtype: "tcp", Adrfam: "ipv4", Traddr: "127.0.0.1",
+				Trsvcid: "4421", Subnqn: legsNqn(0x25),
+				Hostnqn: legsHost(term)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.client.DnvMirrorAddLeg(w.ctx, tgt.DnvMirrorAddLegParams{
+			Name: n.data, Bdev: legsBdev(0x25), Wipe: true}); err != nil {
+			t.Fatal(err)
+		}
+		if state != tgt.LegFilling {
+			w.giveBitmap(n.data)
+		}
+		want := tgt.LegHealthy
+		if state == tgt.LegFilling {
+			want = tgt.LegFilling
+		}
+		if s := mirrorsSlotOf(w.status(n.data), 0x25); s == nil ||
+			s.State != want {
+			t.Fatalf("the third leg before the restart: %+v, want %s", s,
+				want)
+		}
+		if state == tgt.LegOut {
+			if err := w.fake.FailMirrorLeg(n.data, legsBdev(0x25)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		uuid := mirrorsSlotOf(w.status(n.data), 0x25).UUID
+		if uuid == "" {
+			t.Fatal("the third leg's slot carries no UUID")
+		}
+		ctaLoseStack(t, w, term+1)
+		return w, uuid
+	}
+	req := func(rev uint64) *pb.SyncupCntlrRequest {
+		return ctaRecorded(fenceAll(cntlrReq(rev, term+1, true)))
+	}
+	used := func(st *tgt.MirrorStatus) int {
+		if st == nil {
+			return 0
+		}
+		return usedSlots(st)
+	}
+
+	t.Run("out: removed by its UUID", func(t *testing.T) {
+		w, uuid := third(t, tgt.LegOut)
+		tl := tbCaptureTimeline(t)
+		ctaSyncup(t, w.harness, req(3))
+		if s := ctaCalls(t, w.harness, tgt.MethodDnvMirrorStart,
+			map[string]any{"name": n.data}); len(s) == 0 {
+			t.Fatal("no start of the data mirror")
+		}
+		if c := ctaCalls(t, w.harness, tgt.MethodDnvMirrorRemoveLeg,
+			map[string]any{"name": n.data}); len(c) != 1 ||
+			c[0]["leg"] != uuid {
+			t.Fatalf("removes %v, want one of %s: %v", c, uuid,
+				ctaMuts(w.harness))
+		}
+		if st := w.status(n.data); used(st) != 2 {
+			t.Fatalf("%d used slots, want 2: %+v", used(st), st.Legs)
+		}
+		// The slot holds no leg of the pool: its record names it by its
+		// UUID and names no leg.
+		evs := tl.events("leg_remove", testSp)
+		if len(evs) != 1 || evs[0]["ref"] != uuid {
+			t.Fatalf("leg_remove records %v, want one of ref %s", evs, uuid)
+		}
+		if leg, ok := evs[0]["leg"]; ok {
+			t.Errorf("the leg_remove record of slot %s names leg %v", uuid,
+				leg)
+		}
+	})
+
+	t.Run("out, the remove unanswered: the read names it", func(t *testing.T) {
+		w, uuid := third(t, tgt.LegOut)
+		w.fake.AddFault(tgtfake.Fault{Method: tgt.MethodDnvMirrorRemoveLeg,
+			Times: 1, Code: -int(syscall.EIO), NoAnswer: true})
+		ctaSyncup(t, w.harness, req(3))
+		st := w.status(n.data)
+		if used(st) != 3 {
+			t.Fatalf("%d used slots after an unanswered remove, want 3: %+v",
+				used(st), st.Legs)
+		}
+		slot := -1
+		for _, s := range st.Legs {
+			if strings.EqualFold(s.UUID, uuid) {
+				slot = s.Slot
+			}
+		}
+		if slot < 0 {
+			t.Fatalf("no slot carries %s: %+v", uuid, st.Legs)
+		}
+		_, verdict := ctaRead(t, w.harness)
+		want := fmt.Sprintf("slot %d of group %d: the next converge "+
+			"removes its slot", slot, testDataGrp)
+		if verdict.GetCode() == 0 ||
+			!strings.Contains(verdict.GetDetails(), want) {
+			t.Fatalf("the read's verdict %v, want a code naming %q",
+				verdict, want)
+		}
+		w.fake.ResetCalls()
+		ctaSyncup(t, w.harness, req(4))
+		if c := ctaCalls(t, w.harness, tgt.MethodDnvMirrorRemoveLeg,
+			map[string]any{"name": n.data, "leg": uuid}); len(c) != 1 {
+			t.Fatalf("removes %v: %v", c, ctaMuts(w.harness))
+		}
+		if st := w.status(n.data); used(st) != 2 {
+			t.Fatalf("%d used slots, want 2: %+v", used(st), st.Legs)
+		}
+	})
+
+	t.Run("still healthy: the start waits, nothing removed", func(t *testing.T) {
+		w, _ := third(t, tgt.LegHealthy)
+		r := ctaSyncup(t, w.harness, req(3))
+		row := r.GetCntlrInfo().GetGrpIdToMirror()[testDataGrp]
+		ctaStatus(t, "data mirror", row, pb.ResStatus_RES_STATUS_PENDING,
+			pb.ResReason_RES_REASON_NONE)
+		if !strings.Contains(row.GetDetails(), "healthy legs missing") {
+			t.Fatalf("data mirror row %v", row)
+		}
+		if c := ctaCalls(t, w.harness, tgt.MethodDnvMirrorRemoveLeg,
+			nil); len(c) != 0 {
+			t.Fatalf("removes %v", c)
+		}
+	})
+
+	t.Run("still filling: two slots, nothing removed", func(t *testing.T) {
+		w, _ := third(t, tgt.LegFilling)
+		ctaSyncup(t, w.harness, req(3))
+		if c := ctaCalls(t, w.harness, tgt.MethodDnvMirrorRemoveLeg,
+			nil); len(c) != 0 {
+			t.Fatalf("removes %v", c)
+		}
+		st := w.status(n.data)
+		if st == nil || st.State != tgt.MirrorRunning || used(st) != 2 {
+			t.Fatalf("the data mirror after the start: %+v", st)
+		}
+	})
+}
+
 // The record and the made file outrank the superblocks: a group either
 // says created is started, never created, even where its legs look like a
 // create that never completed (generation 1 on one leg, none on the
@@ -859,4 +1062,97 @@ func TestCtaRecordOutranksTheSuperblocks(t *testing.T) {
 				pb.ResStatus_RES_STATUS_ERROR, pb.ResReason_RES_REASON_NONE)
 		})
 	}
+}
+
+// A leg the lineage rule holds with a forced-start record waits for a
+// person's confirmation in the request, which brings its own converge: a
+// read does not name its re-add (the read is clean and reports the leg in
+// held_leg_list). A leg held because its superblock could not be read is
+// named each round: only the converge's read of it tells whether it still
+// is. A hold whose record the request confirms, left standing by a converge
+// whose re-add answered busy, is named, and the re-send wipes and adds the
+// leg.
+func TestLegVerdictSkipsALegHeldForAPerson(t *testing.T) {
+	n := ctaNamesOf()
+	lg := common.NewNameFmt("").LeaseGroupName(testCluster, testSp)
+	hold := func(t *testing.T, unreadable bool) *legsWorld {
+		t.Helper()
+		w := ctaNew(t, 5)
+		ctaUp(t, w.harness, fenceAll(cntlrReq(2, 5, true)))
+		w.deleteMirrors(n.data)
+		if _, err := w.client.DnvMirrorStart(context.Background(),
+			tgt.DnvMirrorStartParams{Name: n.data, Legs: []string{legsBdev(0x24)},
+				Term: 6, LeaseGroup: lg, Force: true}); err != nil {
+			t.Fatal(err)
+		}
+		w.deleteMirrors(n.data)
+		w.fake.AddFault(tgtfake.Fault{Method: tgt.MethodDnvMirrorReaddLeg,
+			Match: tgtfake.ParamIs("bdev", legsBdev(0x24)), Code: -int(syscall.ESTALE),
+			Message: "bdev holds a superblock not older than the mirror's"})
+		if unreadable {
+			w.fake.AddFault(tgtfake.Fault{Method: tgt.MethodDnvMirrorReadSuperblock,
+				Match: tgtfake.ParamIs("bdev", legsBdev(0x24)), Code: -int(syscall.EIO)})
+		}
+		w.admit(7)
+		r := ctaSyncup(t, w.harness, ctaForced(3, 7, 7))
+		ctaStatus(t, "held leg", legRow(r.GetCntlrInfo(), 0x24),
+			pb.ResStatus_RES_STATUS_PENDING, pb.ResReason_RES_REASON_LINEAGE_HELD)
+		return w
+	}
+	t.Run("a forced-start record", func(t *testing.T) {
+		w := hold(t, false)
+		for range 3 {
+			info, v := ctaRead(t, w.harness)
+			if v.GetCode() != 0 {
+				t.Fatalf("a read of a leg held for a person: %v", v)
+			}
+			if hl := info.GetHeldLegList(); len(hl) != 1 || hl[0].GetLegId() != 0x24 {
+				t.Fatalf("held legs %v", hl)
+			}
+		}
+	})
+	t.Run("a superblock not read", func(t *testing.T) {
+		w := hold(t, true)
+		_, v := ctaRead(t, w.harness)
+		if v.GetCode() != common.ReplyCodeLeftover ||
+			!strings.Contains(v.GetDetails(), "leg "+idKey(0x24)) {
+			t.Fatalf("a read of a leg held for an unread superblock: %v", v)
+		}
+	})
+	t.Run("a confirmed record whose re-add answered busy", func(t *testing.T) {
+		w := hold(t, false)
+		info, _ := ctaRead(t, w.harness)
+		rec := info.GetHeldLegList()[0]
+		req := ctaForced(4, 7, 7)
+		mirrorsGrp(req, testDataGrp).LineageOkList = []*pb.LineageOk{{LegId: 0x24,
+			ForcedTerm: rec.GetForcedTerm(), ForcedGeneration: rec.GetForcedGeneration(),
+			Revision: 4}}
+		w.fake.ClearFaults()
+		w.fake.AddFault(tgtfake.Fault{Method: tgt.MethodDnvMirrorReaddLeg,
+			Match: tgtfake.ParamIs("bdev", legsBdev(0x24)), Times: 1,
+			Code: -int(syscall.EBUSY)})
+		w.fake.AddFault(tgtfake.Fault{Method: tgt.MethodDnvMirrorReaddLeg,
+			Match: tgtfake.ParamIs("bdev", legsBdev(0x24)), Code: -int(syscall.ESTALE),
+			Message: "bdev holds a superblock not older than the mirror's"})
+		ctaSyncup(t, w.harness, req)
+		// The confirming converge's re-add answered busy: the hold stands,
+		// and the read names the re-add the next converge makes.
+		info, v := ctaRead(t, w.harness)
+		if hl := info.GetHeldLegList(); len(hl) != 1 || hl[0].GetLegId() != 0x24 {
+			t.Fatalf("held legs %v after a busy re-add", hl)
+		}
+		if v.GetCode() != common.ReplyCodeLeftover ||
+			!strings.Contains(v.GetDetails(), "leg "+idKey(0x24)) {
+			t.Fatalf("a read of a held leg whose record the request confirms: %v", v)
+		}
+		w.fake.ResetCalls()
+		r := ctaSyncup(t, w.harness, req)
+		if len(ctaCalls(t, w.harness, tgt.MethodDnvMirrorAddLeg,
+			map[string]any{"bdev": legsBdev(0x24), "wipe": true})) != 1 {
+			t.Fatalf("the re-send did not wipe and add the leg: %v", ctaMuts(w.harness))
+		}
+		if hl := r.GetCntlrInfo().GetHeldLegList(); len(hl) != 0 {
+			t.Fatalf("held legs %v after the re-send", hl)
+		}
+	})
 }

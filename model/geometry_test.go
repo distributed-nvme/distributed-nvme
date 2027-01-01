@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/distributed-nvme/distributed-nvme/common"
@@ -97,6 +98,68 @@ func TestSliceGeometryOf(t *testing.T) {
 	}
 	if got, err := SliceGeometryOf(1, geoGiB, small); err == nil {
 		t.Errorf("a cluster of %d bytes was accepted: %+v", geoPage/2, got)
+	}
+	// 255 data groups of 2^15 extents of 1 GiB, each 2^45 bytes less 8 MiB,
+	// are more 1 MiB clusters than a store counts (common.CheckStoreClusters).
+	if got, err := SliceGeometryOf(1<<15, geoGiB, bdev(255, 10)); err == nil {
+		t.Errorf("a store above its cluster limit was accepted: %+v", got)
+	} else if !strings.Contains(err.Error(), "store's limit of 4294967295") {
+		t.Errorf("a store above its cluster limit: %v does not name the "+
+			"limit", err)
+	}
+}
+
+// TestPoolVolumeCeiling: the largest volume a pool can hold is its slice
+// count times its max_data_groups times the first data group's data size,
+// saturating; a slice with no data group gives none.
+func TestPoolVolumeCeiling(t *testing.T) {
+	pool := func(sliceCnt int, groups uint32) *pb.SpConf {
+		conf := &pb.SpConf{BdevConf: testBdevConf(2)}
+		conf.BdevConf.StoreConf.MaxDataGroups = groups
+		for i := 0; i < sliceCnt; i++ {
+			conf.SliceIdList = append(conf.SliceIdList, uint64(100+i))
+		}
+		return conf
+	}
+	slice := func(dataSizes ...uint64) *pb.Slice {
+		s := &pb.Slice{}
+		for _, size := range dataSizes {
+			s.DataGrpList = append(s.DataGrpList,
+				&pb.Group{ExtCnt: 2, DataSize: size})
+		}
+		return s
+	}
+	const dataSize = 2*geoGiB - 8*geoMiB
+	for _, tc := range []struct {
+		name         string
+		conf         *pb.SpConf
+		slice        *pb.Slice
+		want, wantDS uint64
+		wantOk       bool
+	}{
+		{"one slice, four groups", pool(1, 4), slice(dataSize),
+			4 * dataSize, dataSize, true},
+		{"two slices, four groups", pool(2, 4), slice(dataSize),
+			8 * dataSize, dataSize, true},
+		{"one group at most", pool(1, 1), slice(dataSize),
+			dataSize, dataSize, true},
+		// A grown slice: the first data group's size stands for every
+		// group, whatever the newest one says.
+		{"grown slice", pool(1, 4), slice(dataSize, 3*dataSize),
+			4 * dataSize, dataSize, true},
+		{"32 slices, 255 groups of the largest size", pool(32, 255),
+			slice(^uint64(0)), ^uint64(0), ^uint64(0), true},
+		{"32 slices, 255 groups of 2^54 bytes", pool(32, 255),
+			slice(1 << 54), ^uint64(0), 1 << 54, true},
+		{"no data group", pool(1, 4), slice(), 0, 0, false},
+		{"a data group of no size", pool(1, 4), slice(0), 0, 0, false},
+		{"no slice record", pool(1, 4), nil, 0, 0, false},
+	} {
+		got, ds, ok := PoolVolumeCeiling(tc.conf, tc.slice)
+		if got != tc.want || ds != tc.wantDS || ok != tc.wantOk {
+			t.Errorf("%s: PoolVolumeCeiling = %d, %d, %v; want %d, %d, %v",
+				tc.name, got, ds, ok, tc.want, tc.wantDS, tc.wantOk)
+		}
 	}
 }
 

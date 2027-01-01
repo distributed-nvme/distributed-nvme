@@ -39,6 +39,7 @@ import (
 // everywhere else in this package.
 const (
 	opLatchCopiedClone  = "LatchCopiedClone"
+	opSetCloneParented  = "SetCloneParented"
 	opDrainCloneBm      = "DrainCloneBm"
 	opFinishCloneDelete = "FinishCloneDelete"
 )
@@ -57,13 +58,19 @@ const (
 // The resume rides the latch: the clone record is the only record of why the
 // destination's namespaces were suspended (architecture.md, Transfer + clone
 // = cross-SP live migration), and setting `deleting` in the same transaction
-// makes the resume and the clone's exclusion from every cntlr's request
-// (CLD5) arrive in one SpRev bump, hence one syncup. Only the subsystems that
-// change are written back. A listed nqn whose Subsystem key is gone is
-// refused: the pool has lost an invariant key (architecture.md, Key table),
-// and a half-resumed pool is worse than a refusal the caller can repeat,
-// since a namespace left suspended with no clone to explain it never resumes
-// on its own.
+// makes the resume and the clone's `deleting` flag in every cntlr's request
+// (CLD5) arrive in one SpRev bump, hence one syncup. From then on the clone
+// unparks nothing: the requests carry it until the drain removes its record,
+// once the primary has reported its volume detached, or until that volume is
+// deleted (CLD5, CLD14), but a deleting clone with auto_resume keeps no
+// namespace out of the park, in the cn agent's rule, nsParked
+// (agent/cnagent/hostside.go), as in the gateway's restore check, nsParked
+// (gateway/restorecheck.go); the resume staged here is what serves its
+// destination's namespaces. Only the subsystems that change are written
+// back. A listed nqn whose Subsystem key is gone is refused: the pool has
+// lost an invariant key (architecture.md, Key table), and a half-resumed
+// pool is worse than a refusal the caller can repeat, since a namespace left
+// suspended with no clone to explain it never resumes on its own.
 func LatchClone(
 	s etcdutil.STM,
 	op string,
@@ -171,6 +178,70 @@ func LatchCopiedClone(
 	return latched, revision, nil
 }
 
+// SetCloneParented is the worker's record that a clone's copy started
+// (dnv-worker.md CLD15): one STM that loads the SpConf and the Clone and sets
+// the clone's `parented`, once the primary's report shows every slice's lvol
+// of the destination an esnap clone of the clone's source
+// (CntlrInfo.CloneInfo.parented). It returns whether it wrote and the SpRev
+// revision its STM committed.
+//
+// It refuses as LatchCopiedClone refuses: an SP that is gone, whose sp_id
+// changed or that is deleting, and a Clone that is gone or whose clone_id
+// changed, since the report proved the start of that clone id alone. A Clone
+// that is already `parented`, or that is `deleting`, is no refusal: the STM
+// writes and bumps nothing and reports false. The flag is never cleared: a
+// slice of a `parented` clone that lists no external snapshot is a detached
+// one, and the primary sets no parent again on it (cnagent.md CN18).
+func SetCloneParented(
+	ctx context.Context,
+	cli *etcdutil.Client,
+	cid uint64,
+	spId uint64,
+	spName string,
+	cloneName string,
+	cloneId uint64,
+) (bool, uint64, error) {
+	wrote := false
+	var revision uint64
+	err := cli.RunSTM(ctx, func(s etcdutil.STM) error {
+		wrote, revision = false, 0
+		conf := &pb.SpConf{}
+		if !s.Get(SpConfKey(cid, spName), conf) {
+			return fail(opSetCloneParented, "sp not found")
+		}
+		if conf.GetSpId() != spId {
+			return fail(opSetCloneParented, "sp id changed")
+		}
+		if conf.GetDeleting() {
+			return fail(opSetCloneParented, "sp deleting")
+		}
+		key := CloneKey(cid, spId, cloneName)
+		clone := &pb.Clone{}
+		if !s.Get(key, clone) {
+			return fail(opSetCloneParented, "clone not found")
+		}
+		if clone.GetCloneId() != cloneId {
+			return fail(opSetCloneParented, "clone id changed")
+		}
+		if clone.GetDeleting() || clone.GetParented() {
+			return nil
+		}
+		clone.Parented = true
+		s.Put(key, clone)
+		rev, err := bumpSpRevTo(
+			s, opSetCloneParented, conf.GetShardCode(), cid, spId)
+		if err != nil {
+			return err
+		}
+		wrote, revision = true, rev
+		return nil
+	})
+	if err != nil {
+		return false, 0, err
+	}
+	return wrote, revision, nil
+}
+
 // loadCloneForOp is CLD2: SPD2's load-and-refuse shape applied to a clone, and
 // inverted exactly as it is there. Normal clone RPCs (CLD1) require the flag
 // CLEAR; drain ops require it SET.
@@ -236,10 +307,10 @@ func loadCloneForOp(
 // would both cost an op and invent a second copy of the truth.
 //
 // It neither reads nor bumps SpRev (CLD8). A batch changes nothing a side or a
-// cntlr is sent — the latch took the clone, with its chunks, out of every
-// cntlr's request (CLD5), and no side's request carries a clone's chunks — so
-// a bump would only re-send the SP's whole desired state to every side and
-// every cntlr once per batch. Nor does the pool's existence need a
+// cntlr is sent — no request carries a clone's chunks, and the latch took the
+// clone out of the primary's chunk-push plans (CLD5) — so a bump would only
+// re-send the SP's whole desired state to every side and every cntlr once per
+// batch. Nor does the pool's existence need a
 // revision read: the SpConf load refuses a pool that is gone (CLD2), and the
 // sp drain deletes the SpConf and the SpRev key in one transaction (SPD12).
 // The pool's revision therefore moves once for the latch and once for the
@@ -247,9 +318,10 @@ func loadCloneForOp(
 //
 // Physical effect: none (CLD8). The CN drops its local chunk files in its
 // sweep (architecture.md, Teardown by sweep) once the clone has left the
-// cntlr's request, which the latch's fan-out does (CLD5); agents never read
-// etcd; and a push of the clone that finds a chunk key a batch deleted ends
-// there, harmlessly (CLD5). So the batch is pure bookkeeping removal.
+// cntlr's request, which the final STM's fan-out does (CLD5, CLD9); agents
+// never read etcd; and a push of the clone that finds a chunk key a batch
+// deleted ends there, harmlessly (CLD5). So the batch is pure bookkeeping
+// removal.
 func DrainCloneBm(
 	ctx context.Context,
 	cli *etcdutil.Client,

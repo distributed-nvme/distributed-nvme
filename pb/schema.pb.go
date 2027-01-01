@@ -246,9 +246,16 @@ const (
 	// the worker's settle reads such a row as built (dnv-worker.md HL2).
 	ResReason_RES_REASON_SP_LEVEL ResReason = 3
 	// This node does not read a clone's source as ready: the cn agent sets
-	// it on the clone's RES_STATUS_MISSING rows from its own reading of the
-	// source. It names this node's reading, not a fault proven on the
-	// source's own node. The worker's settle reads such a row as built.
+	// it, from its own reading of the source, on every row that waits on
+	// that source, whatever its status: the clone's source row
+	// (RES_STATUS_MISSING), the clone's lvol rows (RES_STATUS_PENDING), its
+	// volume's stripe row (RES_STATUS_MISSING), the gate rows of the
+	// namespaces and of the transfers over that volume (RES_STATUS_PENDING),
+	// and the lvol, stripe and gate rows (RES_STATUS_PENDING) of a snapshot
+	// volume whose take waits for that clone's detach. It names this node's
+	// reading, not a fault proven on the source's own node. The worker's
+	// settle reads such a row as built (dnv-worker.md HL2); no verdict names
+	// the reason.
 	ResReason_RES_REASON_SOURCE_FAULT ResReason = 4
 	// The object is there and differs from what the desired state wants in a
 	// way a converge rewrites and that leaves no primary without its
@@ -278,9 +285,13 @@ const (
 	// lvol that is not an empty plain lvol: the agent does not adopt it.
 	// Set on the RES_STATUS_ERROR lvol row.
 	ResReason_RES_REASON_VOLUME_NOT_ADOPTED ResReason = 16
-	// A slice whose store the record says is created and whose load fails:
-	// the agent never creates a store over it. Set on the RES_STATUS_ERROR
-	// store row, its details the load's error.
+	// A slice whose store the record says is created and whose base holds no
+	// valid store (the load answered EILSEQ, ENXIO or EINVAL) or a store of
+	// another name: the agent never creates a store over it, and its verdict
+	// does not name the row. Set on the RES_STATUS_ERROR store row, its
+	// details the load's error. A load refused for any other cause, or not
+	// answered, is a store row RES_STATUS_ERROR with no reason, which the
+	// verdict names.
 	ResReason_RES_REASON_STORE_LOAD_FAILED ResReason = 17
 	// A store with no free cluster: writes that allocate fail with Capacity
 	// Exceeded. Set on the store's row, which reads RES_STATUS_OK.
@@ -301,6 +312,19 @@ const (
 	// higher term comes. Set on the cntlr's RES_STATUS_ERROR rows; the
 	// failover moves the pool (dnv-worker.md AR5).
 	ResReason_RES_REASON_DATA_PLANE_RESTARTED ResReason = 22
+	// A mirror's start waits: every attached leg's superblock is older than
+	// the group's last forced start. Set on the mirror's RES_STATUS_PENDING
+	// row.
+	ResReason_RES_REASON_BELOW_FORCED_TERM ResReason = 23
+	// A created volume's lvol is an esnap clone that opened without its
+	// source, and no clone of the request names the volume: it has no bdev
+	// and is never detached. Set on the RES_STATUS_ERROR lvol row.
+	ResReason_RES_REASON_VOLUME_DEGRADED ResReason = 24
+	// A clone the primary does not start: its destination holds data, or its
+	// source's size differs from its volume's. Set on the RES_STATUS_ERROR
+	// clone source row; every primary reads the same, so the worker moves no
+	// role for it.
+	ResReason_RES_REASON_CLONE_REFUSED ResReason = 25
 )
 
 // Enum value maps for ResReason.
@@ -320,6 +344,9 @@ var (
 		20: "RES_REASON_LEASE_LOST",
 		21: "RES_REASON_LINEAGE_HELD",
 		22: "RES_REASON_DATA_PLANE_RESTARTED",
+		23: "RES_REASON_BELOW_FORCED_TERM",
+		24: "RES_REASON_VOLUME_DEGRADED",
+		25: "RES_REASON_CLONE_REFUSED",
 	}
 	ResReason_value = map[string]int32{
 		"RES_REASON_NONE":                 0,
@@ -336,6 +363,9 @@ var (
 		"RES_REASON_LEASE_LOST":           20,
 		"RES_REASON_LINEAGE_HELD":         21,
 		"RES_REASON_DATA_PLANE_RESTARTED": 22,
+		"RES_REASON_BELOW_FORCED_TERM":    23,
+		"RES_REASON_VOLUME_DEGRADED":      24,
+		"RES_REASON_CLONE_REFUSED":        25,
 	}
 )
 
@@ -1044,22 +1074,31 @@ const (
 	StatusKind_STATUS_KIND_ROW StatusKind = 6
 	// A health epoch the worker set.
 	StatusKind_STATUS_KIND_HEALTH StatusKind = 7
-	// A group's reading or mark: a mirror not whole, a leg the lineage rule
-	// holds, the operator in charge, a forced-start mark, a scrub that
-	// found mismatches.
+	// A group's reading or mark: a mirror not whole, a start that waits for
+	// a leg of the group's last forced start, a fill stopped for want of a
+	// readable source, a leg the lineage rule holds, the operator in charge,
+	// a forced-start mark, a scrub that found mismatches.
 	StatusKind_STATUS_KIND_GROUP StatusKind = 8
 	// An open repair.
 	StatusKind_STATUS_KIND_REPAIR StatusKind = 9
 	// A migration that waits for its finish, whose copy fails, or whose
 	// primary gives no reading of its copy.
 	StatusKind_STATUS_KIND_MIGRATION StatusKind = 10
-	// A clone being deleted or waiting for its source.
+	// A clone being deleted, one its primary does not start
+	// (RES_REASON_CLONE_REFUSED), or one waiting for its source.
 	StatusKind_STATUS_KIND_CLONE StatusKind = 11
 	// A worker role with no registration, or a registration not refreshed
 	// by the gateway's clock.
 	StatusKind_STATUS_KIND_WORKER StatusKind = 13
 	// The rows a pool's cap left out: how many, and where to read them.
 	StatusKind_STATUS_KIND_MORE StatusKind = 14
+	// An enabled standby with no health epoch whose latest report lists every
+	// leg of a group unreached (CntlrInfo.unreached_leg_id_list), or more
+	// unreached legs than another candidate's: it reaches no leg of a group,
+	// or fewer legs than another candidate, and the failover passes over it
+	// while another candidate stands, once two of its reports in a row read
+	// so (dnv-worker.md AR5).
+	StatusKind_STATUS_KIND_STANDBY StatusKind = 15
 )
 
 // Enum value maps for StatusKind.
@@ -1079,6 +1118,7 @@ var (
 		11: "STATUS_KIND_CLONE",
 		13: "STATUS_KIND_WORKER",
 		14: "STATUS_KIND_MORE",
+		15: "STATUS_KIND_STANDBY",
 	}
 	StatusKind_value = map[string]int32{
 		"STATUS_KIND_NONE":        0,
@@ -1095,6 +1135,7 @@ var (
 		"STATUS_KIND_CLONE":       11,
 		"STATUS_KIND_WORKER":      13,
 		"STATUS_KIND_MORE":        14,
+		"STATUS_KIND_STANDBY":     15,
 	}
 )
 
@@ -1595,7 +1636,8 @@ type BdevIoStat struct {
 	CopyLatencyTicks     uint64 `protobuf:"varint,21,opt,name=copy_latency_ticks,json=copyLatencyTicks,proto3" json:"copy_latency_ticks,omitempty"`
 	MaxCopyLatencyTicks  uint64 `protobuf:"varint,22,opt,name=max_copy_latency_ticks,json=maxCopyLatencyTicks,proto3" json:"max_copy_latency_ticks,omitempty"`
 	MinCopyLatencyTicks  uint64 `protobuf:"varint,23,opt,name=min_copy_latency_ticks,json=minCopyLatencyTicks,proto3" json:"min_copy_latency_ticks,omitempty"`
-	// The failed IOs by SPDK's status name, where dnv_tgt counts them.
+	// The failed IOs by SPDK's status name; a status with no failed IO has
+	// no entry.
 	IoError       map[string]uint32 `protobuf:"bytes,24,rep,name=io_error,json=ioError,proto3" json:"io_error,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2983,10 +3025,12 @@ type Group struct {
 	RepName string `protobuf:"bytes,7,opt,name=rep_name,json=repName,proto3" json:"rep_name,omitempty"`
 	// An operator's forced start of the group's mirror, unset while none
 	// stands: ForceStartGroup writes it, in the transaction that gives the
-	// pool's primary a new term, and withdraws it on a cancel; the sp worker
-	// clears it once the primary reports the mirror running at a term at or
-	// past the mark's revision. The primary acts on it only when its
-	// revision is the request's term, once per (group, term).
+	// pool's primary a new term, withdraws it on a cancel, and carries every
+	// other standing mark of the pool to the new term; the sp worker clears
+	// it once the primary reports that it force-started the group at the
+	// mark's revision (CntlrInfo.grp_id_to_forced_term). The primary acts on
+	// it only when its revision is the request's term, once per (group,
+	// term) unless the mirror's refusal wrote nothing.
 	ForcedStart *ForcedStart `protobuf:"bytes,9,opt,name=forced_start,json=forcedStart,proto3" json:"forced_start,omitempty"`
 	// The operator's take-over of the group from the sp worker, false while
 	// none stands: UpdateGroupOperatorInCharge sets and clears it, and while
@@ -3015,6 +3059,12 @@ type Group struct {
 	// adds it back with wipe when the leg's superblock carries the confirmed
 	// forced-start record, and holds it otherwise.
 	LineageOkList []*LineageOk `protobuf:"bytes,16,rep,name=lineage_ok_list,json=lineageOkList,proto3" json:"lineage_ok_list,omitempty"`
+	// The term of the group's last forced start that acted, zero for a group
+	// never started by force: the sp worker raises it from the primary's
+	// report (CntlrInfo.grp_id_to_forced_term), and nothing lowers it; the
+	// primary refuses an ordinary start whose newest superblock is of an
+	// older term.
+	ForcedTerm    uint64 `protobuf:"varint,17,opt,name=forced_term,json=forcedTerm,proto3" json:"forced_term,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3126,6 +3176,13 @@ func (x *Group) GetLineageOkList() []*LineageOk {
 	return nil
 }
 
+func (x *Group) GetForcedTerm() uint64 {
+	if x != nil {
+		return x.ForcedTerm
+	}
+	return 0
+}
+
 // The schedule of one group's scrub (Group.scrub; dnv-worker.md AR16).
 type ScrubSchedule struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -3210,7 +3267,8 @@ func (x *ScrubSchedule) GetBoundEpoch() uint64 {
 
 // The mark of a forced start (Group.forced_start): the legs the primary
 // starts the group's mirror from with force, the SpRev revision the write of
-// the mark committed, which is the pool's new term, and the refusals the
+// the mark committed, or that of a later ForceStartGroup of the pool that
+// carried the mark, which is the pool's new term, and the refusals the
 // operator chose to pass. The start is given leg_id and every leg of
 // extra_leg_id_list, each a leg of the group's leg_list or the new leg of
 // its open repair or migration, each named once; the mirror keeps healthy
@@ -3597,7 +3655,9 @@ type DataPlaneInfo struct {
 	Version    string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
 	ApiVersion uint32                 `protobuf:"varint,2,opt,name=api_version,json=apiVersion,proto3" json:"api_version,omitempty"`
 	// A UUID made at each start of the process.
-	Instance      string `protobuf:"bytes,3,opt,name=instance,proto3" json:"instance,omitempty"`
+	Instance string `protobuf:"bytes,3,opt,name=instance,proto3" json:"instance,omitempty"`
+	// The build of the process: product or test.
+	Build         string `protobuf:"bytes,4,opt,name=build,proto3" json:"build,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3649,6 +3709,13 @@ func (x *DataPlaneInfo) GetApiVersion() uint32 {
 func (x *DataPlaneInfo) GetInstance() string {
 	if x != nil {
 		return x.Instance
+	}
+	return ""
+}
+
+func (x *DataPlaneInfo) GetBuild() string {
+	if x != nil {
+		return x.Build
 	}
 	return ""
 }
@@ -4068,7 +4135,12 @@ type MirrorInfo struct {
 	Resync *MirrorInfo_Resync `protobuf:"bytes,7,opt,name=resync,proto3" json:"resync,omitempty"`
 	Scrub  *MirrorInfo_Scrub  `protobuf:"bytes,8,opt,name=scrub,proto3" json:"scrub,omitempty"`
 	// Every slot that holds a leg, by slot.
-	SlotList      []*MirrorInfo_Slot `protobuf:"bytes,9,rep,name=slot_list,json=slotList,proto3" json:"slot_list,omitempty"`
+	SlotList []*MirrorInfo_Slot `protobuf:"bytes,9,rep,name=slot_list,json=slotList,proto3" json:"slot_list,omitempty"`
+	// Absent while no fill of the instance stopped for want of a readable
+	// source; once set it stays for the instance. The status read names both
+	// legs and the region from it while the target leg waits on that stop
+	// (gateway.md GW20).
+	FillStop      *MirrorInfo_FillStop `protobuf:"bytes,10,opt,name=fill_stop,json=fillStop,proto3" json:"fill_stop,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4166,6 +4238,13 @@ func (x *MirrorInfo) GetSlotList() []*MirrorInfo_Slot {
 	return nil
 }
 
+func (x *MirrorInfo) GetFillStop() *MirrorInfo_FillStop {
+	if x != nil {
+		return x.FillStop
+	}
+	return nil
+}
+
 type CntlrInfo struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	SsIdToSubsystem map[uint64]*ResInfo    `protobuf:"bytes,1,rep,name=ss_id_to_subsystem,json=ssIdToSubsystem,proto3" json:"ss_id_to_subsystem,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
@@ -4219,9 +4298,21 @@ type CntlrInfo struct {
 	// file, so an agent restart keeps it.
 	Released uint64 `protobuf:"varint,34,opt,name=released,proto3" json:"released,omitempty"`
 	// The legs the lineage rule holds, by leg id.
-	HeldLegList   []*CntlrInfo_HeldLeg `protobuf:"bytes,35,rep,name=held_leg_list,json=heldLegList,proto3" json:"held_leg_list,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	HeldLegList []*CntlrInfo_HeldLeg `protobuf:"bytes,35,rep,name=held_leg_list,json=heldLegList,proto3" json:"held_leg_list,omitempty"`
+	// On a cntlr that is not the primary, the member legs of its request
+	// whose side's listener did not answer the agent's TCP dial, ascending; a
+	// leg not dialled is not listed. No health rule reads it; the failover's
+	// election does (dnv-worker.md AR5).
+	UnreachedLegIdList []uint64 `protobuf:"varint,36,rep,packed,name=unreached_leg_id_list,json=unreachedLegIdList,proto3" json:"unreached_leg_id_list,omitempty"`
+	// By group id, the largest term at which this node's forced start of the
+	// group's mirror succeeded, from the node's made file
+	// (MadeObjects.ForcedAttempt.acted); no entry for a group this node
+	// never started by force. Fields, not rows: no health rule reads them;
+	// the sp worker clears a group's forced-start mark and raises its
+	// Group.forced_term from them.
+	GrpIdToForcedTerm map[uint64]uint64 `protobuf:"bytes,37,rep,name=grp_id_to_forced_term,json=grpIdToForcedTerm,proto3" json:"grp_id_to_forced_term,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *CntlrInfo) Reset() {
@@ -4404,6 +4495,20 @@ func (x *CntlrInfo) GetReleased() uint64 {
 func (x *CntlrInfo) GetHeldLegList() []*CntlrInfo_HeldLeg {
 	if x != nil {
 		return x.HeldLegList
+	}
+	return nil
+}
+
+func (x *CntlrInfo) GetUnreachedLegIdList() []uint64 {
+	if x != nil {
+		return x.UnreachedLegIdList
+	}
+	return nil
+}
+
+func (x *CntlrInfo) GetGrpIdToForcedTerm() map[uint64]uint64 {
+	if x != nil {
+		return x.GrpIdToForcedTerm
 	}
 	return nil
 }
@@ -5802,8 +5907,13 @@ type Cntlr struct {
 	// settling is true from the moment this cntlr becomes primary (or,
 	// still primary, is re-enabled) until the worker first observes it
 	// clean in that role with its stack built — no row outside
-	// leg_id_to_leg PROVISIONING, or MISSING but for the sp_level's or the
-	// source fault's reason (dnv-worker.md HL2) — or a failover demotes it.
+	// leg_id_to_leg and grp_id_to_mirror PROVISIONING or PENDING, or
+	// MISSING, but for the rows with the source fault's reason, which the
+	// cn agent writes on every row that waits on a clone's source not
+	// ready (its source row, its lvol rows, its volume's stripe, the gates
+	// over that volume, a snapshot volume whose take waits for the clone's
+	// detach), and a MISSING row with the sp_level's reason (dnv-worker.md
+	// HL2) — or a failover demotes it.
 	// AR5 holds a settling primary to cntlr_unhealthy instead of
 	// primary_unhealthy when that is the longer. A record without it reads
 	// false = settled.
@@ -5848,7 +5958,13 @@ type Cntlr struct {
 	// record stays, as a standby's, for the whole handover: DeleteCntlr and
 	// the worker's replacement refuse the cntlr until its phase is NONE
 	// again. The worker's alone: the cntlr's request leaves it out.
-	ReleasePhase  ReleasePhase `protobuf:"varint,12,opt,name=release_phase,json=releasePhase,proto3,enum=ReleasePhase" json:"release_phase,omitempty"`
+	ReleasePhase ReleasePhase `protobuf:"varint,12,opt,name=release_phase,json=releasePhase,proto3,enum=ReleasePhase" json:"release_phase,omitempty"`
+	// Unix seconds at which the cntlr was last asked to start serving as the
+	// primary: its promotion, its pool's create, its new term, its re-enable,
+	// or its pool's return to a level that serves. Zero on a standby. A
+	// settling primary that has not served its term for cntlr_unhealthy since
+	// is judged unhealthy (dnv-worker.md HL10).
+	PrimaryEpoch  uint64 `protobuf:"varint,13,opt,name=primary_epoch,json=primaryEpoch,proto3" json:"primary_epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5965,6 +6081,13 @@ func (x *Cntlr) GetReleasePhase() ReleasePhase {
 		return x.ReleasePhase
 	}
 	return ReleasePhase_RELEASE_PHASE_NONE
+}
+
+func (x *Cntlr) GetPrimaryEpoch() uint64 {
+	if x != nil {
+		return x.PrimaryEpoch
+	}
+	return 0
 }
 
 // {dnv_prefix} slice {cluster_id} {sp_id} {slice_id}
@@ -6228,8 +6351,12 @@ type Clone struct {
 	// The clone-delete latch: DeleteClone sets it and returns, or the sp
 	// worker sets it once the primary reports the clone detached, and the sp
 	// coordinator drains the chunk keys (dnv-worker.md, The clone drain).
-	Deleting      bool         `protobuf:"varint,12,opt,name=deleting,proto3" json:"deleting,omitempty"`
-	HydrateConf   *HydrateConf `protobuf:"bytes,15,opt,name=hydrate_conf,json=hydrateConf,proto3" json:"hydrate_conf,omitempty"`
+	Deleting    bool         `protobuf:"varint,12,opt,name=deleting,proto3" json:"deleting,omitempty"`
+	HydrateConf *HydrateConf `protobuf:"bytes,15,opt,name=hydrate_conf,json=hydrateConf,proto3" json:"hydrate_conf,omitempty"`
+	// The primary reported every slice's lvol of the destination an esnap
+	// clone of the clone's source: the copy started. Written by the sp
+	// worker; never cleared.
+	Parented      bool `protobuf:"varint,16,opt,name=parented,proto3" json:"parented,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6339,6 +6466,13 @@ func (x *Clone) GetHydrateConf() *HydrateConf {
 		return x.HydrateConf
 	}
 	return nil
+}
+
+func (x *Clone) GetParented() bool {
+	if x != nil {
+		return x.Parented
+	}
+	return false
 }
 
 // {dnv_prefix} clone_bitmap {cluster_id} {sp_id} {clone_name} {src_slice_idx} {bm_idx}
@@ -7339,9 +7473,12 @@ type GetClusterCapacityRequest struct {
 	// cntlrs and the slices of a pool. Zero takes what CreateStoragePool
 	// takes for it: the legs of the cluster's stored bdev_conf, and the
 	// default cntlr and slice counts.
-	LegCnt        uint32 `protobuf:"varint,2,opt,name=leg_cnt,json=legCnt,proto3" json:"leg_cnt,omitempty"`
-	CntlrCnt      uint32 `protobuf:"varint,3,opt,name=cntlr_cnt,json=cntlrCnt,proto3" json:"cntlr_cnt,omitempty"`
-	SliceCnt      uint32 `protobuf:"varint,4,opt,name=slice_cnt,json=sliceCnt,proto3" json:"slice_cnt,omitempty"`
+	LegCnt   uint32 `protobuf:"varint,2,opt,name=leg_cnt,json=legCnt,proto3" json:"leg_cnt,omitempty"`
+	CntlrCnt uint32 `protobuf:"varint,3,opt,name=cntlr_cnt,json=cntlrCnt,proto3" json:"cntlr_cnt,omitempty"`
+	SliceCnt uint32 `protobuf:"varint,4,opt,name=slice_cnt,json=sliceCnt,proto3" json:"slice_cnt,omitempty"`
+	// The most data groups a slice of the pools the answer is for may hold;
+	// zero takes the cluster's stored bdev_conf.
+	MaxDataGroups uint32 `protobuf:"varint,5,opt,name=max_data_groups,json=maxDataGroups,proto3" json:"max_data_groups,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7404,6 +7541,13 @@ func (x *GetClusterCapacityRequest) GetSliceCnt() uint32 {
 	return 0
 }
 
+func (x *GetClusterCapacityRequest) GetMaxDataGroups() uint32 {
+	if x != nil {
+		return x.MaxDataGroups
+	}
+	return 0
+}
+
 // ClusterSpace is GetClusterCapacity's answer for one pool shape, computed
 // from the records the reply's entries copy: an estimate, as those records
 // are. Raw is every record's extents, charged the extents its pointers hold,
@@ -7429,7 +7573,11 @@ type ClusterSpace struct {
 	LargestInitExtCnt uint64        `protobuf:"varint,11,opt,name=largest_init_ext_cnt,json=largestInitExtCnt,proto3" json:"largest_init_ext_cnt,omitempty"`
 	Limit             CapacityLimit `protobuf:"varint,12,opt,name=limit,proto3,enum=CapacityLimit" json:"limit,omitempty"`
 	// The cluster's pools, those being deleted included.
-	PoolCnt       uint32 `protobuf:"varint,13,opt,name=pool_cnt,json=poolCnt,proto3" json:"pool_cnt,omitempty"`
+	PoolCnt uint32 `protobuf:"varint,13,opt,name=pool_cnt,json=poolCnt,proto3" json:"pool_cnt,omitempty"`
+	// The most data groups a slice of the pools the answer is for may hold,
+	// the request's or, for its zero, the cluster's: the metadata group the
+	// largest first data group goes with is sized for it.
+	MaxDataGroups uint32 `protobuf:"varint,14,opt,name=max_data_groups,json=maxDataGroups,proto3" json:"max_data_groups,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7551,6 +7699,13 @@ func (x *ClusterSpace) GetLimit() CapacityLimit {
 func (x *ClusterSpace) GetPoolCnt() uint32 {
 	if x != nil {
 		return x.PoolCnt
+	}
+	return 0
+}
+
+func (x *ClusterSpace) GetMaxDataGroups() uint32 {
+	if x != nil {
+		return x.MaxDataGroups
 	}
 	return 0
 }
@@ -13229,8 +13384,9 @@ type DeleteCloneRequest struct {
 	SpName      string                 `protobuf:"bytes,2,opt,name=sp_name,json=spName,proto3" json:"sp_name,omitempty"`
 	SpRev       *SpRev                 `protobuf:"bytes,3,opt,name=sp_rev,json=spRev,proto3" json:"sp_rev,omitempty"`
 	CloneName   string                 `protobuf:"bytes,4,opt,name=clone_name,json=cloneName,proto3" json:"clone_name,omitempty"`
-	// Delete a clone the primary does not report detached: the volume loses
-	// every cluster not copied yet.
+	// Delete a clone the primary does not report detached: the volume keeps
+	// the clusters copied and reads zeros in the others, and the clone's
+	// record goes once the primary has detached the volume.
 	Force         bool `protobuf:"varint,5,opt,name=force,proto3" json:"force,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -14475,12 +14631,23 @@ func (x *FinishMigrationReply) GetMigrId() uint64 {
 // migration ends WHOLE. It also takes a MIGR_STATE_ABORTED one, which it
 // deletes, freeing the new leg's side, by the write the sp worker makes for
 // an ABORTED migration itself. It refuses a WHOLE one.
+//
+// With force, a COPYING migration is ended at once, its new leg's side
+// freed with no word from the mirror, when the pool has no primary, when
+// the primary gives no reading, or when the primary's report, answering a
+// request at or past the pool's revision, shows the group's mirror not
+// running. It is refused while the report shows the mirror starting,
+// running or stopping, or shows it not running at a revision below the
+// pool's, and while the group's forced-start mark names the new leg. A
+// forced cancel of an ABORTED migration ends it as the plain one does; a
+// WHOLE one stays refused, since the finish ends it.
 type CancelMigrationRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ClusterName   string                 `protobuf:"bytes,1,opt,name=cluster_name,json=clusterName,proto3" json:"cluster_name,omitempty"`
 	SpName        string                 `protobuf:"bytes,2,opt,name=sp_name,json=spName,proto3" json:"sp_name,omitempty"`
 	SpRev         *SpRev                 `protobuf:"bytes,3,opt,name=sp_rev,json=spRev,proto3" json:"sp_rev,omitempty"`
 	MigrName      string                 `protobuf:"bytes,4,opt,name=migr_name,json=migrName,proto3" json:"migr_name,omitempty"`
+	Force         bool                   `protobuf:"varint,5,opt,name=force,proto3" json:"force,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -14543,9 +14710,20 @@ func (x *CancelMigrationRequest) GetMigrName() string {
 	return ""
 }
 
+func (x *CancelMigrationRequest) GetForce() bool {
+	if x != nil {
+		return x.Force
+	}
+	return false
+}
+
 type CancelMigrationReply struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	MigrId        uint64                 `protobuf:"varint,1,opt,name=migr_id,json=migrId,proto3" json:"migr_id,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	MigrId uint64                 `protobuf:"varint,1,opt,name=migr_id,json=migrId,proto3" json:"migr_id,omitempty"`
+	// Set only by a forced cancel that ended a COPYING migration: the risk
+	// the cancel took, that the new leg may hold the only whole copy of the
+	// group, and which condition let the cancel through.
+	Loss          string `protobuf:"bytes,2,opt,name=loss,proto3" json:"loss,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -14585,6 +14763,13 @@ func (x *CancelMigrationReply) GetMigrId() uint64 {
 		return x.MigrId
 	}
 	return 0
+}
+
+func (x *CancelMigrationReply) GetLoss() string {
+	if x != nil {
+		return x.Loss
+	}
+	return ""
 }
 
 type GetMigrationRequest struct {
@@ -15510,9 +15695,12 @@ type ForceStartGroupReply struct {
 	GrpId uint64                 `protobuf:"varint,1,opt,name=grp_id,json=grpId,proto3" json:"grp_id,omitempty"`
 	// The revision the mark carries (ForcedStart.revision), the pool's new
 	// term; zero for a cancel.
-	Revision      uint64 `protobuf:"varint,2,opt,name=revision,proto3" json:"revision,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Revision uint64 `protobuf:"varint,2,opt,name=revision,proto3" json:"revision,omitempty"`
+	// The other groups of the pool whose standing forced-start mark the call
+	// carried to its revision; empty for a cancel.
+	CarriedGrpIdList []uint64 `protobuf:"varint,3,rep,packed,name=carried_grp_id_list,json=carriedGrpIdList,proto3" json:"carried_grp_id_list,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ForceStartGroupReply) Reset() {
@@ -15557,6 +15745,13 @@ func (x *ForceStartGroupReply) GetRevision() uint64 {
 		return x.Revision
 	}
 	return 0
+}
+
+func (x *ForceStartGroupReply) GetCarriedGrpIdList() []uint64 {
+	if x != nil {
+		return x.CarriedGrpIdList
+	}
+	return nil
 }
 
 type UpdateGroupOperatorInChargeRequest struct {
@@ -17714,8 +17909,8 @@ type SyncupCntlrRequest struct {
 	// The cntlr's record: its role, its slot and its listener.
 	Cntlr *Cntlr `protobuf:"bytes,7,opt,name=cntlr,proto3" json:"cntlr,omitempty"`
 	// The pool's slices by slice id, their groups, legs and sides embedded;
-	// a group carries its forced-start mark, its lineage confirmations and
-	// its scrub request.
+	// a group carries its forced-start mark, its forced term, its lineage
+	// confirmations and its scrub request.
 	IdToSlice      map[string]*Slice     `protobuf:"bytes,8,rep,name=id_to_slice,json=idToSlice,proto3" json:"id_to_slice,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	TdList         []*ThinDevice         `protobuf:"bytes,9,rep,name=td_list,json=tdList,proto3" json:"td_list,omitempty"`
 	NqnToSubsystem map[string]*Subsystem `protobuf:"bytes,10,rep,name=nqn_to_subsystem,json=nqnToSubsystem,proto3" json:"nqn_to_subsystem,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
@@ -18695,10 +18890,14 @@ type InspectedMember struct {
 	// The leg's bdev is attached on the node, so its superblock is read; a
 	// leg the converge would attach first reads false.
 	Available bool `protobuf:"varint,3,opt,name=available,proto3" json:"available,omitempty"`
-	// Why the superblock read did not answer, or why no read was made: ""
-	// when it answered.
+	// Why the superblock read did not answer, or why no read was made; for a
+	// read that answered, a superblock slot it could not read ("superblock
+	// slot <n> could not be read") or one of a newer version than the agent
+	// reads; "" when it read both slots.
 	ReadError string `protobuf:"bytes,4,opt,name=read_error,json=readError,proto3" json:"read_error,omitempty"`
-	// The read found a valid superblock, in superblock.
+	// The read found a valid superblock, in superblock. With a slot not read
+	// (read_error), it is the other slot's record, which may be older than
+	// the one the slot not read holds.
 	HasSuperblock bool    `protobuf:"varint,5,opt,name=has_superblock,json=hasSuperblock,proto3" json:"has_superblock,omitempty"`
 	Role          LegRole `protobuf:"varint,14,opt,name=role,proto3,enum=LegRole" json:"role,omitempty"`
 	// For a joining leg: the leg it takes the place of.
@@ -18787,19 +18986,32 @@ func (x *InspectedMember) GetSuperblock() *LegSuperblock {
 	return nil
 }
 
-// What a forced start from the legs a mark names would do, with no call to
-// the mirror made.
+// What a forced start from the legs a mark names would do: the primary's
+// checks, then the mirror's dry run of the start (dnv_mirror_start with
+// dry_run), which decides as the start would and writes nothing.
 type ForcedStartDryRun struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Why the start would not run, "" when it would: a refusal no override
-	// passes, as a mirror of the group that runs.
+	// passes, as a mirror of the group that runs, or the mirror's refusal of
+	// the start.
 	Refusal string `protobuf:"bytes,1,opt,name=refusal,proto3" json:"refusal,omitempty"`
 	// Every refusal an override passes that the start's checks met, passed
 	// or not, in the order they meet them.
 	RefusalList []*ForcedStartRefusal `protobuf:"bytes,5,rep,name=refusal_list,json=refusalList,proto3" json:"refusal_list,omitempty"`
 	// The legs the start leaves out: their slots become out, and each comes
-	// back by a full compare.
+	// back by a full compare. The legs of refused_leg_list are among them.
 	LeftOutLegIdList []uint64 `protobuf:"varint,6,rep,packed,name=left_out_leg_id_list,json=leftOutLegIdList,proto3" json:"left_out_leg_id_list,omitempty"`
+	// The given legs the mirror would keep healthy: the legs the start
+	// starts from.
+	KeptLegIdList []uint64 `protobuf:"varint,7,rep,packed,name=kept_leg_id_list,json=keptLegIdList,proto3" json:"kept_leg_id_list,omitempty"`
+	// The given legs the start leaves out because the mirror refuses them
+	// by name, each with the mirror's words; the start goes on with the
+	// rest.
+	RefusedLegList []*ForcedStartDryRun_RefusedLeg `protobuf:"bytes,8,rep,name=refused_leg_list,json=refusedLegList,proto3" json:"refused_leg_list,omitempty"`
+	// The other groups of the pool whose standing forced-start mark a
+	// ForceStartGroup of the same request would carry to its term; set by
+	// InspectGroup, never by the primary.
+	CarriedGrpIdList []uint64 `protobuf:"varint,9,rep,packed,name=carried_grp_id_list,json=carriedGrpIdList,proto3" json:"carried_grp_id_list,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -18851,6 +19063,27 @@ func (x *ForcedStartDryRun) GetRefusalList() []*ForcedStartRefusal {
 func (x *ForcedStartDryRun) GetLeftOutLegIdList() []uint64 {
 	if x != nil {
 		return x.LeftOutLegIdList
+	}
+	return nil
+}
+
+func (x *ForcedStartDryRun) GetKeptLegIdList() []uint64 {
+	if x != nil {
+		return x.KeptLegIdList
+	}
+	return nil
+}
+
+func (x *ForcedStartDryRun) GetRefusedLegList() []*ForcedStartDryRun_RefusedLeg {
+	if x != nil {
+		return x.RefusedLegList
+	}
+	return nil
+}
+
+func (x *ForcedStartDryRun) GetCarriedGrpIdList() []uint64 {
+	if x != nil {
+		return x.CarriedGrpIdList
 	}
 	return nil
 }
@@ -20266,6 +20499,84 @@ func (x *MirrorInfo_Slot) GetMissedUnknown() bool {
 	return false
 }
 
+// The last fill of the instance that stopped because no healthy leg
+// could be read, as dnv_mirror_get's fill_stop says it: the fill copies
+// whole regions and ends at the first one it cannot read.
+type MirrorInfo_FillStop struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The leg that was being filled; zero for a leg the request does
+	// not name.
+	TargetLegId uint64 `protobuf:"varint,1,opt,name=target_leg_id,json=targetLegId,proto3" json:"target_leg_id,omitempty"`
+	// The healthy leg whose read failed; zero for a leg the request does
+	// not name, and when the mirror names no slot.
+	SourceLegId uint64 `protobuf:"varint,2,opt,name=source_leg_id,json=sourceLegId,proto3" json:"source_leg_id,omitempty"`
+	// The region the fill stopped at.
+	Region uint64 `protobuf:"varint,3,opt,name=region,proto3" json:"region,omitempty"`
+	// The stops of the instance so far; each start of the mirror counts
+	// them from one again.
+	Count         uint64 `protobuf:"varint,4,opt,name=count,proto3" json:"count,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MirrorInfo_FillStop) Reset() {
+	*x = MirrorInfo_FillStop{}
+	mi := &file_pb_schema_proto_msgTypes[271]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MirrorInfo_FillStop) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MirrorInfo_FillStop) ProtoMessage() {}
+
+func (x *MirrorInfo_FillStop) ProtoReflect() protoreflect.Message {
+	mi := &file_pb_schema_proto_msgTypes[271]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MirrorInfo_FillStop.ProtoReflect.Descriptor instead.
+func (*MirrorInfo_FillStop) Descriptor() ([]byte, []int) {
+	return file_pb_schema_proto_rawDescGZIP(), []int{34, 6}
+}
+
+func (x *MirrorInfo_FillStop) GetTargetLegId() uint64 {
+	if x != nil {
+		return x.TargetLegId
+	}
+	return 0
+}
+
+func (x *MirrorInfo_FillStop) GetSourceLegId() uint64 {
+	if x != nil {
+		return x.SourceLegId
+	}
+	return 0
+}
+
+func (x *MirrorInfo_FillStop) GetRegion() uint64 {
+	if x != nil {
+		return x.Region
+	}
+	return 0
+}
+
+func (x *MirrorInfo_FillStop) GetCount() uint64 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
 // The primary's verdict on one repair, given only while the group's
 // mirror runs on the primary (no entry otherwise): whether the repair's
 // new leg holds a slot of the mirror, filling or healthy, and whether
@@ -20285,7 +20596,7 @@ type CntlrInfo_RepairInfo struct {
 
 func (x *CntlrInfo_RepairInfo) Reset() {
 	*x = CntlrInfo_RepairInfo{}
-	mi := &file_pb_schema_proto_msgTypes[271]
+	mi := &file_pb_schema_proto_msgTypes[272]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20297,7 +20608,7 @@ func (x *CntlrInfo_RepairInfo) String() string {
 func (*CntlrInfo_RepairInfo) ProtoMessage() {}
 
 func (x *CntlrInfo_RepairInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[271]
+	mi := &file_pb_schema_proto_msgTypes[272]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20347,7 +20658,7 @@ type CntlrInfo_VolumeInfo struct {
 
 func (x *CntlrInfo_VolumeInfo) Reset() {
 	*x = CntlrInfo_VolumeInfo{}
-	mi := &file_pb_schema_proto_msgTypes[272]
+	mi := &file_pb_schema_proto_msgTypes[273]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20359,7 +20670,7 @@ func (x *CntlrInfo_VolumeInfo) String() string {
 func (*CntlrInfo_VolumeInfo) ProtoMessage() {}
 
 func (x *CntlrInfo_VolumeInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[272]
+	mi := &file_pb_schema_proto_msgTypes[273]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20405,7 +20716,7 @@ type CntlrInfo_GateInfo struct {
 
 func (x *CntlrInfo_GateInfo) Reset() {
 	*x = CntlrInfo_GateInfo{}
-	mi := &file_pb_schema_proto_msgTypes[273]
+	mi := &file_pb_schema_proto_msgTypes[274]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20417,7 +20728,7 @@ func (x *CntlrInfo_GateInfo) String() string {
 func (*CntlrInfo_GateInfo) ProtoMessage() {}
 
 func (x *CntlrInfo_GateInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[273]
+	mi := &file_pb_schema_proto_msgTypes[274]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20467,14 +20778,17 @@ type CntlrInfo_CloneInfo struct {
 	Detached bool `protobuf:"varint,3,opt,name=detached,proto3" json:"detached,omitempty"`
 	// A slice's lvol opened without its source: its reads of clusters
 	// not copied fail until the source is back.
-	Degraded      bool `protobuf:"varint,4,opt,name=degraded,proto3" json:"degraded,omitempty"`
+	Degraded bool `protobuf:"varint,4,opt,name=degraded,proto3" json:"degraded,omitempty"`
+	// Every slice's lvol of the clone's volume is, or was, an esnap clone
+	// of the clone's source.
+	Parented      bool `protobuf:"varint,5,opt,name=parented,proto3" json:"parented,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CntlrInfo_CloneInfo) Reset() {
 	*x = CntlrInfo_CloneInfo{}
-	mi := &file_pb_schema_proto_msgTypes[274]
+	mi := &file_pb_schema_proto_msgTypes[275]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20486,7 +20800,7 @@ func (x *CntlrInfo_CloneInfo) String() string {
 func (*CntlrInfo_CloneInfo) ProtoMessage() {}
 
 func (x *CntlrInfo_CloneInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[274]
+	mi := &file_pb_schema_proto_msgTypes[275]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20530,6 +20844,13 @@ func (x *CntlrInfo_CloneInfo) GetDegraded() bool {
 	return false
 }
 
+func (x *CntlrInfo_CloneInfo) GetParented() bool {
+	if x != nil {
+		return x.Parented
+	}
+	return false
+}
+
 // A leg the lineage rule holds: its superblock carries this forced-start
 // record, which no confirmation of the request names.
 type CntlrInfo_HeldLeg struct {
@@ -20544,7 +20865,7 @@ type CntlrInfo_HeldLeg struct {
 
 func (x *CntlrInfo_HeldLeg) Reset() {
 	*x = CntlrInfo_HeldLeg{}
-	mi := &file_pb_schema_proto_msgTypes[275]
+	mi := &file_pb_schema_proto_msgTypes[276]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20556,7 +20877,7 @@ func (x *CntlrInfo_HeldLeg) String() string {
 func (*CntlrInfo_HeldLeg) ProtoMessage() {}
 
 func (x *CntlrInfo_HeldLeg) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[275]
+	mi := &file_pb_schema_proto_msgTypes[276]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20611,7 +20932,7 @@ type CheckControllerNodeRestoreReply_HeldCn struct {
 
 func (x *CheckControllerNodeRestoreReply_HeldCn) Reset() {
 	*x = CheckControllerNodeRestoreReply_HeldCn{}
-	mi := &file_pb_schema_proto_msgTypes[303]
+	mi := &file_pb_schema_proto_msgTypes[305]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20623,7 +20944,7 @@ func (x *CheckControllerNodeRestoreReply_HeldCn) String() string {
 func (*CheckControllerNodeRestoreReply_HeldCn) ProtoMessage() {}
 
 func (x *CheckControllerNodeRestoreReply_HeldCn) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[303]
+	mi := &file_pb_schema_proto_msgTypes[305]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20666,7 +20987,7 @@ type CheckControllerNodeRestoreReply_LostTd struct {
 
 func (x *CheckControllerNodeRestoreReply_LostTd) Reset() {
 	*x = CheckControllerNodeRestoreReply_LostTd{}
-	mi := &file_pb_schema_proto_msgTypes[304]
+	mi := &file_pb_schema_proto_msgTypes[306]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20678,7 +20999,7 @@ func (x *CheckControllerNodeRestoreReply_LostTd) String() string {
 func (*CheckControllerNodeRestoreReply_LostTd) ProtoMessage() {}
 
 func (x *CheckControllerNodeRestoreReply_LostTd) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[304]
+	mi := &file_pb_schema_proto_msgTypes[306]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20735,7 +21056,7 @@ type CheckControllerNodeRestoreReply_ReturningTd struct {
 
 func (x *CheckControllerNodeRestoreReply_ReturningTd) Reset() {
 	*x = CheckControllerNodeRestoreReply_ReturningTd{}
-	mi := &file_pb_schema_proto_msgTypes[305]
+	mi := &file_pb_schema_proto_msgTypes[307]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20747,7 +21068,7 @@ func (x *CheckControllerNodeRestoreReply_ReturningTd) String() string {
 func (*CheckControllerNodeRestoreReply_ReturningTd) ProtoMessage() {}
 
 func (x *CheckControllerNodeRestoreReply_ReturningTd) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[305]
+	mi := &file_pb_schema_proto_msgTypes[307]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20808,7 +21129,7 @@ type CheckControllerNodeRestoreReply_Pool struct {
 
 func (x *CheckControllerNodeRestoreReply_Pool) Reset() {
 	*x = CheckControllerNodeRestoreReply_Pool{}
-	mi := &file_pb_schema_proto_msgTypes[306]
+	mi := &file_pb_schema_proto_msgTypes[308]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20820,7 +21141,7 @@ func (x *CheckControllerNodeRestoreReply_Pool) String() string {
 func (*CheckControllerNodeRestoreReply_Pool) ProtoMessage() {}
 
 func (x *CheckControllerNodeRestoreReply_Pool) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[306]
+	mi := &file_pb_schema_proto_msgTypes[308]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -20976,7 +21297,7 @@ type SyncupSideRequest_SideConf struct {
 
 func (x *SyncupSideRequest_SideConf) Reset() {
 	*x = SyncupSideRequest_SideConf{}
-	mi := &file_pb_schema_proto_msgTypes[307]
+	mi := &file_pb_schema_proto_msgTypes[309]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -20988,7 +21309,7 @@ func (x *SyncupSideRequest_SideConf) String() string {
 func (*SyncupSideRequest_SideConf) ProtoMessage() {}
 
 func (x *SyncupSideRequest_SideConf) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[307]
+	mi := &file_pb_schema_proto_msgTypes[309]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21050,7 +21371,7 @@ type LegSuperblock_Member struct {
 
 func (x *LegSuperblock_Member) Reset() {
 	*x = LegSuperblock_Member{}
-	mi := &file_pb_schema_proto_msgTypes[315]
+	mi := &file_pb_schema_proto_msgTypes[317]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21062,7 +21383,7 @@ func (x *LegSuperblock_Member) String() string {
 func (*LegSuperblock_Member) ProtoMessage() {}
 
 func (x *LegSuperblock_Member) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[315]
+	mi := &file_pb_schema_proto_msgTypes[317]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21099,6 +21420,59 @@ func (x *LegSuperblock_Member) GetState() SuperblockMemberState {
 	return SuperblockMemberState_SUPERBLOCK_MEMBER_STATE_EMPTY
 }
 
+// A given leg the mirror refuses by name, with the mirror's words.
+type ForcedStartDryRun_RefusedLeg struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	LegId         uint64                 `protobuf:"varint,1,opt,name=leg_id,json=legId,proto3" json:"leg_id,omitempty"`
+	Text          string                 `protobuf:"bytes,2,opt,name=text,proto3" json:"text,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ForcedStartDryRun_RefusedLeg) Reset() {
+	*x = ForcedStartDryRun_RefusedLeg{}
+	mi := &file_pb_schema_proto_msgTypes[318]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ForcedStartDryRun_RefusedLeg) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ForcedStartDryRun_RefusedLeg) ProtoMessage() {}
+
+func (x *ForcedStartDryRun_RefusedLeg) ProtoReflect() protoreflect.Message {
+	mi := &file_pb_schema_proto_msgTypes[318]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ForcedStartDryRun_RefusedLeg.ProtoReflect.Descriptor instead.
+func (*ForcedStartDryRun_RefusedLeg) Descriptor() ([]byte, []int) {
+	return file_pb_schema_proto_rawDescGZIP(), []int{248, 0}
+}
+
+func (x *ForcedStartDryRun_RefusedLeg) GetLegId() uint64 {
+	if x != nil {
+		return x.LegId
+	}
+	return 0
+}
+
+func (x *ForcedStartDryRun_RefusedLeg) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
 // One cntlr the agent holds, summed up from its held SyncupCntlrRequest.
 type GetCnStoreReply_StoredCntlr struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
@@ -21127,7 +21501,7 @@ type GetCnStoreReply_StoredCntlr struct {
 
 func (x *GetCnStoreReply_StoredCntlr) Reset() {
 	*x = GetCnStoreReply_StoredCntlr{}
-	mi := &file_pb_schema_proto_msgTypes[316]
+	mi := &file_pb_schema_proto_msgTypes[319]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21139,7 +21513,7 @@ func (x *GetCnStoreReply_StoredCntlr) String() string {
 func (*GetCnStoreReply_StoredCntlr) ProtoMessage() {}
 
 func (x *GetCnStoreReply_StoredCntlr) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[316]
+	mi := &file_pb_schema_proto_msgTypes[319]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21233,7 +21607,7 @@ type GetCnStoreReply_StoredCn struct {
 
 func (x *GetCnStoreReply_StoredCn) Reset() {
 	*x = GetCnStoreReply_StoredCn{}
-	mi := &file_pb_schema_proto_msgTypes[317]
+	mi := &file_pb_schema_proto_msgTypes[320]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21245,7 +21619,7 @@ func (x *GetCnStoreReply_StoredCn) String() string {
 func (*GetCnStoreReply_StoredCn) ProtoMessage() {}
 
 func (x *GetCnStoreReply_StoredCn) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[317]
+	mi := &file_pb_schema_proto_msgTypes[320]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21300,7 +21674,7 @@ type MadeObjects_Lvol struct {
 
 func (x *MadeObjects_Lvol) Reset() {
 	*x = MadeObjects_Lvol{}
-	mi := &file_pb_schema_proto_msgTypes[318]
+	mi := &file_pb_schema_proto_msgTypes[321]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21312,7 +21686,7 @@ func (x *MadeObjects_Lvol) String() string {
 func (*MadeObjects_Lvol) ProtoMessage() {}
 
 func (x *MadeObjects_Lvol) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[318]
+	mi := &file_pb_schema_proto_msgTypes[321]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21353,7 +21727,7 @@ type MadeObjects_Snapshot struct {
 
 func (x *MadeObjects_Snapshot) Reset() {
 	*x = MadeObjects_Snapshot{}
-	mi := &file_pb_schema_proto_msgTypes[319]
+	mi := &file_pb_schema_proto_msgTypes[322]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21365,7 +21739,7 @@ func (x *MadeObjects_Snapshot) String() string {
 func (*MadeObjects_Snapshot) ProtoMessage() {}
 
 func (x *MadeObjects_Snapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[319]
+	mi := &file_pb_schema_proto_msgTypes[322]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21396,18 +21770,23 @@ func (x *MadeObjects_Snapshot) GetTerm() uint64 {
 }
 
 // A forced start of a group's mirror tried under a term, written before
-// the call: never a second attempt for the same pair.
+// the call and dropped only when the mirror answers a refusal that wrote
+// nothing: never a second attempt for the same pair once a call may
+// have written.
 type MadeObjects_ForcedAttempt struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	GrpId         uint64                 `protobuf:"varint,1,opt,name=grp_id,json=grpId,proto3" json:"grp_id,omitempty"`
-	Term          uint64                 `protobuf:"varint,2,opt,name=term,proto3" json:"term,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	GrpId uint64                 `protobuf:"varint,1,opt,name=grp_id,json=grpId,proto3" json:"grp_id,omitempty"`
+	Term  uint64                 `protobuf:"varint,2,opt,name=term,proto3" json:"term,omitempty"`
+	// The forced start of the pair answered success, or was found
+	// running at the term started with force.
+	Acted         bool `protobuf:"varint,3,opt,name=acted,proto3" json:"acted,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *MadeObjects_ForcedAttempt) Reset() {
 	*x = MadeObjects_ForcedAttempt{}
-	mi := &file_pb_schema_proto_msgTypes[320]
+	mi := &file_pb_schema_proto_msgTypes[323]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -21419,7 +21798,7 @@ func (x *MadeObjects_ForcedAttempt) String() string {
 func (*MadeObjects_ForcedAttempt) ProtoMessage() {}
 
 func (x *MadeObjects_ForcedAttempt) ProtoReflect() protoreflect.Message {
-	mi := &file_pb_schema_proto_msgTypes[320]
+	mi := &file_pb_schema_proto_msgTypes[323]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -21447,6 +21826,13 @@ func (x *MadeObjects_ForcedAttempt) GetTerm() uint64 {
 		return x.Term
 	}
 	return 0
+}
+
+func (x *MadeObjects_ForcedAttempt) GetActed() bool {
+	if x != nil {
+		return x.Acted
+	}
+	return false
 }
 
 var File_pb_schema_proto protoreflect.FileDescriptor
@@ -21592,7 +21978,7 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\tside_list\x18\x03 \x03(\v2\x05.SideR\bsideList\x12\x1b\n" +
 	"\terr_epoch\x18\x04 \x01(\x04R\berrEpoch\x12\x12\n" +
 	"\x04hold\x18\a \x01(\bR\x04hold\x12\x12\n" +
-	"\x04uuid\x18\b \x01(\tR\x04uuid\"\x82\x03\n" +
+	"\x04uuid\x18\b \x01(\tR\x04uuid\"\xa3\x03\n" +
 	"\x05Group\x12\x15\n" +
 	"\x06grp_id\x18\x01 \x01(\x04R\x05grpId\x12\x17\n" +
 	"\aext_cnt\x18\x02 \x01(\x04R\x06extCnt\x12\x1f\n" +
@@ -21607,7 +21993,9 @@ const file_pb_schema_proto_rawDesc = "" +
 	"grow_epoch\x18\r \x01(\x04R\tgrowEpoch\x12\x1b\n" +
 	"\tdata_size\x18\x0f \x01(\x04R\bdataSize\x122\n" +
 	"\x0flineage_ok_list\x18\x10 \x03(\v2\n" +
-	".LineageOkR\rlineageOkList\"\x93\x01\n" +
+	".LineageOkR\rlineageOkList\x12\x1f\n" +
+	"\vforced_term\x18\x11 \x01(\x04R\n" +
+	"forcedTerm\"\x93\x01\n" +
 	"\rScrubSchedule\x12\x1d\n" +
 	"\n" +
 	"next_epoch\x18\x01 \x01(\x04R\tnextEpoch\x12#\n" +
@@ -21647,12 +22035,13 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\adetails\x18\x03 \x01(\tR\adetails\x12\x14\n" +
 	"\x05epoch\x18\x04 \x01(\x04R\x05epoch\x12\"\n" +
 	"\x06reason\x18\x05 \x01(\x0e2\n" +
-	".ResReasonR\x06reason\"f\n" +
+	".ResReasonR\x06reason\"|\n" +
 	"\rDataPlaneInfo\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x1f\n" +
 	"\vapi_version\x18\x02 \x01(\rR\n" +
 	"apiVersion\x12\x1a\n" +
-	"\binstance\x18\x03 \x01(\tR\binstance\"\x92\x02\n" +
+	"\binstance\x18\x03 \x01(\tR\binstance\x12\x14\n" +
+	"\x05build\x18\x04 \x01(\tR\x05build\"\x92\x02\n" +
 	"\tStoreInfo\x12!\n" +
 	"\fcluster_size\x18\x01 \x01(\x04R\vclusterSize\x12.\n" +
 	"\x13total_data_clusters\x18\x02 \x01(\x04R\x11totalDataClusters\x12#\n" +
@@ -21692,7 +22081,8 @@ const file_pb_schema_proto_rawDesc = "" +
 	"exportInfo\x12 \n" +
 	"\x05fence\x18\f \x01(\v2\n" +
 	".FenceInfoR\x05fence\x12\x14\n" +
-	"\x05ready\x18\r \x01(\bR\x05ready\"\xd5\b\n" +
+	"\x05ready\x18\r \x01(\bR\x05ready\"\x8b\n" +
+	"\n" +
 	"\n" +
 	"MirrorInfo\x12\"\n" +
 	"\x05state\x18\x01 \x01(\x0e2\f.MirrorStateR\x05state\x12\x12\n" +
@@ -21706,7 +22096,9 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x05lease\x18\x06 \x01(\v2\x11.MirrorInfo.LeaseR\x05lease\x12*\n" +
 	"\x06resync\x18\a \x01(\v2\x12.MirrorInfo.ResyncR\x06resync\x12'\n" +
 	"\x05scrub\x18\b \x01(\v2\x11.MirrorInfo.ScrubR\x05scrub\x12-\n" +
-	"\tslot_list\x18\t \x03(\v2\x10.MirrorInfo.SlotR\bslotList\x1a5\n" +
+	"\tslot_list\x18\t \x03(\v2\x10.MirrorInfo.SlotR\bslotList\x121\n" +
+	"\tfill_stop\x18\n" +
+	" \x01(\v2\x14.MirrorInfo.FillStopR\bfillStop\x1a5\n" +
 	"\x05Lease\x12\x12\n" +
 	"\x04held\x18\x01 \x01(\bR\x04held\x12\x18\n" +
 	"\aserving\x18\x02 \x01(\bR\aserving\x1aJ\n" +
@@ -21740,7 +22132,12 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x04fill\x18\x05 \x01(\v2\x10.MirrorInfo.FillR\x04fill\x12-\n" +
 	"\afailure\x18\x06 \x01(\v2\x13.MirrorInfo.FailureR\afailure\x12%\n" +
 	"\x0emissed_regions\x18\a \x01(\x04R\rmissedRegions\x12%\n" +
-	"\x0emissed_unknown\x18\b \x01(\bR\rmissedUnknown\"\xee\x1c\n" +
+	"\x0emissed_unknown\x18\b \x01(\bR\rmissedUnknown\x1a\x80\x01\n" +
+	"\bFillStop\x12\"\n" +
+	"\rtarget_leg_id\x18\x01 \x01(\x04R\vtargetLegId\x12\"\n" +
+	"\rsource_leg_id\x18\x02 \x01(\x04R\vsourceLegId\x12\x16\n" +
+	"\x06region\x18\x03 \x01(\x04R\x06region\x12\x14\n" +
+	"\x05count\x18\x04 \x01(\x04R\x05count\"\xd9\x1e\n" +
 	"\tCntlrInfo\x12L\n" +
 	"\x12ss_id_to_subsystem\x18\x01 \x03(\v2\x1f.CntlrInfo.SsIdToSubsystemEntryR\x0fssIdToSubsystem\x12L\n" +
 	"\x12ns_id_to_namespace\x18\x02 \x03(\v2\x1f.CntlrInfo.NsIdToNamespaceEntryR\x0fnsIdToNamespace\x12=\n" +
@@ -21767,7 +22164,9 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\vterm_served\x18! \x01(\x04R\n" +
 	"termServed\x12\x1a\n" +
 	"\breleased\x18\" \x01(\x04R\breleased\x126\n" +
-	"\rheld_leg_list\x18# \x03(\v2\x12.CntlrInfo.HeldLegR\vheldLegList\x1aV\n" +
+	"\rheld_leg_list\x18# \x03(\v2\x12.CntlrInfo.HeldLegR\vheldLegList\x121\n" +
+	"\x15unreached_leg_id_list\x18$ \x03(\x04R\x12unreachedLegIdList\x12S\n" +
+	"\x15grp_id_to_forced_term\x18% \x03(\v2!.CntlrInfo.GrpIdToForcedTermEntryR\x11grpIdToForcedTerm\x1aV\n" +
 	"\n" +
 	"RepairInfo\x12\x18\n" +
 	"\astarted\x18\x01 \x01(\bR\astarted\x12\x18\n" +
@@ -21785,12 +22184,13 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x04mode\x18\x01 \x01(\x0e2\t.GateModeR\x04mode\x12 \n" +
 	"\x05state\x18\x02 \x01(\x0e2\n" +
 	".GateStateR\x05state\x12%\n" +
-	"\x0eparked_drained\x18\x03 \x01(\bR\rparkedDrained\x1au\n" +
+	"\x0eparked_drained\x18\x03 \x01(\bR\rparkedDrained\x1a\x91\x01\n" +
 	"\tCloneInfo\x12\x1a\n" +
 	"\bhydrated\x18\x01 \x01(\x04R\bhydrated\x12\x14\n" +
 	"\x05total\x18\x02 \x01(\x04R\x05total\x12\x1a\n" +
 	"\bdetached\x18\x03 \x01(\bR\bdetached\x12\x1a\n" +
-	"\bdegraded\x18\x04 \x01(\bR\bdegraded\x1a\x85\x01\n" +
+	"\bdegraded\x18\x04 \x01(\bR\bdegraded\x12\x1a\n" +
+	"\bparented\x18\x05 \x01(\bR\bparented\x1a\x85\x01\n" +
 	"\aHeldLeg\x12\x15\n" +
 	"\x06leg_id\x18\x01 \x01(\x04R\x05legId\x12\x15\n" +
 	"\x06grp_id\x18\x02 \x01(\x04R\x05grpId\x12\x1f\n" +
@@ -21851,7 +22251,10 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\v2\x13.CntlrInfo.GateInfoR\x05value:\x028\x01\x1a[\n" +
 	"\x17CloneIdToCloneInfoEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x04R\x03key\x12*\n" +
-	"\x05value\x18\x02 \x01(\v2\x14.CntlrInfo.CloneInfoR\x05value:\x028\x01\"F\n" +
+	"\x05value\x18\x02 \x01(\v2\x14.CntlrInfo.CloneInfoR\x05value:\x028\x01\x1aD\n" +
+	"\x16GrpIdToForcedTermEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\x04R\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"F\n" +
 	"\tBmChunkId\x12\"\n" +
 	"\rsrc_slice_idx\x18\x01 \x01(\rR\vsrcSliceIdx\x12\x15\n" +
 	"\x06bm_idx\x18\x02 \x01(\rR\x05bmIdx\"S\n" +
@@ -21974,7 +22377,7 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x0fclone_name_list\x18\x0e \x03(\tR\rcloneNameList\x12$\n" +
 	"\x0exfer_name_list\x18\x0f \x03(\tR\fxferNameList\x12$\n" +
 	"\x0emigr_name_list\x18\x10 \x03(\tR\fmigrNameList\x12(\n" +
-	"\x10repair_name_list\x18\x11 \x03(\tR\x0erepairNameList\"\xc6\x03\n" +
+	"\x10repair_name_list\x18\x11 \x03(\tR\x0erepairNameList\"\xeb\x03\n" +
 	"\x05Cntlr\x12\x1b\n" +
 	"\taddr_port\x18\x01 \x01(\tR\baddrPort\x12-\n" +
 	"\fnvme_tr_conf\x18\x02 \x01(\v2\v.NvmeTrConfR\n" +
@@ -21990,7 +22393,8 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x11replaced_revision\x18\n" +
 	" \x01(\x04R\x10replacedRevision\x12*\n" +
 	"\x11replaced_cntlr_id\x18\v \x01(\x04R\x0freplacedCntlrId\x122\n" +
-	"\rrelease_phase\x18\f \x01(\x0e2\r.ReleasePhaseR\freleasePhase\"\xcd\x01\n" +
+	"\rrelease_phase\x18\f \x01(\x0e2\r.ReleasePhaseR\freleasePhase\x12#\n" +
+	"\rprimary_epoch\x18\r \x01(\x04R\fprimaryEpoch\"\xcd\x01\n" +
 	"\x05Slice\x12\x1b\n" +
 	"\tslice_idx\x18\x01 \x01(\rR\bsliceIdx\x12*\n" +
 	"\rmeta_grp_list\x18\x02 \x03(\v2\x06.GroupR\vmetaGrpList\x12*\n" +
@@ -22010,7 +22414,7 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x05model\x18\x03 \x01(\tR\x05model\x12#\n" +
 	"\ans_list\x18\x04 \x03(\v2\n" +
 	".NamespaceR\x06nsList\x12#\n" +
-	"\rallowed_hosts\x18\x05 \x03(\tR\fallowedHosts\"\x8f\x03\n" +
+	"\rallowed_hosts\x18\x05 \x03(\tR\fallowedHosts\"\xab\x03\n" +
 	"\x05Clone\x12\x19\n" +
 	"\bclone_id\x18\x01 \x01(\x04R\acloneId\x124\n" +
 	"\x10src_tr_conf_list\x18\x02 \x03(\v2\v.NvmeTrConfR\rsrcTrConfList\x12\x17\n" +
@@ -22025,7 +22429,8 @@ const file_pb_schema_proto_rawDesc = "" +
 	" \x01(\bR\n" +
 	"autoResume\x12\x1a\n" +
 	"\bdeleting\x18\f \x01(\bR\bdeleting\x12/\n" +
-	"\fhydrate_conf\x18\x0f \x01(\v2\f.HydrateConfR\vhydrateConf\"%\n" +
+	"\fhydrate_conf\x18\x0f \x01(\v2\f.HydrateConfR\vhydrateConf\x12\x1a\n" +
+	"\bparented\x18\x10 \x01(\bR\bparented\"%\n" +
 	"\vCloneBitmap\x12\x16\n" +
 	"\x06bitmap\x18\x01 \x01(\fR\x06bitmap\"\xa2\x01\n" +
 	"\bTransfer\x12\x17\n" +
@@ -22104,12 +22509,13 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x16AdvanceClusterIdsReply\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\x04R\tclusterId\x12\x15\n" +
-	"\x06sp_cnt\x18\x02 \x01(\rR\x05spCnt\"\x91\x01\n" +
+	"\x06sp_cnt\x18\x02 \x01(\rR\x05spCnt\"\xb9\x01\n" +
 	"\x19GetClusterCapacityRequest\x12!\n" +
 	"\fcluster_name\x18\x01 \x01(\tR\vclusterName\x12\x17\n" +
 	"\aleg_cnt\x18\x02 \x01(\rR\x06legCnt\x12\x1b\n" +
 	"\tcntlr_cnt\x18\x03 \x01(\rR\bcntlrCnt\x12\x1b\n" +
-	"\tslice_cnt\x18\x04 \x01(\rR\bsliceCnt\"\xdc\x03\n" +
+	"\tslice_cnt\x18\x04 \x01(\rR\bsliceCnt\x12&\n" +
+	"\x0fmax_data_groups\x18\x05 \x01(\rR\rmaxDataGroups\"\x84\x04\n" +
 	"\fClusterSpace\x12\x17\n" +
 	"\aleg_cnt\x18\x01 \x01(\rR\x06legCnt\x12\x1b\n" +
 	"\tcntlr_cnt\x18\x02 \x01(\rR\bcntlrCnt\x12\x1b\n" +
@@ -22126,7 +22532,8 @@ const file_pb_schema_proto_rawDesc = "" +
 	" \x01(\x04R\x0eplaceableBytes\x12/\n" +
 	"\x14largest_init_ext_cnt\x18\v \x01(\x04R\x11largestInitExtCnt\x12$\n" +
 	"\x05limit\x18\f \x01(\x0e2\x0e.CapacityLimitR\x05limit\x12\x19\n" +
-	"\bpool_cnt\x18\r \x01(\rR\apoolCnt\"\xc7\x01\n" +
+	"\bpool_cnt\x18\r \x01(\rR\apoolCnt\x12&\n" +
+	"\x0fmax_data_groups\x18\x0e \x01(\rR\rmaxDataGroups\"\xc7\x01\n" +
 	"\x0fDnCapacityEntry\x12\x1a\n" +
 	"\blocation\x18\x01 \x01(\tR\blocation\x12\x1a\n" +
 	"\bdisabled\x18\x02 \x01(\bR\bdisabled\x12\x1b\n" +
@@ -22671,14 +23078,16 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x06sp_rev\x18\x03 \x01(\v2\x06.SpRevR\x05spRev\x12\x1b\n" +
 	"\tmigr_name\x18\x04 \x01(\tR\bmigrName\"/\n" +
 	"\x14FinishMigrationReply\x12\x17\n" +
-	"\amigr_id\x18\x01 \x01(\x04R\x06migrId\"\x90\x01\n" +
+	"\amigr_id\x18\x01 \x01(\x04R\x06migrId\"\xa6\x01\n" +
 	"\x16CancelMigrationRequest\x12!\n" +
 	"\fcluster_name\x18\x01 \x01(\tR\vclusterName\x12\x17\n" +
 	"\asp_name\x18\x02 \x01(\tR\x06spName\x12\x1d\n" +
 	"\x06sp_rev\x18\x03 \x01(\v2\x06.SpRevR\x05spRev\x12\x1b\n" +
-	"\tmigr_name\x18\x04 \x01(\tR\bmigrName\"/\n" +
+	"\tmigr_name\x18\x04 \x01(\tR\bmigrName\x12\x14\n" +
+	"\x05force\x18\x05 \x01(\bR\x05force\"C\n" +
 	"\x14CancelMigrationReply\x12\x17\n" +
-	"\amigr_id\x18\x01 \x01(\x04R\x06migrId\"n\n" +
+	"\amigr_id\x18\x01 \x01(\x04R\x06migrId\x12\x12\n" +
+	"\x04loss\x18\x02 \x01(\tR\x04loss\"n\n" +
 	"\x13GetMigrationRequest\x12!\n" +
 	"\fcluster_name\x18\x01 \x01(\tR\vclusterName\x12\x17\n" +
 	"\asp_name\x18\x02 \x01(\tR\x06spName\x12\x1b\n" +
@@ -22745,10 +23154,11 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x06leg_id\x18\x05 \x01(\x04R\x05legId\x12\x16\n" +
 	"\x06cancel\x18\x06 \x01(\bR\x06cancel\x129\n" +
 	"\roverride_list\x18\b \x03(\x0e2\x14.ForcedStartOverrideR\foverrideList\x12)\n" +
-	"\x11extra_leg_id_list\x18\t \x03(\x04R\x0eextraLegIdList\"I\n" +
+	"\x11extra_leg_id_list\x18\t \x03(\x04R\x0eextraLegIdList\"x\n" +
 	"\x14ForceStartGroupReply\x12\x15\n" +
 	"\x06grp_id\x18\x01 \x01(\x04R\x05grpId\x12\x1a\n" +
-	"\brevision\x18\x02 \x01(\x04R\brevision\"\xc4\x01\n" +
+	"\brevision\x18\x02 \x01(\x04R\brevision\x12-\n" +
+	"\x13carried_grp_id_list\x18\x03 \x03(\x04R\x10carriedGrpIdList\"\xc4\x01\n" +
 	"\"UpdateGroupOperatorInChargeRequest\x12!\n" +
 	"\fcluster_name\x18\x01 \x01(\tR\vclusterName\x12\x17\n" +
 	"\asp_name\x18\x02 \x01(\tR\x06spName\x12\x1d\n" +
@@ -23103,11 +23513,18 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x0freplaces_leg_id\x18\x0f \x01(\x04R\rreplacesLegId\x12.\n" +
 	"\n" +
 	"superblock\x18\x10 \x01(\v2\x0e.LegSuperblockR\n" +
-	"superblock\"\x95\x01\n" +
+	"superblock\"\xef\x02\n" +
 	"\x11ForcedStartDryRun\x12\x18\n" +
 	"\arefusal\x18\x01 \x01(\tR\arefusal\x126\n" +
 	"\frefusal_list\x18\x05 \x03(\v2\x13.ForcedStartRefusalR\vrefusalList\x12.\n" +
-	"\x14left_out_leg_id_list\x18\x06 \x03(\x04R\x10leftOutLegIdList\"\x8b\x02\n" +
+	"\x14left_out_leg_id_list\x18\x06 \x03(\x04R\x10leftOutLegIdList\x12'\n" +
+	"\x10kept_leg_id_list\x18\a \x03(\x04R\rkeptLegIdList\x12G\n" +
+	"\x10refused_leg_list\x18\b \x03(\v2\x1d.ForcedStartDryRun.RefusedLegR\x0erefusedLegList\x12-\n" +
+	"\x13carried_grp_id_list\x18\t \x03(\x04R\x10carriedGrpIdList\x1a7\n" +
+	"\n" +
+	"RefusedLeg\x12\x15\n" +
+	"\x06leg_id\x18\x01 \x01(\x04R\x05legId\x12\x12\n" +
+	"\x04text\x18\x02 \x01(\tR\x04text\"\x8b\x02\n" +
 	"\x11InspectGrpRequest\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\x04R\tclusterId\x12\x13\n" +
@@ -23193,7 +23610,7 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\rcntlr_pointer\x18\x03 \x01(\v2\r.CntlrPointerR\fcntlrPointer\x12\x12\n" +
 	"\x04term\x18\x04 \x01(\x04R\x04term\x12\x16\n" +
 	"\x06served\x18\x05 \x01(\bR\x06served\x12\x1a\n" +
-	"\binstance\x18\x06 \x01(\tR\binstance\"\xfb\x03\n" +
+	"\binstance\x18\x06 \x01(\tR\binstance\"\x91\x04\n" +
 	"\vMadeObjects\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\x04R\tclusterId\x12\x13\n" +
@@ -23209,10 +23626,11 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x05td_id\x18\x02 \x01(\x04R\x04tdId\x1a3\n" +
 	"\bSnapshot\x12\x13\n" +
 	"\x05td_id\x18\x01 \x01(\x04R\x04tdId\x12\x12\n" +
-	"\x04term\x18\x02 \x01(\x04R\x04term\x1a:\n" +
+	"\x04term\x18\x02 \x01(\x04R\x04term\x1aP\n" +
 	"\rForcedAttempt\x12\x15\n" +
 	"\x06grp_id\x18\x01 \x01(\x04R\x05grpId\x12\x12\n" +
-	"\x04term\x18\x02 \x01(\x04R\x04term\")\n" +
+	"\x04term\x18\x02 \x01(\x04R\x04term\x12\x14\n" +
+	"\x05acted\x18\x03 \x01(\bR\x05acted\")\n" +
 	"\vTgtInstance\x12\x1a\n" +
 	"\binstance\x18\x01 \x01(\tR\binstance*\x81\x01\n" +
 	"\x13ForcedStartOverride\x12\x1e\n" +
@@ -23234,7 +23652,7 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x10RES_STATUS_ERROR\x10\x02\x12\x11\n" +
 	"\rRES_STATUS_OK\x10\x03\x12\x1b\n" +
 	"\x17RES_STATUS_PROVISIONING\x10\x04\x12\x16\n" +
-	"\x12RES_STATUS_PENDING\x10\x05*\x94\x03\n" +
+	"\x12RES_STATUS_PENDING\x10\x05*\xf4\x03\n" +
 	"\tResReason\x12\x13\n" +
 	"\x0fRES_REASON_NONE\x10\x00\x12\x17\n" +
 	"\x13RES_REASON_SP_LEVEL\x10\x03\x12\x1b\n" +
@@ -23249,7 +23667,10 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x17RES_REASON_MD_PAGES_LOW\x10\x13\x12\x19\n" +
 	"\x15RES_REASON_LEASE_LOST\x10\x14\x12\x1b\n" +
 	"\x17RES_REASON_LINEAGE_HELD\x10\x15\x12#\n" +
-	"\x1fRES_REASON_DATA_PLANE_RESTARTED\x10\x16*\xc2\x01\n" +
+	"\x1fRES_REASON_DATA_PLANE_RESTARTED\x10\x16\x12 \n" +
+	"\x1cRES_REASON_BELOW_FORCED_TERM\x10\x17\x12\x1e\n" +
+	"\x1aRES_REASON_VOLUME_DEGRADED\x10\x18\x12\x1c\n" +
+	"\x18RES_REASON_CLONE_REFUSED\x10\x19*\xc2\x01\n" +
 	"\vMirrorState\x12\x15\n" +
 	"\x11MIRROR_STATE_NONE\x10\x00\x12\x19\n" +
 	"\x15MIRROR_STATE_STARTING\x10\x01\x12\x18\n" +
@@ -23320,7 +23741,7 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x17CAPACITY_LIMIT_DN_COUNT\x10\x03\x12\x1f\n" +
 	"\x1bCAPACITY_LIMIT_DN_LOCATIONS\x10\x04\x12\x1b\n" +
 	"\x17CAPACITY_LIMIT_DN_SPACE\x10\x05\x12\x1c\n" +
-	"\x18CAPACITY_LIMIT_CN_BUDGET\x10\x06*\xd6\x02\n" +
+	"\x18CAPACITY_LIMIT_CN_BUDGET\x10\x06*\xef\x02\n" +
 	"\n" +
 	"StatusKind\x12\x14\n" +
 	"\x10STATUS_KIND_NONE\x10\x00\x12\x1b\n" +
@@ -23337,7 +23758,8 @@ const file_pb_schema_proto_rawDesc = "" +
 	"\x12\x15\n" +
 	"\x11STATUS_KIND_CLONE\x10\v\x12\x16\n" +
 	"\x12STATUS_KIND_WORKER\x10\r\x12\x14\n" +
-	"\x10STATUS_KIND_MORE\x10\x0e*\x99\x02\n" +
+	"\x10STATUS_KIND_MORE\x10\x0e\x12\x17\n" +
+	"\x13STATUS_KIND_STANDBY\x10\x0f*\x99\x02\n" +
 	"\x0eRestoreVerdict\x12\x1f\n" +
 	"\x1bRESTORE_VERDICT_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14RESTORE_VERDICT_SAME\x10\x01\x12\x19\n" +
@@ -23473,7 +23895,7 @@ func file_pb_schema_proto_rawDescGZIP() []byte {
 }
 
 var file_pb_schema_proto_enumTypes = make([]protoimpl.EnumInfo, 19)
-var file_pb_schema_proto_msgTypes = make([]protoimpl.MessageInfo, 321)
+var file_pb_schema_proto_msgTypes = make([]protoimpl.MessageInfo, 324)
 var file_pb_schema_proto_goTypes = []any{
 	(ForcedStartOverride)(0),                       // 0: ForcedStartOverride
 	(SpLevel)(0),                                   // 1: SpLevel
@@ -23765,64 +24187,67 @@ var file_pb_schema_proto_goTypes = []any{
 	(*MirrorInfo_Fill)(nil),                        // 287: MirrorInfo.Fill
 	(*MirrorInfo_Failure)(nil),                     // 288: MirrorInfo.Failure
 	(*MirrorInfo_Slot)(nil),                        // 289: MirrorInfo.Slot
-	(*CntlrInfo_RepairInfo)(nil),                   // 290: CntlrInfo.RepairInfo
-	(*CntlrInfo_VolumeInfo)(nil),                   // 291: CntlrInfo.VolumeInfo
-	(*CntlrInfo_GateInfo)(nil),                     // 292: CntlrInfo.GateInfo
-	(*CntlrInfo_CloneInfo)(nil),                    // 293: CntlrInfo.CloneInfo
-	(*CntlrInfo_HeldLeg)(nil),                      // 294: CntlrInfo.HeldLeg
-	nil,                                            // 295: CntlrInfo.SsIdToSubsystemEntry
-	nil,                                            // 296: CntlrInfo.NsIdToNamespaceEntry
-	nil,                                            // 297: CntlrInfo.LegIdToLegEntry
-	nil,                                            // 298: CntlrInfo.XferIdToSubsystemEntry
-	nil,                                            // 299: CntlrInfo.XferIdToNamespaceEntry
-	nil,                                            // 300: CntlrInfo.CloneIdToSourceEntry
-	nil,                                            // 301: CntlrInfo.RepIdToRepairInfoEntry
-	nil,                                            // 302: CntlrInfo.GrpIdToMirrorEntry
-	nil,                                            // 303: CntlrInfo.GrpIdToMirrorInfoEntry
-	nil,                                            // 304: CntlrInfo.SliceIdToConcatEntry
-	nil,                                            // 305: CntlrInfo.SliceIdToStoreEntry
-	nil,                                            // 306: CntlrInfo.SliceIdToStoreInfoEntry
-	nil,                                            // 307: CntlrInfo.TdIdToVolumeEntry
-	nil,                                            // 308: CntlrInfo.NsIdToGateEntry
-	nil,                                            // 309: CntlrInfo.NsIdToGateInfoEntry
-	nil,                                            // 310: CntlrInfo.XferIdToGateEntry
-	nil,                                            // 311: CntlrInfo.XferIdToGateInfoEntry
-	nil,                                            // 312: CntlrInfo.CloneIdToCloneInfoEntry
-	nil,                                            // 313: CntlrInfo.VolumeInfo.SliceIdToLvolEntry
-	nil,                                            // 314: GetClusterCapacityReply.AddrPortToDnEntry
-	nil,                                            // 315: GetClusterCapacityReply.AddrPortToCnEntry
-	nil,                                            // 316: RoleWorkers.SeedToRegEntry
-	nil,                                            // 317: ListWorkersReply.RoleToWorkersEntry
-	nil,                                            // 318: FindStoragePoolNamesReply.SpIdToNameEntry
-	nil,                                            // 319: ListThinDevicesReply.NameToTdEntry
-	nil,                                            // 320: ListSubsystemsReply.NqnToSubsystemEntry
-	nil,                                            // 321: ListRepairsReply.NameToRepairEntry
-	(*CheckControllerNodeRestoreReply_HeldCn)(nil), // 322: CheckControllerNodeRestoreReply.HeldCn
-	(*CheckControllerNodeRestoreReply_LostTd)(nil), // 323: CheckControllerNodeRestoreReply.LostTd
-	(*CheckControllerNodeRestoreReply_ReturningTd)(nil), // 324: CheckControllerNodeRestoreReply.ReturningTd
-	(*CheckControllerNodeRestoreReply_Pool)(nil),        // 325: CheckControllerNodeRestoreReply.Pool
-	(*SyncupSideRequest_SideConf)(nil),                  // 326: SyncupSideRequest.SideConf
-	nil,                                                 // 327: SyncupCntlrRequest.IdToSliceEntry
-	nil,                                                 // 328: SyncupCntlrRequest.NqnToSubsystemEntry
-	nil,                                                 // 329: SyncupCntlrRequest.NameToRepairEntry
-	nil,                                                 // 330: SyncupCntlrRequest.LegIdToFenceEntry
-	nil,                                                 // 331: SyncupCntlrRequest.NameToMigrationEntry
-	nil,                                                 // 332: SyncupCntlrRequest.XferIdToCloneHostsEntry
-	nil,                                                 // 333: SyncupCntlrRequest.CloneIdToSrcPathsEntry
-	(*LegSuperblock_Member)(nil),                        // 334: LegSuperblock.Member
-	(*GetCnStoreReply_StoredCntlr)(nil),                 // 335: GetCnStoreReply.StoredCntlr
-	(*GetCnStoreReply_StoredCn)(nil),                    // 336: GetCnStoreReply.StoredCn
-	(*MadeObjects_Lvol)(nil),                            // 337: MadeObjects.Lvol
-	(*MadeObjects_Snapshot)(nil),                        // 338: MadeObjects.Snapshot
-	(*MadeObjects_ForcedAttempt)(nil),                   // 339: MadeObjects.ForcedAttempt
-	(*timestamppb.Timestamp)(nil),                       // 340: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),                         // 341: google.protobuf.Duration
+	(*MirrorInfo_FillStop)(nil),                    // 290: MirrorInfo.FillStop
+	(*CntlrInfo_RepairInfo)(nil),                   // 291: CntlrInfo.RepairInfo
+	(*CntlrInfo_VolumeInfo)(nil),                   // 292: CntlrInfo.VolumeInfo
+	(*CntlrInfo_GateInfo)(nil),                     // 293: CntlrInfo.GateInfo
+	(*CntlrInfo_CloneInfo)(nil),                    // 294: CntlrInfo.CloneInfo
+	(*CntlrInfo_HeldLeg)(nil),                      // 295: CntlrInfo.HeldLeg
+	nil,                                            // 296: CntlrInfo.SsIdToSubsystemEntry
+	nil,                                            // 297: CntlrInfo.NsIdToNamespaceEntry
+	nil,                                            // 298: CntlrInfo.LegIdToLegEntry
+	nil,                                            // 299: CntlrInfo.XferIdToSubsystemEntry
+	nil,                                            // 300: CntlrInfo.XferIdToNamespaceEntry
+	nil,                                            // 301: CntlrInfo.CloneIdToSourceEntry
+	nil,                                            // 302: CntlrInfo.RepIdToRepairInfoEntry
+	nil,                                            // 303: CntlrInfo.GrpIdToMirrorEntry
+	nil,                                            // 304: CntlrInfo.GrpIdToMirrorInfoEntry
+	nil,                                            // 305: CntlrInfo.SliceIdToConcatEntry
+	nil,                                            // 306: CntlrInfo.SliceIdToStoreEntry
+	nil,                                            // 307: CntlrInfo.SliceIdToStoreInfoEntry
+	nil,                                            // 308: CntlrInfo.TdIdToVolumeEntry
+	nil,                                            // 309: CntlrInfo.NsIdToGateEntry
+	nil,                                            // 310: CntlrInfo.NsIdToGateInfoEntry
+	nil,                                            // 311: CntlrInfo.XferIdToGateEntry
+	nil,                                            // 312: CntlrInfo.XferIdToGateInfoEntry
+	nil,                                            // 313: CntlrInfo.CloneIdToCloneInfoEntry
+	nil,                                            // 314: CntlrInfo.GrpIdToForcedTermEntry
+	nil,                                            // 315: CntlrInfo.VolumeInfo.SliceIdToLvolEntry
+	nil,                                            // 316: GetClusterCapacityReply.AddrPortToDnEntry
+	nil,                                            // 317: GetClusterCapacityReply.AddrPortToCnEntry
+	nil,                                            // 318: RoleWorkers.SeedToRegEntry
+	nil,                                            // 319: ListWorkersReply.RoleToWorkersEntry
+	nil,                                            // 320: FindStoragePoolNamesReply.SpIdToNameEntry
+	nil,                                            // 321: ListThinDevicesReply.NameToTdEntry
+	nil,                                            // 322: ListSubsystemsReply.NqnToSubsystemEntry
+	nil,                                            // 323: ListRepairsReply.NameToRepairEntry
+	(*CheckControllerNodeRestoreReply_HeldCn)(nil), // 324: CheckControllerNodeRestoreReply.HeldCn
+	(*CheckControllerNodeRestoreReply_LostTd)(nil), // 325: CheckControllerNodeRestoreReply.LostTd
+	(*CheckControllerNodeRestoreReply_ReturningTd)(nil), // 326: CheckControllerNodeRestoreReply.ReturningTd
+	(*CheckControllerNodeRestoreReply_Pool)(nil),        // 327: CheckControllerNodeRestoreReply.Pool
+	(*SyncupSideRequest_SideConf)(nil),                  // 328: SyncupSideRequest.SideConf
+	nil,                                                 // 329: SyncupCntlrRequest.IdToSliceEntry
+	nil,                                                 // 330: SyncupCntlrRequest.NqnToSubsystemEntry
+	nil,                                                 // 331: SyncupCntlrRequest.NameToRepairEntry
+	nil,                                                 // 332: SyncupCntlrRequest.LegIdToFenceEntry
+	nil,                                                 // 333: SyncupCntlrRequest.NameToMigrationEntry
+	nil,                                                 // 334: SyncupCntlrRequest.XferIdToCloneHostsEntry
+	nil,                                                 // 335: SyncupCntlrRequest.CloneIdToSrcPathsEntry
+	(*LegSuperblock_Member)(nil),                        // 336: LegSuperblock.Member
+	(*ForcedStartDryRun_RefusedLeg)(nil),                // 337: ForcedStartDryRun.RefusedLeg
+	(*GetCnStoreReply_StoredCntlr)(nil),                 // 338: GetCnStoreReply.StoredCntlr
+	(*GetCnStoreReply_StoredCn)(nil),                    // 339: GetCnStoreReply.StoredCn
+	(*MadeObjects_Lvol)(nil),                            // 340: MadeObjects.Lvol
+	(*MadeObjects_Snapshot)(nil),                        // 341: MadeObjects.Snapshot
+	(*MadeObjects_ForcedAttempt)(nil),                   // 342: MadeObjects.ForcedAttempt
+	(*timestamppb.Timestamp)(nil),                       // 343: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),                         // 344: google.protobuf.Duration
 }
 var file_pb_schema_proto_depIdxs = []int32{
-	340, // 0: ObsStamp.obs_time:type_name -> google.protobuf.Timestamp
-	340, // 1: ObsStamp.answer_time:type_name -> google.protobuf.Timestamp
-	340, // 2: ObsStamp.converge_start:type_name -> google.protobuf.Timestamp
-	340, // 3: ObsStamp.agent_start_time:type_name -> google.protobuf.Timestamp
+	343, // 0: ObsStamp.obs_time:type_name -> google.protobuf.Timestamp
+	343, // 1: ObsStamp.answer_time:type_name -> google.protobuf.Timestamp
+	343, // 2: ObsStamp.converge_start:type_name -> google.protobuf.Timestamp
+	343, // 3: ObsStamp.agent_start_time:type_name -> google.protobuf.Timestamp
 	280, // 4: BdevIoStat.io_error:type_name -> BdevIoStat.IoErrorEntry
 	281, // 5: CntlrIoStat.leg_id_to_io_stat:type_name -> CntlrIoStat.LegIdToIoStatEntry
 	282, // 6: CntlrIoStat.ns_id_to_io_stat:type_name -> CntlrIoStat.NsIdToIoStatEntry
@@ -23860,494 +24285,497 @@ var file_pb_schema_proto_depIdxs = []int32{
 	285, // 38: MirrorInfo.resync:type_name -> MirrorInfo.Resync
 	286, // 39: MirrorInfo.scrub:type_name -> MirrorInfo.Scrub
 	289, // 40: MirrorInfo.slot_list:type_name -> MirrorInfo.Slot
-	295, // 41: CntlrInfo.ss_id_to_subsystem:type_name -> CntlrInfo.SsIdToSubsystemEntry
-	296, // 42: CntlrInfo.ns_id_to_namespace:type_name -> CntlrInfo.NsIdToNamespaceEntry
-	297, // 43: CntlrInfo.leg_id_to_leg:type_name -> CntlrInfo.LegIdToLegEntry
-	298, // 44: CntlrInfo.xfer_id_to_subsystem:type_name -> CntlrInfo.XferIdToSubsystemEntry
-	299, // 45: CntlrInfo.xfer_id_to_namespace:type_name -> CntlrInfo.XferIdToNamespaceEntry
-	300, // 46: CntlrInfo.clone_id_to_source:type_name -> CntlrInfo.CloneIdToSourceEntry
-	301, // 47: CntlrInfo.rep_id_to_repair_info:type_name -> CntlrInfo.RepIdToRepairInfoEntry
-	302, // 48: CntlrInfo.grp_id_to_mirror:type_name -> CntlrInfo.GrpIdToMirrorEntry
-	303, // 49: CntlrInfo.grp_id_to_mirror_info:type_name -> CntlrInfo.GrpIdToMirrorInfoEntry
-	304, // 50: CntlrInfo.slice_id_to_concat:type_name -> CntlrInfo.SliceIdToConcatEntry
-	305, // 51: CntlrInfo.slice_id_to_store:type_name -> CntlrInfo.SliceIdToStoreEntry
-	306, // 52: CntlrInfo.slice_id_to_store_info:type_name -> CntlrInfo.SliceIdToStoreInfoEntry
-	307, // 53: CntlrInfo.td_id_to_volume:type_name -> CntlrInfo.TdIdToVolumeEntry
-	308, // 54: CntlrInfo.ns_id_to_gate:type_name -> CntlrInfo.NsIdToGateEntry
-	309, // 55: CntlrInfo.ns_id_to_gate_info:type_name -> CntlrInfo.NsIdToGateInfoEntry
-	310, // 56: CntlrInfo.xfer_id_to_gate:type_name -> CntlrInfo.XferIdToGateEntry
-	311, // 57: CntlrInfo.xfer_id_to_gate_info:type_name -> CntlrInfo.XferIdToGateInfoEntry
-	312, // 58: CntlrInfo.clone_id_to_clone_info:type_name -> CntlrInfo.CloneIdToCloneInfoEntry
-	294, // 59: CntlrInfo.held_leg_list:type_name -> CntlrInfo.HeldLeg
-	55,  // 60: BitmapInfo.chunk_id_list:type_name -> BmChunkId
-	27,  // 61: ClusterConf.qos_ratio:type_name -> QosRatio
-	34,  // 62: ClusterConf.bdev_conf:type_name -> BdevConf
-	57,  // 63: ClusterConf.dn_bin_conf:type_name -> DnBinConf
-	58,  // 64: ClusterConf.alloc_conf:type_name -> AllocConf
-	59,  // 65: ClusterConf.health_check_conf:type_name -> HealthCheckConf
-	60,  // 66: ClusterConf.scrub_conf:type_name -> ScrubConf
-	61,  // 67: ClusterConf.start_hold_conf:type_name -> StartHoldConf
-	24,  // 68: DnConf.nvme_tr_conf:type_name -> NvmeTrConf
-	36,  // 69: DnConf.side_ptr_list:type_name -> SidePointer
-	24,  // 70: CnConf.nvme_tr_conf:type_name -> NvmeTrConf
-	37,  // 71: CnConf.cntlr_ptr_list:type_name -> CntlrPointer
-	24,  // 72: CdcEntry.nvme_tr_conf_list:type_name -> NvmeTrConf
-	34,  // 73: SpConf.bdev_conf:type_name -> BdevConf
-	35,  // 74: SpConf.event_threshold:type_name -> EventThreshold
-	1,   // 75: SpConf.sp_level:type_name -> SpLevel
-	24,  // 76: Cntlr.nvme_tr_conf:type_name -> NvmeTrConf
-	10,  // 77: Cntlr.release_phase:type_name -> ReleasePhase
-	40,  // 78: Slice.meta_grp_list:type_name -> Group
-	40,  // 79: Slice.data_grp_list:type_name -> Group
-	45,  // 80: Subsystem.ns_list:type_name -> Namespace
-	24,  // 81: Clone.src_tr_conf_list:type_name -> NvmeTrConf
-	28,  // 82: Clone.hydrate_conf:type_name -> HydrateConf
-	39,  // 83: Migration.new_leg:type_name -> Leg
-	11,  // 84: Migration.state:type_name -> MigrState
-	12,  // 85: Repair.rep_stage:type_name -> RepStage
-	39,  // 86: Repair.new_leg_list:type_name -> Leg
-	27,  // 87: CreateClusterRequest.qos_ratio:type_name -> QosRatio
-	34,  // 88: CreateClusterRequest.bdev_conf:type_name -> BdevConf
-	57,  // 89: CreateClusterRequest.dn_bin_conf:type_name -> DnBinConf
-	58,  // 90: CreateClusterRequest.alloc_conf:type_name -> AllocConf
-	59,  // 91: CreateClusterRequest.health_check_conf:type_name -> HealthCheckConf
-	60,  // 92: CreateClusterRequest.scrub_conf:type_name -> ScrubConf
-	61,  // 93: CreateClusterRequest.start_hold_conf:type_name -> StartHoldConf
-	62,  // 94: GetClusterReply.cluster_conf:type_name -> ClusterConf
-	63,  // 95: GetClusterReply.dn_global:type_name -> DnGlobal
-	64,  // 96: GetClusterReply.cn_global:type_name -> CnGlobal
-	65,  // 97: GetClusterReply.sp_global:type_name -> SpGlobal
-	13,  // 98: ClusterSpace.limit:type_name -> CapacityLimit
-	314, // 99: GetClusterCapacityReply.addr_port_to_dn:type_name -> GetClusterCapacityReply.AddrPortToDnEntry
-	315, // 100: GetClusterCapacityReply.addr_port_to_cn:type_name -> GetClusterCapacityReply.AddrPortToCnEntry
-	97,  // 101: GetClusterCapacityReply.space:type_name -> ClusterSpace
-	14,  // 102: StatusRow.kind:type_name -> StatusKind
-	2,   // 103: StatusRow.status:type_name -> ResStatus
-	3,   // 104: StatusRow.reason:type_name -> ResReason
-	341, // 105: StatusRow.age:type_name -> google.protobuf.Duration
-	102, // 106: GetClusterStatusReply.row_list:type_name -> StatusRow
-	340, // 107: GetClusterStatusReply.read_time:type_name -> google.protobuf.Timestamp
-	316, // 108: RoleWorkers.seed_to_reg:type_name -> RoleWorkers.SeedToRegEntry
-	317, // 109: ListWorkersReply.role_to_workers:type_name -> ListWorkersReply.RoleToWorkersEntry
-	24,  // 110: CreateDiskNodeRequest.nvme_tr_conf:type_name -> NvmeTrConf
-	66,  // 111: DeleteDiskNodeRequest.dn_rev:type_name -> DnRev
-	69,  // 112: GetDiskNodeReply.dn_conf:type_name -> DnConf
-	66,  // 113: GetDiskNodeReply.dn_rev:type_name -> DnRev
-	66,  // 114: UpdateDiskNodeDisabledRequest.dn_rev:type_name -> DnRev
-	50,  // 115: InspectDiskNodeReply.dn_info:type_name -> DnInfo
-	20,  // 116: InspectDiskNodeReply.obs_stamp:type_name -> ObsStamp
-	341, // 117: InspectDiskNodeReply.obs_age:type_name -> google.protobuf.Duration
-	21,  // 118: InspectDiskNodeReply.disk_io_stat:type_name -> BdevIoStat
-	24,  // 119: CreateControllerNodeRequest.nvme_tr_conf:type_name -> NvmeTrConf
-	67,  // 120: DeleteControllerNodeRequest.cn_rev:type_name -> CnRev
-	70,  // 121: GetControllerNodeReply.cn_conf:type_name -> CnConf
-	67,  // 122: GetControllerNodeReply.cn_rev:type_name -> CnRev
-	67,  // 123: UpdateControllerNodeDisabledRequest.cn_rev:type_name -> CnRev
-	51,  // 124: InspectControllerNodeReply.cn_info:type_name -> CnInfo
-	20,  // 125: InspectControllerNodeReply.obs_stamp:type_name -> ObsStamp
-	341, // 126: InspectControllerNodeReply.obs_age:type_name -> google.protobuf.Duration
-	34,  // 127: CreateStoragePoolRequest.bdev_conf:type_name -> BdevConf
-	35,  // 128: CreateStoragePoolRequest.event_threshold:type_name -> EventThreshold
-	23,  // 129: CreateStoragePoolRequest.cn_selector:type_name -> NodeSelector
-	23,  // 130: CreateStoragePoolRequest.dn_selector:type_name -> NodeSelector
-	68,  // 131: DeleteStoragePoolRequest.sp_rev:type_name -> SpRev
-	74,  // 132: GetStoragePoolReply.sp_conf:type_name -> SpConf
-	68,  // 133: GetStoragePoolReply.sp_rev:type_name -> SpRev
-	75,  // 134: GetStoragePoolReply.cntlr_list:type_name -> Cntlr
-	76,  // 135: GetStoragePoolReply.slice_list:type_name -> Slice
-	68,  // 136: UpdateStoragePoolCntlidSlotListRequest.sp_rev:type_name -> SpRev
-	68,  // 137: UpdateStoragePoolLevelRequest.sp_rev:type_name -> SpRev
-	1,   // 138: UpdateStoragePoolLevelRequest.sp_level:type_name -> SpLevel
-	318, // 139: FindStoragePoolNamesReply.sp_id_to_name:type_name -> FindStoragePoolNamesReply.SpIdToNameEntry
-	68,  // 140: GrowSliceRequest.sp_rev:type_name -> SpRev
-	23,  // 141: GrowSliceRequest.dn_selector:type_name -> NodeSelector
-	68,  // 142: WithdrawGrowRequest.sp_rev:type_name -> SpRev
-	68,  // 143: CreateCntlrRequest.sp_rev:type_name -> SpRev
-	23,  // 144: CreateCntlrRequest.cn_selector:type_name -> NodeSelector
-	68,  // 145: DeleteCntlrRequest.sp_rev:type_name -> SpRev
-	68,  // 146: UpdateCntlrEnabledRequest.sp_rev:type_name -> SpRev
-	54,  // 147: InspectCntlrReply.cntlr_info:type_name -> CntlrInfo
-	20,  // 148: InspectCntlrReply.obs_stamp:type_name -> ObsStamp
-	341, // 149: InspectCntlrReply.obs_age:type_name -> google.protobuf.Duration
-	22,  // 150: InspectCntlrReply.io_stat:type_name -> CntlrIoStat
-	52,  // 151: InspectSideReply.side_info:type_name -> SideInfo
-	20,  // 152: InspectSideReply.obs_stamp:type_name -> ObsStamp
-	341, // 153: InspectSideReply.obs_age:type_name -> google.protobuf.Duration
-	159, // 154: PoolSpace.slice_list:type_name -> SliceSpace
-	20,  // 155: InspectStoragePoolReply.obs_stamp:type_name -> ObsStamp
-	341, // 156: InspectStoragePoolReply.obs_age:type_name -> google.protobuf.Duration
-	160, // 157: InspectStoragePoolReply.space:type_name -> PoolSpace
-	68,  // 158: CreateThinDeviceRequest.sp_rev:type_name -> SpRev
-	68,  // 159: DeleteThinDeviceRequest.sp_rev:type_name -> SpRev
-	319, // 160: ListThinDevicesReply.name_to_td:type_name -> ListThinDevicesReply.NameToTdEntry
-	68,  // 161: CreateSubsystemRequest.sp_rev:type_name -> SpRev
-	68,  // 162: DeleteSubsystemRequest.sp_rev:type_name -> SpRev
-	320, // 163: ListSubsystemsReply.nqn_to_subsystem:type_name -> ListSubsystemsReply.NqnToSubsystemEntry
-	68,  // 164: UpdateSubsystemHostsRequest.sp_rev:type_name -> SpRev
-	68,  // 165: CreateNamespaceRequest.sp_rev:type_name -> SpRev
-	68,  // 166: DeleteNamespaceRequest.sp_rev:type_name -> SpRev
-	68,  // 167: UpdateNamespaceDevRequest.sp_rev:type_name -> SpRev
-	68,  // 168: UpdateNamespaceSuspendedRequest.sp_rev:type_name -> SpRev
-	68,  // 169: CreateCloneRequest.sp_rev:type_name -> SpRev
-	24,  // 170: CreateCloneRequest.src_tr_conf:type_name -> NvmeTrConf
-	28,  // 171: CreateCloneRequest.hydrate_conf:type_name -> HydrateConf
-	68,  // 172: DeleteCloneRequest.sp_rev:type_name -> SpRev
-	79,  // 173: GetCloneReply.clone:type_name -> Clone
-	68,  // 174: UpdateCloneTrConfRequest.sp_rev:type_name -> SpRev
-	24,  // 175: UpdateCloneTrConfRequest.src_tr_conf:type_name -> NvmeTrConf
-	68,  // 176: AppendCloneBitmapRequest.sp_rev:type_name -> SpRev
-	68,  // 177: CreateTransferRequest.sp_rev:type_name -> SpRev
-	68,  // 178: DeleteTransferRequest.sp_rev:type_name -> SpRev
-	81,  // 179: GetTransferReply.xfer:type_name -> Transfer
-	68,  // 180: UpdateTransferHostsRequest.sp_rev:type_name -> SpRev
-	68,  // 181: CreateMigrationRequest.sp_rev:type_name -> SpRev
-	23,  // 182: CreateMigrationRequest.dn_selector:type_name -> NodeSelector
-	68,  // 183: FinishMigrationRequest.sp_rev:type_name -> SpRev
-	68,  // 184: CancelMigrationRequest.sp_rev:type_name -> SpRev
-	82,  // 185: GetMigrationReply.migr:type_name -> Migration
-	53,  // 186: GetMigrationReply.mirror:type_name -> MirrorInfo
-	20,  // 187: GetMigrationReply.obs_stamp:type_name -> ObsStamp
-	68,  // 188: CreateRepairRequest.sp_rev:type_name -> SpRev
-	23,  // 189: CreateRepairRequest.dn_selector:type_name -> NodeSelector
-	68,  // 190: FinishRepairRequest.sp_rev:type_name -> SpRev
-	68,  // 191: CancelRepairRequest.sp_rev:type_name -> SpRev
-	68,  // 192: TryToAbortRepairRequest.sp_rev:type_name -> SpRev
-	83,  // 193: GetRepairReply.repair:type_name -> Repair
-	321, // 194: ListRepairsReply.name_to_repair:type_name -> ListRepairsReply.NameToRepairEntry
-	68,  // 195: ForceStartGroupRequest.sp_rev:type_name -> SpRev
-	0,   // 196: ForceStartGroupRequest.override_list:type_name -> ForcedStartOverride
-	68,  // 197: UpdateGroupOperatorInChargeRequest.sp_rev:type_name -> SpRev
-	68,  // 198: ConfirmLegWipeRequest.sp_rev:type_name -> SpRev
-	0,   // 199: InspectGroupRequest.override_list:type_name -> ForcedStartOverride
-	266, // 200: InspectedLeg.member:type_name -> InspectedMember
-	46,  // 201: InspectedLeg.row:type_name -> ResInfo
-	230, // 202: InspectGroupReply.leg_list:type_name -> InspectedLeg
-	267, // 203: InspectGroupReply.dry_run:type_name -> ForcedStartDryRun
-	20,  // 204: InspectGroupReply.obs_stamp:type_name -> ObsStamp
-	53,  // 205: InspectGroupReply.mirror:type_name -> MirrorInfo
-	322, // 206: CheckControllerNodeRestoreReply.held_cn_list:type_name -> CheckControllerNodeRestoreReply.HeldCn
-	325, // 207: CheckControllerNodeRestoreReply.pool_list:type_name -> CheckControllerNodeRestoreReply.Pool
-	36,  // 208: SyncupDnRequest.side_pointer_list:type_name -> SidePointer
-	24,  // 209: SyncupDnRequest.nvme_tr_conf:type_name -> NvmeTrConf
-	19,  // 210: SyncupDnReply.agent_reply:type_name -> AgentReply
-	50,  // 211: SyncupDnReply.dn_info:type_name -> DnInfo
-	20,  // 212: SyncupDnReply.obs_stamp:type_name -> ObsStamp
-	340, // 213: SyncupDnReply.save_time:type_name -> google.protobuf.Timestamp
-	36,  // 214: SyncupSideRequest.side_pointer:type_name -> SidePointer
-	326, // 215: SyncupSideRequest.side_conf:type_name -> SyncupSideRequest.SideConf
-	19,  // 216: SyncupSideReply.agent_reply:type_name -> AgentReply
-	52,  // 217: SyncupSideReply.side_info:type_name -> SideInfo
-	20,  // 218: SyncupSideReply.obs_stamp:type_name -> ObsStamp
-	340, // 219: SyncupSideReply.save_time:type_name -> google.protobuf.Timestamp
-	19,  // 220: GetDnInfoReply.agent_reply:type_name -> AgentReply
-	50,  // 221: GetDnInfoReply.dn_info:type_name -> DnInfo
-	20,  // 222: GetDnInfoReply.obs_stamp:type_name -> ObsStamp
-	21,  // 223: GetDnInfoReply.disk_io_stat:type_name -> BdevIoStat
-	36,  // 224: GetSideInfoRequest.side_pointer:type_name -> SidePointer
-	19,  // 225: GetSideInfoReply.agent_reply:type_name -> AgentReply
-	52,  // 226: GetSideInfoReply.side_info:type_name -> SideInfo
-	20,  // 227: GetSideInfoReply.obs_stamp:type_name -> ObsStamp
-	19,  // 228: CheckDnReply.agent_reply:type_name -> AgentReply
-	50,  // 229: CheckDnReply.dn_info:type_name -> DnInfo
-	20,  // 230: CheckDnReply.obs_stamp:type_name -> ObsStamp
-	36,  // 231: CheckSideRequest.side_pointer:type_name -> SidePointer
-	19,  // 232: CheckSideReply.agent_reply:type_name -> AgentReply
-	52,  // 233: CheckSideReply.side_info:type_name -> SideInfo
-	20,  // 234: CheckSideReply.obs_stamp:type_name -> ObsStamp
-	37,  // 235: SyncupCnRequest.cntlr_pointer_list:type_name -> CntlrPointer
-	27,  // 236: SyncupCnRequest.qos_ratio:type_name -> QosRatio
-	19,  // 237: SyncupCnReply.agent_reply:type_name -> AgentReply
-	51,  // 238: SyncupCnReply.cn_info:type_name -> CnInfo
-	20,  // 239: SyncupCnReply.obs_stamp:type_name -> ObsStamp
-	340, // 240: SyncupCnReply.save_time:type_name -> google.protobuf.Timestamp
-	37,  // 241: SyncupCntlrRequest.cntlr_pointer:type_name -> CntlrPointer
-	34,  // 242: SyncupCntlrRequest.bdev_conf:type_name -> BdevConf
-	1,   // 243: SyncupCntlrRequest.sp_level:type_name -> SpLevel
-	75,  // 244: SyncupCntlrRequest.cntlr:type_name -> Cntlr
-	327, // 245: SyncupCntlrRequest.id_to_slice:type_name -> SyncupCntlrRequest.IdToSliceEntry
-	77,  // 246: SyncupCntlrRequest.td_list:type_name -> ThinDevice
-	328, // 247: SyncupCntlrRequest.nqn_to_subsystem:type_name -> SyncupCntlrRequest.NqnToSubsystemEntry
-	79,  // 248: SyncupCntlrRequest.clone_list:type_name -> Clone
-	81,  // 249: SyncupCntlrRequest.xfer_list:type_name -> Transfer
-	329, // 250: SyncupCntlrRequest.name_to_repair:type_name -> SyncupCntlrRequest.NameToRepairEntry
-	330, // 251: SyncupCntlrRequest.leg_id_to_fence:type_name -> SyncupCntlrRequest.LegIdToFenceEntry
-	16,  // 252: SyncupCntlrRequest.release:type_name -> ReleaseMode
-	331, // 253: SyncupCntlrRequest.name_to_migration:type_name -> SyncupCntlrRequest.NameToMigrationEntry
-	332, // 254: SyncupCntlrRequest.xfer_id_to_clone_hosts:type_name -> SyncupCntlrRequest.XferIdToCloneHostsEntry
-	333, // 255: SyncupCntlrRequest.clone_id_to_src_paths:type_name -> SyncupCntlrRequest.CloneIdToSrcPathsEntry
-	19,  // 256: SyncupCntlrReply.agent_reply:type_name -> AgentReply
-	54,  // 257: SyncupCntlrReply.cntlr_info:type_name -> CntlrInfo
-	56,  // 258: SyncupCntlrReply.bm_info_list:type_name -> BitmapInfo
-	20,  // 259: SyncupCntlrReply.obs_stamp:type_name -> ObsStamp
-	340, // 260: SyncupCntlrReply.save_time:type_name -> google.protobuf.Timestamp
-	37,  // 261: PushCloneBitmapRequest.cntlr_pointer:type_name -> CntlrPointer
-	19,  // 262: PushCloneBitmapReply.agent_reply:type_name -> AgentReply
-	19,  // 263: GetCnInfoReply.agent_reply:type_name -> AgentReply
-	51,  // 264: GetCnInfoReply.cn_info:type_name -> CnInfo
-	20,  // 265: GetCnInfoReply.obs_stamp:type_name -> ObsStamp
-	37,  // 266: GetCntlrInfoRequest.cntlr_pointer:type_name -> CntlrPointer
-	19,  // 267: GetCntlrInfoReply.agent_reply:type_name -> AgentReply
-	54,  // 268: GetCntlrInfoReply.cntlr_info:type_name -> CntlrInfo
-	20,  // 269: GetCntlrInfoReply.obs_stamp:type_name -> ObsStamp
-	22,  // 270: GetCntlrInfoReply.io_stat:type_name -> CntlrIoStat
-	334, // 271: LegSuperblock.member_list:type_name -> LegSuperblock.Member
-	17,  // 272: InspectedMember.role:type_name -> LegRole
-	265, // 273: InspectedMember.superblock:type_name -> LegSuperblock
-	43,  // 274: ForcedStartDryRun.refusal_list:type_name -> ForcedStartRefusal
-	0,   // 275: InspectGrpRequest.override_list:type_name -> ForcedStartOverride
-	266, // 276: InspectGrpReply.member_list:type_name -> InspectedMember
-	267, // 277: InspectGrpReply.dry_run:type_name -> ForcedStartDryRun
-	53,  // 278: InspectGrpReply.mirror:type_name -> MirrorInfo
-	19,  // 279: CheckCnReply.agent_reply:type_name -> AgentReply
-	51,  // 280: CheckCnReply.cn_info:type_name -> CnInfo
-	20,  // 281: CheckCnReply.obs_stamp:type_name -> ObsStamp
-	37,  // 282: CheckCntlrRequest.cntlr_pointer:type_name -> CntlrPointer
-	19,  // 283: CheckCntlrReply.agent_reply:type_name -> AgentReply
-	54,  // 284: CheckCntlrReply.cntlr_info:type_name -> CntlrInfo
-	20,  // 285: CheckCntlrReply.obs_stamp:type_name -> ObsStamp
-	19,  // 286: GetCnStoreReply.agent_reply:type_name -> AgentReply
-	336, // 287: GetCnStoreReply.cn_list:type_name -> GetCnStoreReply.StoredCn
-	37,  // 288: StackTerm.cntlr_pointer:type_name -> CntlrPointer
-	337, // 289: MadeObjects.lvol_list:type_name -> MadeObjects.Lvol
-	338, // 290: MadeObjects.snapshot_list:type_name -> MadeObjects.Snapshot
-	339, // 291: MadeObjects.forced_attempt_list:type_name -> MadeObjects.ForcedAttempt
-	21,  // 292: CntlrIoStat.LegIdToIoStatEntry.value:type_name -> BdevIoStat
-	21,  // 293: CntlrIoStat.NsIdToIoStatEntry.value:type_name -> BdevIoStat
-	6,   // 294: MirrorInfo.Fill.mode:type_name -> FillMode
-	7,   // 295: MirrorInfo.Failure.reason:type_name -> LegFailReason
-	5,   // 296: MirrorInfo.Slot.state:type_name -> MirrorSlotState
-	287, // 297: MirrorInfo.Slot.fill:type_name -> MirrorInfo.Fill
-	288, // 298: MirrorInfo.Slot.failure:type_name -> MirrorInfo.Failure
-	313, // 299: CntlrInfo.VolumeInfo.slice_id_to_lvol:type_name -> CntlrInfo.VolumeInfo.SliceIdToLvolEntry
-	46,  // 300: CntlrInfo.VolumeInfo.stripe_info:type_name -> ResInfo
-	9,   // 301: CntlrInfo.GateInfo.mode:type_name -> GateMode
-	8,   // 302: CntlrInfo.GateInfo.state:type_name -> GateState
-	46,  // 303: CntlrInfo.SsIdToSubsystemEntry.value:type_name -> ResInfo
-	46,  // 304: CntlrInfo.NsIdToNamespaceEntry.value:type_name -> ResInfo
-	46,  // 305: CntlrInfo.LegIdToLegEntry.value:type_name -> ResInfo
-	46,  // 306: CntlrInfo.XferIdToSubsystemEntry.value:type_name -> ResInfo
-	46,  // 307: CntlrInfo.XferIdToNamespaceEntry.value:type_name -> ResInfo
-	46,  // 308: CntlrInfo.CloneIdToSourceEntry.value:type_name -> ResInfo
-	290, // 309: CntlrInfo.RepIdToRepairInfoEntry.value:type_name -> CntlrInfo.RepairInfo
-	46,  // 310: CntlrInfo.GrpIdToMirrorEntry.value:type_name -> ResInfo
-	53,  // 311: CntlrInfo.GrpIdToMirrorInfoEntry.value:type_name -> MirrorInfo
-	46,  // 312: CntlrInfo.SliceIdToConcatEntry.value:type_name -> ResInfo
-	46,  // 313: CntlrInfo.SliceIdToStoreEntry.value:type_name -> ResInfo
-	48,  // 314: CntlrInfo.SliceIdToStoreInfoEntry.value:type_name -> StoreInfo
-	291, // 315: CntlrInfo.TdIdToVolumeEntry.value:type_name -> CntlrInfo.VolumeInfo
-	46,  // 316: CntlrInfo.NsIdToGateEntry.value:type_name -> ResInfo
-	292, // 317: CntlrInfo.NsIdToGateInfoEntry.value:type_name -> CntlrInfo.GateInfo
-	46,  // 318: CntlrInfo.XferIdToGateEntry.value:type_name -> ResInfo
-	292, // 319: CntlrInfo.XferIdToGateInfoEntry.value:type_name -> CntlrInfo.GateInfo
-	293, // 320: CntlrInfo.CloneIdToCloneInfoEntry.value:type_name -> CntlrInfo.CloneInfo
-	46,  // 321: CntlrInfo.VolumeInfo.SliceIdToLvolEntry.value:type_name -> ResInfo
-	98,  // 322: GetClusterCapacityReply.AddrPortToDnEntry.value:type_name -> DnCapacityEntry
-	99,  // 323: GetClusterCapacityReply.AddrPortToCnEntry.value:type_name -> CnCapacityEntry
-	85,  // 324: RoleWorkers.SeedToRegEntry.value:type_name -> WorkerReg
-	105, // 325: ListWorkersReply.RoleToWorkersEntry.value:type_name -> RoleWorkers
-	77,  // 326: ListThinDevicesReply.NameToTdEntry.value:type_name -> ThinDevice
-	78,  // 327: ListSubsystemsReply.NqnToSubsystemEntry.value:type_name -> Subsystem
-	83,  // 328: ListRepairsReply.NameToRepairEntry.value:type_name -> Repair
-	15,  // 329: CheckControllerNodeRestoreReply.Pool.verdict:type_name -> RestoreVerdict
-	323, // 330: CheckControllerNodeRestoreReply.Pool.lost_td_list:type_name -> CheckControllerNodeRestoreReply.LostTd
-	324, // 331: CheckControllerNodeRestoreReply.Pool.returning_td_list:type_name -> CheckControllerNodeRestoreReply.ReturningTd
-	1,   // 332: SyncupSideRequest.SideConf.sp_level:type_name -> SpLevel
-	240, // 333: SyncupSideRequest.SideConf.fence:type_name -> Fence
-	76,  // 334: SyncupCntlrRequest.IdToSliceEntry.value:type_name -> Slice
-	78,  // 335: SyncupCntlrRequest.NqnToSubsystemEntry.value:type_name -> Subsystem
-	83,  // 336: SyncupCntlrRequest.NameToRepairEntry.value:type_name -> Repair
-	240, // 337: SyncupCntlrRequest.LegIdToFenceEntry.value:type_name -> Fence
-	82,  // 338: SyncupCntlrRequest.NameToMigrationEntry.value:type_name -> Migration
-	26,  // 339: SyncupCntlrRequest.XferIdToCloneHostsEntry.value:type_name -> HostNqnList
-	25,  // 340: SyncupCntlrRequest.CloneIdToSrcPathsEntry.value:type_name -> NvmeTrConfList
-	18,  // 341: LegSuperblock.Member.state:type_name -> SuperblockMemberState
-	37,  // 342: GetCnStoreReply.StoredCntlr.cntlr_pointer:type_name -> CntlrPointer
-	77,  // 343: GetCnStoreReply.StoredCntlr.td_list:type_name -> ThinDevice
-	37,  // 344: GetCnStoreReply.StoredCn.cntlr_pointer_list:type_name -> CntlrPointer
-	335, // 345: GetCnStoreReply.StoredCn.cntlr_list:type_name -> GetCnStoreReply.StoredCntlr
-	86,  // 346: Gateway.CreateCluster:input_type -> CreateClusterRequest
-	88,  // 347: Gateway.DeleteCluster:input_type -> DeleteClusterRequest
-	90,  // 348: Gateway.GetCluster:input_type -> GetClusterRequest
-	92,  // 349: Gateway.ListClusters:input_type -> ListClustersRequest
-	94,  // 350: Gateway.AdvanceClusterIds:input_type -> AdvanceClusterIdsRequest
-	96,  // 351: Gateway.GetClusterCapacity:input_type -> GetClusterCapacityRequest
-	101, // 352: Gateway.GetClusterStatus:input_type -> GetClusterStatusRequest
-	104, // 353: Gateway.ListWorkers:input_type -> ListWorkersRequest
-	107, // 354: Gateway.CreateDiskNode:input_type -> CreateDiskNodeRequest
-	109, // 355: Gateway.DeleteDiskNode:input_type -> DeleteDiskNodeRequest
-	111, // 356: Gateway.GetDiskNode:input_type -> GetDiskNodeRequest
-	113, // 357: Gateway.ListDiskNodes:input_type -> ListDiskNodesRequest
-	115, // 358: Gateway.UpdateDiskNodeDisabled:input_type -> UpdateDiskNodeDisabledRequest
-	117, // 359: Gateway.InspectDiskNode:input_type -> InspectDiskNodeRequest
-	119, // 360: Gateway.CreateControllerNode:input_type -> CreateControllerNodeRequest
-	121, // 361: Gateway.DeleteControllerNode:input_type -> DeleteControllerNodeRequest
-	123, // 362: Gateway.GetControllerNode:input_type -> GetControllerNodeRequest
-	125, // 363: Gateway.ListControllerNodes:input_type -> ListControllerNodesRequest
-	127, // 364: Gateway.UpdateControllerNodeDisabled:input_type -> UpdateControllerNodeDisabledRequest
-	129, // 365: Gateway.InspectControllerNode:input_type -> InspectControllerNodeRequest
-	131, // 366: Gateway.CreateStoragePool:input_type -> CreateStoragePoolRequest
-	133, // 367: Gateway.DeleteStoragePool:input_type -> DeleteStoragePoolRequest
-	135, // 368: Gateway.GetStoragePool:input_type -> GetStoragePoolRequest
-	137, // 369: Gateway.ListStoragePools:input_type -> ListStoragePoolsRequest
-	139, // 370: Gateway.UpdateStoragePoolCntlidSlotList:input_type -> UpdateStoragePoolCntlidSlotListRequest
-	141, // 371: Gateway.UpdateStoragePoolLevel:input_type -> UpdateStoragePoolLevelRequest
-	143, // 372: Gateway.FindStoragePoolNames:input_type -> FindStoragePoolNamesRequest
-	145, // 373: Gateway.GrowSlice:input_type -> GrowSliceRequest
-	147, // 374: Gateway.WithdrawGrow:input_type -> WithdrawGrowRequest
-	149, // 375: Gateway.CreateCntlr:input_type -> CreateCntlrRequest
-	151, // 376: Gateway.DeleteCntlr:input_type -> DeleteCntlrRequest
-	153, // 377: Gateway.UpdateCntlrEnabled:input_type -> UpdateCntlrEnabledRequest
-	155, // 378: Gateway.InspectCntlr:input_type -> InspectCntlrRequest
-	157, // 379: Gateway.InspectSide:input_type -> InspectSideRequest
-	161, // 380: Gateway.InspectStoragePool:input_type -> InspectStoragePoolRequest
-	163, // 381: Gateway.CreateThinDevice:input_type -> CreateThinDeviceRequest
-	165, // 382: Gateway.DeleteThinDevice:input_type -> DeleteThinDeviceRequest
-	167, // 383: Gateway.ListThinDevices:input_type -> ListThinDevicesRequest
-	169, // 384: Gateway.CreateSubsystem:input_type -> CreateSubsystemRequest
-	171, // 385: Gateway.DeleteSubsystem:input_type -> DeleteSubsystemRequest
-	173, // 386: Gateway.ListSubsystems:input_type -> ListSubsystemsRequest
-	175, // 387: Gateway.UpdateSubsystemHosts:input_type -> UpdateSubsystemHostsRequest
-	177, // 388: Gateway.CreateNamespace:input_type -> CreateNamespaceRequest
-	179, // 389: Gateway.DeleteNamespace:input_type -> DeleteNamespaceRequest
-	181, // 390: Gateway.UpdateNamespaceDev:input_type -> UpdateNamespaceDevRequest
-	183, // 391: Gateway.UpdateNamespaceSuspended:input_type -> UpdateNamespaceSuspendedRequest
-	185, // 392: Gateway.CreateClone:input_type -> CreateCloneRequest
-	187, // 393: Gateway.DeleteClone:input_type -> DeleteCloneRequest
-	189, // 394: Gateway.GetClone:input_type -> GetCloneRequest
-	191, // 395: Gateway.UpdateCloneTrConf:input_type -> UpdateCloneTrConfRequest
-	193, // 396: Gateway.AppendCloneBitmap:input_type -> AppendCloneBitmapRequest
-	195, // 397: Gateway.CreateTransfer:input_type -> CreateTransferRequest
-	197, // 398: Gateway.DeleteTransfer:input_type -> DeleteTransferRequest
-	199, // 399: Gateway.GetTransfer:input_type -> GetTransferRequest
-	201, // 400: Gateway.UpdateTransferHosts:input_type -> UpdateTransferHostsRequest
-	203, // 401: Gateway.CreateMigration:input_type -> CreateMigrationRequest
-	205, // 402: Gateway.FinishMigration:input_type -> FinishMigrationRequest
-	207, // 403: Gateway.CancelMigration:input_type -> CancelMigrationRequest
-	209, // 404: Gateway.GetMigration:input_type -> GetMigrationRequest
-	211, // 405: Gateway.CreateRepair:input_type -> CreateRepairRequest
-	213, // 406: Gateway.FinishRepair:input_type -> FinishRepairRequest
-	215, // 407: Gateway.CancelRepair:input_type -> CancelRepairRequest
-	217, // 408: Gateway.TryToAbortRepair:input_type -> TryToAbortRepairRequest
-	219, // 409: Gateway.GetRepair:input_type -> GetRepairRequest
-	221, // 410: Gateway.ListRepairs:input_type -> ListRepairsRequest
-	223, // 411: Gateway.ForceStartGroup:input_type -> ForceStartGroupRequest
-	225, // 412: Gateway.UpdateGroupOperatorInCharge:input_type -> UpdateGroupOperatorInChargeRequest
-	227, // 413: Gateway.ConfirmLegWipe:input_type -> ConfirmLegWipeRequest
-	229, // 414: Gateway.InspectGroup:input_type -> InspectGroupRequest
-	232, // 415: Gateway.GetThinDeviceBitmap:input_type -> GetThinDeviceBitmapRequest
-	234, // 416: Gateway.CheckControllerNodeRestore:input_type -> CheckControllerNodeRestoreRequest
-	236, // 417: DiskNodeAgent.GetDnSize:input_type -> GetDnSizeRequest
-	238, // 418: DiskNodeAgent.SyncupDn:input_type -> SyncupDnRequest
-	241, // 419: DiskNodeAgent.SyncupSide:input_type -> SyncupSideRequest
-	243, // 420: DiskNodeAgent.GetDnInfo:input_type -> GetDnInfoRequest
-	245, // 421: DiskNodeAgent.GetSideInfo:input_type -> GetSideInfoRequest
-	247, // 422: DiskNodeAgent.CheckDn:input_type -> CheckDnRequest
-	249, // 423: DiskNodeAgent.CheckSide:input_type -> CheckSideRequest
-	251, // 424: ControllerNodeAgent.GetCnSize:input_type -> GetCnSizeRequest
-	253, // 425: ControllerNodeAgent.SyncupCn:input_type -> SyncupCnRequest
-	255, // 426: ControllerNodeAgent.SyncupCntlr:input_type -> SyncupCntlrRequest
-	257, // 427: ControllerNodeAgent.PushCloneBitmap:input_type -> PushCloneBitmapRequest
-	259, // 428: ControllerNodeAgent.GetCnInfo:input_type -> GetCnInfoRequest
-	261, // 429: ControllerNodeAgent.GetCntlrInfo:input_type -> GetCntlrInfoRequest
-	263, // 430: ControllerNodeAgent.GetThinDeviceBm:input_type -> GetThinDeviceBmRequest
-	268, // 431: ControllerNodeAgent.InspectGrp:input_type -> InspectGrpRequest
-	270, // 432: ControllerNodeAgent.CheckCn:input_type -> CheckCnRequest
-	272, // 433: ControllerNodeAgent.CheckCntlr:input_type -> CheckCntlrRequest
-	274, // 434: ControllerNodeAgent.GetCnStore:input_type -> GetCnStoreRequest
-	87,  // 435: Gateway.CreateCluster:output_type -> CreateClusterReply
-	89,  // 436: Gateway.DeleteCluster:output_type -> DeleteClusterReply
-	91,  // 437: Gateway.GetCluster:output_type -> GetClusterReply
-	93,  // 438: Gateway.ListClusters:output_type -> ListClustersReply
-	95,  // 439: Gateway.AdvanceClusterIds:output_type -> AdvanceClusterIdsReply
-	100, // 440: Gateway.GetClusterCapacity:output_type -> GetClusterCapacityReply
-	103, // 441: Gateway.GetClusterStatus:output_type -> GetClusterStatusReply
-	106, // 442: Gateway.ListWorkers:output_type -> ListWorkersReply
-	108, // 443: Gateway.CreateDiskNode:output_type -> CreateDiskNodeReply
-	110, // 444: Gateway.DeleteDiskNode:output_type -> DeleteDiskNodeReply
-	112, // 445: Gateway.GetDiskNode:output_type -> GetDiskNodeReply
-	114, // 446: Gateway.ListDiskNodes:output_type -> ListDiskNodesReply
-	116, // 447: Gateway.UpdateDiskNodeDisabled:output_type -> UpdateDiskNodeDisabledReply
-	118, // 448: Gateway.InspectDiskNode:output_type -> InspectDiskNodeReply
-	120, // 449: Gateway.CreateControllerNode:output_type -> CreateControllerNodeReply
-	122, // 450: Gateway.DeleteControllerNode:output_type -> DeleteControllerNodeReply
-	124, // 451: Gateway.GetControllerNode:output_type -> GetControllerNodeReply
-	126, // 452: Gateway.ListControllerNodes:output_type -> ListControllerNodesReply
-	128, // 453: Gateway.UpdateControllerNodeDisabled:output_type -> UpdateControllerNodeDisabledReply
-	130, // 454: Gateway.InspectControllerNode:output_type -> InspectControllerNodeReply
-	132, // 455: Gateway.CreateStoragePool:output_type -> CreateStoragePoolReply
-	134, // 456: Gateway.DeleteStoragePool:output_type -> DeleteStoragePoolReply
-	136, // 457: Gateway.GetStoragePool:output_type -> GetStoragePoolReply
-	138, // 458: Gateway.ListStoragePools:output_type -> ListStoragePoolsReply
-	140, // 459: Gateway.UpdateStoragePoolCntlidSlotList:output_type -> UpdateStoragePoolCntlidSlotListReply
-	142, // 460: Gateway.UpdateStoragePoolLevel:output_type -> UpdateStoragePoolLevelReply
-	144, // 461: Gateway.FindStoragePoolNames:output_type -> FindStoragePoolNamesReply
-	146, // 462: Gateway.GrowSlice:output_type -> GrowSliceReply
-	148, // 463: Gateway.WithdrawGrow:output_type -> WithdrawGrowReply
-	150, // 464: Gateway.CreateCntlr:output_type -> CreateCntlrReply
-	152, // 465: Gateway.DeleteCntlr:output_type -> DeleteCntlrReply
-	154, // 466: Gateway.UpdateCntlrEnabled:output_type -> UpdateCntlrEnabledReply
-	156, // 467: Gateway.InspectCntlr:output_type -> InspectCntlrReply
-	158, // 468: Gateway.InspectSide:output_type -> InspectSideReply
-	162, // 469: Gateway.InspectStoragePool:output_type -> InspectStoragePoolReply
-	164, // 470: Gateway.CreateThinDevice:output_type -> CreateThinDeviceReply
-	166, // 471: Gateway.DeleteThinDevice:output_type -> DeleteThinDeviceReply
-	168, // 472: Gateway.ListThinDevices:output_type -> ListThinDevicesReply
-	170, // 473: Gateway.CreateSubsystem:output_type -> CreateSubsystemReply
-	172, // 474: Gateway.DeleteSubsystem:output_type -> DeleteSubsystemReply
-	174, // 475: Gateway.ListSubsystems:output_type -> ListSubsystemsReply
-	176, // 476: Gateway.UpdateSubsystemHosts:output_type -> UpdateSubsystemHostsReply
-	178, // 477: Gateway.CreateNamespace:output_type -> CreateNamespaceReply
-	180, // 478: Gateway.DeleteNamespace:output_type -> DeleteNamespaceReply
-	182, // 479: Gateway.UpdateNamespaceDev:output_type -> UpdateNamespaceDevReply
-	184, // 480: Gateway.UpdateNamespaceSuspended:output_type -> UpdateNamespaceSuspendedReply
-	186, // 481: Gateway.CreateClone:output_type -> CreateCloneReply
-	188, // 482: Gateway.DeleteClone:output_type -> DeleteCloneReply
-	190, // 483: Gateway.GetClone:output_type -> GetCloneReply
-	192, // 484: Gateway.UpdateCloneTrConf:output_type -> UpdateCloneTrConfReply
-	194, // 485: Gateway.AppendCloneBitmap:output_type -> AppendCloneBitmapReply
-	196, // 486: Gateway.CreateTransfer:output_type -> CreateTransferReply
-	198, // 487: Gateway.DeleteTransfer:output_type -> DeleteTransferReply
-	200, // 488: Gateway.GetTransfer:output_type -> GetTransferReply
-	202, // 489: Gateway.UpdateTransferHosts:output_type -> UpdateTransferHostsReply
-	204, // 490: Gateway.CreateMigration:output_type -> CreateMigrationReply
-	206, // 491: Gateway.FinishMigration:output_type -> FinishMigrationReply
-	208, // 492: Gateway.CancelMigration:output_type -> CancelMigrationReply
-	210, // 493: Gateway.GetMigration:output_type -> GetMigrationReply
-	212, // 494: Gateway.CreateRepair:output_type -> CreateRepairReply
-	214, // 495: Gateway.FinishRepair:output_type -> FinishRepairReply
-	216, // 496: Gateway.CancelRepair:output_type -> CancelRepairReply
-	218, // 497: Gateway.TryToAbortRepair:output_type -> TryToAbortRepairReply
-	220, // 498: Gateway.GetRepair:output_type -> GetRepairReply
-	222, // 499: Gateway.ListRepairs:output_type -> ListRepairsReply
-	224, // 500: Gateway.ForceStartGroup:output_type -> ForceStartGroupReply
-	226, // 501: Gateway.UpdateGroupOperatorInCharge:output_type -> UpdateGroupOperatorInChargeReply
-	228, // 502: Gateway.ConfirmLegWipe:output_type -> ConfirmLegWipeReply
-	231, // 503: Gateway.InspectGroup:output_type -> InspectGroupReply
-	233, // 504: Gateway.GetThinDeviceBitmap:output_type -> GetThinDeviceBitmapReply
-	235, // 505: Gateway.CheckControllerNodeRestore:output_type -> CheckControllerNodeRestoreReply
-	237, // 506: DiskNodeAgent.GetDnSize:output_type -> GetDnSizeReply
-	239, // 507: DiskNodeAgent.SyncupDn:output_type -> SyncupDnReply
-	242, // 508: DiskNodeAgent.SyncupSide:output_type -> SyncupSideReply
-	244, // 509: DiskNodeAgent.GetDnInfo:output_type -> GetDnInfoReply
-	246, // 510: DiskNodeAgent.GetSideInfo:output_type -> GetSideInfoReply
-	248, // 511: DiskNodeAgent.CheckDn:output_type -> CheckDnReply
-	250, // 512: DiskNodeAgent.CheckSide:output_type -> CheckSideReply
-	252, // 513: ControllerNodeAgent.GetCnSize:output_type -> GetCnSizeReply
-	254, // 514: ControllerNodeAgent.SyncupCn:output_type -> SyncupCnReply
-	256, // 515: ControllerNodeAgent.SyncupCntlr:output_type -> SyncupCntlrReply
-	258, // 516: ControllerNodeAgent.PushCloneBitmap:output_type -> PushCloneBitmapReply
-	260, // 517: ControllerNodeAgent.GetCnInfo:output_type -> GetCnInfoReply
-	262, // 518: ControllerNodeAgent.GetCntlrInfo:output_type -> GetCntlrInfoReply
-	264, // 519: ControllerNodeAgent.GetThinDeviceBm:output_type -> GetThinDeviceBmReply
-	269, // 520: ControllerNodeAgent.InspectGrp:output_type -> InspectGrpReply
-	271, // 521: ControllerNodeAgent.CheckCn:output_type -> CheckCnReply
-	273, // 522: ControllerNodeAgent.CheckCntlr:output_type -> CheckCntlrReply
-	275, // 523: ControllerNodeAgent.GetCnStore:output_type -> GetCnStoreReply
-	435, // [435:524] is the sub-list for method output_type
-	346, // [346:435] is the sub-list for method input_type
-	346, // [346:346] is the sub-list for extension type_name
-	346, // [346:346] is the sub-list for extension extendee
-	0,   // [0:346] is the sub-list for field type_name
+	290, // 41: MirrorInfo.fill_stop:type_name -> MirrorInfo.FillStop
+	296, // 42: CntlrInfo.ss_id_to_subsystem:type_name -> CntlrInfo.SsIdToSubsystemEntry
+	297, // 43: CntlrInfo.ns_id_to_namespace:type_name -> CntlrInfo.NsIdToNamespaceEntry
+	298, // 44: CntlrInfo.leg_id_to_leg:type_name -> CntlrInfo.LegIdToLegEntry
+	299, // 45: CntlrInfo.xfer_id_to_subsystem:type_name -> CntlrInfo.XferIdToSubsystemEntry
+	300, // 46: CntlrInfo.xfer_id_to_namespace:type_name -> CntlrInfo.XferIdToNamespaceEntry
+	301, // 47: CntlrInfo.clone_id_to_source:type_name -> CntlrInfo.CloneIdToSourceEntry
+	302, // 48: CntlrInfo.rep_id_to_repair_info:type_name -> CntlrInfo.RepIdToRepairInfoEntry
+	303, // 49: CntlrInfo.grp_id_to_mirror:type_name -> CntlrInfo.GrpIdToMirrorEntry
+	304, // 50: CntlrInfo.grp_id_to_mirror_info:type_name -> CntlrInfo.GrpIdToMirrorInfoEntry
+	305, // 51: CntlrInfo.slice_id_to_concat:type_name -> CntlrInfo.SliceIdToConcatEntry
+	306, // 52: CntlrInfo.slice_id_to_store:type_name -> CntlrInfo.SliceIdToStoreEntry
+	307, // 53: CntlrInfo.slice_id_to_store_info:type_name -> CntlrInfo.SliceIdToStoreInfoEntry
+	308, // 54: CntlrInfo.td_id_to_volume:type_name -> CntlrInfo.TdIdToVolumeEntry
+	309, // 55: CntlrInfo.ns_id_to_gate:type_name -> CntlrInfo.NsIdToGateEntry
+	310, // 56: CntlrInfo.ns_id_to_gate_info:type_name -> CntlrInfo.NsIdToGateInfoEntry
+	311, // 57: CntlrInfo.xfer_id_to_gate:type_name -> CntlrInfo.XferIdToGateEntry
+	312, // 58: CntlrInfo.xfer_id_to_gate_info:type_name -> CntlrInfo.XferIdToGateInfoEntry
+	313, // 59: CntlrInfo.clone_id_to_clone_info:type_name -> CntlrInfo.CloneIdToCloneInfoEntry
+	295, // 60: CntlrInfo.held_leg_list:type_name -> CntlrInfo.HeldLeg
+	314, // 61: CntlrInfo.grp_id_to_forced_term:type_name -> CntlrInfo.GrpIdToForcedTermEntry
+	55,  // 62: BitmapInfo.chunk_id_list:type_name -> BmChunkId
+	27,  // 63: ClusterConf.qos_ratio:type_name -> QosRatio
+	34,  // 64: ClusterConf.bdev_conf:type_name -> BdevConf
+	57,  // 65: ClusterConf.dn_bin_conf:type_name -> DnBinConf
+	58,  // 66: ClusterConf.alloc_conf:type_name -> AllocConf
+	59,  // 67: ClusterConf.health_check_conf:type_name -> HealthCheckConf
+	60,  // 68: ClusterConf.scrub_conf:type_name -> ScrubConf
+	61,  // 69: ClusterConf.start_hold_conf:type_name -> StartHoldConf
+	24,  // 70: DnConf.nvme_tr_conf:type_name -> NvmeTrConf
+	36,  // 71: DnConf.side_ptr_list:type_name -> SidePointer
+	24,  // 72: CnConf.nvme_tr_conf:type_name -> NvmeTrConf
+	37,  // 73: CnConf.cntlr_ptr_list:type_name -> CntlrPointer
+	24,  // 74: CdcEntry.nvme_tr_conf_list:type_name -> NvmeTrConf
+	34,  // 75: SpConf.bdev_conf:type_name -> BdevConf
+	35,  // 76: SpConf.event_threshold:type_name -> EventThreshold
+	1,   // 77: SpConf.sp_level:type_name -> SpLevel
+	24,  // 78: Cntlr.nvme_tr_conf:type_name -> NvmeTrConf
+	10,  // 79: Cntlr.release_phase:type_name -> ReleasePhase
+	40,  // 80: Slice.meta_grp_list:type_name -> Group
+	40,  // 81: Slice.data_grp_list:type_name -> Group
+	45,  // 82: Subsystem.ns_list:type_name -> Namespace
+	24,  // 83: Clone.src_tr_conf_list:type_name -> NvmeTrConf
+	28,  // 84: Clone.hydrate_conf:type_name -> HydrateConf
+	39,  // 85: Migration.new_leg:type_name -> Leg
+	11,  // 86: Migration.state:type_name -> MigrState
+	12,  // 87: Repair.rep_stage:type_name -> RepStage
+	39,  // 88: Repair.new_leg_list:type_name -> Leg
+	27,  // 89: CreateClusterRequest.qos_ratio:type_name -> QosRatio
+	34,  // 90: CreateClusterRequest.bdev_conf:type_name -> BdevConf
+	57,  // 91: CreateClusterRequest.dn_bin_conf:type_name -> DnBinConf
+	58,  // 92: CreateClusterRequest.alloc_conf:type_name -> AllocConf
+	59,  // 93: CreateClusterRequest.health_check_conf:type_name -> HealthCheckConf
+	60,  // 94: CreateClusterRequest.scrub_conf:type_name -> ScrubConf
+	61,  // 95: CreateClusterRequest.start_hold_conf:type_name -> StartHoldConf
+	62,  // 96: GetClusterReply.cluster_conf:type_name -> ClusterConf
+	63,  // 97: GetClusterReply.dn_global:type_name -> DnGlobal
+	64,  // 98: GetClusterReply.cn_global:type_name -> CnGlobal
+	65,  // 99: GetClusterReply.sp_global:type_name -> SpGlobal
+	13,  // 100: ClusterSpace.limit:type_name -> CapacityLimit
+	316, // 101: GetClusterCapacityReply.addr_port_to_dn:type_name -> GetClusterCapacityReply.AddrPortToDnEntry
+	317, // 102: GetClusterCapacityReply.addr_port_to_cn:type_name -> GetClusterCapacityReply.AddrPortToCnEntry
+	97,  // 103: GetClusterCapacityReply.space:type_name -> ClusterSpace
+	14,  // 104: StatusRow.kind:type_name -> StatusKind
+	2,   // 105: StatusRow.status:type_name -> ResStatus
+	3,   // 106: StatusRow.reason:type_name -> ResReason
+	344, // 107: StatusRow.age:type_name -> google.protobuf.Duration
+	102, // 108: GetClusterStatusReply.row_list:type_name -> StatusRow
+	343, // 109: GetClusterStatusReply.read_time:type_name -> google.protobuf.Timestamp
+	318, // 110: RoleWorkers.seed_to_reg:type_name -> RoleWorkers.SeedToRegEntry
+	319, // 111: ListWorkersReply.role_to_workers:type_name -> ListWorkersReply.RoleToWorkersEntry
+	24,  // 112: CreateDiskNodeRequest.nvme_tr_conf:type_name -> NvmeTrConf
+	66,  // 113: DeleteDiskNodeRequest.dn_rev:type_name -> DnRev
+	69,  // 114: GetDiskNodeReply.dn_conf:type_name -> DnConf
+	66,  // 115: GetDiskNodeReply.dn_rev:type_name -> DnRev
+	66,  // 116: UpdateDiskNodeDisabledRequest.dn_rev:type_name -> DnRev
+	50,  // 117: InspectDiskNodeReply.dn_info:type_name -> DnInfo
+	20,  // 118: InspectDiskNodeReply.obs_stamp:type_name -> ObsStamp
+	344, // 119: InspectDiskNodeReply.obs_age:type_name -> google.protobuf.Duration
+	21,  // 120: InspectDiskNodeReply.disk_io_stat:type_name -> BdevIoStat
+	24,  // 121: CreateControllerNodeRequest.nvme_tr_conf:type_name -> NvmeTrConf
+	67,  // 122: DeleteControllerNodeRequest.cn_rev:type_name -> CnRev
+	70,  // 123: GetControllerNodeReply.cn_conf:type_name -> CnConf
+	67,  // 124: GetControllerNodeReply.cn_rev:type_name -> CnRev
+	67,  // 125: UpdateControllerNodeDisabledRequest.cn_rev:type_name -> CnRev
+	51,  // 126: InspectControllerNodeReply.cn_info:type_name -> CnInfo
+	20,  // 127: InspectControllerNodeReply.obs_stamp:type_name -> ObsStamp
+	344, // 128: InspectControllerNodeReply.obs_age:type_name -> google.protobuf.Duration
+	34,  // 129: CreateStoragePoolRequest.bdev_conf:type_name -> BdevConf
+	35,  // 130: CreateStoragePoolRequest.event_threshold:type_name -> EventThreshold
+	23,  // 131: CreateStoragePoolRequest.cn_selector:type_name -> NodeSelector
+	23,  // 132: CreateStoragePoolRequest.dn_selector:type_name -> NodeSelector
+	68,  // 133: DeleteStoragePoolRequest.sp_rev:type_name -> SpRev
+	74,  // 134: GetStoragePoolReply.sp_conf:type_name -> SpConf
+	68,  // 135: GetStoragePoolReply.sp_rev:type_name -> SpRev
+	75,  // 136: GetStoragePoolReply.cntlr_list:type_name -> Cntlr
+	76,  // 137: GetStoragePoolReply.slice_list:type_name -> Slice
+	68,  // 138: UpdateStoragePoolCntlidSlotListRequest.sp_rev:type_name -> SpRev
+	68,  // 139: UpdateStoragePoolLevelRequest.sp_rev:type_name -> SpRev
+	1,   // 140: UpdateStoragePoolLevelRequest.sp_level:type_name -> SpLevel
+	320, // 141: FindStoragePoolNamesReply.sp_id_to_name:type_name -> FindStoragePoolNamesReply.SpIdToNameEntry
+	68,  // 142: GrowSliceRequest.sp_rev:type_name -> SpRev
+	23,  // 143: GrowSliceRequest.dn_selector:type_name -> NodeSelector
+	68,  // 144: WithdrawGrowRequest.sp_rev:type_name -> SpRev
+	68,  // 145: CreateCntlrRequest.sp_rev:type_name -> SpRev
+	23,  // 146: CreateCntlrRequest.cn_selector:type_name -> NodeSelector
+	68,  // 147: DeleteCntlrRequest.sp_rev:type_name -> SpRev
+	68,  // 148: UpdateCntlrEnabledRequest.sp_rev:type_name -> SpRev
+	54,  // 149: InspectCntlrReply.cntlr_info:type_name -> CntlrInfo
+	20,  // 150: InspectCntlrReply.obs_stamp:type_name -> ObsStamp
+	344, // 151: InspectCntlrReply.obs_age:type_name -> google.protobuf.Duration
+	22,  // 152: InspectCntlrReply.io_stat:type_name -> CntlrIoStat
+	52,  // 153: InspectSideReply.side_info:type_name -> SideInfo
+	20,  // 154: InspectSideReply.obs_stamp:type_name -> ObsStamp
+	344, // 155: InspectSideReply.obs_age:type_name -> google.protobuf.Duration
+	159, // 156: PoolSpace.slice_list:type_name -> SliceSpace
+	20,  // 157: InspectStoragePoolReply.obs_stamp:type_name -> ObsStamp
+	344, // 158: InspectStoragePoolReply.obs_age:type_name -> google.protobuf.Duration
+	160, // 159: InspectStoragePoolReply.space:type_name -> PoolSpace
+	68,  // 160: CreateThinDeviceRequest.sp_rev:type_name -> SpRev
+	68,  // 161: DeleteThinDeviceRequest.sp_rev:type_name -> SpRev
+	321, // 162: ListThinDevicesReply.name_to_td:type_name -> ListThinDevicesReply.NameToTdEntry
+	68,  // 163: CreateSubsystemRequest.sp_rev:type_name -> SpRev
+	68,  // 164: DeleteSubsystemRequest.sp_rev:type_name -> SpRev
+	322, // 165: ListSubsystemsReply.nqn_to_subsystem:type_name -> ListSubsystemsReply.NqnToSubsystemEntry
+	68,  // 166: UpdateSubsystemHostsRequest.sp_rev:type_name -> SpRev
+	68,  // 167: CreateNamespaceRequest.sp_rev:type_name -> SpRev
+	68,  // 168: DeleteNamespaceRequest.sp_rev:type_name -> SpRev
+	68,  // 169: UpdateNamespaceDevRequest.sp_rev:type_name -> SpRev
+	68,  // 170: UpdateNamespaceSuspendedRequest.sp_rev:type_name -> SpRev
+	68,  // 171: CreateCloneRequest.sp_rev:type_name -> SpRev
+	24,  // 172: CreateCloneRequest.src_tr_conf:type_name -> NvmeTrConf
+	28,  // 173: CreateCloneRequest.hydrate_conf:type_name -> HydrateConf
+	68,  // 174: DeleteCloneRequest.sp_rev:type_name -> SpRev
+	79,  // 175: GetCloneReply.clone:type_name -> Clone
+	68,  // 176: UpdateCloneTrConfRequest.sp_rev:type_name -> SpRev
+	24,  // 177: UpdateCloneTrConfRequest.src_tr_conf:type_name -> NvmeTrConf
+	68,  // 178: AppendCloneBitmapRequest.sp_rev:type_name -> SpRev
+	68,  // 179: CreateTransferRequest.sp_rev:type_name -> SpRev
+	68,  // 180: DeleteTransferRequest.sp_rev:type_name -> SpRev
+	81,  // 181: GetTransferReply.xfer:type_name -> Transfer
+	68,  // 182: UpdateTransferHostsRequest.sp_rev:type_name -> SpRev
+	68,  // 183: CreateMigrationRequest.sp_rev:type_name -> SpRev
+	23,  // 184: CreateMigrationRequest.dn_selector:type_name -> NodeSelector
+	68,  // 185: FinishMigrationRequest.sp_rev:type_name -> SpRev
+	68,  // 186: CancelMigrationRequest.sp_rev:type_name -> SpRev
+	82,  // 187: GetMigrationReply.migr:type_name -> Migration
+	53,  // 188: GetMigrationReply.mirror:type_name -> MirrorInfo
+	20,  // 189: GetMigrationReply.obs_stamp:type_name -> ObsStamp
+	68,  // 190: CreateRepairRequest.sp_rev:type_name -> SpRev
+	23,  // 191: CreateRepairRequest.dn_selector:type_name -> NodeSelector
+	68,  // 192: FinishRepairRequest.sp_rev:type_name -> SpRev
+	68,  // 193: CancelRepairRequest.sp_rev:type_name -> SpRev
+	68,  // 194: TryToAbortRepairRequest.sp_rev:type_name -> SpRev
+	83,  // 195: GetRepairReply.repair:type_name -> Repair
+	323, // 196: ListRepairsReply.name_to_repair:type_name -> ListRepairsReply.NameToRepairEntry
+	68,  // 197: ForceStartGroupRequest.sp_rev:type_name -> SpRev
+	0,   // 198: ForceStartGroupRequest.override_list:type_name -> ForcedStartOverride
+	68,  // 199: UpdateGroupOperatorInChargeRequest.sp_rev:type_name -> SpRev
+	68,  // 200: ConfirmLegWipeRequest.sp_rev:type_name -> SpRev
+	0,   // 201: InspectGroupRequest.override_list:type_name -> ForcedStartOverride
+	266, // 202: InspectedLeg.member:type_name -> InspectedMember
+	46,  // 203: InspectedLeg.row:type_name -> ResInfo
+	230, // 204: InspectGroupReply.leg_list:type_name -> InspectedLeg
+	267, // 205: InspectGroupReply.dry_run:type_name -> ForcedStartDryRun
+	20,  // 206: InspectGroupReply.obs_stamp:type_name -> ObsStamp
+	53,  // 207: InspectGroupReply.mirror:type_name -> MirrorInfo
+	324, // 208: CheckControllerNodeRestoreReply.held_cn_list:type_name -> CheckControllerNodeRestoreReply.HeldCn
+	327, // 209: CheckControllerNodeRestoreReply.pool_list:type_name -> CheckControllerNodeRestoreReply.Pool
+	36,  // 210: SyncupDnRequest.side_pointer_list:type_name -> SidePointer
+	24,  // 211: SyncupDnRequest.nvme_tr_conf:type_name -> NvmeTrConf
+	19,  // 212: SyncupDnReply.agent_reply:type_name -> AgentReply
+	50,  // 213: SyncupDnReply.dn_info:type_name -> DnInfo
+	20,  // 214: SyncupDnReply.obs_stamp:type_name -> ObsStamp
+	343, // 215: SyncupDnReply.save_time:type_name -> google.protobuf.Timestamp
+	36,  // 216: SyncupSideRequest.side_pointer:type_name -> SidePointer
+	328, // 217: SyncupSideRequest.side_conf:type_name -> SyncupSideRequest.SideConf
+	19,  // 218: SyncupSideReply.agent_reply:type_name -> AgentReply
+	52,  // 219: SyncupSideReply.side_info:type_name -> SideInfo
+	20,  // 220: SyncupSideReply.obs_stamp:type_name -> ObsStamp
+	343, // 221: SyncupSideReply.save_time:type_name -> google.protobuf.Timestamp
+	19,  // 222: GetDnInfoReply.agent_reply:type_name -> AgentReply
+	50,  // 223: GetDnInfoReply.dn_info:type_name -> DnInfo
+	20,  // 224: GetDnInfoReply.obs_stamp:type_name -> ObsStamp
+	21,  // 225: GetDnInfoReply.disk_io_stat:type_name -> BdevIoStat
+	36,  // 226: GetSideInfoRequest.side_pointer:type_name -> SidePointer
+	19,  // 227: GetSideInfoReply.agent_reply:type_name -> AgentReply
+	52,  // 228: GetSideInfoReply.side_info:type_name -> SideInfo
+	20,  // 229: GetSideInfoReply.obs_stamp:type_name -> ObsStamp
+	19,  // 230: CheckDnReply.agent_reply:type_name -> AgentReply
+	50,  // 231: CheckDnReply.dn_info:type_name -> DnInfo
+	20,  // 232: CheckDnReply.obs_stamp:type_name -> ObsStamp
+	36,  // 233: CheckSideRequest.side_pointer:type_name -> SidePointer
+	19,  // 234: CheckSideReply.agent_reply:type_name -> AgentReply
+	52,  // 235: CheckSideReply.side_info:type_name -> SideInfo
+	20,  // 236: CheckSideReply.obs_stamp:type_name -> ObsStamp
+	37,  // 237: SyncupCnRequest.cntlr_pointer_list:type_name -> CntlrPointer
+	27,  // 238: SyncupCnRequest.qos_ratio:type_name -> QosRatio
+	19,  // 239: SyncupCnReply.agent_reply:type_name -> AgentReply
+	51,  // 240: SyncupCnReply.cn_info:type_name -> CnInfo
+	20,  // 241: SyncupCnReply.obs_stamp:type_name -> ObsStamp
+	343, // 242: SyncupCnReply.save_time:type_name -> google.protobuf.Timestamp
+	37,  // 243: SyncupCntlrRequest.cntlr_pointer:type_name -> CntlrPointer
+	34,  // 244: SyncupCntlrRequest.bdev_conf:type_name -> BdevConf
+	1,   // 245: SyncupCntlrRequest.sp_level:type_name -> SpLevel
+	75,  // 246: SyncupCntlrRequest.cntlr:type_name -> Cntlr
+	329, // 247: SyncupCntlrRequest.id_to_slice:type_name -> SyncupCntlrRequest.IdToSliceEntry
+	77,  // 248: SyncupCntlrRequest.td_list:type_name -> ThinDevice
+	330, // 249: SyncupCntlrRequest.nqn_to_subsystem:type_name -> SyncupCntlrRequest.NqnToSubsystemEntry
+	79,  // 250: SyncupCntlrRequest.clone_list:type_name -> Clone
+	81,  // 251: SyncupCntlrRequest.xfer_list:type_name -> Transfer
+	331, // 252: SyncupCntlrRequest.name_to_repair:type_name -> SyncupCntlrRequest.NameToRepairEntry
+	332, // 253: SyncupCntlrRequest.leg_id_to_fence:type_name -> SyncupCntlrRequest.LegIdToFenceEntry
+	16,  // 254: SyncupCntlrRequest.release:type_name -> ReleaseMode
+	333, // 255: SyncupCntlrRequest.name_to_migration:type_name -> SyncupCntlrRequest.NameToMigrationEntry
+	334, // 256: SyncupCntlrRequest.xfer_id_to_clone_hosts:type_name -> SyncupCntlrRequest.XferIdToCloneHostsEntry
+	335, // 257: SyncupCntlrRequest.clone_id_to_src_paths:type_name -> SyncupCntlrRequest.CloneIdToSrcPathsEntry
+	19,  // 258: SyncupCntlrReply.agent_reply:type_name -> AgentReply
+	54,  // 259: SyncupCntlrReply.cntlr_info:type_name -> CntlrInfo
+	56,  // 260: SyncupCntlrReply.bm_info_list:type_name -> BitmapInfo
+	20,  // 261: SyncupCntlrReply.obs_stamp:type_name -> ObsStamp
+	343, // 262: SyncupCntlrReply.save_time:type_name -> google.protobuf.Timestamp
+	37,  // 263: PushCloneBitmapRequest.cntlr_pointer:type_name -> CntlrPointer
+	19,  // 264: PushCloneBitmapReply.agent_reply:type_name -> AgentReply
+	19,  // 265: GetCnInfoReply.agent_reply:type_name -> AgentReply
+	51,  // 266: GetCnInfoReply.cn_info:type_name -> CnInfo
+	20,  // 267: GetCnInfoReply.obs_stamp:type_name -> ObsStamp
+	37,  // 268: GetCntlrInfoRequest.cntlr_pointer:type_name -> CntlrPointer
+	19,  // 269: GetCntlrInfoReply.agent_reply:type_name -> AgentReply
+	54,  // 270: GetCntlrInfoReply.cntlr_info:type_name -> CntlrInfo
+	20,  // 271: GetCntlrInfoReply.obs_stamp:type_name -> ObsStamp
+	22,  // 272: GetCntlrInfoReply.io_stat:type_name -> CntlrIoStat
+	336, // 273: LegSuperblock.member_list:type_name -> LegSuperblock.Member
+	17,  // 274: InspectedMember.role:type_name -> LegRole
+	265, // 275: InspectedMember.superblock:type_name -> LegSuperblock
+	43,  // 276: ForcedStartDryRun.refusal_list:type_name -> ForcedStartRefusal
+	337, // 277: ForcedStartDryRun.refused_leg_list:type_name -> ForcedStartDryRun.RefusedLeg
+	0,   // 278: InspectGrpRequest.override_list:type_name -> ForcedStartOverride
+	266, // 279: InspectGrpReply.member_list:type_name -> InspectedMember
+	267, // 280: InspectGrpReply.dry_run:type_name -> ForcedStartDryRun
+	53,  // 281: InspectGrpReply.mirror:type_name -> MirrorInfo
+	19,  // 282: CheckCnReply.agent_reply:type_name -> AgentReply
+	51,  // 283: CheckCnReply.cn_info:type_name -> CnInfo
+	20,  // 284: CheckCnReply.obs_stamp:type_name -> ObsStamp
+	37,  // 285: CheckCntlrRequest.cntlr_pointer:type_name -> CntlrPointer
+	19,  // 286: CheckCntlrReply.agent_reply:type_name -> AgentReply
+	54,  // 287: CheckCntlrReply.cntlr_info:type_name -> CntlrInfo
+	20,  // 288: CheckCntlrReply.obs_stamp:type_name -> ObsStamp
+	19,  // 289: GetCnStoreReply.agent_reply:type_name -> AgentReply
+	339, // 290: GetCnStoreReply.cn_list:type_name -> GetCnStoreReply.StoredCn
+	37,  // 291: StackTerm.cntlr_pointer:type_name -> CntlrPointer
+	340, // 292: MadeObjects.lvol_list:type_name -> MadeObjects.Lvol
+	341, // 293: MadeObjects.snapshot_list:type_name -> MadeObjects.Snapshot
+	342, // 294: MadeObjects.forced_attempt_list:type_name -> MadeObjects.ForcedAttempt
+	21,  // 295: CntlrIoStat.LegIdToIoStatEntry.value:type_name -> BdevIoStat
+	21,  // 296: CntlrIoStat.NsIdToIoStatEntry.value:type_name -> BdevIoStat
+	6,   // 297: MirrorInfo.Fill.mode:type_name -> FillMode
+	7,   // 298: MirrorInfo.Failure.reason:type_name -> LegFailReason
+	5,   // 299: MirrorInfo.Slot.state:type_name -> MirrorSlotState
+	287, // 300: MirrorInfo.Slot.fill:type_name -> MirrorInfo.Fill
+	288, // 301: MirrorInfo.Slot.failure:type_name -> MirrorInfo.Failure
+	315, // 302: CntlrInfo.VolumeInfo.slice_id_to_lvol:type_name -> CntlrInfo.VolumeInfo.SliceIdToLvolEntry
+	46,  // 303: CntlrInfo.VolumeInfo.stripe_info:type_name -> ResInfo
+	9,   // 304: CntlrInfo.GateInfo.mode:type_name -> GateMode
+	8,   // 305: CntlrInfo.GateInfo.state:type_name -> GateState
+	46,  // 306: CntlrInfo.SsIdToSubsystemEntry.value:type_name -> ResInfo
+	46,  // 307: CntlrInfo.NsIdToNamespaceEntry.value:type_name -> ResInfo
+	46,  // 308: CntlrInfo.LegIdToLegEntry.value:type_name -> ResInfo
+	46,  // 309: CntlrInfo.XferIdToSubsystemEntry.value:type_name -> ResInfo
+	46,  // 310: CntlrInfo.XferIdToNamespaceEntry.value:type_name -> ResInfo
+	46,  // 311: CntlrInfo.CloneIdToSourceEntry.value:type_name -> ResInfo
+	291, // 312: CntlrInfo.RepIdToRepairInfoEntry.value:type_name -> CntlrInfo.RepairInfo
+	46,  // 313: CntlrInfo.GrpIdToMirrorEntry.value:type_name -> ResInfo
+	53,  // 314: CntlrInfo.GrpIdToMirrorInfoEntry.value:type_name -> MirrorInfo
+	46,  // 315: CntlrInfo.SliceIdToConcatEntry.value:type_name -> ResInfo
+	46,  // 316: CntlrInfo.SliceIdToStoreEntry.value:type_name -> ResInfo
+	48,  // 317: CntlrInfo.SliceIdToStoreInfoEntry.value:type_name -> StoreInfo
+	292, // 318: CntlrInfo.TdIdToVolumeEntry.value:type_name -> CntlrInfo.VolumeInfo
+	46,  // 319: CntlrInfo.NsIdToGateEntry.value:type_name -> ResInfo
+	293, // 320: CntlrInfo.NsIdToGateInfoEntry.value:type_name -> CntlrInfo.GateInfo
+	46,  // 321: CntlrInfo.XferIdToGateEntry.value:type_name -> ResInfo
+	293, // 322: CntlrInfo.XferIdToGateInfoEntry.value:type_name -> CntlrInfo.GateInfo
+	294, // 323: CntlrInfo.CloneIdToCloneInfoEntry.value:type_name -> CntlrInfo.CloneInfo
+	46,  // 324: CntlrInfo.VolumeInfo.SliceIdToLvolEntry.value:type_name -> ResInfo
+	98,  // 325: GetClusterCapacityReply.AddrPortToDnEntry.value:type_name -> DnCapacityEntry
+	99,  // 326: GetClusterCapacityReply.AddrPortToCnEntry.value:type_name -> CnCapacityEntry
+	85,  // 327: RoleWorkers.SeedToRegEntry.value:type_name -> WorkerReg
+	105, // 328: ListWorkersReply.RoleToWorkersEntry.value:type_name -> RoleWorkers
+	77,  // 329: ListThinDevicesReply.NameToTdEntry.value:type_name -> ThinDevice
+	78,  // 330: ListSubsystemsReply.NqnToSubsystemEntry.value:type_name -> Subsystem
+	83,  // 331: ListRepairsReply.NameToRepairEntry.value:type_name -> Repair
+	15,  // 332: CheckControllerNodeRestoreReply.Pool.verdict:type_name -> RestoreVerdict
+	325, // 333: CheckControllerNodeRestoreReply.Pool.lost_td_list:type_name -> CheckControllerNodeRestoreReply.LostTd
+	326, // 334: CheckControllerNodeRestoreReply.Pool.returning_td_list:type_name -> CheckControllerNodeRestoreReply.ReturningTd
+	1,   // 335: SyncupSideRequest.SideConf.sp_level:type_name -> SpLevel
+	240, // 336: SyncupSideRequest.SideConf.fence:type_name -> Fence
+	76,  // 337: SyncupCntlrRequest.IdToSliceEntry.value:type_name -> Slice
+	78,  // 338: SyncupCntlrRequest.NqnToSubsystemEntry.value:type_name -> Subsystem
+	83,  // 339: SyncupCntlrRequest.NameToRepairEntry.value:type_name -> Repair
+	240, // 340: SyncupCntlrRequest.LegIdToFenceEntry.value:type_name -> Fence
+	82,  // 341: SyncupCntlrRequest.NameToMigrationEntry.value:type_name -> Migration
+	26,  // 342: SyncupCntlrRequest.XferIdToCloneHostsEntry.value:type_name -> HostNqnList
+	25,  // 343: SyncupCntlrRequest.CloneIdToSrcPathsEntry.value:type_name -> NvmeTrConfList
+	18,  // 344: LegSuperblock.Member.state:type_name -> SuperblockMemberState
+	37,  // 345: GetCnStoreReply.StoredCntlr.cntlr_pointer:type_name -> CntlrPointer
+	77,  // 346: GetCnStoreReply.StoredCntlr.td_list:type_name -> ThinDevice
+	37,  // 347: GetCnStoreReply.StoredCn.cntlr_pointer_list:type_name -> CntlrPointer
+	338, // 348: GetCnStoreReply.StoredCn.cntlr_list:type_name -> GetCnStoreReply.StoredCntlr
+	86,  // 349: Gateway.CreateCluster:input_type -> CreateClusterRequest
+	88,  // 350: Gateway.DeleteCluster:input_type -> DeleteClusterRequest
+	90,  // 351: Gateway.GetCluster:input_type -> GetClusterRequest
+	92,  // 352: Gateway.ListClusters:input_type -> ListClustersRequest
+	94,  // 353: Gateway.AdvanceClusterIds:input_type -> AdvanceClusterIdsRequest
+	96,  // 354: Gateway.GetClusterCapacity:input_type -> GetClusterCapacityRequest
+	101, // 355: Gateway.GetClusterStatus:input_type -> GetClusterStatusRequest
+	104, // 356: Gateway.ListWorkers:input_type -> ListWorkersRequest
+	107, // 357: Gateway.CreateDiskNode:input_type -> CreateDiskNodeRequest
+	109, // 358: Gateway.DeleteDiskNode:input_type -> DeleteDiskNodeRequest
+	111, // 359: Gateway.GetDiskNode:input_type -> GetDiskNodeRequest
+	113, // 360: Gateway.ListDiskNodes:input_type -> ListDiskNodesRequest
+	115, // 361: Gateway.UpdateDiskNodeDisabled:input_type -> UpdateDiskNodeDisabledRequest
+	117, // 362: Gateway.InspectDiskNode:input_type -> InspectDiskNodeRequest
+	119, // 363: Gateway.CreateControllerNode:input_type -> CreateControllerNodeRequest
+	121, // 364: Gateway.DeleteControllerNode:input_type -> DeleteControllerNodeRequest
+	123, // 365: Gateway.GetControllerNode:input_type -> GetControllerNodeRequest
+	125, // 366: Gateway.ListControllerNodes:input_type -> ListControllerNodesRequest
+	127, // 367: Gateway.UpdateControllerNodeDisabled:input_type -> UpdateControllerNodeDisabledRequest
+	129, // 368: Gateway.InspectControllerNode:input_type -> InspectControllerNodeRequest
+	131, // 369: Gateway.CreateStoragePool:input_type -> CreateStoragePoolRequest
+	133, // 370: Gateway.DeleteStoragePool:input_type -> DeleteStoragePoolRequest
+	135, // 371: Gateway.GetStoragePool:input_type -> GetStoragePoolRequest
+	137, // 372: Gateway.ListStoragePools:input_type -> ListStoragePoolsRequest
+	139, // 373: Gateway.UpdateStoragePoolCntlidSlotList:input_type -> UpdateStoragePoolCntlidSlotListRequest
+	141, // 374: Gateway.UpdateStoragePoolLevel:input_type -> UpdateStoragePoolLevelRequest
+	143, // 375: Gateway.FindStoragePoolNames:input_type -> FindStoragePoolNamesRequest
+	145, // 376: Gateway.GrowSlice:input_type -> GrowSliceRequest
+	147, // 377: Gateway.WithdrawGrow:input_type -> WithdrawGrowRequest
+	149, // 378: Gateway.CreateCntlr:input_type -> CreateCntlrRequest
+	151, // 379: Gateway.DeleteCntlr:input_type -> DeleteCntlrRequest
+	153, // 380: Gateway.UpdateCntlrEnabled:input_type -> UpdateCntlrEnabledRequest
+	155, // 381: Gateway.InspectCntlr:input_type -> InspectCntlrRequest
+	157, // 382: Gateway.InspectSide:input_type -> InspectSideRequest
+	161, // 383: Gateway.InspectStoragePool:input_type -> InspectStoragePoolRequest
+	163, // 384: Gateway.CreateThinDevice:input_type -> CreateThinDeviceRequest
+	165, // 385: Gateway.DeleteThinDevice:input_type -> DeleteThinDeviceRequest
+	167, // 386: Gateway.ListThinDevices:input_type -> ListThinDevicesRequest
+	169, // 387: Gateway.CreateSubsystem:input_type -> CreateSubsystemRequest
+	171, // 388: Gateway.DeleteSubsystem:input_type -> DeleteSubsystemRequest
+	173, // 389: Gateway.ListSubsystems:input_type -> ListSubsystemsRequest
+	175, // 390: Gateway.UpdateSubsystemHosts:input_type -> UpdateSubsystemHostsRequest
+	177, // 391: Gateway.CreateNamespace:input_type -> CreateNamespaceRequest
+	179, // 392: Gateway.DeleteNamespace:input_type -> DeleteNamespaceRequest
+	181, // 393: Gateway.UpdateNamespaceDev:input_type -> UpdateNamespaceDevRequest
+	183, // 394: Gateway.UpdateNamespaceSuspended:input_type -> UpdateNamespaceSuspendedRequest
+	185, // 395: Gateway.CreateClone:input_type -> CreateCloneRequest
+	187, // 396: Gateway.DeleteClone:input_type -> DeleteCloneRequest
+	189, // 397: Gateway.GetClone:input_type -> GetCloneRequest
+	191, // 398: Gateway.UpdateCloneTrConf:input_type -> UpdateCloneTrConfRequest
+	193, // 399: Gateway.AppendCloneBitmap:input_type -> AppendCloneBitmapRequest
+	195, // 400: Gateway.CreateTransfer:input_type -> CreateTransferRequest
+	197, // 401: Gateway.DeleteTransfer:input_type -> DeleteTransferRequest
+	199, // 402: Gateway.GetTransfer:input_type -> GetTransferRequest
+	201, // 403: Gateway.UpdateTransferHosts:input_type -> UpdateTransferHostsRequest
+	203, // 404: Gateway.CreateMigration:input_type -> CreateMigrationRequest
+	205, // 405: Gateway.FinishMigration:input_type -> FinishMigrationRequest
+	207, // 406: Gateway.CancelMigration:input_type -> CancelMigrationRequest
+	209, // 407: Gateway.GetMigration:input_type -> GetMigrationRequest
+	211, // 408: Gateway.CreateRepair:input_type -> CreateRepairRequest
+	213, // 409: Gateway.FinishRepair:input_type -> FinishRepairRequest
+	215, // 410: Gateway.CancelRepair:input_type -> CancelRepairRequest
+	217, // 411: Gateway.TryToAbortRepair:input_type -> TryToAbortRepairRequest
+	219, // 412: Gateway.GetRepair:input_type -> GetRepairRequest
+	221, // 413: Gateway.ListRepairs:input_type -> ListRepairsRequest
+	223, // 414: Gateway.ForceStartGroup:input_type -> ForceStartGroupRequest
+	225, // 415: Gateway.UpdateGroupOperatorInCharge:input_type -> UpdateGroupOperatorInChargeRequest
+	227, // 416: Gateway.ConfirmLegWipe:input_type -> ConfirmLegWipeRequest
+	229, // 417: Gateway.InspectGroup:input_type -> InspectGroupRequest
+	232, // 418: Gateway.GetThinDeviceBitmap:input_type -> GetThinDeviceBitmapRequest
+	234, // 419: Gateway.CheckControllerNodeRestore:input_type -> CheckControllerNodeRestoreRequest
+	236, // 420: DiskNodeAgent.GetDnSize:input_type -> GetDnSizeRequest
+	238, // 421: DiskNodeAgent.SyncupDn:input_type -> SyncupDnRequest
+	241, // 422: DiskNodeAgent.SyncupSide:input_type -> SyncupSideRequest
+	243, // 423: DiskNodeAgent.GetDnInfo:input_type -> GetDnInfoRequest
+	245, // 424: DiskNodeAgent.GetSideInfo:input_type -> GetSideInfoRequest
+	247, // 425: DiskNodeAgent.CheckDn:input_type -> CheckDnRequest
+	249, // 426: DiskNodeAgent.CheckSide:input_type -> CheckSideRequest
+	251, // 427: ControllerNodeAgent.GetCnSize:input_type -> GetCnSizeRequest
+	253, // 428: ControllerNodeAgent.SyncupCn:input_type -> SyncupCnRequest
+	255, // 429: ControllerNodeAgent.SyncupCntlr:input_type -> SyncupCntlrRequest
+	257, // 430: ControllerNodeAgent.PushCloneBitmap:input_type -> PushCloneBitmapRequest
+	259, // 431: ControllerNodeAgent.GetCnInfo:input_type -> GetCnInfoRequest
+	261, // 432: ControllerNodeAgent.GetCntlrInfo:input_type -> GetCntlrInfoRequest
+	263, // 433: ControllerNodeAgent.GetThinDeviceBm:input_type -> GetThinDeviceBmRequest
+	268, // 434: ControllerNodeAgent.InspectGrp:input_type -> InspectGrpRequest
+	270, // 435: ControllerNodeAgent.CheckCn:input_type -> CheckCnRequest
+	272, // 436: ControllerNodeAgent.CheckCntlr:input_type -> CheckCntlrRequest
+	274, // 437: ControllerNodeAgent.GetCnStore:input_type -> GetCnStoreRequest
+	87,  // 438: Gateway.CreateCluster:output_type -> CreateClusterReply
+	89,  // 439: Gateway.DeleteCluster:output_type -> DeleteClusterReply
+	91,  // 440: Gateway.GetCluster:output_type -> GetClusterReply
+	93,  // 441: Gateway.ListClusters:output_type -> ListClustersReply
+	95,  // 442: Gateway.AdvanceClusterIds:output_type -> AdvanceClusterIdsReply
+	100, // 443: Gateway.GetClusterCapacity:output_type -> GetClusterCapacityReply
+	103, // 444: Gateway.GetClusterStatus:output_type -> GetClusterStatusReply
+	106, // 445: Gateway.ListWorkers:output_type -> ListWorkersReply
+	108, // 446: Gateway.CreateDiskNode:output_type -> CreateDiskNodeReply
+	110, // 447: Gateway.DeleteDiskNode:output_type -> DeleteDiskNodeReply
+	112, // 448: Gateway.GetDiskNode:output_type -> GetDiskNodeReply
+	114, // 449: Gateway.ListDiskNodes:output_type -> ListDiskNodesReply
+	116, // 450: Gateway.UpdateDiskNodeDisabled:output_type -> UpdateDiskNodeDisabledReply
+	118, // 451: Gateway.InspectDiskNode:output_type -> InspectDiskNodeReply
+	120, // 452: Gateway.CreateControllerNode:output_type -> CreateControllerNodeReply
+	122, // 453: Gateway.DeleteControllerNode:output_type -> DeleteControllerNodeReply
+	124, // 454: Gateway.GetControllerNode:output_type -> GetControllerNodeReply
+	126, // 455: Gateway.ListControllerNodes:output_type -> ListControllerNodesReply
+	128, // 456: Gateway.UpdateControllerNodeDisabled:output_type -> UpdateControllerNodeDisabledReply
+	130, // 457: Gateway.InspectControllerNode:output_type -> InspectControllerNodeReply
+	132, // 458: Gateway.CreateStoragePool:output_type -> CreateStoragePoolReply
+	134, // 459: Gateway.DeleteStoragePool:output_type -> DeleteStoragePoolReply
+	136, // 460: Gateway.GetStoragePool:output_type -> GetStoragePoolReply
+	138, // 461: Gateway.ListStoragePools:output_type -> ListStoragePoolsReply
+	140, // 462: Gateway.UpdateStoragePoolCntlidSlotList:output_type -> UpdateStoragePoolCntlidSlotListReply
+	142, // 463: Gateway.UpdateStoragePoolLevel:output_type -> UpdateStoragePoolLevelReply
+	144, // 464: Gateway.FindStoragePoolNames:output_type -> FindStoragePoolNamesReply
+	146, // 465: Gateway.GrowSlice:output_type -> GrowSliceReply
+	148, // 466: Gateway.WithdrawGrow:output_type -> WithdrawGrowReply
+	150, // 467: Gateway.CreateCntlr:output_type -> CreateCntlrReply
+	152, // 468: Gateway.DeleteCntlr:output_type -> DeleteCntlrReply
+	154, // 469: Gateway.UpdateCntlrEnabled:output_type -> UpdateCntlrEnabledReply
+	156, // 470: Gateway.InspectCntlr:output_type -> InspectCntlrReply
+	158, // 471: Gateway.InspectSide:output_type -> InspectSideReply
+	162, // 472: Gateway.InspectStoragePool:output_type -> InspectStoragePoolReply
+	164, // 473: Gateway.CreateThinDevice:output_type -> CreateThinDeviceReply
+	166, // 474: Gateway.DeleteThinDevice:output_type -> DeleteThinDeviceReply
+	168, // 475: Gateway.ListThinDevices:output_type -> ListThinDevicesReply
+	170, // 476: Gateway.CreateSubsystem:output_type -> CreateSubsystemReply
+	172, // 477: Gateway.DeleteSubsystem:output_type -> DeleteSubsystemReply
+	174, // 478: Gateway.ListSubsystems:output_type -> ListSubsystemsReply
+	176, // 479: Gateway.UpdateSubsystemHosts:output_type -> UpdateSubsystemHostsReply
+	178, // 480: Gateway.CreateNamespace:output_type -> CreateNamespaceReply
+	180, // 481: Gateway.DeleteNamespace:output_type -> DeleteNamespaceReply
+	182, // 482: Gateway.UpdateNamespaceDev:output_type -> UpdateNamespaceDevReply
+	184, // 483: Gateway.UpdateNamespaceSuspended:output_type -> UpdateNamespaceSuspendedReply
+	186, // 484: Gateway.CreateClone:output_type -> CreateCloneReply
+	188, // 485: Gateway.DeleteClone:output_type -> DeleteCloneReply
+	190, // 486: Gateway.GetClone:output_type -> GetCloneReply
+	192, // 487: Gateway.UpdateCloneTrConf:output_type -> UpdateCloneTrConfReply
+	194, // 488: Gateway.AppendCloneBitmap:output_type -> AppendCloneBitmapReply
+	196, // 489: Gateway.CreateTransfer:output_type -> CreateTransferReply
+	198, // 490: Gateway.DeleteTransfer:output_type -> DeleteTransferReply
+	200, // 491: Gateway.GetTransfer:output_type -> GetTransferReply
+	202, // 492: Gateway.UpdateTransferHosts:output_type -> UpdateTransferHostsReply
+	204, // 493: Gateway.CreateMigration:output_type -> CreateMigrationReply
+	206, // 494: Gateway.FinishMigration:output_type -> FinishMigrationReply
+	208, // 495: Gateway.CancelMigration:output_type -> CancelMigrationReply
+	210, // 496: Gateway.GetMigration:output_type -> GetMigrationReply
+	212, // 497: Gateway.CreateRepair:output_type -> CreateRepairReply
+	214, // 498: Gateway.FinishRepair:output_type -> FinishRepairReply
+	216, // 499: Gateway.CancelRepair:output_type -> CancelRepairReply
+	218, // 500: Gateway.TryToAbortRepair:output_type -> TryToAbortRepairReply
+	220, // 501: Gateway.GetRepair:output_type -> GetRepairReply
+	222, // 502: Gateway.ListRepairs:output_type -> ListRepairsReply
+	224, // 503: Gateway.ForceStartGroup:output_type -> ForceStartGroupReply
+	226, // 504: Gateway.UpdateGroupOperatorInCharge:output_type -> UpdateGroupOperatorInChargeReply
+	228, // 505: Gateway.ConfirmLegWipe:output_type -> ConfirmLegWipeReply
+	231, // 506: Gateway.InspectGroup:output_type -> InspectGroupReply
+	233, // 507: Gateway.GetThinDeviceBitmap:output_type -> GetThinDeviceBitmapReply
+	235, // 508: Gateway.CheckControllerNodeRestore:output_type -> CheckControllerNodeRestoreReply
+	237, // 509: DiskNodeAgent.GetDnSize:output_type -> GetDnSizeReply
+	239, // 510: DiskNodeAgent.SyncupDn:output_type -> SyncupDnReply
+	242, // 511: DiskNodeAgent.SyncupSide:output_type -> SyncupSideReply
+	244, // 512: DiskNodeAgent.GetDnInfo:output_type -> GetDnInfoReply
+	246, // 513: DiskNodeAgent.GetSideInfo:output_type -> GetSideInfoReply
+	248, // 514: DiskNodeAgent.CheckDn:output_type -> CheckDnReply
+	250, // 515: DiskNodeAgent.CheckSide:output_type -> CheckSideReply
+	252, // 516: ControllerNodeAgent.GetCnSize:output_type -> GetCnSizeReply
+	254, // 517: ControllerNodeAgent.SyncupCn:output_type -> SyncupCnReply
+	256, // 518: ControllerNodeAgent.SyncupCntlr:output_type -> SyncupCntlrReply
+	258, // 519: ControllerNodeAgent.PushCloneBitmap:output_type -> PushCloneBitmapReply
+	260, // 520: ControllerNodeAgent.GetCnInfo:output_type -> GetCnInfoReply
+	262, // 521: ControllerNodeAgent.GetCntlrInfo:output_type -> GetCntlrInfoReply
+	264, // 522: ControllerNodeAgent.GetThinDeviceBm:output_type -> GetThinDeviceBmReply
+	269, // 523: ControllerNodeAgent.InspectGrp:output_type -> InspectGrpReply
+	271, // 524: ControllerNodeAgent.CheckCn:output_type -> CheckCnReply
+	273, // 525: ControllerNodeAgent.CheckCntlr:output_type -> CheckCntlrReply
+	275, // 526: ControllerNodeAgent.GetCnStore:output_type -> GetCnStoreReply
+	438, // [438:527] is the sub-list for method output_type
+	349, // [349:438] is the sub-list for method input_type
+	349, // [349:349] is the sub-list for extension type_name
+	349, // [349:349] is the sub-list for extension extendee
+	0,   // [0:349] is the sub-list for field type_name
 }
 
 func init() { file_pb_schema_proto_init() }
@@ -24366,7 +24794,7 @@ func file_pb_schema_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pb_schema_proto_rawDesc), len(file_pb_schema_proto_rawDesc)),
 			NumEnums:      19,
-			NumMessages:   321,
+			NumMessages:   324,
 			NumExtensions: 0,
 			NumServices:   3,
 		},

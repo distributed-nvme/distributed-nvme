@@ -1,0 +1,423 @@
+{
+  "name": "cn_mirror_faults",
+  "doc": "A mirror's own state changes, brought about through SPDK's error bdev under its legs, as the CN agent's tests play them with the fake's levers: a leg out with the reason probe (the lease check's read of an idle leg fails) and one out with the reason write_error (a write of the store's metadata fails on it while the other leg takes it), each taken back by a re-add; the lease lost and the mirror frozen when the last healthy leg stops answering, which is never failed; a filling leg whose fill fails a write, out with the reason fill_io; and a replace whose new leg is dropped at its deadline, the old leg kept.",
+  "role": "cn",
+  "build": "test",
+  "setup": {
+    "files": [
+      {"name": "leg0", "size_mib": 17},
+      {"name": "leg1", "size_mib": 17},
+      {"name": "leg2", "size_mib": 17}
+    ]
+  },
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg0", "filename": "${file.leg0}", "block_size": 4096},
+      "expect": {"result": "leg0"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg1", "filename": "${file.leg1}", "block_size": 4096},
+      "expect": {"result": "leg1"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "leg2", "filename": "${file.leg2}", "block_size": 4096},
+      "expect": {"result": "leg2"}
+    },
+    {"method": "bdev_error_create", "params": {"base_name": "leg1"}, "expect": {"result": true}},
+    {"method": "bdev_error_create", "params": {"base_name": "leg2"}, "expect": {"result": true}},
+    {
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001",
+        "legs": ["leg0", "EE_leg1"],
+        "region_size": 1048576,
+        "term": 3,
+        "lease_group": "dnv-0000000000000001-0000000000000013",
+        "uuid": "8b0d4f6e-1a5c-4e9d-8f4b-5c6d7e8f9a01",
+        "size": 16777216,
+        "lease_ms": 4000,
+        "deadline_ms": 2000
+      },
+      "expect": {
+        "result": {
+          "state": "running",
+          "legs": {
+            "$includes": [
+              {"slot": 0, "bdev": "leg0", "state": "healthy"},
+              {"slot": 1, "bdev": "EE_leg1", "state": "healthy"}
+            ]
+          },
+          "lease": {"held": true}
+        }
+      }
+    },
+    {
+      "note": "the probe: reads of EE_leg1 fail",
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_leg1", "io_type": "read", "error_type": "failure", "num": 1000},
+      "expect": {"result": true}
+    },
+    {
+      "note": "the lease check reads an idle leg's superblock slots a quarter lease after its last answer, and fails the leg on the error",
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "state": "running",
+            "legs": {
+              "$includes": [
+                {"slot": 0, "bdev": "leg0", "state": "healthy"},
+                {"slot": 1, "bdev": "EE_leg1", "state": "out", "failure": {"reason": "probe"}}
+              ]
+            },
+            "lease": {"held": true}
+          }
+        ]
+      },
+      "wait_ms": 15000
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_leg1", "io_type": "clear", "error_type": "failure"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_readd_leg",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001", "bdev": "EE_leg1"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "legs": {
+              "$includes": [
+                {"slot": 0, "bdev": "leg0", "state": "healthy"},
+                {"slot": 1, "bdev": "EE_leg1", "state": "healthy"}
+              ]
+            }
+          }
+        ]
+      },
+      "wait_ms": 30000
+    },
+    {
+      "note": "the write: a store on the mirror, then writes of EE_leg1 fail",
+      "method": "bdev_lvol_create_lvstore",
+      "params": {
+        "bdev_name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001",
+        "lvs_name": "dnv-0000000000000001-0000000000000013-0000000000000001",
+        "cluster_sz": 1048576,
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_leg1", "io_type": "write", "error_type": "failure", "num": 1000},
+      "expect": {"result": true}
+    },
+    {
+      "note": "the store's metadata write fails on EE_leg1 and lands on leg0: the create succeeds",
+      "method": "bdev_lvol_create",
+      "params": {
+        "lvol_name": "c3-0000000000000111",
+        "size_in_mib": 4,
+        "thin_provision": true,
+        "lvs_name": "dnv-0000000000000001-0000000000000013-0000000000000001",
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "state": "running",
+            "legs": {
+              "$includes": [
+                {"slot": 0, "bdev": "leg0", "state": "healthy"},
+                {"slot": 1, "bdev": "EE_leg1", "state": "out", "failure": {"reason": "write_error"}}
+              ]
+            }
+          }
+        ]
+      },
+      "wait_ms": 10000
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_leg1", "io_type": "clear", "error_type": "failure"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_readd_leg",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001", "bdev": "EE_leg1"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "legs": {
+              "$includes": [
+                {"slot": 0, "bdev": "leg0", "state": "healthy"},
+                {"slot": 1, "bdev": "EE_leg1", "state": "healthy"}
+              ]
+            }
+          }
+        ]
+      },
+      "wait_ms": 30000
+    },
+    {
+      "note": "the lease: EE_leg1 the last healthy leg",
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000013-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_fail_leg",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001", "leg": "leg0"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "state": "running",
+            "legs": {
+              "$includes": [
+                {"slot": 0, "bdev": "leg0", "state": "out"},
+                {"slot": 1, "bdev": "EE_leg1", "state": "healthy"}
+              ]
+            }
+          }
+        ]
+      },
+      "wait_ms": 10000
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_leg1", "io_type": "read", "error_type": "failure", "num": 1000},
+      "expect": {"result": true}
+    },
+    {
+      "note": "the last healthy leg is never failed: a lease after its last answer the lease is lost and the mirror freezes",
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "state": "frozen",
+            "legs": {"$includes": [{"slot": 1, "bdev": "EE_leg1", "state": "healthy"}]},
+            "lease": {"held": false}
+          }
+        ]
+      },
+      "wait_ms": 20000
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_leg1", "io_type": "clear", "error_type": "failure"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001"},
+      "expect": {"result": true}
+    },
+    {
+      "note": "the filling leg: another mirror on leg0 alone, under another lease group and term",
+      "method": "dnv_mirror_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001",
+        "legs": ["leg0"],
+        "region_size": 1048576,
+        "term": 5,
+        "lease_group": "dnv-0000000000000001-0000000000000014",
+        "uuid": "9c1e5a7f-2b6d-4fa0-9a5c-6d7e8f9a0b12",
+        "size": 16777216,
+        "wipe": true,
+        "lease_ms": 4000,
+        "deadline_ms": 2000
+      },
+      "expect": {"result": {"state": "running", "legs": {"$includes": [{"slot": 0, "bdev": "leg0", "state": "healthy"}]}}}
+    },
+    {
+      "method": "dnv_mirror_add_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001",
+        "bdev": "EE_leg2",
+        "wipe": true
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "a copy waits for the data bitmap: the mirror asks with a token",
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "legs": {"$includes": [{"slot": 1, "bdev": "EE_leg2", "state": "filling"}]},
+            "data_bitmap": {"wanted": true, "token": {"$gt": 0}}
+          }
+        ]
+      },
+      "save": {"tok_fill": "[0].data_bitmap.token"},
+      "wait_ms": 20000
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_leg2", "io_type": "write", "error_type": "failure", "num": 1000},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_set_data_regions",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001",
+        "token": "${tok_fill}",
+        "region_count": 16,
+        "bitmap": "//8="
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "the copy's write to the filling leg fails: its fill stops, the leg out with the reason fill_io",
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "state": "running",
+            "legs": {
+              "$includes": [
+                {"slot": 0, "bdev": "leg0", "state": "healthy"},
+                {"slot": 1, "bdev": "EE_leg2", "state": "out", "failure": {"reason": "fill_io"}, "fill": null}
+              ]
+            }
+          }
+        ]
+      },
+      "wait_ms": 30000
+    },
+    {
+      "note": "the replace's deadline",
+      "method": "bdev_error_inject_error",
+      "params": {"name": "EE_leg2", "io_type": "clear", "error_type": "failure"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_remove_leg",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001", "leg": "EE_leg2"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001"},
+      "expect": {"result": [{"legs": {"$none": {"bdev": "EE_leg2"}}}]},
+      "wait_ms": 30000
+    },
+    {
+      "method": "dnv_mirror_add_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001",
+        "bdev": "EE_leg2",
+        "wipe": true
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001"},
+      "expect": {"result": [{"data_bitmap": {"wanted": true, "token": {"$gt": 0}}}]},
+      "save": {"tok_add": "[0].data_bitmap.token"},
+      "wait_ms": 20000
+    },
+    {
+      "method": "dnv_mirror_set_data_regions",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001",
+        "token": "${tok_add}",
+        "region_count": 16,
+        "bitmap": "//8="
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "legs": {
+              "$includes": [{"bdev": "leg0", "state": "healthy"}, {"bdev": "EE_leg2", "state": "healthy"}]
+            }
+          }
+        ]
+      },
+      "wait_ms": 30000
+    },
+    {
+      "note": "a replace of EE_leg2 by EE_leg1 whose data bitmap is never answered",
+      "method": "dnv_mirror_replace_leg",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001",
+        "old": "EE_leg2",
+        "new": "EE_leg1",
+        "deadline_s": 2,
+        "wipe": true
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "past the deadline the new leg is dropped and the old one kept",
+      "method": "dnv_mirror_get",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001"},
+      "expect": {
+        "result": [
+          {
+            "state": "running",
+            "legs": {
+              "$includes": [{"bdev": "leg0", "state": "healthy"}, {"bdev": "EE_leg2", "state": "healthy"}],
+              "$none": {"bdev": "EE_leg1"}
+            }
+          }
+        ]
+      },
+      "wait_ms": 20000
+    }
+  ],
+  "cleanup": [
+    {
+      "method": "bdev_lvol_unload_lvstore",
+      "params": {"lvs_name": "dnv-0000000000000001-0000000000000013-0000000000000001", "abandon": true}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000013-0000000000000001"}
+    },
+    {
+      "method": "dnv_mirror_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-ca-0000000000000014-0000000000000001"}
+    },
+    {"method": "bdev_error_delete", "params": {"name": "EE_leg1"}},
+    {"method": "bdev_error_delete", "params": {"name": "EE_leg2"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg0"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg1"}},
+    {"method": "bdev_aio_delete", "params": {"name": "leg2"}}
+  ]
+}

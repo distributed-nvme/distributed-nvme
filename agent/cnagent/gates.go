@@ -71,13 +71,20 @@ func (p *pass) leaseGroup() string {
 // error on row, not touched; with spec.lease, a gate whose lease differs
 // follows the term's (gateLease), and a lost lease is an error on row. It
 // answers the gate as the probe lists it. A listing that did not answer
-// makes nothing and writes no row: the reading writes it.
+// makes nothing and writes no row: the reading writes it. A gate whose UUID
+// another bdev of the node carries (SPDK registers no second bdev of one
+// UUID) is not made, and a later pass makes it once the bdev is gone: the
+// row names that bdev (uuidHolder, uuidHeld).
 func (p *pass) ensureGate(row rowRef, spec gateSpec) (*tgt.GateStatus, bool) {
 	g, known := p.probe.Gate(spec.name)
 	if !known {
 		return nil, false
 	}
 	if g == nil {
+		if holder := p.uuidHolder(spec, false); holder != "" {
+			p.uuidHeld(row, spec, holder, nil)
+			return nil, false
+		}
 		params := tgt.DnvGateCreateParams{
 			Name: spec.name, NumBlocks: spec.numBlocks, UUID: spec.uuid,
 			BlockSize:      common.BlockSize,
@@ -91,9 +98,16 @@ func (p *pass) ensureGate(row rowRef, spec gateSpec) (*tgt.GateStatus, bool) {
 			params.LeaseTerm = tgt.Ptr(p.req.GetTerm())
 		}
 		if _, err := p.tgt.DnvGateCreate(p.ctx, params); err != nil {
-			if tgt.IsMethodMissing(err) {
+			holder := ""
+			if tgt.IsErrno(err, syscall.EEXIST) {
+				holder = p.uuidHolder(spec, true)
+			}
+			switch {
+			case tgt.IsMethodMissing(err):
 				row.Err(spec.name, "this dnv_tgt has no dnv_gate module")
-			} else {
+			case holder != "":
+				p.uuidHeld(row, spec, holder, err)
+			default:
 				row.Failed(spec.name, fmt.Sprintf("create: %v", err))
 			}
 			return nil, false
@@ -136,6 +150,66 @@ func (p *pass) ensureGate(row rowRef, spec gateSpec) (*tgt.GateStatus, bool) {
 		return p.gateLease(row, g)
 	}
 	return g, true
+}
+
+// uuidHolder is the name of a bdev other than spec's gate that carries
+// spec.uuid as its name or an alias (SPDK's UUID alias is the lower-case
+// form), "" when there is none, when spec has no UUID, or when a read did
+// not answer. The probe's bdev listing is the pass's first read: a holder
+// it shows is read again before it counts (a gate this pass deleted, as
+// the reuse of a namespace index does, stays in it), and fresh reads the
+// UUID again whatever it shows (a create that answered EEXIST may meet a
+// bdev made after the listing, a gate an earlier namespace of the same
+// pass made among them).
+func (p *pass) uuidHolder(spec gateSpec, fresh bool) string {
+	if spec.uuid == "" {
+		return ""
+	}
+	id := strings.ToLower(spec.uuid)
+	if !fresh {
+		if b, _ := p.probe.Bdev(id); b == nil || b.Name == spec.name {
+			return ""
+		}
+	}
+	b, err := p.probe.RefreshBdev(id)
+	if err != nil || b == nil || b.Name == spec.name {
+		return ""
+	}
+	return b.Name
+}
+
+// uuidInUse is the row of a gate whose UUID bdev holder carries: the
+// namespace is built once that bdev is gone.
+func uuidInUse(spec gateSpec, holder string) string {
+	return fmt.Sprintf("create: another bdev of this node carries the uuid "+
+		"%s (%s)", spec.uuid, holder)
+}
+
+// uuidHeld writes the row of spec's gate, not made because bdev holder
+// carries its UUID (uuidHolder); err is the create's refusal, nil when the
+// pass did not send it. A holder that is a gate the request dropped
+// (droppedGate), whose identity the request gives to spec's namespace and
+// which the sweep removes, makes a pending row whose wait a read finds
+// cleared once no bdev but spec's gate carries the UUID (cnagent.md CN49,
+// CN63); any other holder a failed step's row (uuidInUse), which the
+// verdict names.
+func (p *pass) uuidHeld(row rowRef, spec gateSpec, holder string, err error) {
+	if p.droppedGate(holder) {
+		row.Pending(spec.name, fmt.Sprintf("uuid %s is still carried by %s, "+
+			"a namespace the request dropped: its removal waits", spec.uuid,
+			holder))
+		name, id := spec.name, strings.ToLower(spec.uuid)
+		p.wait("uuid/"+name, name, "its uuid is free", func(rp *pass) bool {
+			b, known := rp.probe.Bdev(id)
+			return known && (b == nil || b.Name == name)
+		})
+		return
+	}
+	details := uuidInUse(spec, holder)
+	if err != nil {
+		details = fmt.Sprintf("%s: %v", details, err)
+	}
+	row.Failed(spec.name, details)
 }
 
 // gateLease makes a primary's gate follow the pool's lease group at the
@@ -199,19 +273,24 @@ func gateModeOf(level pb.SpLevel) string {
 }
 
 // attachGates is step 12 for the host-facing namespaces: each ready gate
-// attached to its volume's base (pass.bases), resumed when suspended or
-// held unless it is in this agent's snapshot barrier
-// (cntlrState.barriers), its mode by the level (pass, fail_writes; a parked
-// gate stays fail_all), and on the primary its lease set to the pool's
-// lease group and term ("lost" is an error row). It fills pass.attached,
+// gets its hold on no-space as the pool's rule wants it (noSpaceStep; a gate
+// held on no-space that waits for room in a store keeps its hold, its row
+// OK), is attached to its volume's base (pass.bases), resumed when
+// suspended or held unless it is in this agent's snapshot barrier
+// (cntlrState.barriers), its hold or its deadline's mode ended as the gate
+// watch ends them (gateEndHold), its mode by the level (pass, fail_writes; a
+// parked gate stays fail_all), and on the primary its lease set to the
+// pool's lease group and term ("lost" is an error row). It fills pass.attached,
 // never nil once it ran, with the unparked namespaces whose gate is active
 // on its base, and writes the Gate rows of the conditions it finds; the
 // reading writes a standing gate's row and its GateInfo. A gate active or
 // held on another base, its namespace repointed at another volume
 // (UpdateNamespaceDev), is moved onto its volume's base (repointGate). An
 // unparked namespace's drained record is dropped (cntlrState.drained), so
-// that a park after it drains again. A transfer's gate is not a namespace's
-// and is not touched here (transferGates).
+// that a park after it drains again. A gate whose volume has no base because
+// it waits on a clone's source not ready (pass.srcWait) is pending with
+// RES_REASON_SOURCE_FAULT (srcWaitReason). A transfer's gate is not a
+// namespace's and is not touched here (transferGates).
 func (p *pass) attachGates() {
 	p.attached = []nsRef{}
 	want := gateModeOf(p.level)
@@ -222,7 +301,7 @@ func (p *pass) attachGates() {
 		nsId := r.ns.GetNsId()
 		gname := p.gateOf(r)
 		row := p.rows.Gate(nsId)
-		parked := nsParked(p.req, r.ns)
+		parked := p.parkedNs(r.ns)
 		modeWant := want
 		if parked {
 			modeWant = tgt.GateModeFailAll
@@ -231,8 +310,9 @@ func (p *pass) attachGates() {
 		}
 		base := p.bases[r.ns.GetTdId()]
 		if base == "" {
-			row.Pending(gname, fmt.Sprintf("volume "+common.IdKeyFmt+
-				" not ready: no base", r.ns.GetTdId()))
+			row.PendingReason(gname, fmt.Sprintf("volume "+common.IdKeyFmt+
+				" not ready: no base", r.ns.GetTdId()),
+				p.srcWaitReason(r.ns.GetTdId()))
 			continue
 		}
 		g, err := p.probe.RefreshGate(gname)
@@ -247,10 +327,22 @@ func (p *pass) attachGates() {
 				continue
 			}
 		}
-		if g.State == tgt.GateSuspended && p.st.barriers[gname] {
-			row.Pending(gname, "in this agent's snapshot barrier")
+		g, waits, err := p.noSpaceStep(g, parked)
+		if err != nil {
+			row.Failed(gname, err.Error())
 			continue
 		}
+		if waits {
+			row.Ok(gname, "state held, hold no_space: waits for room in "+
+				"every slice's store")
+			continue
+		}
+		if g.State == tgt.GateSuspended && p.st.barriers[gname] {
+			row.Pending(gname, "in this agent's snapshot barrier")
+			p.waitGate("gate/"+gname, gname, g.State)
+			continue
+		}
+		held := false
 		switch g.State {
 		case tgt.GateNoBase:
 			err = p.tgt.DnvGateAttach(p.ctx, tgt.DnvGateAttachParams{
@@ -275,34 +367,19 @@ func (p *pass) attachGates() {
 				}
 				break
 			}
-			if g.State != tgt.GateHeld {
-				break
-			}
-			if _, err := p.tgt.DnvGateResume(p.ctx, tgt.DnvGateResumeParams{
-				Name: gname}); err != nil {
-				row.Failed(gname, fmt.Sprintf("resume the hold: %v", err))
-				continue
-			}
+			held = g.State == tgt.GateHeld
 		default:
 			row.Pending(gname, "state "+g.State)
+			p.waitGate("gate/"+gname, gname, g.State)
 			continue
 		}
-		if g, err = p.probe.RefreshGate(gname); err != nil || g == nil {
-			row.Failed(gname, fmt.Sprintf("not listed: %v", err))
+		if g, err = p.gateEndHold(gname, held, modeWant); err != nil {
+			row.Failed(gname, err.Error())
 			continue
-		}
-		if g.Mode.Mode != modeWant || g.Mode.By == gateModeByDeadline {
-			if err := p.setGateMode(gname, modeWant); err != nil {
-				row.Failed(gname, fmt.Sprintf("mode %s: %v", modeWant, err))
-				continue
-			}
-			if g, err = p.probe.RefreshGate(gname); err != nil || g == nil {
-				row.Failed(gname, fmt.Sprintf("not listed: %v", err))
-				continue
-			}
 		}
 		if g.State != tgt.GateActive {
 			row.Pending(gname, "state "+g.State+" after the attach")
+			p.waitGate("gate/"+gname, gname, g.State)
 			continue
 		}
 		if p.primary {
@@ -318,6 +395,50 @@ func (p *pass) attachGates() {
 	if len(p.attached) > 0 {
 		p.event("gates_attached", slog.Int("count", len(p.attached)))
 	}
+}
+
+// gateEndHold ends what holds or fails the IO of a gate that stands on its
+// base, as the gate step of a converge does (cnagent.md CN49), through
+// gateEndHoldSent, which the gate watch (gatewatch.go, cnagent.md CN65) calls
+// itself, in this order: a gate held (held) is resumed, which replays its
+// queue; the gate is listed again; a mode other than want, or one a hold's
+// deadline set (tgt.GateModeByDeadline), becomes want, and the gate is
+// listed again. It answers the gate as listed last; its errors carry the
+// words of the gate's row.
+func (p *pass) gateEndHold(name string, held bool,
+	want string) (*tgt.GateStatus, error) {
+	g, _, err := p.gateEndHoldSent(name, held, want)
+	return g, err
+}
+
+// gateEndHoldSent is gateEndHold, which it makes the calls of, reporting
+// also whether the call that ends the hold or the deadline's mode went
+// through (ended), whatever failed after it: for a gate held, its resume;
+// else its mode becoming want, or found want by no deadline. The gate watch
+// keeps its memo by ended: a resume that went through is the watch's
+// resume, though a listing after it failed.
+func (p *pass) gateEndHoldSent(name string, held bool,
+	want string) (g *tgt.GateStatus, ended bool, err error) {
+	if held {
+		if _, err := p.tgt.DnvGateResume(p.ctx, tgt.DnvGateResumeParams{
+			Name: name}); err != nil {
+			return nil, false, fmt.Errorf("resume the hold: %v", err)
+		}
+	}
+	g, err = p.probe.RefreshGate(name)
+	if err != nil || g == nil {
+		return nil, held, fmt.Errorf("not listed: %v", err)
+	}
+	if g.Mode.Mode == want && g.Mode.By != tgt.GateModeByDeadline {
+		return g, true, nil
+	}
+	if err := p.setGateMode(name, want); err != nil {
+		return nil, held, fmt.Errorf("mode %s: %v", want, err)
+	}
+	if g, err = p.probe.RefreshGate(name); err != nil || g == nil {
+		return nil, true, fmt.Errorf("not listed: %v", err)
+	}
+	return g, true, nil
 }
 
 // repointGate moves a gate active or held on a base that is not its volume's
@@ -356,8 +477,14 @@ func (p *pass) repointGate(row rowRef, g *tgt.GateStatus, base string) bool {
 
 // baseMatches reports whether a gate's base (its base, or a suspended
 // gate's closed base) is the bdev base names: by name, by one of its
-// aliases, or by its UUID.
+// aliases, or by its UUID. A bdev the probe does not list is read again.
 func (p *pass) baseMatches(gb *tgt.GateBase, base string) bool {
+	return p.baseIs(gb, base, true)
+}
+
+// baseIs is baseMatches; refresh false looks the bdev up in the probe alone,
+// as a read does.
+func (p *pass) baseIs(gb *tgt.GateBase, base string, refresh bool) bool {
 	if gb == nil {
 		return false
 	}
@@ -366,6 +493,9 @@ func (p *pass) baseMatches(gb *tgt.GateBase, base string) bool {
 	}
 	b, _ := p.probe.Bdev(base)
 	if b == nil {
+		if !refresh {
+			return false
+		}
 		var err error
 		if b, err = p.probe.RefreshBdev(base); err != nil || b == nil {
 			return false

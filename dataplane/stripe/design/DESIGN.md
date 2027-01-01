@@ -286,10 +286,11 @@ source, which the view opened read-only.
   retries and never shows the stripe (`spdk-26.09/lib/bdev/bdev.c:8182`). The store's device turns
   any failure below it into -EIO (`spdk-26.09/module/blob/bdev/blob_bdev.c:54-64`), so a mirror's
   or a leg's own NVMe status stops at the lvol (concat DESIGN 13, point 3).
-- **To the host.** The gate passes no-space unchanged, always, and holds on other errors (gate
-  DESIGN 1 point 9, and its table of statuses in 7); the target copies the namespace bdev's NVMe
-  status into the completion (`spdk-26.09/lib/nvmf/ctrlr_bdev.c:95-101`). So Capacity Exceeded
-  from one full slice reaches the host as 0/0x81, which a Linux host reports as ENOSPC.
+- **To the host.** The gate passes no-space unchanged unless its hold on no-space is on, and holds
+  on other errors (gate DESIGN 1 point 9, and its table of statuses in 7); the target copies the
+  namespace bdev's NVMe status into the completion (`spdk-26.09/lib/nvmf/ctrlr_bdev.c:95-101`). So
+  Capacity Exceeded from one full slice reaches the host as 0/0x81, which a Linux host reports as
+  ENOSPC; with the hold on, the gate holds it first, for its hold, while the pool can grow.
 - **Several failures in one IO.** For a read or write the layer copies each failed child's status
   and detail into the parent as the child ends (`spdk-26.09/lib/bdev/bdev.c:3615-3617`), so the last
   failure wins; for Unmap and Write Zeroes the first one does (5.3). A single failing member (one
@@ -442,7 +443,7 @@ the protection (15, point 12).
 - **Delete** (`dnv_stripe_delete`, `dnv_stripe_view_delete`), on the app thread after the running
   control operation, as the concat's (concat DESIGN 7):
   1. Refused with -EBUSY while the object is claimed in any way: a gate claims the stripe
-     READ_MANY_WRITE_ONE, a clone claims a view READ_MANY_WRITE_NONE. No public call reads a claim
+     READ_MANY_WRITE_SHARED, a clone claims a view READ_MANY_WRITE_NONE. No public call reads a claim
      (`spdk-26.09/include/spdk/bdev_module.h:704-705`, `spdk-26.09/include/spdk/bdev_module.h:741`),
      so the check is a write open of the object itself, closed at once: a claimed bdev refuses a
      writer (`spdk-26.09/lib/bdev/bdev.c:8949-8952`). Check and unregister run in one step.
@@ -469,7 +470,7 @@ the protection (15, point 12).
 | Case | Result |
 |---|---|
 | Member IO fails, any status | The IO gets that status unchanged; the member stays `present`; `errors` and `last_error` (10) |
-| One full slice | Writes and Write Zeroes that need a new cluster on that member get 0/0x81 at once; the other members' IO succeeds; the gate holds nothing |
+| One full slice | Writes and Write Zeroes that need a new cluster on that member get 0/0x81 at once; the other members' IO succeeds; the gate holds nothing, unless its hold on no-space is on |
 | Two members fail one IO | Read, write: the last failure (layer); Unmap, Write Zeroes: the first (5.4) |
 | Member REMOVE | Section 7: its units fail with FAILED, the others work, the stripe stays |
 | Every member removed | The stripe stays and fails every IO until deleted |
@@ -559,7 +560,7 @@ before it attaches a gate (11).
   suspend has drained every IO); after the resume, per slice `bdev_lvol_clone`; then the snapshot
   volume's stripe over the clones, with the origin's N and U.
 - **Transfer** (CN17). A second gate attaches the origin's stripe read-only; the origin's parked
-  gate keeps its READ_MANY_WRITE_ONE claim, which admits claimless readers (gate DESIGN 6). A
+  gate keeps its READ_MANY_WRITE_SHARED claim, which admits claimless readers (gate DESIGN 6). A
   volume with no namespace has no such claim (15, point 16).
 - **Clone** (CN18 and CN52; `agent/cnagent/clones.go`). Attach the source with `bdev_nvme`; per
   slice i `dnv_stripe_view_create` and `bdev_lvol_clone_bdev` {esnap_name: view i, the slice's
@@ -763,16 +764,17 @@ At one slice the same flows run without a stripe.
 `lab/dnvlab/flows.py`, `flows_m5.py` and `flows_m7.py` run at 1, 2 or 4 slices and check each
 slice as above, predicting every member and member cluster only by the lab's copy of 2.2 and 2.3;
 `lab/dnvlab/flows_m8.py` holds `stripe_no_space`, whose pool has four slices whatever `--slices`
-says. `scripts/vm-run.sh lab --slices=4` also runs `clone` and `clone_takeover` (through the
-member views, 6), 28 cases in all, and leaves out the cases that run at one slice only (the
-leg-operation cases, `transfer`, `clone_source`, `clone_snapshot`, `live_migration` and
+says. `scripts/vm-run.sh lab --slices=4` also runs `clone`, `clone_takeover` and
+`clone_force_delete` (through the member views, 6) and `shared_volume` (two gates on one stripe,
+each with the gates' shared claim), 30 cases in all, and leaves out the cases that run at one slice
+only (the leg-operation cases, `transfer`, `clone_source`, `clone_snapshot`, `live_migration` and
 `single_path`: `LAB_ONE_SLICE` of `scripts/vm-run.sh`; the runner fails them at several slices,
 and vm-run.sh leaves them out of the expected cases and refuses a run that names one), so no
 `--only` is needed. The hidden snapshots of a snapshot volume over several slices have no single
 bdev: the snapshot cases read them raw and decode each block by the volume LBA of 2.2, and hold
 that image to what the snapshot volume's stripe reads. The lab's choices for these flows are its
 working choices for several slices ([lab/README.md](../../lab/README.md)). The expected result of
-the 4-slice run: 28 of 28 `DNV-RESULT lab.*` lines PASS, no sanitizer report and no assertion line
+the 4-slice run: 30 of 30 `DNV-RESULT lab.*` lines PASS, no sanitizer report and no assertion line
 ([lab/README.md](../../lab/README.md) says what each case checks).
 
 The 4-slice pass has four times the mirrors, the legs (24 `bdev_nvme` controllers per CN at 3

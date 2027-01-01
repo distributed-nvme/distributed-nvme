@@ -313,7 +313,9 @@ func TestReplacementOfThePrimaryHoldsTheSides(t *testing.T) {
 func gateOldPrimary(t *testing.T, h *spHarness) func() {
 	gate := make(chan struct{})
 	release := sync.OnceFunc(func() { close(gate) })
-	h.cntlrs[spCnA].syncupReply = func(
+	stub := h.cntlrs[spCnA]
+	stub.mu.Lock()
+	stub.syncupReply = func(
 		req *pb.SyncupCntlrRequest,
 	) *pb.SyncupCntlrReply {
 		if req.GetRevision() > testSpRev {
@@ -321,19 +323,23 @@ func gateOldPrimary(t *testing.T, h *spHarness) func() {
 		}
 		return &pb.SyncupCntlrReply{Revision: req.GetRevision()}
 	}
+	stub.mu.Unlock()
 	return release
 }
 
 // noteSides records the first syncup of each side at a revision of at least
-// from.
+// from. It may run while the worker calls the stubs: each reply is set
+// under its stub's lock.
 func noteSides(h *spHarness, from uint64) *stampRecorder {
 	sides := newStampRecorder(h, from)
 	for _, stub := range h.sides {
+		stub.mu.Lock()
 		stub.syncupReply = func(req *pb.SyncupSideRequest) *pb.SyncupSideReply {
 			sides.note(req.GetSidePointer().GetSideId(), req.GetRevision())
 			return &pb.SyncupSideReply{Revision: req.GetRevision(),
 				SideInfo: confirmedSideInfo(req)}
 		}
+		stub.mu.Unlock()
 	}
 	return sides
 }

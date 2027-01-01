@@ -69,9 +69,11 @@ statements:
   saw complete, runs across an operator's repair while the mirror fills the
   new leg and across the kill of the moved leg's machine; host0's write loop
   runs across failovers, the silence of a migrating leg's disk node and the
-  cuts of a whole group; every 4 KiB write to a new cluster whose fsync
-  completed before the kill of the primary's node reads back, and so does
-  every write whose fsync was still in flight at the kill (The cases, react).
+  cuts of a whole group, through each of which every 4 KiB write to a new
+  cluster that host0's writer with no fsync was told done reads back; every
+  4 KiB write to a new cluster whose fsync completed before the kill of the
+  primary's node reads back, and so does every write whose fsync was still
+  in flight at the kill (The cases, react).
 * **A clone's copy survives a planned handover of its primary**
   (`architecture.md`, Clone metadata durability). A primary handed over in
   the middle of a slowed copy hands the copy to the new primary, which goes
@@ -110,8 +112,16 @@ statements:
   with force, the dead leg comes back by a wipe and a copy (held by the
   lineage rule until an operator confirms its wipe, `ConfirmLegWipe`, where
   its superblock carries the start's record), and host0 reads its data
-  unchanged. The worker clears the forced start's mark from the primary's
-  report once the start is done (`dnv-worker.md` AR13).
+  unchanged. The primary reports the term of its forced start of the group;
+  from that report the worker clears the forced start's mark and keeps the
+  term as the group's forced term, the floor of its later ordinary starts
+  (`dnv-worker.md` AR13). At the read-write level, under the worker, a
+  group whose last healthy leg, the one that holds its data, dies in the
+  middle of a repair's copy waits through the pool's takeover, the gateway
+  refusing a forced start from that leg while its disk node is down and
+  from the repair's bad leg, and once that leg is back the group starts
+  from it by itself, with no forced start, and host0 reads the data that
+  only that leg held.
 * **An operator takes a group's repair over from the worker**
   (`architecture.md`, Repairs), on react's pool. With the group's
   `operator_in_charge` flag set, the worker's repair of a dead leg, held
@@ -130,6 +140,21 @@ statements:
   primary, writing nothing to a leg, and returns as a standby. Each failover
   takes one fence round, ended by the disk nodes' confirmations (a worker's
   rejoin runs one more of the term it finds).
+* **A primary cut from its disk nodes alone, which the standby still
+  reaches, fails over as a pause** (`architecture.md`, Failover), on a pool
+  of at most `REACT_SLICE_CAP` slices. The primary's leg connections leave
+  from its controller node's address, and that address is cut from every
+  disk node's listener, both ways, at one instant, while the worker reaches
+  every agent, the hosts reach both controller nodes and the standby reaches
+  the disk nodes: the worker fails the pool over once, to the standby; while
+  the cut stands every leg subsystem admits the new primary's host NQN of
+  the new term alone, the old primary's mirrors serve no more, and the new
+  primary builds its stack and serves its term, its leg connections leaving
+  from its own address with the pool's leg deadline as their Connect bound;
+  host0's writes to new clusters, each followed by an fsync, fail none, and
+  every write whose fsync completed and every write in flight at the cut
+  reads back; with the cut off, the old primary has torn down as a deposed
+  primary, writing nothing to a leg, and holds the standby shape.
 * **A write in flight through a deposed primary waits, then completes on the
   new primary** (`architecture.md`, Failover). host1 writes through the
   primary alone when the fence falls: the write neither completes nor fails
@@ -173,8 +198,11 @@ cases):
   every write a host saw complete reads back.
 * **A backup taken under one set of pools restores with the programs that
   run** (`architecture.md`, etcd backup and restore). The untouched pool
-  reads as kept, the pool grown after the backup breaks as the design doc
-  says, its primary refusing the concat its restored groups want, a new pool
+  reads as kept, each restored pool's primary is taken down at the worker's
+  first request, its agent's store cleared, and a disabled one hands its
+  role to the standby under a new term, the pool grown after the backup
+  breaks as the design doc says, its new primary refusing the store on the
+  concat its restored groups make, a new pool
   takes an id above the pool made after the backup and a new thin device an
   id above every id the grow after the backup took, the disk nodes free every
   side made after the backup, and host1's writes into a pool made after the
@@ -198,6 +226,12 @@ cases):
   `dnv_tgt` and agent together, and their start, makes the agent report its
   data plane restarted, and the primary fails over at its threshold, before
   the start hold would end.
+* **A group of three legs that loses two gets both back, one after the
+  other, from the leg left** (`dnv-worker.md` AR8, The drive step). Two
+  disk nodes of a group of three legs die; the worker repairs the leg of
+  the smaller id while the other waits on the group's repair, never calling
+  the repair off for it, then repairs the other, with no failover and no
+  operator's call.
 
 **The data-plane checks.** These are the checks of the data plane's
 behaviour that the suite runs on the lane, each named by what it proves; the
@@ -209,9 +243,11 @@ case and stage that make each are in The cases.
 * Old bytes never reach a host: a fresh volume reads zeros; a side's head,
   where the mirror's superblock area lies, no longer holds the pattern
   planted in the disk under it, and a data side's tail still does, since
-  nothing zeroes a side but its metadata region and superblock area and the
-  controller node zeroes each new data cluster on its allocation; every store
-  is made with no clear and every side lvol thick (setup).
+  nothing zeroes a side but its metadata region, its superblock area and the
+  start of its mirror's data area (the mirror's create, `architecture.md`,
+  Group on-leg layout) and the controller node zeroes each new data cluster
+  on its allocation; every store is made with no clear and every side lvol
+  thick (setup).
 * One NQN and one namespace identity from every cntlr make one multipath
   device; the namespace is optimized through the primary and inaccessible
   through the standby (setup).
@@ -252,6 +288,12 @@ case and stage that make each are in The cases.
 * The kill of a machine under writes loses no acknowledged write: the
   machine's legs catch up once it is back, and every acknowledged write
   reads back from the moved leg alone (copy).
+* A disk-node machine away past the controller-loss give-up comes back with
+  no change of the pool: its legs are attached again and re-added, by a
+  re-sent request of the same revision, no repair and no failover (copy).
+* A role change between a move's whole copy and its finish leaves the group
+  served: the new primary's start leaves out the old leg the mirror removed,
+  and the finish runs over the new primary's running mirror (copy).
 * A repair with a fresh leg on another disk node under writes loses no write
   and fails nothing over, an early finish and a cancel of a started repair
   refused (copy; react).
@@ -259,8 +301,15 @@ case and stage that make each are in The cases.
   leg, not a failed write (react).
 * A forced start from the leg that holds the data, its guards, and the
   lineage hold on the leg it left out (react).
+* A group whose last healthy leg dies in the middle of a repair's copy waits
+  through the takeover, the gateway refusing a forced start from a leg whose
+  disk node is down and from the repair's bad leg, and starts from that leg
+  by itself once it is back, its data whole (react).
 * A cut of every leg of a group shorter than the leg deadline and the lease
-  fails no leg, no write and nothing over; longer cuts are measured (react).
+  fails no leg, no write and nothing over; one of three seconds fails no
+  write, fails the pool over at most once and, where it fails nothing over,
+  leaves no gate held; longer cuts are measured; and through each cut every
+  block a writer to new clusters was told done reads back (react).
 * A planned restart of an agent keeps its `dnv_tgt`'s instance, and the
   agent makes, starts, stops, freezes, deletes and unloads nothing of the
   stack it adopts; a killed agent's `dnv_tgt` serves until the fence and the
@@ -271,10 +320,24 @@ case and stage that make each are in The cases.
   deposed teardown writing nothing to a leg (cutoff).
 * An old primary still serving at the fence makes a host's write wait, not
   fail (cutoff).
+* A primary cut from its disk nodes alone fails over to the standby that
+  reaches them, as a pause: its leg connections leave from its node's
+  address, the new primary's leave from its own with the pool's leg deadline
+  as their Connect bound, and no acknowledged write is lost (cutoff).
+* The failover passes over a standby cut from a disk node while another
+  candidate reaches every leg, and the status read lists that standby
+  (cutoff).
 * One controller node holding many primaries fails each over once (many).
 * The data plane runs without the control plane (cutoff).
 * The clone's copy survives a handover of its primary, and of its source
   pool's (copy).
+* A clone into a volume that holds data, or from a source of another size,
+  is refused with an error row and copies nothing; a clone deleted with
+  force in the middle of its copy is detached from its source by the
+  primary before the worker drains its record, its volume keeping the
+  clusters copied, reading zeros in the others and opening with no source
+  on a new primary; a transfer's delete is refused while a clone copies
+  from it (copy).
 * A status read per module says whether the pool is sound: the status read
   names no fault and the primary's typed rows read every store and every
   mirror sound (the ending).
@@ -297,10 +360,14 @@ once only in the many-pools case, and never a revision token, since a
 present token changes what the gateway checks (`gateway.md` GW6; `dnvctl.md`
 CT3). ANA path selection between two usable controllers. Auto-grow, cntlr
 replacement, leg repair, a failover after the primary's cn agent is killed,
-the forced start and the take-over of a group's repair, on a pool of more
-than `REACT_SLICE_CAP` slices. A demotion hold that the old primary's report
-ends early (`dnv-worker.md` RW22): the cases only log which of the two ended
-the hold, the report or the timer. The default location and the pool
+a failover of a primary cut from its disk nodes alone, the forced start, the
+double fault and the take-over of a group's repair, on a pool of more
+than `REACT_SLICE_CAP` slices. A forced start with an override after a
+group's last healthy leg died during a copy is the lab's
+(`dataplane/lab/README.md`, `lab.data_forced_start`), not this suite's. A
+demotion hold that the old primary's report ends early (`dnv-worker.md`
+RW22): the cases only log which of the two ended the hold, the report or the
+timer. The default location and the pool
 create's first preference (`architecture.md`, Disk nodes, Per-operation
 allocation): every node passes its role as its location. And everything the
 lane cannot show (Known limits): several machines and a real network, a
@@ -317,9 +384,12 @@ group. The control-plane role runs etcd, `dnv-gateway`, `dnv-worker` and
 `dnv-cdc` as the ssh user, and `dnvctl`, which runs on the lane against the
 gateway on the role's address (E2E2). Three controller-node roles run each a
 controller-node `dnv_tgt` and one `dnv-agent cn`, each registered at a
-location of its own; two carry the pool's cntlrs and the third none, where
+location of its own and started with its role's address as its leg source
+address, so that its leg and clone-source connections leave from that
+address; two carry the pool's cntlrs and the third none, where
 the ops case's third cntlr and the cntlr replacements land. Two to four
-disk-node machines, two in the lane's runs, run each one disk-node
+disk-node machines, two in the lane's runs but the `legs3` case's four
+(The cases), run each one disk-node
 `dnv_tgt` shared by many `dnv-agent dn`, as a machine with many disks does
 (`dataplane.md`, Process model), every one on a sparse image file of its
 own, with its own gRPC port and its own NVMe/TCP listener port, so that a
@@ -350,15 +420,18 @@ the NQNs and the names of the SPDK objects the agents mint, mirroring
 ids from dnvctl's decimal strings, never through shell arithmetic, as a
 cluster id can exceed the shell's signed range; each namespace has an
 explicit uuid, so a host finds it by its uuid, the one name that survives a
-reconnect; and each host connects as itself, under a host NQN of the suite's
-prefix distinct from the other's, by which the suite's kernel controllers
-are told from every other controller of the lane's kernel. Every log of the
-run stays in the run folder on the lane, each case's logs kept under a
-folder of the case when the roles are reset between cases, and every log is
-fetched into a folder of `integtest/bin/` at the run's end, passed or
-failed; a run asked to keep its logs also copies every role's logs of each
-case to a directory of its own on the suite's machine, which the many-pools
-case's read of the worker's check rounds uses (`integtest/round_counts.sh`).
+reconnect, and a namespace whose bdev host1 finds by its uuid has the uuid's
+16 bytes as its NGUID too, as an SPDK host gives a namespace's bdev the
+NGUID as its uuid where there is one; and each host connects as itself,
+under a host NQN of the suite's prefix distinct from the other's, by which
+the suite's kernel controllers are told from every other controller of the
+lane's kernel. Every log of the run stays in the run folder on the lane,
+each case's logs kept under a folder of the case when the roles are reset
+between cases, and every log is fetched into a folder of `integtest/bin/` at
+the run's end, passed or failed; a run asked to keep its logs also copies
+every role's logs of each case to a directory of its own on the suite's
+machine, which the many-pools case's read of the worker's check rounds uses
+(`integtest/round_counts.sh`).
 
 **Parameters.** The slice count, by default the ceiling; the legs of a
 group's mirror, one to `MaxLegCntPerGrp`, by default `DefaultLegCntPerGrp`;
@@ -376,7 +449,11 @@ strided writes need its pool to take the cluster's stripe whole, which a pool
 does only while its slice count times that stripe is within
 `MaxNvmeTcpCmdBytes` (`architecture.md`, Common validation), a product the
 driver checks at preflight, and react's waits on reactions are sized for a
-pool whose build answers its check rounds within the worker's bounds. A
+pool whose build answers its check rounds within the worker's bounds. The
+cutoff case builds at the slice count and runs its cut of the primary from
+the disk nodes only up to `REACT_SLICE_CAP` slices, as that stage's writer
+needs the same whole stripe, and its election by reach under the same bound.
+A
 thin device's size is a whole number of the suite's own unit per slice,
 which every stripe this suite's pools store divides, so the sizes do not
 depend on the stripe the pool takes.
@@ -409,20 +486,24 @@ create (`dnv-worker.md` AR8). Copy's failovers are the planned handovers it
 makes itself, which wait out no threshold (`dnv-worker.md` AR5). react builds
 under the short reacting set, as cntlr replacement and leg repair wait out
 thresholds whose defaults lie beyond any wait the suite could afford
-(`dnv-worker.md` AR7, AR8). cutoff builds under the cutoff set, as its
+(`dnv-worker.md` AR7, AR8); the legs3 case builds under it too, for its
+repairs. cutoff builds under the cutoff set, as its
 failover must come within seconds of the cut: its primary threshold is the
 shortest the gateway accepts on the suite's clusters, derived from the tree's
 default check interval rather than typed (E2E12). Its other three are the
 quiet set's, as nothing else may react while the primary's agent is stopped:
 cntlr replacement must not replace the stopped cntlr before the case
-continues it, leg repair has no fault to repair, and the elected standby is
-held to the cntlr threshold while it settles (`dnv-worker.md` AR5, HL2). The
+continues it, leg repair has no fault to repair (the legs a primary cut from
+its disk nodes cannot reach are whole there, and the new primary reaches
+them), and the elected standby is held to the cntlr threshold while it
+settles (`dnv-worker.md` AR5, HL2). The
 many-pools case builds under the cutoff set too, for the same reasons. The
 reboot case builds under a reboot set: a primary threshold longer than the
 restart of a killed node's processes takes, and the quiet set's other three,
 as nothing else may react. The upgrade case builds under the quiet set, as
-nothing in it may react. The long run builds under the shipped set, which
-names none, as its subject is the shipped thresholds. Every other set names
+nothing in it may react but the takeovers its disables ask for. The long
+run builds under the shipped set, which names none, as its subject is the
+shipped thresholds. Every other set names
 all four, as an omitted or zero threshold resolves to its default when read
 (`gateway.md` GW11; `dnv-worker.md` AR4) and the default primary threshold
 is short; in every set the leg threshold exceeds the side threshold and the
@@ -498,7 +579,9 @@ into every fresh image file before its agent starts, at the head and the
 tail of the extent a fresh disk node's first side takes. The cases' sides
 allocate what they write: a metadata side its extent, as the controller
 node's store create writes its metadata region, a data side its mirror's
-superblock area and whatever a host writes into it. The allocation caps, one
+superblock area, the first MiB of its mirror's data area, which the
+mirror's create zeroes (`architecture.md`, Group on-leg layout), and
+whatever a host writes into it. The allocation caps, one
 per image file and one for the whole run at what the pool's own sides cost
 plus slack, a part of which grows with the disk node count, and with the
 disk node agents a machine holds, for the agents' logs and stores (a disk
@@ -688,7 +771,7 @@ the volume whole as zeros (`architecture.md` [D15]), and each side, read raw
 through its disk node's `dnv_tgt` with `dnvtest_read_raw`, shows what
 creation wrote: no side's head holds the planted pattern any more, as the
 mirror's superblock area lies there, and every data side's tail still does,
-as nothing zeroes a side; a metadata side's tail is not judged, as the
+as nothing zeroes a side's tail; a metadata side's tail is not judged, as the
 store's metadata region may reach it. The agents' own calls show every slice
 store made with no clear, once across the controller nodes, and every side
 lvol thick, and every side's fence row reads the pool's term, the primary's
@@ -786,18 +869,59 @@ copy runs to its end, and the stamps read back from the moved leg alone
 (lane-limited, below). The moved leg's machine killed under host1's verified
 load and started again within seconds: its legs catch up, no write is lost,
 and every acknowledged write reads back from the moved leg alone
-(lane-limited, below). An operator's repair of a leg whose disk node agent
+(lane-limited, below). The same machine killed again under host1's load and
+kept away until the primary's `dnv_tgt` lists no controller with a path to
+it, past `ctrlr_loss_timeout_sec`, the time logged and judged by nothing:
+while it stays away the primary's agent attaches nothing for three check
+intervals and the moved leg's row reads missing, its disk node not
+answering; once it is back every leg of it is attached again and re-added
+(`cnagent.md` CN10), with the pool's revision unchanged, no repair and no
+failover, no write lost and every acknowledged write read back from the
+moved leg alone (lane-limited, below). A fourth migration of the moved leg
+copied whole and not finished; the primary's `dnv_tgt` alone killed and
+started again and its cntlr disabled, so that the pool fails over: the new
+primary's agent starts the group's mirror from every attached leg, the mirror
+refuses the old leg as removed from the array, and the agent starts it again
+without that leg (`cnagent.md` CN12), as its own logged calls show; the new
+primary's report holds the new leg healthy and no slot of the old one, the
+migration stays whole, host1's blocks read back through the new primary, the
+finish then runs (asked again while the gateway answers that the primary's
+report is behind the pool, `gateway.md`, Migrations), the old side is freed,
+and the old cntlr, enabled again, takes the standby's shape; with mirrors of
+one leg the new leg alone starts. An operator's repair of a leg whose disk node agent
 died with its listeners removed: started, its cancel and an early finish
 refused while it copies, finished once whole, no failover and no write lost,
-the returning agent removing the freed side. Last, a clone's copy, slowed by
+the returning agent removing the freed side. Then a clone's copy, slowed by
 its hydrate pause, across a planned handover of its primary in its middle and
 then of its source pool's primary, the clone given both of the source's cntlr
-addresses and the source sized to whole clusters for each slice of the case's
-pool (CreateClone's precondition, 32 MiB at 32 slices): the copy goes on from at least the count read before and ends with
-a destination equal to the whole source (Purpose). With mirrors of one leg the
-steps that need a second leg log that and leave out.
+addresses, the source sized to whole clusters for each slice of the case's
+pool (32 MiB at 32 slices) and the destination of the source's size, as
+CreateClone's precondition asks, which the stage asserts: the copy goes on
+from at least the count read before and ends with a destination equal to
+the whole source (Purpose). Last, three more clones of that source into
+volumes of the case's pool. A clone into a volume host1 wrote is refused
+(`cnagent.md` CN14): the primary's source row of the clone reads an error
+with `RES_REASON_CLONE_REFUSED` that says the destination holds data, its
+typed reading shows it neither parented nor detached with nothing copied,
+no role moves, the volume serves host1's blocks and zeros elsewhere, a
+delete without force is refused, and the forced delete takes the clone away
+and keeps the blocks. A clone into a volume larger than the source is
+refused the same way for the sizes (`cnagent.md` CN18), the volume built
+with no parent and no member view. A third clone, slowed as above, is
+deleted with force a quarter into its copy: the transfer's delete is
+refused while the clone copies (`gateway.md`, Transfers); the
+primary detaches every slice's lvol from the source without the final
+check, under the suspend of the volume's gate, and its timeline event of
+that detach comes before the worker's `clone drained` record
+(`dnv-worker.md` CLD14); the volume then reads the source's blocks in the
+clusters each slice's lvol lists as held and zeros in the others, and
+serves a write into a cluster the copy did not reach; the transfer's delete
+then passes, and after a planned handover the new primary opens the lvols
+with no source and attaches none, host1 reading the same through it. With
+mirrors of one leg the steps that need a second leg log that and leave out.
 
-**react** proves the four reactions on real faults, a forced start, an
+**react** proves the four reactions on real faults, a forced start, the
+double fault of a group whose last healthy leg dies in a repair's copy, an
 operator's take-over of a repair, the silence of a migrating leg's group's
 disk node, the kill of the primary's node, twice, under host writes, and
 measured cuts of a whole group, on a pool of at most `REACT_SLICE_CAP` slices
@@ -806,9 +930,11 @@ writes. Its pool is created with a fill rate, which the controller node gives
 every mirror, so that a fill a fault must meet is still in flight when the
 fault lands, as the stage checks first. A snapshot of the pool's facts and the
 reaction target come first. A data grow (AR6): strided writes take slice 0's
-store past its mark, read from the primary's typed store fields, and the slice
-gains exactly one data group, the agent's own calls showing
-`dnv_concat_append` and `bdev_lvol_grow_lvstore`. A planned restart: the
+store past its mark, read from the primary's typed store fields, and run past
+the store's end, where they wait in the namespace's gate for the grow
+(`cnagent.md` CN66) and none fails; the slice gains exactly one data group,
+the agent's own calls showing `dnv_concat_append`, `bdev_lvol_grow_lvstore`
+and the gate's `dnv_gate_resume`, and the gate's counters a hold on no-space. A planned restart: the
 primary's cn agent stopped in order while its `dnv_tgt` serves, host0 reading
 its digest while no agent runs, the agent started again on the same `dnv_tgt`
 instance, reporting no data-plane restart and making no make, start, stop,
@@ -837,7 +963,9 @@ is deposed and holds no leg, and at these levels no reaction gives it a new
 term, so the forced start is met on a primary that holds the legs); the forced
 start's refusals (the mirror running, the dead leg unread) and its start from
 the other leg at a new term, in the agent's own call to `dnv_mirror_start`
-with force and in the mirror's report; the dead leg back, removed and added
+with force and in the mirror's report; the mark cleared, the primary's
+`grp_id_to_forced_term` naming the mark's revision for the group and the
+group's `forced_term` equal to it; the dead leg back, removed and added
 with wipe, confirmed for its wipe if the lineage rule holds it; the level back
 to read-write, the group whole, the same primary, no failover. An operator's
 take-over (Purpose): the free disk nodes' listeners cut so that the worker's
@@ -856,16 +984,46 @@ kill comes with host0's writer to new blocks running, 4 KiB writes each
 followed by an fsync, and every write whose fsync completed reads back, and
 every write whose fsync was in flight at the kill too. Last, the cuts of a
 whole group: every disk node that holds a leg of slice 0's data groups has its
-listener cut; a cut shorter than the leg deadline and the lease fails no leg,
-no write and nothing over, and asserts so; longer cuts are measured, their
-failovers and repair moves and pauses logged, a failover included where
-TCP's retransmission backoff stretches a cut shorter than the lease past it
-(`dataplane.md`, Known limits), with no failed host write and every group
+listener cut, under host0's write loop; through each cut host0 also runs its
+writer to new blocks with no fsync, every write in a store cluster no write
+mapped before, and after the cut none of its writes has failed and every
+block it was told done reads back. A cut shorter than the leg deadline and
+the lease fails no leg, no write and nothing over, and asserts so. A cut of
+three seconds is shorter than the lease, but TCP's retransmission backoff
+can carry it past the lease (`dataplane.md`, Known limits): it fails no
+write, fails the pool over at most once and makes no repair; where no
+failover comes, the scratch namespace's gate on the primary passes IO again
+with no IO failed at a hold's deadline (`cnagent.md` CN65); and at one
+slice, where every write of the writer lands in the cut slice, the writer
+is seen to wait out the cut. Longer cuts are measured, their failovers and
+repair moves and pauses logged, with no failed host write and every group
 whole again asserted after each. The write cache every path reads
 is the target's report, the same through every role.
 
+react's double fault comes after its forced start, at the read-write level,
+under the real worker and gateway (`architecture.md`, Repair). One leg's
+disk node of slice 0's first data group dies, and host0 writes over a MiB
+the group holds, so that the other leg alone holds it; the worker repairs
+the dead leg with a fresh one, and while the primary's mirror fills the
+fresh leg the leg that keeps the data dies too. The pool is taken over and
+its group waits: the primary of the new term attaches the fresh leg alone,
+which holds no record of the group, and its start is refused; the role can
+move again while no primary serves its term (`dnv-worker.md` HL10), so
+every wait from the takeover on reads the primary anew. The
+gateway refuses a forced start from the leg that keeps the data, whose
+disk node is down, and one from the repair's bad leg, by name, and no mark
+is written. Once the leg that kept the data is back, the group starts from
+it by itself, with no forced start, and host0 reads the data that only
+that leg held; the dead leg's disk node back, the repair ends with the
+fresh leg in its place and the group whole. The failovers are logged, not
+counted. The stage runs with mirrors of two legs alone and logs a skip
+otherwise: a group of one leg has no other leg to die first, and in a group
+of three the third leg stays healthy when the leg that keeps the data dies,
+so the group never waits.
+
 **cutoff** proves that a primary cut off from the control plane fails over as
-a pause, and that the data plane runs without the control plane. The pool
+a pause, that the data plane runs without the control plane, and that a
+primary cut from its disk nodes alone fails over as a pause. The pool
 settles with both cntlrs listed; a volume of its own is pre-filled; host0 is
 handed to nvme-stas against this run's cdc (E2E10) and runs a detached 4 KiB
 write loop with fsync. The primary's cn agent is stopped with SIGSTOP: its
@@ -883,14 +1041,55 @@ standby shape and the cdc lists it again. etcd is then stopped under the
 loop until the worker fences itself, and started again on its data: no write
 fails, nothing moves, and the worker rejoins. The loop and nvme-stas stop,
 host0 gets its own paths back and the lane's own nvme-stas files read byte
-for byte as before. Last, the cut is taken again with a write of host1's in flight
+for byte as before. Then the cut is taken again with a write of host1's in flight
 through the primary alone, on a subsystem of the case's own that admits
 host1 alone: the write neither completes nor fails while the old primary is
 deposed, and completes once host1 has a second path, to the new primary,
-and the old agent has run again; its blocks verify. Every failover of the
-case took a fence round with a term of its own, no side left out and no
-disk node unanswered; a term may have a second round, the coordinator's
-first fan-out after the worker's rejoin (`dnv-worker.md` RW24).
+and the old agent has run again; its blocks verify. Last, on a pool of at
+most `REACT_SLICE_CAP` slices, the primary's controller node is cut from the
+disk nodes alone (a wider run logs that it leaves the stage out, as its
+writer needs each write to map a new cluster, which a stripe unit narrower
+than the store's cluster does not give). The primary's leg controllers are
+read first, every one leaving from the node's address, which the cut
+matches; host0 runs react's writer to new clusters, each write followed by
+an fsync, at a rate of the stage's own that keeps every job writing when
+the cut lands; the cut is two counting rules of the suite's table, one for
+each direction between the node's address and every disk node's listener,
+put in at one instant. The worker applies one failover, to the standby;
+while the cut stands, every leg subsystem admits the new primary's host NQN
+of the new term alone, the old primary's mirrors stop serving, both rules
+have dropped packets, and the new primary builds its stack, serves its term
+and turns host0's namespaces optimized, its leg controllers leaving from its
+own address and its attaches, read from its agent's own calls, carrying that
+address and the pool's leg deadline as their Connect bound. The writer ends
+with no failed write, every write whose fsync completed and every write in
+flight at the cut reads back, a write begun after the cut completed, its
+longest wait is a lease at least, and the kernel log holds no failed IO; the
+times from the cut to the failover and to the term served, and the longest
+write, are logged as pauses. With the cut off, the old primary has torn down
+as a deposed primary, read from its agent's own calls since before the cut:
+no orderly stop of a mirror, every unload abandoning, at least one, and no
+listener set optimized; it holds the standby shape and its health epoch
+clears. Then, on the same bound of slices, the election by reach
+(`dnv-worker.md` AR5): a third cntlr joins on the idle controller node and
+host0 gets a path to it; the standby with the smaller id is cut from every
+listener of one disk node machine that holds a leg of the pool, by a
+counting rule of the suite's table that must drop a packet. That standby's
+check reads list the machine's legs unreached while its health epoch stays
+clear, the status read lists it with a row of kind `STATUS_KIND_STANDBY`,
+and the worker logs that it passes it over (`standby reaches no leg` with
+one leg a group, `standby passed over for unreached legs` with more). The
+primary's node is killed: the worker applies one failover, to the third
+cntlr, which builds its stack, serves its term and turns host0's namespace
+optimized, with no failed IO in the kernel log. With the cut off the list
+empties and the row goes; the old primary's node returns as a standby with
+no health epoch; the third cntlr hands its role over and, once its
+handover has ended (`dnv-worker.md` RW22), is deleted, and host0 drops its
+path to it. Every failover and every planned handover of the
+case took a fence round with a term of its own, no side left out and no disk
+node unanswered, the round that removes the cut node's silent connections
+among them; a term may have a second round, the coordinator's first fan-out
+after the worker's rejoin (`dnv-worker.md` RW24).
 
 **many**, an opt-in case, proves that a controller node holding many pools
 fails over as a pause for every one of them (Purpose), at one slice, under the
@@ -926,12 +1125,23 @@ new with its lost thin devices, and the grown pool as one that may break.
 host1's load stops with no failed write and its range verifies against its
 journal; host0 reads its pool. Every agent stops, its local store set aside
 and emptied, and starts again; the worker and the cdc start and a new backup
-is taken; a new pool's id lies above the pool made after the backup, a new
-thin device's above every id of the grow after it; the grown pool breaks, its
-primary refusing the concat its restored groups want; the disk nodes free the
-sides made after the backup, their side lvols and leg subsystems gone from
-their `dnv_tgt`, and their counts agree; the untouched pool holds its data.
-The case ends with the space caps alone; its pools stay to the run's end.
+is taken. The primary of each pool kept, setup's included, holds its stack
+with no term file, so at the worker's first request its agent tears the
+stack down and the term is deposed (`cnagent.md`, Known limits): every
+group's mirror row on it reads the lease of that term lost, and its agent
+logs the old stack's teardown for the missing term file. The quiet set's
+primary threshold outlasts the case, so the case disables the primaries of
+the untouched pool and the grown one, and each role moves to the standby
+under a new term (`dnv-worker.md` AR5), the time since the worker's start
+logged. A new pool's id lies above the pool made after the backup, a new
+thin device's above every id of the grow after it; the grown pool breaks,
+its new primary making the concat over the restored record's two groups and
+refusing the store on it, which the grow made larger, with
+`RES_REASON_STORE_LOAD_FAILED`; the disk nodes free the sides made after the
+backup, their side lvols and leg subsystems gone from their `dnv_tgt`, and
+their counts agree; the untouched pool holds its data, read through its new
+primary. The case ends with the space caps alone; its pools stay to the
+run's end, setup's with its primary deposed.
 
 **soak**, an opt-in case, is the long run: hours at the shipped thresholds
 (Purpose). Setup's pool and a wide pool of one-leg mirrors, both storing no
@@ -969,6 +1179,31 @@ complete and host0 reads its data. Last, the node's agent restarts alone
 again: it saved the new instance and reports no data-plane restart, and
 nothing reacts.
 
+**legs3**, an opt-in case, proves that a group of three legs that loses two
+gets both back in turn (Purpose), under the reacting set. It runs only with
+mirrors of three legs and four disk-node machines, at one slice, and dies at
+its start otherwise: slice 0's first data group then has its three legs on
+three machines, each leg's side alone on its disk node, and the fourth
+machine is free for a new leg. The case names the leg the group keeps and
+the two it loses, takes a mark of the worker's log, and kills the two
+lost legs' disk nodes on both planes, the smaller leg id's first, its leg
+out of the primary's mirror before the second dies, so that it is due
+first. The worker's repair of that leg is created, read (one bad leg, the
+one asked), started, made whole and finished, its new leg in the bad leg's
+place; then the other leg's the same way; a repair of a lost leg that goes
+away while the leg stays in the group fails the case at once. Since the
+mark, the worker's log holds no try-to-abort of the group's repairs, no
+record with the trigger `other_leg_unhealthy`, two creates, two stage moves
+to STARTED and two finishes of the group, no cancel and no failover. The
+group's mirror on the same primary ends whole with three legs, host0 reads
+its data, its paths read as before, optimized through the primary and
+inaccessible through the standby, and its kernel log reports no failed IO.
+The two disk nodes come back and remove the sides the pool no longer names.
+The new legs' placement is the allocator's: the first goes to the fourth
+machine, and the second to the machine of the first dead disk node, on
+another of its disk nodes, as a disk node with a health epoch takes no new
+side (`architecture.md`, Capacity index keys).
+
 **The ending every case shares**, which the upgrade case alone leaves out but
 for its space caps, first checks the pool's state while the pool still
 stands: one status read (`architecture.md`, Clusters, GetClusterStatus) must
@@ -1004,7 +1239,8 @@ deployment would, and the form each takes instead:
 * The loss of a machine is the kill of the role's whole process group at
   once, its `dnv_tgt` and every agent of it, and its start again: in copy,
   the destination's machine killed in the middle of a migration's copy and
-  the moved leg's machine killed under writes; in react, the primary's node
+  the moved leg's machine killed under writes, once back within seconds and
+  once kept away past the controller-loss give-up; in react, the primary's node
   killed twice, the second time under writes to new clusters with fsync; in
   reboot, the reset of the primary's node. A kill loses nothing the lane's
   kernel already took: the image files keep every write that reached them,
@@ -1017,9 +1253,9 @@ deployment would, and the form each takes instead:
   export, which a side of setup's pool cannot arrange.
 * The many-pools case runs up to `LANE_POOL_CNT_MAX` pools, since six polling
   reactors share the lane's cores with the build host; its first cut drops
-  what reaches the cut node's address and what it sends from it, which leaves
-  its leg connections up, as a controller node's legs carry no address of its
-  role (Known limits), and the disk nodes' fence ends them. host1, an SPDK
+  what reaches the cut node's address and what it sends from it, its leg
+  connections among them, so its mirrors lose their lease with no word from
+  the disk nodes, as on a machine that loses its network. host1, an SPDK
   host, does not end its own connections to the cut node, so the suite resets
   them with `ss -K`, the established ones after host1's keep-alive timeout
   and the connects still backing off once the drops end; a deployment's SPDK
@@ -1045,8 +1281,9 @@ given back. Data is checked against a pattern and seeds the system never
 sees, removals by the nodes' own RPC listings and `NOT_FOUND`, reactions by
 the records they write, the agents' acts by their own records of their calls.
 A skipped check — a step that needs a second leg in a run of one-leg mirrors,
-setup's disk-node look at the sides on the product build or after a build
-whose reactions changed its legs — is a logged line, not a proof, and so is
+react's double fault in a run of mirrors of three legs or more, setup's
+disk-node look at the sides on the product build or after a build whose
+reactions changed its legs — is a logged line, not a proof, and so is
 every reading the cases log or count without asserting it, among them every
 pause, the longer group cuts, the many-pools case's longest writes and the
 long run's CPU cap's failed writes, the holes a clone leaves unallocated, and
@@ -1077,15 +1314,24 @@ cleanup-only run does none of it.
 The node check (`dnagent.md` CM5) runs later, as a stage of the first setup,
 once every node's `dnv_tgt` and agents started and before the pool create:
 `dnv-agent check dn` against each disk-node machine's `dnv_tgt` with its first
-agent's image file, and `dnv-agent check cn` against each controller node's,
+agent's image file, and `dnv-agent check cn` against each controller node's
+with its role's address as the leg source address its agent runs with,
 each with a settings folder that holds what its `dnv_tgt` runs with. A check
 that does not exit zero, or a report with a failed row, fails the run with the
 report's failures, but for two rows the lane cannot hold by its nature, which
 are logged: the hugepages, as the pool is the lane's one, raised for every
 `dnv_tgt` of the run together, and the transport caps, which a role's settings
-folder cannot judge against the controller nodes' configs. Each warning is
-logged. It runs once a run, not before each case, since nothing between the
-cases changes the lane's kernel or tools.
+folder cannot judge against the controller nodes' configs. Both rows are
+held by the node check's own run of the runner, which checks each role's
+`dnv_tgt` with the install kit's files as a machine of both roles holds
+them (`dnagent.md`, Integration test plan, The node check on the lane).
+Each warning is logged. A controller node's row `leg source address` is
+judged on its own: the report holds it once and it is ok, its detail
+logged; a missing row, which
+means the check ran with no leg source address, a warning, which means the
+bind was not read, or a second row fails the run. It runs once a run, not
+before each case, since nothing between the cases changes the lane's kernel
+or tools.
 
 ## Cleanup, and why the order is what it is
 
@@ -1146,13 +1392,12 @@ failure line ends with the filter that pulls the stage's records.
   (The cases, The lane-limited stages). A kill keeps what the lane's kernel
   took: a drive that loses what its own volatile cache held is not exercised,
   and the product requires drives without one.
-* **Leg connections carry no address of their controller node.** A controller
-  node's legs, the agents' and the control plane's dials and host1's
-  discovery come from the loopback's own address, so a cut between one
-  controller node and one disk node is a cut of the disk node's listener,
-  which cuts it from every controller node; a standby holds no leg, so such a
-  cut reaches the primary alone. Only host0's and host1's attached
-  connections carry their role's address.
+* **The control plane's dials carry no address of their role.** The
+  control plane's dials and host1's discovery come from the loopback's own
+  address, so a cut between the control plane and one node is a cut of that
+  node's gRPC listener. A controller node's leg and clone-source
+  connections, and host0's and host1's attached connections, carry their
+  role's address.
 * **A disk-node machine is shared.** One `dnv_tgt` serves every dn agent of a
   machine, so a machine's kill takes a leg of every group that has a leg
   there, and on as many machines as a group has legs a migration's
@@ -1177,8 +1422,8 @@ failure line ends with the filter that pulls the stage's records.
   past a few hours; `pcie` disks, as the lane has no NVMe drive and no IOMMU;
   an upgrade of a running cluster from one build of the programs and of
   `dnv_tgt` to another (`architecture.md`, Upgrade in lockstep).
-* **The opt-in cases are no run of the runner.** The soak, upgrade and
-  reboot cases (The cases) are in no run of the runner's configuration
-  (`layout.md`, Directory tree, The runner), which holds the many-pools case
-  alone of the opt-in ones: each runs only when a person names it with
-  `--only`, so a full pass shows none of them. Not run.
+* **The soak case is no run of the runner.** The runner's configuration
+  holds the many-pools, three-leg, reboot and upgrade cases as runs of
+  their own at one slice (`layout.md`, Directory tree, The runner); the
+  soak case (The cases) runs only when a person names it with `--only`,
+  since it lasts hours. Not run.

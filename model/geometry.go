@@ -14,11 +14,6 @@ import (
 // common's (common.DataGroupSize, common.NewSliceSizes, ...), which the CSI
 // plugin reads too.
 
-// ceilDiv is ceil(a / b) on unsigned integers; b is never 0 at a call site.
-func ceilDiv(a uint64, b uint64) uint64 {
-	return a/b + min(a%b, 1)
-}
-
 // mulSat is a times b, or math.MaxUint64 when the product is past uint64.
 func mulSat(a uint64, b uint64) uint64 {
 	hi, lo := bits.Mul64(a, b)
@@ -81,6 +76,24 @@ func SliceGeometryOf(
 		DataSize:        dataSize,
 		MaxGrowableSize: sizes.MaxGrowableSize,
 	}, nil
+}
+
+// PoolVolumeCeiling is the largest volume a pool can ever hold whole: its
+// slice count times its max_data_groups times the data size of one data
+// group, slice's first one (every slice of a pool has one geometry, and a
+// grown group takes the first one's sizes: firstDataGroup, the rule
+// GrowSlice sizes a grow by), saturating. dataSize is that first data
+// group's data_size; ok is false for a slice with no data group.
+func PoolVolumeCeiling(conf *pb.SpConf, slice *pb.Slice) (
+	ceiling uint64, dataSize uint64, ok bool) {
+	grp, reason := firstDataGroup(slice)
+	if reason != "" {
+		return 0, 0, false
+	}
+	dataSize = grp.GetDataSize()
+	sliceCnt := uint64(len(conf.GetSliceIdList()))
+	groups := uint64(conf.GetBdevConf().GetStoreConf().GetMaxDataGroups())
+	return mulSat(mulSat(sliceCnt, groups), dataSize), dataSize, true
 }
 
 // PoolClusterSize is a pool's stored store cluster size, the unit of every

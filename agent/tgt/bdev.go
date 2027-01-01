@@ -65,16 +65,35 @@ type BdevIostat struct {
 	Bdevs    []BdevIoCounters `json:"bdevs"`
 }
 
-// BdevIoCounters are one bdev's IO counters.
+// BdevIoCounters are one bdev's IO counters, as SPDK's
+// spdk_bdev_dump_io_stat_json writes them: running counts since the bdev
+// appeared, latencies in ticks (BdevIostat.TickRate per second), a maximum
+// and a minimum of each kind, the minimum 0 while no IO of the kind ran,
+// and io_error, an object with one member for each status that failed an
+// IO.
 type BdevIoCounters struct {
-	Name          string          `json:"name"`
-	BytesRead     uint64          `json:"bytes_read"`
-	NumReadOps    uint64          `json:"num_read_ops"`
-	BytesWritten  uint64          `json:"bytes_written"`
-	NumWriteOps   uint64          `json:"num_write_ops"`
-	BytesUnmapped uint64          `json:"bytes_unmapped"`
-	NumUnmapOps   uint64          `json:"num_unmap_ops"`
-	IoError       json.RawMessage `json:"io_error,omitempty"`
+	Name                 string          `json:"name"`
+	BytesRead            uint64          `json:"bytes_read"`
+	NumReadOps           uint64          `json:"num_read_ops"`
+	BytesWritten         uint64          `json:"bytes_written"`
+	NumWriteOps          uint64          `json:"num_write_ops"`
+	BytesUnmapped        uint64          `json:"bytes_unmapped"`
+	NumUnmapOps          uint64          `json:"num_unmap_ops"`
+	BytesCopied          uint64          `json:"bytes_copied"`
+	NumCopyOps           uint64          `json:"num_copy_ops"`
+	ReadLatencyTicks     uint64          `json:"read_latency_ticks"`
+	MaxReadLatencyTicks  uint64          `json:"max_read_latency_ticks"`
+	MinReadLatencyTicks  uint64          `json:"min_read_latency_ticks"`
+	WriteLatencyTicks    uint64          `json:"write_latency_ticks"`
+	MaxWriteLatencyTicks uint64          `json:"max_write_latency_ticks"`
+	MinWriteLatencyTicks uint64          `json:"min_write_latency_ticks"`
+	UnmapLatencyTicks    uint64          `json:"unmap_latency_ticks"`
+	MaxUnmapLatencyTicks uint64          `json:"max_unmap_latency_ticks"`
+	MinUnmapLatencyTicks uint64          `json:"min_unmap_latency_ticks"`
+	CopyLatencyTicks     uint64          `json:"copy_latency_ticks"`
+	MaxCopyLatencyTicks  uint64          `json:"max_copy_latency_ticks"`
+	MinCopyLatencyTicks  uint64          `json:"min_copy_latency_ticks"`
+	IoError              json.RawMessage `json:"io_error,omitempty"`
 }
 
 // BdevGetIostat reads the IO counters of the bdevs named, or of every bdev.

@@ -452,17 +452,18 @@ var boundRows = []boundRow{
 		common.MinMaxDataGroups, common.MaxMaxDataGroups, zeroNotSent, nil},
 	{"sp create", "stripe-size", "bdev_conf.stripe_conf.unit",
 		common.MinStripeUnit, common.MaxStripeUnit, zeroNotSent, nil},
-	// The lease, the leg deadline and the margin have no bound of their
-	// own: the timer rule is a rule between the four fields, which this
-	// table does not model. The gate's hold has a ceiling too.
+	// Each timer's own ends (common.TimerProblems): the lease and the
+	// gate's hold both ways, the leg deadline a floor alone, since its
+	// ceiling is a rule between the fields, which this table does not
+	// model, and the margin a ceiling alone, its floor being such a rule.
 	{"sp create", "lease-ms", "bdev_conf.lease_conf.lease_ms",
-		1, 0, zeroNotSent, nil},
+		common.MinLeaseMs, common.MaxLeaseMs, zeroNotSent, nil},
 	{"sp create", "deadline-ms", "bdev_conf.lease_conf.deadline_ms",
-		1, 0, zeroNotSent, nil},
+		common.MinDeadlineMs, 0, zeroNotSent, nil},
 	{"sp create", "margin-ms", "bdev_conf.lease_conf.margin_ms",
-		1, 0, zeroNotSent, nil},
+		1, common.MaxMarginMs, zeroNotSent, nil},
 	{"sp create", "hold-ms", "bdev_conf.lease_conf.hold_ms",
-		1, common.MaxGateHoldMs, zeroNotSent, nil},
+		common.MinGateHoldMs, common.MaxGateHoldMs, zeroNotSent, nil},
 	// A fill rate has no bound; its zero travels in the bdev_conf that is
 	// always sent and takes the cluster's rate.
 	{"sp create", "fill-rate-mib-s", "bdev_conf.fill_rate_mib_s",

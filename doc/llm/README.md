@@ -24,7 +24,7 @@ documents each own a part:
 - `gateway.md` — `dnv-gateway`: how it carries out each RPC.
 - `dnv-worker.md` — `dnv-worker` and the `etcdutil` and `model` packages.
 - `dnagent.md` — `dnv-agent`: the mechanism both roles share, the command with its node check and gather, and the dn role's package.
-- `cnagent.md` — the cn role of `dnv-agent`: its package, its flag and its test hooks.
+- `cnagent.md` — the cn role of `dnv-agent`: its package, its flags and its test hooks.
 - `cdc.md` — `dnv-cdc`: the discovery service and its etcd watcher.
 - `dnvctl.md` — `dnvctl`: invocation, the command tree, output and errors.
 - `log.md` — the JSON logging and the trace id every binary shares.
@@ -53,12 +53,13 @@ proves, its topology and its cleanup are its document's:
 - `integtest/tgtconform/run_lane.sh` — `dataplane.md`, Conformance suite
 - `integtest/dn_smoke.sh` — `dnagent.md`, Integration test plan
 - `integtest/cn_smoke.sh` — `cnagent.md`, Integration test plan
+- `integtest/nodecheck_lane.sh` — `dnagent.md`, Integration test plan
 
 `integtest/runner.sh` runs the suites one after another, as listed in its
 configuration, `integtest/runner-lane.conf`, which runs the Go-driven
-suites on the lane, the conformance suite and the agent smokes aside, on
-the guests its command line gives, and ends with a summary of every run
-(`layout.md`, Directory tree). A suite that
+suites on the lane, the conformance suite, the agent smokes and the node
+check's lane test among them, on the guests its command line gives, and
+ends with a summary of every run (`layout.md`, Directory tree). A suite that
 starts `dnv_tgt` runs it on the lane, the one test machine SPDK programs run
 on, through `integtest/lanelib.sh` (`dataplane.md`, The lane harness), and
 the cdc, end-to-end, Kubernetes and tutorial suites run there in the lane

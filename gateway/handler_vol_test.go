@@ -1059,6 +1059,33 @@ func TestCreateThinDeviceRefusals(t *testing.T) {
 			},
 			want: codes.ResourceExhausted,
 		},
+		{
+			// The volume ceiling reads the first slice: a lost slice key
+			// is a lost invariant.
+			name: "the first slice's key is missing",
+			setup: func(env *volEnv) {
+				key := model.SliceKey(env.cid, volSpId, volSliceId)
+				if err := env.cli.Delete(env.ctx, key); err != nil {
+					env.t.Fatalf("Delete %s: %v", key, err)
+				}
+			},
+			req: &pb.CreateThinDeviceRequest{
+				TdName: "td-a", Size: volTdSize,
+			},
+			want: codes.Aborted,
+		},
+		{
+			name: "the first slice has no data group",
+			setup: func(env *volEnv) {
+				slice := env.slice()
+				slice.DataGrpList = nil
+				env.putSlice(slice)
+			},
+			req: &pb.CreateThinDeviceRequest{
+				TdName: "td-a", Size: volTdSize,
+			},
+			want: codes.Aborted,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newVolEnv(t)
@@ -1120,6 +1147,158 @@ func TestCreateThinDeviceSizesInTheVolumeQuantum(t *testing.T) {
 	refuse("two-clusters", 2*volPoolBlock)
 	if err := create("two-units", 8*volPoolBlock); err != nil {
 		t.Fatalf("a volume of one row of two stripe units: %v", err)
+	}
+}
+
+// TestCreateThinDeviceCeiling pins the volume ceiling of architecture.md,
+// Thin devices, on pools CreateStoragePool made (one slice, two slices, one
+// data group at most): a volume with no origin holds at most the pool's
+// slice count x max_data_groups x the data size of the first data group.
+// The ceiling is accepted; one volume quantum above it is INVALID_ARGUMENT,
+// names the three numbers and writes nothing (no next_id, no SpConf change,
+// no SpRev bump); a grown slice leaves the ceiling where it was; and a
+// snapshot is not judged again, neither one of an origin at the ceiling nor
+// one of an origin record planted above it.
+func TestCreateThinDeviceCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sliceCnt uint32
+		groups   uint32
+	}{
+		{"one slice", 1, common.DefaultMaxDataGroups},
+		{"two slices", 2, common.DefaultMaxDataGroups},
+		{"max_data_groups 1", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := sptNewEnv(t, sptDnCnt, sptCnCnt, sptCnFree)
+			spec := sptDefaultSpec(sptSpName)
+			spec.sliceCnt = tc.sliceCnt
+			req := spec.req(env.name)
+			req.BdevConf.StoreConf = &pb.StoreConf{MaxDataGroups: tc.groups}
+			spReply, err := env.srv.CreateStoragePool(env.ctx, req)
+			if err != nil {
+				t.Fatalf("CreateStoragePool: %v", err)
+			}
+			spId := spReply.GetSpId()
+			conf := env.spConf(sptSpName)
+			if got := conf.GetBdevConf().GetStoreConf().
+				GetMaxDataGroups(); got != tc.groups {
+				t.Fatalf("stored max_data_groups %d, want %d", got,
+					tc.groups)
+			}
+			sliceId := conf.GetSliceIdList()[0]
+			if got := env.slice(spId, sliceId).GetDataGrpList()[0].
+				GetDataSize(); got != sptDataSize {
+				t.Fatalf("first data group's data_size %d, want %d", got,
+					sptDataSize)
+			}
+			ceiling := uint64(tc.sliceCnt) * uint64(tc.groups) * sptDataSize
+			unit := spVolumeUnit(conf)
+			if ceiling%unit != 0 {
+				t.Fatalf("the ceiling %d is no multiple of the volume "+
+					"quantum %d", ceiling, unit)
+			}
+			create := func(name string, ori string, size uint64) error {
+				_, err := env.srv.CreateThinDevice(env.ctx,
+					&pb.CreateThinDeviceRequest{
+						ClusterName: env.name,
+						SpName:      sptSpName,
+						TdName:      name,
+						OriName:     ori,
+						Size:        size,
+					})
+				return err
+			}
+			refuse := func(name string) {
+				t.Helper()
+				before := env.dumpAll()
+				msg := volWantCode(t, create(name, "", ceiling+unit),
+					codes.InvalidArgument)
+				want := fmt.Sprintf("size %d is above %d, the most "+
+					"storage pool %q can ever hold: slice_cnt %d x "+
+					"max_data_groups %d x %d bytes of one data group",
+					ceiling+unit, ceiling, sptSpName, tc.sliceCnt,
+					tc.groups, sptDataSize)
+				if msg != want {
+					t.Errorf("message %q, want %q", msg, want)
+				}
+				if after := env.dumpAll(); !reflect.DeepEqual(after,
+					before) {
+					t.Errorf("a refused create moved the store")
+				}
+			}
+			refuse("above")
+			if err := create("at-ceiling", "", ceiling); err != nil {
+				t.Fatalf("a volume at the ceiling: %v", err)
+			}
+			if tc.groups > 1 {
+				if _, err := env.srv.GrowSlice(env.ctx,
+					&pb.GrowSliceRequest{
+						ClusterName: env.name,
+						SpName:      sptSpName,
+						SliceId:     sliceId,
+						ExtCnt:      1,
+					}); err != nil {
+					t.Fatalf("GrowSlice: %v", err)
+				}
+				if got := len(env.slice(spId, sliceId).
+					GetDataGrpList()); got != 2 {
+					t.Fatalf("the grown slice holds %d data groups, "+
+						"want 2", got)
+				}
+				refuse("above-after-grow")
+				if err := create("at-ceiling-after-grow", "",
+					ceiling); err != nil {
+					t.Fatalf("a volume at the ceiling after a grow: %v",
+						err)
+				}
+			}
+			// A snapshot takes its origin's size, judged at the origin's
+			// create: one of the volume at the ceiling, and one of an
+			// origin record planted above the ceiling, are both accepted.
+			atCeiling := &pb.ThinDevice{}
+			env.get(model.ThinDeviceKey(env.cid, spId, "at-ceiling"),
+				atCeiling)
+			if _, err := model.FlipCreated(env.ctx, env.cli, env.cid,
+				conf.GetShardCode(), spId, []model.TdRef{{
+					Name: "at-ceiling", TdId: atCeiling.GetTdId(),
+				}}); err != nil {
+				t.Fatalf("FlipCreated: %v", err)
+			}
+			if err := create("snap-at", "at-ceiling", 0); err != nil {
+				t.Fatalf("a snapshot of a volume at the ceiling: %v", err)
+			}
+			planted := env.spConf(sptSpName)
+			plantedId := planted.GetNextId()
+			planted.NextId++
+			planted.TdNameList = append(planted.GetTdNameList(), "planted")
+			mustPut(t, env.cli, model.SpConfKey(env.cid, sptSpName), planted)
+			mustPut(t, env.cli, model.ThinDeviceKey(env.cid, spId, "planted"),
+				&pb.ThinDevice{
+					TdId: plantedId, Size: ceiling + unit, Created: true,
+				})
+			if err := create("snap-planted", "planted", 0); err != nil {
+				t.Fatalf("a snapshot of an origin above the ceiling: %v",
+					err)
+			}
+			if err := create("snap-planted-sized", "planted",
+				ceiling+unit); err != nil {
+				t.Fatalf("a snapshot naming its origin's size above the "+
+					"ceiling: %v", err)
+			}
+			for name, size := range map[string]uint64{
+				"snap-at":            ceiling,
+				"snap-planted":       ceiling + unit,
+				"snap-planted-sized": ceiling + unit,
+			} {
+				td := &pb.ThinDevice{}
+				env.get(model.ThinDeviceKey(env.cid, spId, name), td)
+				if td.GetSize() != size {
+					t.Errorf("%s: size %d, want %d", name, td.GetSize(),
+						size)
+				}
+			}
+		})
 	}
 }
 
@@ -2404,6 +2583,132 @@ func TestCreateNamespaceKeepsSuppliedIdentity(t *testing.T) {
 	}
 }
 
+// TestCreateNamespaceRefusesAnIdentityInUse pins the identity rule of
+// architecture.md, Subsystems, namespaces: a supplied dev_uuid or dev_nguid
+// that another namespace of the pool carries, in the same subsystem or in
+// another one, in any letter case, is INVALID_ARGUMENT naming that namespace,
+// and nothing is written. An identity of no namespace of the pool, an empty
+// one (generated), and one that only a namespace of another pool carries
+// (the destination of a move between pools) are taken.
+func TestCreateNamespaceRefusesAnIdentityInUse(t *testing.T) {
+	const (
+		uuid   = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+		nguid  = "0123456789abcdef0123456789abcdef"
+		uuidB  = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+		nguidB = "fedcba9876543210fedcba9876543210"
+	)
+	newEnv := func(t *testing.T) *volEnv {
+		env := newVolEnv(t)
+		env.putTd("vol", 900, 0, true)
+		env.putSubsystem(volNqn, 501, []*pb.Namespace{{
+			NsId: 11, NsIdx: 1, TdId: 900, DevUuid: uuid, DevNguid: nguid,
+		}})
+		env.putSubsystem(volNqnB, 502, []*pb.Namespace{{
+			NsId: 12, NsIdx: 1, TdId: 900, DevUuid: uuidB, DevNguid: nguidB,
+		}})
+		return env
+	}
+	for _, tc := range []struct {
+		name  string
+		nqn   string
+		uuid  string
+		nguid string
+		// what and holder are the field and the subsystem the refusal
+		// names.
+		what   string
+		holder string
+	}{
+		{"dev_uuid, the same subsystem at another index", volNqn,
+			uuid, "", "dev_uuid", volNqn},
+		{"dev_uuid, another subsystem of the pool", volNqnB,
+			uuid, "", "dev_uuid", volNqn},
+		{"dev_uuid in upper case", volNqnB,
+			strings.ToUpper(uuidB), "", "dev_uuid", volNqnB},
+		{"dev_nguid, the same subsystem at another index", volNqn,
+			"", nguid, "dev_nguid", volNqn},
+		{"dev_nguid, another subsystem of the pool", volNqnB,
+			"", nguid, "dev_nguid", volNqn},
+		{"dev_nguid in upper case", volNqn,
+			"", strings.ToUpper(nguidB), "dev_nguid", volNqnB},
+		{"a free dev_uuid with a dev_nguid in use", volNqnB,
+			"11111111-2222-4333-8444-555555555555", nguidB, "dev_nguid",
+			volNqnB},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newEnv(t)
+			before, beforeRev := env.spConf(), env.spRev()
+			dump := env.dump()
+			_, err := env.srv.CreateNamespace(env.ctx,
+				&pb.CreateNamespaceRequest{
+					ClusterName: env.cluster, SpName: volSpName,
+					SpRev: env.token(), Nqn: tc.nqn, NsIdx: 2,
+					DevUuid: tc.uuid, DevNguid: tc.nguid, TdName: "vol",
+				})
+			msg := volWantCode(t, err, codes.InvalidArgument)
+			if !strings.Contains(msg, tc.what) ||
+				!strings.Contains(msg, tc.holder) ||
+				!strings.Contains(msg, "namespace 1") {
+				t.Errorf("message %q does not name %s, namespace 1 of %s",
+					msg, tc.what, tc.holder)
+			}
+			env.wantUntouched(before, beforeRev)
+			env.wantNoWrite("a refused CreateNamespace", dump)
+		})
+	}
+
+	t.Run("taken", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			uuid, nguid string
+		}{
+			{"an identity of no namespace of the pool",
+				"11111111-2222-4333-8444-555555555555",
+				"00112233445566778899aabbccddeeff"},
+			{"an empty identity", "", ""},
+		} {
+			env := newEnv(t)
+			if _, err := env.srv.CreateNamespace(env.ctx,
+				&pb.CreateNamespaceRequest{
+					ClusterName: env.cluster, SpName: volSpName,
+					SpRev: env.token(), Nqn: volNqnB, NsIdx: 2,
+					DevUuid: tc.uuid, DevNguid: tc.nguid, TdName: "vol",
+				}); err != nil {
+				t.Fatalf("%s: CreateNamespace: %v", tc.name, err)
+			}
+			if findNs(env.subsystem(volNqnB), 2) == nil {
+				t.Fatalf("%s: the namespace is not stored", tc.name)
+			}
+		}
+	})
+
+	t.Run("another pool's identity", func(t *testing.T) {
+		const otherName, otherSpId = "sp-other", uint64(77)
+		const otherNqn = "nqn.2024-01.io.example:other"
+		env := newVolEnv(t)
+		env.putTd("vol", 900, 0, true)
+		env.putSubsystem(volNqn, 501, nil)
+		mustPut(t, env.cli, model.SpConfKey(env.cid, otherName),
+			&pb.SpConf{SpId: otherSpId, NqnList: []string{otherNqn}})
+		mustPut(t, env.cli, model.SubsystemKey(env.cid, otherSpId, otherNqn),
+			&pb.Subsystem{SsId: 9, NsList: []*pb.Namespace{{
+				NsId: 3, NsIdx: 1, TdId: 5, DevUuid: uuid, DevNguid: nguid,
+			}}})
+		if _, err := env.srv.CreateNamespace(env.ctx,
+			&pb.CreateNamespaceRequest{
+				ClusterName: env.cluster, SpName: volSpName,
+				SpRev: env.token(), Nqn: volNqn, NsIdx: 1,
+				DevUuid: uuid, DevNguid: nguid, TdName: "vol",
+			}); err != nil {
+			t.Fatalf("CreateNamespace: %v", err)
+		}
+		ns := findNs(env.subsystem(volNqn), 1)
+		if ns.GetDevUuid() != uuid || ns.GetDevNguid() != nguid {
+			t.Errorf("identity: got %q/%q, want %q/%q",
+				ns.GetDevUuid(), ns.GetDevNguid(), uuid, nguid)
+		}
+	})
+}
+
 // TestCreateNamespaceRefusals is the error table of architecture.md,
 // Subsystems, namespaces, for the one field the user
 // chooses: ns_idx is the NVMe NSID, so 0 (reserved by NVMe) and a value the
@@ -3297,14 +3602,16 @@ func TestDeleteTransferFinalizeSkipsMissingOrigin(t *testing.T) {
 	}
 }
 
-// TestDeleteTransferRefusesAnUnlatchedClone pins the refusal of a transfer
-// a clone still copies from (architecture.md, Transfers): a clone of this
-// cluster, in another pool or in the transfer's own, whose src_nqn names the
-// transfer and that is not latched makes DeleteTransfer FAILED_PRECONDITION
-// with or without force, naming the clone and its pool, with nothing
-// written; a latched clone, a clone of another transfer of the pool, and one
-// of a transfer of the same ids in another cluster refuse nothing.
-func TestDeleteTransferRefusesAnUnlatchedClone(t *testing.T) {
+// TestDeleteTransferRefusesWhileACloneRecordStands pins the refusal of a
+// transfer a clone may still read (architecture.md, Transfers): a clone
+// record of this cluster, in another pool or in the transfer's own, whose
+// src_nqn names the transfer, latched or not, makes DeleteTransfer
+// FAILED_PRECONDITION with or without force, naming the clone and its pool,
+// with nothing written — a latched clone's volume reads the source until the
+// primary detaches it, and its record goes only after that detach
+// (dnv-worker.md CLD14); a clone of another transfer of the pool, and one of
+// a transfer of the same ids in another cluster refuse nothing.
+func TestDeleteTransferRefusesWhileACloneRecordStands(t *testing.T) {
 	nf := common.NewNameFmt(common.DefaultLocalStorPrefix)
 	const otherName, otherId = "sp-dst", uint64(0x91)
 	for _, tc := range []struct {
@@ -3332,7 +3639,7 @@ func TestDeleteTransferRefusesAnUnlatchedClone(t *testing.T) {
 		{"a latched clone", func(*volEnv) uint64 { return otherId },
 			func(env *volEnv, xferId uint64) string {
 				return nf.XferNqn(env.cid, volSpId, xferId)
-			}, true, ""},
+			}, true, fmt.Sprintf("storage pool %q", otherName)},
 		{"a clone of another transfer", func(*volEnv) uint64 { return otherId },
 			func(env *volEnv, xferId uint64) string {
 				return nf.XferNqn(env.cid, volSpId, xferId+1)
@@ -3375,7 +3682,8 @@ func TestDeleteTransferRefusesAnUnlatchedClone(t *testing.T) {
 				msg := volWantCode(t, err, codes.FailedPrecondition)
 				want := fmt.Sprintf("transfer %q is the source of clone "+
 					"%q of %s, which is not detached: delete the clone "+
-					"first (DeleteClone, with force to abandon its copy)",
+					"first (DeleteClone, with force to abandon its copy) "+
+					"and wait until GetClone answers NOT_FOUND",
 					"xfer-a", "clone-x", tc.pool)
 				if msg != want {
 					t.Errorf("message:\n got %q\nwant %q", msg, want)
@@ -4102,11 +4410,12 @@ func TestAppendCloneBitmapRefusals(t *testing.T) {
 // remembers why they were suspended.
 //
 // The test is arranged around the one of those four with its own timing: the
-// namespace resume rides the LATCH, in the same SpRev bump as the exclusion
-// (CLD4), while the keys go asynchronously. Deferred to the final STM
-// instead, the cn agent's auto_resume override would vanish when the clone
-// left the plan while etcd still said suspended, and the destination
-// namespace would go dark for the whole drain.
+// namespace resume rides the LATCH, in the same SpRev bump as the clone's
+// deleting flag (CLD4), while the keys go asynchronously. Deferred to the
+// final STM instead, the cn agent's auto_resume override, which a deleting
+// clone does not give, would vanish at the latch while etcd still said
+// suspended, and the destination namespace would go dark for the whole
+// drain.
 //
 // The chunks are written on TWO different source slices, so a drain that
 // walked bm_idx alone would leave one slice's chunks behind, and sparsely, so

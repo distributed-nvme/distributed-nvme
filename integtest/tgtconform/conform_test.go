@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"strings"
@@ -32,8 +33,8 @@ var fakeGaps = map[string]string{
 // fails when it passes there, so the list never outlives the gap.
 var fakeSkips = map[string]string{
 	"cn_fence_timeout": fixTimedIO,
+	"cn_gate_hold":     fixGateIO,
 	"cn_gate_timeout":  fixTimedIO,
-	"cn_lvol_busy":     fixHydrate,
 	"dn_store_busy":    fixSlowLoad,
 	"dn_test_loads":    fixLoads,
 }
@@ -46,17 +47,16 @@ const fixTimedIO = "the fake needs dnvtest_io (async writes, with dnvtest_io_sta
 	"write keeps the host's controller at the DN, so nvmf_subsystem_remove_host answers -32603 " +
 	"\"Timeout reached during host removal\" and the controller goes once the write ends"
 
+// fixGateIO is the fake fix the script of a gate's holds on the real gate
+// waits for.
+const fixGateIO = "the fake needs dnvtest_io through a gate over an error bdev: a write the " +
+	"error bdev fails starts the gate's hold, as FailGateIO does"
+
 // fixDnvtest is the fake fix the dnvtest steps wait for.
 const fixDnvtest = "the fake's test build registers no dnvtest RPC: it needs dnvtest_read_raw " +
 	"(bdev, offset_blocks, num_blocks 1 to 16, timeout_ms; -32602 \"num_blocks must be 1 to 16\"; " +
 	"the answer {status, nvme_sct, nvme_sc, data: base64}, zeros for content it does not model) " +
 	"and dnvtest_close (true when a descriptor was cached), as dataplane/app/dnv_tgt/dnvtest.c"
-
-// fixHydrate is the fake fix the script of a busy lvol waits for.
-const fixHydrate = "the fake's bdev_lvol_hydrate completes at once: it needs a hydrate that " +
-	"lasts while a delay bdev under its source has read latency, during which bdev_lvol_delete " +
-	"answers -32603 \"Device or resource busy\" and bdev_lvol_unload_lvstore -EBUSY, as the " +
-	"fork's lib/lvol refuses both while a hydrate runs"
 
 // fixSlowLoad is the fake fix the script of a busy store load waits for.
 const fixSlowLoad = "the fake's bdev_lvol_load_lvstore completes at once: it needs a load that " +
@@ -96,8 +96,22 @@ func (m fakeFiles) Remove(role, path string) error {
 	return nil
 }
 
+// fakeProcs restarts the fakes of a pair by role, as the end of an instance
+// (a kill, or with clean an orderly stop) and a boot: Stop and Boot.
+type fakeProcs map[string]*tgtfake.Fake
+
+func (p fakeProcs) Restart(_ context.Context, role string, clean bool) error {
+	f := p[role]
+	if f == nil {
+		return fmt.Errorf("no %s-role fake", role)
+	}
+	f.Stop(clean)
+	return f.Boot()
+}
+
 // fakePair starts a DN-role and a CN-role fake of build on one network, each
-// on its own media, as two machines, and returns the runner over them.
+// on its own media, as two machines, and returns the runner over them, which
+// restarts them through fakeProcs.
 func fakePair(t *testing.T, build string, out *bytes.Buffer) *Runner {
 	t.Helper()
 	b := tgtfake.BuildTest
@@ -108,6 +122,7 @@ func fakePair(t *testing.T, build string, out *bytes.Buffer) *Runner {
 	dir := t.TempDir()
 	files := fakeFiles{}
 	targets := map[string]Target{}
+	procs := fakeProcs{}
 	for _, role := range []tgtfake.Role{tgtfake.RoleDN, tgtfake.RoleCN} {
 		media := tgtfake.NewMedia()
 		f := tgtfake.New(tgtfake.Options{Role: role, Build: b, Media: media, Network: net})
@@ -122,9 +137,10 @@ func fakePair(t *testing.T, build string, out *bytes.Buffer) *Runner {
 		}
 		files[string(role)] = media
 		targets[string(role)] = c
+		procs[string(role)] = f
 	}
 	return &Runner{Targets: targets, Build: build, Work: dir, Addr: "127.0.0.1", Port: 4520,
-		Files: files, Out: out, Verbose: true, Gaps: fakeGaps}
+		Files: files, Out: out, Verbose: true, Gaps: fakeGaps, Procs: procs}
 }
 
 // TestScriptsAgainstTheFake runs every script against a DN-role and a

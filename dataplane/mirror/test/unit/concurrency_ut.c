@@ -1847,12 +1847,14 @@ test_sb_add_fails_on_new_leg(void)
 	CU_ASSERT(!g_m.sbw.stuck);
 	CU_ASSERT(g_m.durable_gen == START_GEN);
 	CU_ASSERT(ls_gen() >= START_GEN + 2);
-	/* The retry: the next generation, in the other slot, on H only. */
-	CU_ASSERT(sb_pending_legs(START_GEN + 2) == 0x3);
-	r = sb_find(0, START_GEN + 2);
+	/* The retry, on H only: START_GEN + 2 would go to the slot of the
+	 * durable START_GEN (DESIGN 3.2), so one generation is skipped. */
+	CU_ASSERT(sb_pending_legs(START_GEN + 3) == 0x3);
+	r = sb_find(0, START_GEN + 3);
 	CU_ASSERT(r != NULL);
 	if (r != NULL) {
-		CU_ASSERT(r->off == dnv_sb_slot_of_gen(START_GEN + 2));
+		CU_ASSERT(r->off == dnv_sb_slot_of_gen(START_GEN + 3));
+		CU_ASSERT(r->off != dnv_sb_slot_of_gen(START_GEN));
 		CU_ASSERT(dnv_sb_healthy_mask(&r->sb) == 0x3);
 		CU_ASSERT(r->sb.members[2].state == DNV_SB_MEMBER_EMPTY);
 	}
@@ -1867,10 +1869,10 @@ test_sb_add_fails_on_new_leg(void)
 	complete_w(w, 1, true);
 	settle();
 	CU_ASSERT(w->status == 0);
-	complete_sb(0, START_GEN + 2, true);
-	complete_sb(1, START_GEN + 2, true);
+	complete_sb(0, START_GEN + 3, true);
+	complete_sb(1, START_GEN + 3, true);
 	settle();
-	CU_ASSERT(w->status == 1 && w->durable_at_ack == START_GEN + 2);
+	CU_ASSERT(w->status == 1 && w->durable_at_ack == START_GEN + 3);
 	CU_ASSERT(durable_healthy() == 0x3);
 	CU_ASSERT(g_m.sbw.durable.members[2].state == DNV_SB_MEMBER_EMPTY);
 	mirror_teardown();
@@ -1879,7 +1881,8 @@ test_sb_add_fails_on_new_leg(void)
 /* The anchor rule (6.4): the add superblock fails on every leg of H. The
  * new leg is never promoted, nothing is dropped, the writer is stuck and
  * writes are held; the stuck writer retries every DNV_SB_RETRY_MS with a
- * new generation, never with the new leg alone. */
+ * new generation, never in the slot of the durable superblock (3.2), never
+ * with the new leg alone. */
 static void
 test_sb_anchor_rule(void)
 {
@@ -1915,36 +1918,40 @@ test_sb_anchor_rule(void)
 	settle();
 	CU_ASSERT(fio_count(-1, K_SB, -1) == 0);
 
-	/* The retry: the next generation in the other slot, to the healthy leg
-	 * left and the joining leg (never the joining leg alone). */
+	/* The retry: a new generation, not in the slot of the durable
+	 * START_GEN (START_GEN + 2 would be), to the healthy leg left and the
+	 * joining leg (never the joining leg alone). Leg 0's exclusion waits
+	 * for START_GEN + 2, a lower bound the retry meets. */
 	spdk_delay_us(DNV_SB_RETRY_MS * 1000);
 	settle();
-	CU_ASSERT(sb_pending_legs(START_GEN + 2) == 0x6);
-	r = sb_find(1, START_GEN + 2);
+	CU_ASSERT(sb_pending_legs(START_GEN + 3) == 0x6);
+	r = sb_find(1, START_GEN + 3);
 	CU_ASSERT(r != NULL);
 	if (r != NULL) {
-		CU_ASSERT(r->off == dnv_sb_slot_of_gen(START_GEN + 2));
+		CU_ASSERT(r->off == dnv_sb_slot_of_gen(START_GEN + 3));
+		CU_ASSERT(r->off != dnv_sb_slot_of_gen(START_GEN));
 		CU_ASSERT(r->sb.members[0].state == DNV_SB_MEMBER_OUT);
 		CU_ASSERT(dnv_sb_healthy_mask(&r->sb) == 0x6);
 	}
 	/* Again on no leg of H: still stuck, still not promoted. */
-	complete_sb(1, START_GEN + 2, false);
-	complete_sb(2, START_GEN + 2, true);
+	complete_sb(1, START_GEN + 3, false);
+	complete_sb(2, START_GEN + 3, true);
 	CU_ASSERT(g_m.sbw.stuck);
 	settle();
 	CU_ASSERT(p.rec.ran == 0 && g_m.legs[2].state == DNV_LEG_FILLING);
 	CU_ASSERT(g_m.durable_gen == START_GEN && w1->status == 0);
 
-	/* It lands: the leg is promoted, leg 0's exclusion is durable too. */
+	/* It lands (START_GEN + 4 skipped as well): the leg is promoted, leg
+	 * 0's exclusion is durable too. */
 	spdk_delay_us(DNV_SB_RETRY_MS * 1000);
 	settle();
-	CU_ASSERT(sb_pending_legs(START_GEN + 3) == 0x6);
-	complete_sb(1, START_GEN + 3, true);
-	complete_sb(2, START_GEN + 3, true);
+	CU_ASSERT(sb_pending_legs(START_GEN + 5) == 0x6);
+	complete_sb(1, START_GEN + 5, true);
+	complete_sb(2, START_GEN + 5, true);
 	CU_ASSERT(!g_m.sbw.stuck);
 	settle();
 	CU_ASSERT(p.rec.ran == 1 && p.rec.rc == 0);
-	CU_ASSERT(g_m.durable_gen == START_GEN + 3 && durable_healthy() == 0x6);
+	CU_ASSERT(g_m.durable_gen == START_GEN + 5 && durable_healthy() == 0x6);
 	CU_ASSERT(g_m.legs[0].state == DNV_LEG_OUT && g_m.legs[2].state == DNV_LEG_HEALTHY);
 	CU_ASSERT(ls_healthy() == 0x6);
 
@@ -1959,8 +1966,10 @@ test_sb_anchor_rule(void)
 }
 
 /* A partial failure of a superblock write: the failed leg is dropped and
- * the change is written again with the next generation, in the other slot
- * (6.5); the writes parked on the first generation wait for the retry. */
+ * the change is written again with a new generation (6.5), never in the
+ * slot of the durable superblock (3.2): START_GEN + 2 would be, so the retry
+ * is START_GEN + 3; the writes parked on the first generation wait for the
+ * retry. */
 static void
 test_sb_retry_partial(void)
 {
@@ -1983,20 +1992,20 @@ test_sb_retry_partial(void)
 	CU_ASSERT(g_m.legs[1].state == DNV_LEG_FAILING);
 	CU_ASSERT(g_m.legs[1].failure.reason == DNV_FAIL_SB_WRITE);
 	CU_ASSERT(!g_m.sbw.stuck);
-	CU_ASSERT(sb_pending_legs(START_GEN + 2) == 0x1);
-	r = sb_find(0, START_GEN + 2);
+	CU_ASSERT(sb_pending_legs(START_GEN + 3) == 0x1);
+	r = sb_find(0, START_GEN + 3);
 	CU_ASSERT(r != NULL);
 	if (r != NULL) {
-		CU_ASSERT(r->off == 1);
+		CU_ASSERT(r->off == 0 && r->off != dnv_sb_slot_of_gen(START_GEN));
 		CU_ASSERT(dnv_sb_healthy_mask(&r->sb) == 0x1);
 		CU_ASSERT(r->sb.members[1].state == DNV_SB_MEMBER_OUT);
 		CU_ASSERT(r->sb.members[2].state == DNV_SB_MEMBER_OUT);
 	}
 	settle();
 	CU_ASSERT(w1->status == 0);
-	complete_sb(0, START_GEN + 2, true);
+	complete_sb(0, START_GEN + 3, true);
 	settle();
-	CU_ASSERT(w1->status == 1 && w1->durable_at_ack == START_GEN + 2);
+	CU_ASSERT(w1->status == 1 && w1->durable_at_ack == START_GEN + 3);
 	CU_ASSERT(g_m.legs[1].state == DNV_LEG_OUT && g_m.legs[2].state == DNV_LEG_OUT);
 	mirror_teardown();
 }

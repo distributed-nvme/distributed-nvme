@@ -29,6 +29,13 @@ import (
 // the record trails the mirror, so a cancel judged from the record alone
 // could free the only up-to-date copy.
 //
+// A third way ends a COPYING migration whose group's mirror does not run,
+// where neither WHOLE nor ABORTED can ever be written: the operator's forced
+// cancel (ForceCancelMigration), whose proof that the mirror does not run
+// the gateway reads from the primary before the write. The sp worker never
+// forces. The pool's drain ends a latched pool's migrations in any state
+// (DrainSpMigrations).
+//
 // A group's legs change one at a time: CreateMigration refuses a group with
 // a repair or a migration, and CreateRepair a group with a migration
 // (grpMigration). The gateway's calls and the sp worker's run these
@@ -39,6 +46,7 @@ const (
 	opCreateMigration          = "CreateMigration"
 	opFinishMigration          = "FinishMigration"
 	opCancelMigration          = "CancelMigration"
+	opForceCancelMigration     = "ForceCancelMigration"
 	opSetMigrationState        = "SetMigrationState"
 	opSetMigrationLegErrEpoch  = "SetMigrationLegErrEpoch"
 	opSetMigrationSideErrEpoch = "SetMigrationSideErrEpoch"
@@ -463,6 +471,84 @@ func CancelMigration(
 		return 0, false, err
 	}
 	return done, deleted, nil
+}
+
+// ForceCancelMigration ends the migration migrName with no word from the
+// mirror and returns its migr_id: the operator's forced cancel of a
+// migration whose group's mirror does not run, which the gateway proves from
+// the primary's report before it calls this (gateway.md, Migrations). It
+// ends a COPYING migration, its abort flag set or not, and an ABORTED one,
+// as an ABORTED one ends (endMigrationIn): the new leg's side back to its
+// disk node, every mark of the new leg dropped from the group, the record
+// and its name deleted, SpRev bumped.
+//
+// A WHOLE migration is refused (ReasonMigrationWhole): its old leg has left
+// the mirror and its new leg is a member, which a cancel would free; the
+// finish ends it. A COPYING migration whose group's forced-start mark names
+// the new leg is refused (reasonMarkNamesNewLeg), as the unforced cancel
+// refuses it, since ending it would drop the mark the operator chose to
+// start the group from. migrId is the migr_id the caller read
+// (ReasonMigrationGone). expectRev holds the write to the revision the
+// caller's proof judged (checkSpRev), and the pool is taken at any level
+// that is not being deleted. cc is the cluster's stored conf, gated at the
+// top of the STM.
+func ForceCancelMigration(
+	ctx context.Context,
+	cli *etcdutil.Client,
+	cid uint64,
+	shard uint32,
+	spId uint64,
+	spName string,
+	expectRev uint64,
+	migrName string,
+	migrId uint64,
+	cc *pb.ClusterConf,
+) (uint64, error) {
+	done := uint64(0)
+	err := cli.RunSTM(ctx, func(s etcdutil.STM) error {
+		done = 0
+		if err := ValidateClusterConf(cc); err != nil {
+			return fail(opForceCancelMigration, err.Error())
+		}
+		if err := checkSpRev(
+			s, opForceCancelMigration, shard, cid, spId, expectRev,
+		); err != nil {
+			return err
+		}
+		conf, err := loadSpConfAnyLevel(
+			s, opForceCancelMigration, cid, spName, spId)
+		if err != nil {
+			return err
+		}
+		migr, err := loadMigration(
+			s, opForceCancelMigration, cid, conf, migrName, migrId)
+		if err != nil {
+			return err
+		}
+		switch migr.GetState() {
+		case pb.MigrState_MIGR_STATE_WHOLE:
+			return fail(opForceCancelMigration, ReasonMigrationWhole)
+		case pb.MigrState_MIGR_STATE_COPYING:
+			_, _, grp, _, err := sliceGroupOfSide(
+				s, opForceCancelMigration, cid, conf, migr.GetSrcSideId())
+			if err != nil {
+				return err
+			}
+			if forcedStartNames(grp, migr.GetNewLeg().GetLegId()) {
+				return fail(opForceCancelMigration, reasonMarkNamesNewLeg)
+			}
+		}
+		if _, err := endMigrationIn(s, opForceCancelMigration, cid, shard,
+			spName, conf, migrName, migr, false, cc); err != nil {
+			return err
+		}
+		done = migr.GetMigrId()
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return done, nil
 }
 
 // SetMigrationState moves the COPYING migration migrName to state: the sp

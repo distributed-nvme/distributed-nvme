@@ -75,6 +75,11 @@ extern struct spdk_log_flag SPDK_LOG_dnv_mirror;
 #define DNV_SCRUB_MAX_RECORDED		1024		/* recorded mismatch regions (12) */
 #define DNV_MAX_NAME			128
 
+/* The start of every error message of dnv_mirror_start for a call that
+ * submitted no superblock write (DESIGN 13): what the agent reads to know
+ * that the call changed no leg. */
+#define DNV_START_UNWRITTEN		"nothing written: "
+
 /* ------------------------------------------------------------------ */
 /* Enumerations                                                        */
 /* ------------------------------------------------------------------ */
@@ -420,6 +425,20 @@ dnv_tick_advance(volatile uint64_t *t, uint64_t v)
 	return false;
 }
 
+/*
+ * The last fill of this instance that stopped because no healthy leg could
+ * be read in a region (DESIGN 9.3; dnv_mirror_get's fill_stop). Owner thread
+ * only; set by fill.c, never cleared within the instance.
+ */
+struct dnv_fill_stop {
+	bool		set;
+	char		target[DNV_MAX_NAME];	/* bdev of the leg that was being filled */
+	int		source_slot;		/* the healthy leg whose read failed, -1 none */
+	uint64_t	region;
+	uint64_t	wall_ms;		/* ms since the Unix epoch */
+	uint64_t	count;			/* such stops of this instance */
+};
+
 /* ------------------------------------------------------------------ */
 /* Status snapshot (built on the owner thread, read on the app thread) */
 /* ------------------------------------------------------------------ */
@@ -479,6 +498,7 @@ struct dnv_mirror_status {
 		uint32_t	nrecorded;
 		uint64_t	recorded[DNV_SCRUB_MAX_RECORDED];
 	} scrub;
+	struct dnv_fill_stop	fill_stop;	/* copy of the mirror's */
 	struct {
 		char		group[DNV_MAX_NAME];
 		uint64_t	term;
@@ -599,6 +619,9 @@ struct dnv_mirror {
 	uint32_t		scrub_nrecorded;
 	uint64_t		scrub_recorded[DNV_SCRUB_MAX_RECORDED];
 
+	/* The last fill stopped for want of a readable source (owner). */
+	struct dnv_fill_stop	fill_stop;
+
 	/* Lease (DESIGN 11). */
 	struct dnv_lease	*lease;
 
@@ -650,10 +673,11 @@ dnv_writes_forbidden(const struct dnv_mirror *m)
  * Leg probe (owner thread): open bdev_name for write with spdk_bdev_open_ext
  * (event callback dnv_leg_event_cb, event ctx owned by core.c), claim it
  * READ_MANY_WRITE_ONE for dnv_mirror_if (DESIGN 2), check block size 4096,
- * then read its two superblock slots (8 KiB at leg block 0) through a
- * temporary channel, with m's deadline (on expiry: spdk_bdev_reset of that
- * descriptor, then read_rc = -ETIMEDOUT). Used by create, start, add,
- * re-add and replace, before the leg's slot is known.
+ * then read its two superblock slots, one 4 KiB read each (slot A, then
+ * slot B), through a temporary channel, each read with m's deadline (on
+ * expiry: spdk_bdev_reset of that descriptor, then read_rc = -ETIMEDOUT and
+ * no further read). Used by create, start, add, re-add and replace, before
+ * the leg's slot is known.
  */
 struct dnv_leg_probe {
 	char			bdev_name[DNV_MAX_NAME];
@@ -661,8 +685,12 @@ struct dnv_leg_probe {
 	struct spdk_bdev	*bdev;
 	void			*evctx;		/* core.c private: routes events to (m, slot) */
 	void			*buf;		/* 8 KiB DMA buffer: slot A then slot B */
-	int			read_rc;	/* 0 or -errno of the 8 KiB read */
-	int			pick_rc;	/* dnv_sb_pick() result (valid when read_rc == 0) */
+	int			read_rc;	/* 0; -EIO when both slot reads failed; -ETIMEDOUT
+						 * or another -errno that ended the reads */
+	int			slot_rc[2];	/* 0 or -EIO of each slot's read */
+	bool			slot_unread;	/* exactly one slot's read failed (DESIGN_ISSUES.md
+						 * 25): every user but the start refuses the leg */
+	int			pick_rc;	/* dnv_sb_pick_slots() result (valid when read_rc == 0) */
 	struct dnv_sb		sb;		/* valid when read_rc == 0 && pick_rc == 0 */
 	uint64_t		num_blocks;
 	uint32_t		block_size;
@@ -746,6 +774,10 @@ struct dnv_start_req {
 	uint32_t	lease_ms;
 	uint32_t	deadline_ms;
 	uint64_t	rate_mib_s;
+	bool		has_uuid;		/* the expected array UUID (DESIGN 7.2 step 2) */
+	struct spdk_uuid uuid;
+	uint64_t	min_term;		/* the floor of an ordinary start, 0 = none */
+	bool		dry_run;		/* dnv_api_start_dry_run, never dnv_api_start */
 };
 
 /* Create and start fail with -EPERM (and tear down) when the lease of their
@@ -757,8 +789,61 @@ void dnv_api_create(const struct dnv_create_req *req, dnv_api_cb cb, void *cb_ar
  * Other refusals: msg names the verdict and the leg. A forced start must
  * carry a fresh term, larger than every term on its legs (else -ESTALE;
  * DESIGN_ISSUES.md 15). A forced start's success msg warns that writes
- * acknowledged only on the left-out legs may be lost (7.4). */
+ * acknowledged only on the left-out legs may be lost (7.4). Every error msg
+ * of a start that submitted no superblock write begins with
+ * DNV_START_UNWRITTEN; one after a write was submitted never does. */
 void dnv_api_start(const struct dnv_start_req *req, dnv_api_cb cb, void *cb_arg);
+
+/*
+ * What dnv_mirror_start would decide (DESIGN 7.2, 13: its dry run), for the
+ * callback of dnv_api_start_dry_run. legs[] are in the order given.
+ */
+struct dnv_dry_leg {
+	char			bdev[DNV_MAX_NAME];
+	/* "ok", "slot_unread", "unread", "none", "unsupported", "fork" (both
+	 * slots hold one key) or "open_failed" */
+	const char		*read;
+	bool			has_sb;		/* sb read: leg_uuid, term, generation */
+	struct spdk_uuid	leg_uuid;
+	uint64_t		term;
+	uint64_t		generation;
+	int			slot;		/* its slot in S, -1 unless would_start */
+	const char		*state;		/* "healthy", "out", NULL unless would_start */
+};
+
+struct dnv_dry_result {
+	char			name[DNV_MAX_NAME];
+	bool			force;
+	uint64_t		term;
+	bool			would_start;
+	int			rc;		/* the refusal's negative errno, 0 none */
+	const char		*verdict;	/* dnv_start_verdict_str of a start-rule refusal */
+	int			bad_leg;	/* index of the leg the refusal names, -1 none */
+	char			message[512];	/* the refusal's message, without the prefix */
+	bool			has_s;		/* S was found: */
+	struct spdk_uuid	array_uuid;	/* S's array */
+	int			s_leg;		/* the given leg that holds S */
+	uint64_t		s_term;
+	uint64_t		s_generation;
+	bool			clean;
+	int			nlegs;
+	struct dnv_dry_leg	legs[DNV_MIRROR_MAX_SLOTS];
+	int			nleft_out;	/* S's healthy slots that are not given */
+	struct spdk_uuid	left_out[DNV_MIRROR_MAX_SLOTS];
+};
+typedef void (*dnv_api_dry_cb)(void *cb_arg, const struct dnv_dry_result *r);
+
+/*
+ * App thread: the dry run of dnv_api_start (DESIGN 7.2, 13). It makes the
+ * start's own checks of its parameters and its name, opens every leg
+ * read-only with no claim, makes the probe's checks, reads both slots of each
+ * leg (one read per slot, req->deadline_ms or DNV_DEFAULT_DEADLINE_MS each,
+ * never reset; a descriptor closes once its read ends), then runs
+ * dnv_start_decide and dnv_start_layout_check as the start does. It makes no
+ * lease object, registers nothing and writes nothing. cb runs exactly once,
+ * possibly before the call returns.
+ */
+void dnv_api_start_dry_run(const struct dnv_start_req *req, dnv_api_dry_cb cb, void *cb_arg);
 void dnv_api_stop(const char *name, dnv_api_cb cb, void *cb_arg);
 /* by_group: freeze every mirror of (group, term) and mark that lease lost. */
 void dnv_api_freeze(const char *name, const char *group, uint64_t term, bool by_group,
@@ -775,15 +860,18 @@ void dnv_api_set_options(const char *name, bool has_rate, uint64_t rate_mib_s,
 /*
  * Read the two superblock slots (the first 8 KiB) of any bdev, a mirror's
  * leg or not (DESIGN 13, dnv_mirror_read_superblock): open it read-only
- * without a claim, read through an IO channel of the app thread, close it.
- * cb gets rc 0 and the 8 KiB in buf8k (valid only during the call), or a
- * negative errno and a message (buf8k NULL): -ENODEV no such bdev, -EINVAL
- * a block size that does not divide 8 KiB or a bdev smaller than 8 KiB,
- * -ENOMEM, -EIO a failed read, -ETIMEDOUT a read that did not end within
- * DNV_DEFAULT_DEADLINE_MS (never reset: the bdev stays open until the read
- * ends, then closes). cb runs exactly once, possibly before the call returns.
+ * without a claim, read each slot with a read of its own through an IO
+ * channel of the app thread, close it. cb gets rc 0 and the 8 KiB in buf8k
+ * (valid only during the call) with bit i of unread_mask set for a slot
+ * whose read failed, or a negative errno and a message (buf8k NULL):
+ * -ENODEV no such bdev, -EINVAL a block size that does not divide 4 KiB or
+ * a bdev smaller than 8 KiB, -ENOMEM, -EIO both reads failed, -ETIMEDOUT a
+ * read that did not end within DNV_DEFAULT_DEADLINE_MS (never reset: the
+ * bdev stays open until the read ends, then closes). cb runs exactly once,
+ * possibly before the call returns.
  */
-typedef void (*dnv_api_sb_cb)(void *cb_arg, int rc, const char *msg, const void *buf8k);
+typedef void (*dnv_api_sb_cb)(void *cb_arg, int rc, const char *msg, const void *buf8k,
+			      uint8_t unread_mask);
 void dnv_api_read_superblock(const char *bdev, dnv_api_sb_cb cb, void *cb_arg);
 
 /* ================================================================== */
@@ -975,9 +1063,19 @@ void dnv_owner_report_deadline(struct dnv_mirror *m, uint8_t slot);
  */
 void dnv_owner_publish_legset(struct dnv_mirror *m, uint8_t healthy, uint8_t filling);
 
-/* Owner thread: the generation the next superblock write will carry
- * (sbw.last_gen + 1). */
+/* Owner thread: sbw.last_gen + 1, a lower bound of the generation of the
+ * first superblock write that can carry a change made now: every write that
+ * starts after the change has this generation or a larger one. Its users
+ * compare with "at least" (an exclusion's excl_gen, the leg-set word's
+ * decided generation, the wait of a write for its exclusion). */
 uint64_t dnv_sbw_planned_gen(struct dnv_mirror *m);
+
+/* Owner thread: the exact generation of the next superblock write
+ * (DESIGN 3.2, 6.2 step 2): the lowest generation above sbw.last_gen whose
+ * slot is not the slot of the last durable superblock, so that a retry after
+ * a failed attempt never overwrites it. Equal to dnv_sbw_planned_gen(m)
+ * while no attempt after the durable one failed. */
+uint64_t dnv_sbw_next_gen(struct dnv_mirror *m);
 
 /*
  * Owner thread: set up the writer after the create's or start's first
@@ -1015,7 +1113,7 @@ void dnv_sbw_request(struct dnv_mirror *m, dnv_sbw_cb cb, void *arg);
 
 /*
  * Owner thread: the orderly-stop superblock (DESIGN 10 step 4), one
- * attempt: only if the writer is idle and dnv_sbw_planned_gen(m) ==
+ * attempt: only if the writer is idle and dnv_sbw_next_gen(m) ==
  * expected_gen, write the current state with ORDERLY_STOP | SAVED_MAPS and
  * the saved record {term, instance, expected_gen, maps_present}. cb(0) when
  * durable. cb(-EAGAIN) if the writer was busy or the generation moved.

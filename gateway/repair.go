@@ -3,7 +3,10 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"sync"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -398,21 +401,25 @@ func repairCreateChecks(
 // its disk node.
 //
 // It is two-phase (AG4): a finish frees the bad leg's side, so the replace
-// must be proven whole first, and only the primary's report knows that;
-// FinishMigration makes no agent call and reads the WHOLE state the sp
-// worker wrote from those reports instead. The planning snapshot resolves and checks the
-// token, gates the stored ClusterConf (releaseConfGate), reads the repair —
-// a name the pool does not list is NOT_FOUND, a stage other than STARTED
-// FAILED_PRECONDITION naming the stage — and resolves the primary. Then,
+// must be proven whole first, and only the primary's report knows that, as
+// FinishMigration reads it for a migration's finish. The planning snapshot
+// resolves and checks the token, gates the stored ClusterConf
+// (releaseConfGate), reads the repair — a name the pool does not list is
+// NOT_FOUND, a stage other than STARTED FAILED_PRECONDITION naming the
+// stage — and resolves the primary. Then,
 // outside any STM, the primary's latest report must give the repair's
 // RepairInfo whole (the new leg HEALTHY and the bad leg gone from the
 // mirror), or the finish is FAILED_PRECONDITION; an agent that does not
-// answer is FAILED_PRECONDITION too (AG3), the copy unproven. A report only
-// ever shows less of a copy than the node holds, so its proof is one the
-// caller can trust and its refusal one the caller repeats.
-// model.FinishRepair, the deciding STM, makes every record check again. The
-// name passes the common name rule alone (validateRepairRef), so an operator
-// can finish a repair the sp worker created.
+// answer is FAILED_PRECONDITION too (AG3), the copy unproven; and so is a
+// report of a revision below the snapshot's SpRev, which may describe the
+// mirror from before the pool's last change, naming both revisions. A
+// report only ever shows less of a copy than the node holds, so its proof is
+// one the caller can trust and its refusal one the caller repeats.
+// model.FinishRepair, the deciding STM, makes every record check again, and
+// pins the rep_id the snapshot read, so a repair cancelled and made again
+// under the name in between is refused (`repair id changed`). The name
+// passes the common name rule alone (validateRepairRef), so an operator can
+// finish a repair the sp worker created.
 func (s *Server) FinishRepair(
 	ctx context.Context,
 	req *pb.FinishRepairRequest,
@@ -459,6 +466,13 @@ func (s *Server) FinishRepair(
 			"repair %q: the replace is not proven whole, controller node "+
 				"%q did not answer: %v", req.GetRepName(), tgt.AddrPort, err)
 	}
+	if report.GetRevision() < sc.Rev.GetRevision() {
+		return nil, errPrecondition(
+			"repair %q: the primary's report is of revision %d, below the "+
+				"pool's %d: the replace is not proven whole at this "+
+				"revision; try again", req.GetRepName(), report.GetRevision(),
+			sc.Rev.GetRevision())
+	}
 	if !report.GetCntlrInfo().GetRepIdToRepairInfo()[rep.GetRepId()].
 		GetWhole() {
 		return nil, errPrecondition(
@@ -468,7 +482,7 @@ func (s *Server) FinishRepair(
 	}
 	repId, err := model.FinishRepair(
 		ctx, s.cli, sc.Cid, sc.Shard(), sc.SpId(), req.GetSpName(),
-		req.GetSpRev().GetRevision(), req.GetRepName(), sc.Cc,
+		req.GetSpRev().GetRevision(), req.GetRepName(), rep.GetRepId(), sc.Cc,
 	)
 	if modelReason(err) == model.ReasonRepairNotFound {
 		return nil, errRepairNotFound(req.GetRepName())
@@ -605,24 +619,31 @@ type grpReportTarget struct {
 // their order, behind openSp's resolution, deleting gate and token: the
 // level, the group's look-up, every leg the mark names
 // (forceStartLegChecks), the primary and its being enabled (a disabled
-// primary is failed over at once, past the mark's term). Outside any STM
-// the loss guard runs
-// (checkForcedStartSafe): the primary's dry run of this very start, through
-// InspectGrp, which reads every leg's superblock, must refuse nothing the
-// overrides do not pass, and every other cntlr of the pool that answers must
-// prove it holds no mirror of the group (otherCntlrRefusal).
+// primary is failed over at once, past the mark's term), and every other
+// standing mark of the pool, which the write carries to its term
+// (carriedMarks): each one's legs pass forceStartLegChecks. Outside any STM
+// the loss guard runs (checkForcedStartSafe): the primary's dry run of this
+// very start, through InspectGrp, which reads every leg's superblock and
+// asks the mirror's own dry run of the start, must refuse nothing the
+// overrides do not pass; every other cntlr of the pool that answers must
+// prove it holds no mirror of the group (otherCntlrRefusal); and every
+// carried mark must pass the same two tests, its own dry run and the other
+// cntlrs' reports for its group (carriedRefusal).
 // model.ForceStartGroup, the deciding STM, makes its own checks again and
-// is held to the planning snapshot's revision, token or not: the dry run and
-// the reports judged the primary and the term of that snapshot, and a
-// failover since, which bumps the revision, would have the op re-promote a
-// cntlr no dry run judged. A token-less request whose pool moved is ABORTED
-// in the gateway's words (errForceStartMoved), one with a token the stale
-// revision of GW6. The op gives the pool's primary a new term and writes the
-// mark at that term, which the reply's revision names. A cancel names no leg
-// and reads no report: it skips the level, the legs, the primary and the
-// guard, so that a mark can be withdrawn at every level, its op is held to
-// the request's token alone, and a group with no mark is answered OK with no
-// write and no bump, a token the request carried still being checked first.
+// is held to the planning snapshot's revision, token or not: the dry runs
+// and the reports judged the primary, the term and the carried marks of
+// that snapshot, and a failover or a mark's write since, which bumps the
+// revision, would have the op re-promote a cntlr no dry run judged or
+// carry a mark no dry run judged. A token-less request whose pool moved is
+// ABORTED in the gateway's words (errForceStartMoved), one with a token the
+// stale revision of GW6. The op gives the pool's primary a new term, writes
+// the mark at that term, which the reply's revision names, and carries the
+// standing marks, which the reply lists. A cancel names no leg, reads no
+// report and carries nothing: it skips the level, the legs, the primary and
+// the guard, so that a mark can be withdrawn at every level, its op is held
+// to the request's token alone, and a group with no mark is answered OK
+// with no write and no bump, a token the request carried still being
+// checked first.
 func (s *Server) ForceStartGroup(
 	ctx context.Context,
 	req *pb.ForceStartGroupRequest,
@@ -680,11 +701,11 @@ func (s *Server) ForceStartGroup(
 		}
 		expectRev = sc.Rev.GetRevision()
 	}
-	revision, err := model.ForceStartGroup(
+	revision, carried, err := model.ForceStartGroup(
 		ctx, s.cli, sc.Cid, sc.Shard(), sc.SpId(), req.GetSpName(),
 		expectRev, plan.loc.Slice.SliceId, req.GetGrpId(),
 		req.GetLegId(), req.GetExtraLegIdList(), req.GetCancel(),
-		req.GetOverrideList(),
+		req.GetOverrideList(), uint64(time.Now().Unix()),
 	)
 	if modelReason(err) == model.ReasonStaleRevision &&
 		req.GetSpRev() == nil {
@@ -697,20 +718,29 @@ func (s *Server) ForceStartGroup(
 		return nil, errPrecondition(
 			"a leg the forced start of group %d names may no longer be "+
 				"named: each must be a leg of its leg_list or the new leg "+
-				"of its open repair or migration", req.GetGrpId())
+				"of its open repair or migration, and neither the bad leg "+
+				"of its STARTED repair nor the leg its WHOLE migration "+
+				"moved", req.GetGrpId())
 	case model.ReasonCopyTarget:
 		return nil, errPrecondition(
 			"the forced start of group %d is given the new leg of its "+
 				"open repair or migration, whose copy may not have ended; "+
 				"the override %s passes it", req.GetGrpId(),
 			pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET)
+	case model.ReasonCarriedMark:
+		return nil, errPrecondition(
+			"another group of the pool carries a forced-start mark that " +
+				"this call would carry to its term, and the mark is refused " +
+				"now; withdraw it (group force-start --grp <group> " +
+				"--cancel), or wait until the worker has cleared it")
 	}
 	if err != nil {
 		return nil, mapModelErr(err)
 	}
 	return &pb.ForceStartGroupReply{
-		GrpId:    req.GetGrpId(),
-		Revision: revision,
+		GrpId:            req.GetGrpId(),
+		Revision:         revision,
+		CarriedGrpIdList: carried,
 	}, nil
 }
 
@@ -762,14 +792,104 @@ func forceStartLegList(legId uint64, extra []uint64) ([]uint64, error) {
 // forceStartPlan is what ForceStartGroup's planning read carries out of its
 // snapshot: the scope, whose revision the op is held to, and the group; for
 // a request that is no cancel, the primary whose dry run the call reads, the
-// pool's term, the primary's primary_revision, and the pool's other cntlrs,
-// whose reports the loss guard reads.
+// pool's term, the primary's primary_revision, the pool's other cntlrs,
+// whose reports the loss guard reads, and the other groups' standing marks
+// the write carries (carriedMarks).
 type forceStartPlan struct {
-	sc     *spScope
-	loc    grpLocation
-	tgt    grpReportTarget
-	term   uint64
-	others []grpReportTarget
+	sc      *spScope
+	loc     grpLocation
+	tgt     grpReportTarget
+	term    uint64
+	others  []grpReportTarget
+	carried []carriedMark
+}
+
+// carriedMark is one other group's standing forced-start mark, which a
+// ForceStartGroup carries to its term: the group, as the planning read
+// holds it, and its id, the legs the mark gives the start (its leg, then
+// its further legs), its overrides and the revision it stands at.
+type carriedMark struct {
+	grp       *pb.Group
+	grpId     uint64
+	legId     uint64
+	extra     []uint64
+	overrides []pb.ForcedStartOverride
+	revision  uint64
+}
+
+// legs is the mark's legs, its leg first.
+func (c carriedMark) legs() []uint64 {
+	return append([]uint64{c.legId}, c.extra...)
+}
+
+// errCarriedMark is the refusal of a call that would carry the mark c to its
+// term while the mark is refused now for why.
+func errCarriedMark(c carriedMark, why error) error {
+	return errPrecondition("group %d carries a forced-start mark (legs %v, "+
+		"term %d) that this call would carry to its term, and the mark is "+
+		"refused now: %s; withdraw it (group force-start --grp %d --cancel), "+
+		"or wait until the worker has cleared it", c.grpId, c.legs(),
+		c.revision, status.Convert(why).Message(), c.grpId)
+}
+
+// carriedMarks is every standing forced-start mark of the pool's groups but
+// grpId's, inside the caller's snapshot, the slices' in slice_id_list order,
+// meta groups before data groups, as model.ForceStartGroup carries them. A
+// listed slice whose key is missing is ABORTED (loadSlices).
+func carriedMarks(
+	stm etcdutil.STM,
+	sc *spScope,
+	grpId uint64,
+) ([]carriedMark, error) {
+	slices, err := loadSlices(stm, sc.Cid, sc.Conf)
+	if err != nil {
+		return nil, err
+	}
+	var carried []carriedMark
+	for _, slice := range slices {
+		for _, grp := range allGroups(slice) {
+			mark := grp.GetForcedStart()
+			if grp.GetGrpId() == grpId || mark == nil {
+				continue
+			}
+			carried = append(carried, carriedMark{
+				grp:       grp,
+				grpId:     grp.GetGrpId(),
+				legId:     mark.GetLegId(),
+				extra:     mark.GetExtraLegIdList(),
+				overrides: mark.GetOverrideList(),
+				revision:  mark.GetRevision(),
+			})
+		}
+	}
+	return carried, nil
+}
+
+// carriedLegsRefusal is the first refusal forceStartLegChecks makes of a leg
+// of a carried mark, inside the caller's snapshot, in the marks' order
+// (errCarriedMark); nil when every leg of every mark passes.
+func carriedLegsRefusal(
+	stm etcdutil.STM,
+	sc *spScope,
+	carried []carriedMark,
+) error {
+	for _, c := range carried {
+		for _, legId := range c.legs() {
+			if err := forceStartLegChecks(stm, sc, c.grp, legId); err != nil {
+				return errCarriedMark(c, err)
+			}
+		}
+	}
+	return nil
+}
+
+// carriedIds is the groups of the carried marks, in their order.
+func carriedIds(carried []carriedMark) []uint64 {
+	var ids []uint64
+	for _, c := range carried {
+		ids = append(ids, c.grpId)
+	}
+	return ids
 }
 
 // forceStartChecks is ForceStartGroup's planning read inside the caller's
@@ -821,8 +941,16 @@ func forceStartChecks(
 	if err != nil {
 		return forceStartPlan{}, err
 	}
+	carried, err := carriedMarks(stm, sc, grpId)
+	if err != nil {
+		return forceStartPlan{}, err
+	}
+	if err := carriedLegsRefusal(stm, sc, carried); err != nil {
+		return forceStartPlan{}, err
+	}
 	return forceStartPlan{
 		sc: sc, loc: loc, tgt: tgt, term: term, others: others,
+		carried: carried,
 	}, nil
 }
 
@@ -846,14 +974,60 @@ func forceStartPrimaryChecks(
 }
 
 // forceStartLegChecks refuses a leg the forced-start mark may not name
-// (architecture.md, Repairs): one in neither the group's leg_list nor the new
-// leg of its open repair or migration is NOT_FOUND; the new leg of an
-// ABORTED repair or migration is FAILED_PRECONDITION, since the abort took it
-// out of the group. A new leg of a repair or a migration that is not ABORTED
-// may be named: a start that takes it is passed only by the override
-// COPY_TARGET, which the primary's dry run judges. model.ForceStartGroup
-// makes the same tests in its own STM (model.ReasonLegNotNamable).
+// (architecture.md, Repairs): one that is no leg of the group
+// (grpLegChecks), and two legs of its leg_list, FAILED_PRECONDITION: the
+// bad leg of the group's STARTED repair, whose replace may have taken it
+// out of the mirror, which the record cannot tell, and the leg its WHOLE
+// migration moved, which left the mirror; the finish frees either, so a
+// start from it could run on a leg the finish then frees. A new leg of a
+// repair or a migration that is not ABORTED may be named: a start that
+// takes it is passed only by the override COPY_TARGET, which the primary's
+// dry run judges. model.ForceStartGroup makes the same tests in its own STM
+// (model.ReasonLegNotNamable).
 func forceStartLegChecks(
+	stm etcdutil.STM,
+	sc *spScope,
+	grp *pb.Group,
+	legId uint64,
+) error {
+	leg := grpLegOf(grp, legId)
+	if leg == nil {
+		return grpLegChecks(stm, sc, grp, legId)
+	}
+	rep, err := grpRepair(stm, sc, grp)
+	if err != nil {
+		return err
+	}
+	if rep.GetRepStage() == pb.RepStage_REP_STAGE_STARTED &&
+		slices.Contains(rep.GetBadLegIdList(), legId) {
+		return errPrecondition(
+			"leg %d is the bad leg of the repair %q, which is %s: the "+
+				"finish frees it, so the forced start of group %d may not "+
+				"name it", legId, grp.GetRepName(), rep.GetRepStage(),
+			grp.GetGrpId())
+	}
+	migrName, migr, err := grpMigration(stm, sc, grp)
+	if err != nil {
+		return err
+	}
+	if migr.GetState() == pb.MigrState_MIGR_STATE_WHOLE &&
+		legHoldsSide(leg, migr.GetSrcSideId()) {
+		return errPrecondition(
+			"leg %d is the leg the migration %q moved, which is %s: it "+
+				"left the mirror and the finish frees it, so the forced "+
+				"start of group %d may not name it", legId, migrName,
+			migr.GetState(), grp.GetGrpId())
+	}
+	return nil
+}
+
+// grpLegChecks refuses a leg that is no leg of the group: one in neither
+// the group's leg_list nor the new leg of its open repair or migration is
+// NOT_FOUND; the new leg of an ABORTED repair or migration is
+// FAILED_PRECONDITION, since the abort took it out of the group. A
+// confirmation of a leg's wipe takes every such leg (ConfirmLegWipe), a
+// forced start fewer (forceStartLegChecks).
+func grpLegChecks(
 	stm etcdutil.STM,
 	sc *spScope,
 	grp *pb.Group,
@@ -901,16 +1075,20 @@ func forceStartLegChecks(
 // checkForcedStartSafe is ForceStartGroup's loss guard between its two
 // phases (AG1, AG3; architecture.md, Repairs, ForceStartGroup). The primary's
 // agent runs the dry run of this very start (InspectGrp): it reads every
-// leg's superblock and judges the start from them, so a dry run that refuses
-// (a mirror of the group runs on the primary, a superblock it cannot judge)
-// refuses the call, and so does every refusal of its list the request's
-// overrides do not pass (OLDER_LEG: a leg the start leaves out holds newer
-// data; COPY_TARGET: a leg it is given is a copy that may not have ended).
-// Then every other cntlr of the pool must prove it holds no mirror of the
-// group (otherCntlrsRefusal): a deposed primary that still holds one would
-// write the legs' superblocks beside the forced start. A primary that does
-// not answer is FAILED_PRECONDITION, as the hydration checks answer one
-// (AG3): its silence proves nothing about the legs.
+// leg's superblock and asks the mirror's own dry run of the start, so a dry
+// run that refuses (a mirror of the group runs on the primary, the mirror
+// refuses the start) refuses the call, and so does every refusal of its list
+// the request's overrides do not pass (OLDER_LEG: a leg the start leaves out
+// holds newer data; COPY_TARGET: a leg it is given is a copy that may not
+// have ended). Then, at once under one deadline (readGuard), every other
+// cntlr of the pool is read, and the primary runs the dry run of every
+// carried mark: every other cntlr must prove it holds no mirror of the group
+// (othersRefusal): a deposed primary that still holds one would write the
+// legs' superblocks beside the forced start; and every carried mark must
+// pass its own dry run and the same proof for its group (carriedRefusal),
+// since the write makes it act at the new term. A primary that does not
+// answer the call's own dry run is FAILED_PRECONDITION, as the hydration
+// checks answer one (AG3): its silence proves nothing about the legs.
 func checkForcedStartSafe(
 	ctx context.Context,
 	plan forceStartPlan,
@@ -930,35 +1108,120 @@ func checkForcedStartSafe(
 	if err := dryRunRefusal(grpId, reply.GetDryRun(), overrides); err != nil {
 		return err
 	}
-	return otherCntlrsRefusal(ctx, plan.others, plan.term, grpId)
+	reads := readGuard(ctx, tgt, plan.others, plan.carried)
+	if err := othersRefusal(reads.others, plan.term, grpId); err != nil {
+		return err
+	}
+	return carriedRefusal(reads, plan.term)
 }
 
-// otherCntlrsRefusal is the loss guard's read of the pool's cntlrs but the
-// primary: each one's report (GetCntlrInfo) must prove that it holds no
-// mirror of the group (otherCntlrRefusal). An agent that does not answer, a
-// call that ends Unavailable or DEADLINE_EXCEEDED, is passed over: such a
-// node is down or cut off, and the term the forced start gives the primary
-// fences the legs against it. Any other error of the call is an agent's
-// refusal, which proves nothing, and refuses the start.
-func otherCntlrsRefusal(
+// otherRead is one other cntlr's report, as the loss guard read it, or the
+// error of the read.
+type otherRead struct {
+	tgt    grpReportTarget
+	report *pb.GetCntlrInfoReply
+	err    error
+}
+
+// carriedRead is the primary's dry run of one carried mark, as the loss
+// guard read it, or the error of the call.
+type carriedRead struct {
+	mark  carriedMark
+	reply *pb.InspectGrpReply
+	err   error
+}
+
+// guardReads is what the loss guard reads at once after the call's own dry
+// run: the other cntlrs' reports, in their order, and the primary's dry
+// runs of the carried marks, in theirs.
+type guardReads struct {
+	others  []otherRead
+	carried []carriedRead
+}
+
+// readGuard makes the loss guard's reads at once, each in a goroutine of its
+// own, under one deadline of common.DefaultGatewayAgentTimeout seconds: one
+// GetCntlrInfo to each of others, and one InspectGrp to the primary tgt for
+// each carried mark, with that mark's legs and overrides. A controller node
+// that does not answer so costs the call one budget, however many there are.
+func readGuard(
 	ctx context.Context,
+	tgt grpReportTarget,
 	others []grpReportTarget,
-	term uint64,
-	grpId uint64,
-) error {
-	for _, other := range others {
-		report, err := readCntlrInfo(ctx, other)
-		if err != nil {
-			if agentSilent(err) {
+	carried []carriedMark,
+) guardReads {
+	ctx, cancel := context.WithTimeout(ctx,
+		common.DefaultGatewayAgentTimeout*time.Second)
+	defer cancel()
+	reads := guardReads{
+		others:  make([]otherRead, len(others)),
+		carried: make([]carriedRead, len(carried)),
+	}
+	var wg sync.WaitGroup
+	for idx, other := range others {
+		wg.Go(func() {
+			report, err := readCntlrInfo(ctx, other)
+			reads.others[idx] = otherRead{tgt: other, report: report, err: err}
+		})
+	}
+	for idx, c := range carried {
+		wg.Go(func() {
+			reply, err := inspectGrp(ctx, tgt, c.grpId, c.legId, c.extra,
+				c.overrides)
+			reads.carried[idx] = carriedRead{mark: c, reply: reply, err: err}
+		})
+	}
+	wg.Wait()
+	return reads
+}
+
+// othersRefusal judges the reports of the pool's cntlrs but the primary for
+// the group, in their order: each one's report (GetCntlrInfo) must prove
+// that it holds no mirror of the group (otherCntlrRefusal). An agent that
+// does not answer, a call that ends Unavailable or DEADLINE_EXCEEDED, is
+// passed over: such a node is down or cut off, and the term the forced start
+// gives the primary fences the legs against it. Any other error of the call
+// is an agent's refusal, which proves nothing, and refuses the start.
+func othersRefusal(reads []otherRead, term uint64, grpId uint64) error {
+	for _, read := range reads {
+		if read.err != nil {
+			if agentSilent(read.err) {
 				continue
 			}
 			return errPrecondition(
 				"group %d: the forced start is not proven safe, cntlr %d "+
 					"on controller node %q refused the read of its report: "+
-					"%v", grpId, other.CntlrId, other.AddrPort, err)
+					"%v", grpId, read.tgt.CntlrId, read.tgt.AddrPort, read.err)
 		}
-		if err := otherCntlrRefusal(grpId, other, report, term); err != nil {
+		if err := otherCntlrRefusal(grpId, read.tgt, read.report,
+			term); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// carriedRefusal judges every carried mark, in order, from the loss guard's
+// reads: the primary's dry run of the mark (a call that failed is its
+// refusal; else dryRunRefusal with the mark's overrides), then the other
+// cntlrs' reports for its group (othersRefusal). The first that refuses
+// refuses the call (errCarriedMark).
+func carriedRefusal(reads guardReads, term uint64) error {
+	for _, read := range reads.carried {
+		c := read.mark
+		var refusal error
+		if read.err != nil {
+			refusal = fmt.Errorf("the primary did not answer the mark's dry "+
+				"run: %v", read.err)
+		} else {
+			refusal = dryRunRefusal(c.grpId, read.reply.GetDryRun(),
+				c.overrides)
+		}
+		if refusal == nil {
+			refusal = othersRefusal(reads.others, term, c.grpId)
+		}
+		if refusal != nil {
+			return errCarriedMark(c, refusal)
 		}
 	}
 	return nil
@@ -1052,6 +1315,22 @@ func mirrorPresent(mirror *pb.MirrorInfo) bool {
 		return false
 	}
 	return true
+}
+
+// mirrorRuns reports whether a primary's report holds a mirror of a group in
+// a state in which it runs on its legs, as the cn agent's inspectMirrorRuns
+// reads the mirror's states: starting, running and stopping. A mirror that
+// is starting was given its legs and is seconds from running, so it counts
+// as running. No entry, stopped, frozen and deleting are not running. The
+// forced cancel of a migration refuses on it (forceCancelProof).
+func mirrorRuns(mirror *pb.MirrorInfo) bool {
+	switch mirror.GetState() {
+	case pb.MirrorState_MIRROR_STATE_STARTING,
+		pb.MirrorState_MIRROR_STATE_RUNNING,
+		pb.MirrorState_MIRROR_STATE_STOPPING:
+		return true
+	}
+	return false
 }
 
 // inspectGrp is one InspectGrp to a cntlr's agent, outside any STM (AG1): its
@@ -1237,7 +1516,7 @@ func (s *Server) ConfirmLegWipe(
 		if err != nil {
 			return err
 		}
-		if err := forceStartLegChecks(
+		if err := grpLegChecks(
 			stm, sc, loc.Grp, req.GetLegId()); err != nil {
 			return err
 		}

@@ -32,10 +32,17 @@ scripted worker from typed fields, never by an agent):
                              slots; a joining leg made a member once its slot is healthy and the
                              leg it replaces holds no slot (that leg leaves the record), a leaving
                              leg dropped once the running mirror holds it in no slot; a forced
-                             start's mark dropped once the mirror runs forced at its term; a
-                             lineage confirmation's entry dropped once its leg fills or is healthy
-                             again; a clone marked detached. Every cntlr's typed info (term
-                             served, released, mirrors, gates, stores) is kept in the relay.
+                             start's mark dropped once the primary reports that its node
+                             force-started the group at the mark's term
+                             (CntlrInfo.grp_id_to_forced_term), whether or not the mirror runs
+                             now, and the group's forced_term raised to that term (never lowered,
+                             never above the pool's term); a lineage confirmation's entry dropped
+                             once its leg fills or is healthy again; a clone marked parented
+                             once CloneInfo.parented shows its copy started (dnv's
+                             markClonesParented: not for a clone latched for deletion or
+                             parented already), and detached once CloneInfo.detached shows it.
+                             Every cntlr's typed info (term served, released, mirrors, gates,
+                             stores) is kept in the relay.
 
 Rows. Each reply's ResInfo rows become the lab's row dicts (Rows): object (the row's
 res_name), status (ok, missing, pending, error), text (details), time, and beside them field
@@ -61,6 +68,7 @@ The procedures (B.4's mechanics on the protocol):
   wait_cntlr(w, pool, ct, pred)   check rounds of the cntlr until pred(CntlrInfo) holds
   fresh_cntlr_info(w, pool, ct)   a CntlrInfo the agent observed after the call began (check
                              rounds until an observation ends after the first round's answer)
+  fresh_cntlr_reply(w, pool, ct)  the same round's whole reply, the read's verdict with it
   wait_term_served, wait_released  the same for term_served and released at the pool's term
   thin_device_bitmaps(w, pool, td)  GetThinDeviceBm of every slice on the pool's primary
   push_clone_chunks(w, pool, v)     the clone's has-data chunks to every cntlr of the pool
@@ -595,14 +603,19 @@ def apply_cntlr_reply(r, relay, pool, cntlr, reply, request=None):
     roles = {x.leg_id: x for x in pbconv.request_legs(request)} if answers else {}
     ok = pbconv.enum_value('ResStatus', 'RES_STATUS_OK')
     for s, g in list(r.groups(p)):
+        # the forced start the primary's node acted on (dnv's worker, AR13): a mark at that
+        # term is dropped, and the group's forced term raised, whatever the mirror does now
+        acted = info.grp_id_to_forced_term.get(g.id, 0)
+        f = g.force
+        if f is not None and acted and acted == int(f.get('term', 0)):
+            r.report(p, 'forced', g.id, term=acted)
+        if g.forced_term < acted <= p.term:
+            r.report(p, 'forced_term', g.id, term=acted)
         mi = info.grp_id_to_mirror_info[g.id] if g.id in info.grp_id_to_mirror_info else None
         if not _running(mi):
             continue
         if not g.created:
             r.set_group_created(p, g.id)
-        f = g.force
-        if f is not None and mi.forced and mi.term >= int(f.get('term', 0)):
-            r.report(p, 'forced', g.id, term=int(f['term']))
         slots = _group_slots(mi)
         for lg in list(g.legs):
             if answers and lg.id not in roles:
@@ -653,7 +666,15 @@ def apply_cntlr_reply(r, relay, pool, cntlr, reply, request=None):
                     if not v.created.get(names.hex16(s.id)):
                         r.set_volume_created(p, v.id, s.id)
     for v in pbconv.clones_of(r, p):
-        if v.id in info.clone_id_to_clone_info and info.clone_id_to_clone_info[v.id].detached:
+        if v.id not in info.clone_id_to_clone_info:
+            continue
+        ci = info.clone_id_to_clone_info[v.id]
+        # The agent detaches a clone only once its request says the copy started (parented),
+        # which the worker writes from the primary's report; a clone latched for deletion is
+        # detached without it.
+        if ci.parented and not v.clone.get('parented') and not v.clone.get('deleting'):
+            r.set_clone_parented(p, v.id)
+        if ci.detached:
             r.set_clone_detached(p, v.id)
     return _rev(r) - rev0
 
@@ -763,7 +784,8 @@ def _push_missing_chunks(w, p, ct, req, reply):
             v = r.volume(p, c.clone_id)
         except model.RecordError:
             continue
-        if v.clone is None:
+        # a clone latched for deletion is in no chunk push plan: it copies nothing more
+        if v.clone is None or v.clone.get('deleting'):
             continue
         chunks = pbconv.clone_chunks(r, p, v)
         for key, b in sorted(chunks.items()):
@@ -950,11 +972,18 @@ def stamp_seconds(stamp, field):
 
 
 def fresh_cntlr_info(w, pool, cntlr, timeout=FRESH_S, every=0.1):
-    """A CntlrInfo of the cntlr observed after this call began, applied: check rounds of a
-    CheckCntlr stream (a round starts a read when none runs) until a reply's observation ended
-    (ObsStamp.obs_time) after the agent answered the first round (its answer_time): both times
-    of the agent's own clock. Answers the CntlrInfo; TimeoutError when no such reply came
-    within timeout (the agent does not answer, or answers starting or with no observation)."""
+    """A CntlrInfo of the cntlr observed after this call began, applied: the CntlrInfo of
+    fresh_cntlr_reply's reply."""
+    return fresh_cntlr_reply(w, pool, cntlr, timeout=timeout, every=every).cntlr_info
+
+
+def fresh_cntlr_reply(w, pool, cntlr, timeout=FRESH_S, every=0.1):
+    """A CheckCntlr reply of the cntlr whose observation was made after this call began, its
+    CntlrInfo applied: check rounds of a CheckCntlr stream (a round starts a read when none
+    runs) until a reply's observation ended (ObsStamp.obs_time) after the agent answered the
+    first round (its answer_time): both times of the agent's own clock. Answers the reply, with
+    its agent_reply (the read's verdict); TimeoutError when no such reply came within timeout
+    (the agent does not answer, or answers starting or with no observation)."""
     r = w.record
     relay = relay_of(w)
     p = r.pool(pool)
@@ -984,7 +1013,7 @@ def fresh_cntlr_info(w, pool, cntlr, timeout=FRESH_S, every=0.1):
                 if applied(reply) and reply.HasField('cntlr_info'):
                     apply_cntlr_reply(r, relay, p, ct, reply)
                     if begun is not None and obs is not None and obs > begun:
-                        return reply.cntlr_info
+                        return reply
                     last = 'an observation of %s, before the call began' % (
                         'no time' if obs is None else '%.3f' % obs)
                 else:

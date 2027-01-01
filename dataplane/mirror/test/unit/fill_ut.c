@@ -235,7 +235,7 @@ int dnv_owner_fail_leg(struct dnv_mirror *m, uint8_t slot, enum dnv_fail_reason 
 }
 
 /* bdev registry for probes */
-struct fbdev { const char *name; uint64_t blocks; int pick_rc; struct dnv_sb sb; bool exists; };
+struct fbdev { const char *name; uint64_t blocks; int pick_rc; struct dnv_sb sb; bool exists; bool slot_unread; };
 static struct fbdev g_bdevs[8]; static int g_nbdev;
 static struct fbdev *fb_add(const char *name, int pick_rc) { struct fbdev *b = &g_bdevs[g_nbdev++]; memset(b, 0, sizeof(*b)); b->name = name; b->blocks = DOFF + NREG * RBLK; b->pick_rc = pick_rc; b->exists = true; return b; }
 struct pdone { struct dnv_leg_probe *p; dnv_leg_probe_cb cb; void *arg; int rc; };
@@ -257,6 +257,9 @@ void dnv_leg_probe(struct dnv_mirror *m, const char *name, dnv_leg_probe_cb cb, 
 		snprintf(p->bdev_name, sizeof(p->bdev_name), "%s", name);
 		p->desc = (struct spdk_bdev_desc *)&g_open_desc_tok;
 		p->block_size = 4096; p->num_blocks = g_bdevs[i].blocks; p->pick_rc = g_bdevs[i].pick_rc; p->sb = g_bdevs[i].sb;
+		/* One slot's read failed (DESIGN_ISSUES.md 25): read_rc stays 0. */
+		p->slot_unread = g_bdevs[i].slot_unread;
+		p->slot_rc[0] = g_bdevs[i].slot_unread ? -EIO : 0;
 		p->buf = malloc(8192);
 		g_pd.p = p; g_pd.rc = 0;
 	}
@@ -1361,6 +1364,95 @@ static void t_readd_key_not_older(void)
 	printf("ok re-add refuses a leg whose superblock is not older than the mirror's\n");
 }
 
+/* DESIGN 9.3, 9.4, 9.6, DESIGN_ISSUES.md 25: a leg with a superblock slot that
+ * could not be read is refused by a re-add, an add (wipe or not) and a
+ * replace with -EIO, as a leg whose superblock area cannot be read; nothing
+ * is attached or written. */
+static void t_slot_unread_refused(void)
+{
+	struct fbdev *b;
+	world_init(2);
+	/* re-add: the leg's other slot holds a valid superblock of this array */
+	b = mk_probe_leg(2, "back2", 5, 2);
+	b->slot_unread = true;
+	memset(g_leg[2], 0xee, 8192);
+	dnv_api_readd_leg("m0", "back2", api_cb, NULL);
+	pump(10);
+	CHECK(g_last_rc == -EIO && strstr(g_last_msg, "a superblock slot could not be read") != NULL);
+	CHECK(g_m->legs[2].state == DNV_LEG_OUT && g_m->legs[2].desc == NULL);
+	CHECK(g_writes_done[2] == 0 && g_leg[2][0] == 0xee && g_leg[2][8191] == 0xee);
+	world_fini();
+
+	/* add, without and with wipe: the other slot holds nothing */
+	world_init(2);
+	b = fb_add("unr2", -ENOENT);
+	b->slot_unread = true;
+	memset(g_leg[2], 0xee, 8192);
+	dnv_api_add_leg("m0", "unr2", false, api_cb, NULL);
+	pump(10);
+	CHECK(g_last_rc == -EIO && g_m->legs[2].state == DNV_LEG_EMPTY && g_m->legs[2].desc == NULL);
+	dnv_api_add_leg("m0", "unr2", true, api_cb, NULL);
+	pump(10);
+	CHECK(g_last_rc == -EIO && g_m->legs[2].state == DNV_LEG_EMPTY && g_m->legs[2].desc == NULL);
+	/* replace, wipe or not */
+	dnv_api_replace_leg("m0", "bdev0", "unr2", 60, false, api_cb, NULL);
+	pump(10);
+	CHECK(g_last_rc == -EIO && g_m->legs[2].desc == NULL);
+	dnv_api_replace_leg("m0", "bdev0", "unr2", 60, true, api_cb, NULL);
+	pump(10);
+	CHECK(g_last_rc == -EIO && g_m->legs[2].desc == NULL);
+	CHECK(g_m->legs[0].state == DNV_LEG_HEALTHY && DNV_LS_HEALTHY(g_m->legset) == 0x3);
+	CHECK(DNV_LS_FILLING(g_m->legset) == 0 && g_writes_done[2] == 0);
+	CHECK(g_leg[2][0] == 0xee && g_leg[2][8191] == 0xee);	/* no wipe either */
+	world_fini();
+	printf("ok re-add, add and replace refuse a leg with an unread superblock slot\n");
+}
+
+/* DESIGN 9.3, 13: a fill whose last healthy leg cannot read a region stops
+ * there, and the mirror keeps where (fill_stop); a fill stopped by its own
+ * target's failure records nothing. */
+static void t_fill_stop_no_source(void)
+{
+	struct dnv_mirror_leg *l1;
+	world_init(1);
+	l1 = &g_m->legs[1];
+	l1->state = DNV_LEG_OUT; l1->in_sb = true; spdk_uuid_generate(&l1->uuid); l1->bdev_name = strdup("bdev1");
+	l1->desc = (struct spdk_bdev_desc *)&g_open_desc_tok;
+	l1->todo = dnv_bitmap_alloc(NREG); l1->todo_known = true;
+	for (int r = 0; r < NREG; r++) dnv_bitmap_set_atomic(l1->todo, (uint64_t)r);
+	g_fail_read_region[0] = 5;
+	CHECK(!g_m->fill_stop.set);
+	dnv_api_readd_leg("m0", "bdev1", api_cb, NULL);
+	pump(100);
+	CHECK(l1->state == DNV_LEG_OUT && l1->failure.reason == DNV_FAIL_FILL_IO);
+	CHECK(g_m->legs[0].state == DNV_LEG_HEALTHY && DNV_LS_HEALTHY(g_m->legset) == 0x1);
+	CHECK(dnv_bitmap_test(l1->todo, 5));
+	CHECK(g_m->fill_stop.set && strcmp(g_m->fill_stop.target, "bdev1") == 0);
+	CHECK(g_m->fill_stop.source_slot == 0 && g_m->fill_stop.region == 5);
+	CHECK(g_m->fill_stop.count == 1 && g_m->fill_stop.wall_ms != 0);
+	/* the same again: the count grows */
+	dnv_api_readd_leg("m0", "bdev1", api_cb, NULL);
+	pump(100);
+	CHECK(l1->state == DNV_LEG_OUT);
+	CHECK(g_m->fill_stop.count == 2 && g_m->fill_stop.region == 5);
+	world_fini();
+
+	/* a fill stopped by its target's failure: nothing recorded */
+	world_init(2);
+	l1 = &g_m->legs[2];
+	l1->state = DNV_LEG_OUT; l1->in_sb = true; spdk_uuid_generate(&l1->uuid); l1->bdev_name = strdup("bdev2");
+	l1->desc = (struct spdk_bdev_desc *)&g_open_desc_tok;
+	l1->todo = dnv_bitmap_alloc(NREG); l1->todo_known = true;
+	for (int r = 0; r < NREG; r++) dnv_bitmap_set_atomic(l1->todo, (uint64_t)r);
+	g_fail_write[2] = true;
+	dnv_api_readd_leg("m0", "bdev2", api_cb, NULL);
+	pump(50);
+	CHECK(l1->state == DNV_LEG_OUT && l1->failure.reason == DNV_FAIL_FILL_IO);
+	CHECK(!g_m->fill_stop.set && g_m->fill_stop.count == 0);
+	world_fini();
+	printf("ok a fill with no readable source stops and records where\n");
+}
+
 /* A saved missed map is bound to the leg's lineage (DESIGN_ISSUES.md 16, re-add
  * side): a saved missed map is not used when the leg's own superblock is not
  * below the saved-map key. */
@@ -1447,6 +1539,8 @@ int main(int argc, char **argv)
 	t_replace_y_down_at_promotion();
 	t_readd_key_not_older();
 	t_readd_map_bound();
+	t_slot_unread_refused();
+	t_fill_stop_no_source();
 	printf("ALL OK\n");
 	return 0;
 }

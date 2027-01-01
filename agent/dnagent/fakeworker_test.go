@@ -15,7 +15,7 @@ import (
 // A fake worker drives the agent over gRPC as the sp worker does: whole
 // requests, the sides of a disk node sent in parallel, check rounds.
 
-// fullPools are the pools of the full disk node, four sides each.
+// fullPools are the three pools, four sides each.
 var fullPools = []uint64{0x51, 0x52, 0x53}
 
 // fullPtr is side i of pool sp: leg 0x10+i, side 0x100+i.
@@ -24,7 +24,8 @@ func fullPtr(sp uint64, i int) *pb.SidePointer {
 		SideId: uint64(0x100 + i)}
 }
 
-// fullWorker is the fake worker of the full disk node.
+// fullWorker is the fake worker of a disk node's sides: the three pools,
+// or the sides a caller gives (newFullWorkerOf).
 type fullWorker struct {
 	t      *testing.T
 	h      *harness
@@ -34,15 +35,22 @@ type fullWorker struct {
 	mu     sync.Mutex
 }
 
+// newFullWorker is the fake worker of the three pools on a default
+// harness.
 func newFullWorker(t *testing.T) *fullWorker {
-	h := newHarness(t, harnessOpts{})
-	w := &fullWorker{t: t, h: h, client: h.dial(), rev: 100}
+	var ptrs []*pb.SidePointer
 	for _, sp := range fullPools {
 		for i := 1; i <= 4; i++ {
-			w.ptrs = append(w.ptrs, fullPtr(sp, i))
+			ptrs = append(ptrs, fullPtr(sp, i))
 		}
 	}
-	return w
+	return newFullWorkerOf(t, newHarness(t, harnessOpts{}), ptrs)
+}
+
+// newFullWorkerOf is the fake worker of the sides ptrs on the harness h.
+func newFullWorkerOf(t *testing.T, h *harness,
+	ptrs []*pb.SidePointer) *fullWorker {
+	return &fullWorker{t: t, h: h, client: h.dial(), ptrs: ptrs, rev: 100}
 }
 
 func (w *fullWorker) nextRev() uint64 {
@@ -144,7 +152,7 @@ func (w *fullWorker) roundsClean(term uint64) {
 	}
 }
 
-// bringUp brings the full disk node up at term 1.
+// bringUp brings the three pools up at term 1.
 func (w *fullWorker) bringUp() {
 	w.t.Helper()
 	w.h.srv.roundReads = true
@@ -155,10 +163,10 @@ func (w *fullWorker) bringUp() {
 	w.allSides(true, 1)
 }
 
-// The fake worker brings a full disk node up: twelve sides of three pools,
-// their requests sent in parallel, every side exported under its pool's
-// fence, every round clean, and the counts one extent fewer per side.
-func TestFakeWorkerConvergesAFullDiskNode(t *testing.T) {
+// The fake worker brings three pools up: twelve sides, their requests sent
+// in parallel, every side exported under its pool's fence, every round
+// clean, and the counts one extent fewer per side.
+func TestFakeWorkerConvergesThreePools(t *testing.T) {
 	w := newFullWorker(t)
 	w.bringUp()
 	w.roundsClean(1)

@@ -1,0 +1,162 @@
+{
+  "name": "cn_self_path",
+  "doc": "A CN agent's transfer read by a clone-source controller of the same process through the CN's own listener, as a clone reads its source when the source pool has a cntlr on the clone's primary's node: the transfer subsystem over its gate with no base (the namespace's identity its own, not the gate's), the listener and the host once the namespace stands, the controller attached to it from the same process (multipath, the clone source's options) with its namespace bdev, and the target listing that controller. The transfer goes whole: the subsystem's delete, which disconnects every controller before it drops the namespace, so that the process's own host gets no namespace-change notice, which it would answer with a Get Log Page it waits for on its reactor, up to its admin timeout of 30 s; the delete and the next call each answer within 5 s, the controller stays with its namespace bdev (its path reconnects to a subsystem gone), and the gate is free once the subsystem is gone.",
+  "role": "cn",
+  "setup": {"files": [{"name": "vol", "size_mib": 4}]},
+  "steps": [
+    {
+      "method": "bdev_aio_create",
+      "params": {"name": "vol", "filename": "${file.vol}", "block_size": 4096},
+      "expect": {"result": "vol"}
+    },
+    {
+      "note": "the transfer's gate, of its own UUID, with no base (as on a standby of the source pool)",
+      "method": "dnv_gate_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c8-000000000000000b-0000000000000071",
+        "num_blocks": 1024,
+        "block_size": 4096,
+        "uuid": "7c1e2d3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000c1-c8-000000000000000b-0000000000000071"}
+    },
+    {
+      "method": "nvmf_create_subsystem",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:4:0000000000000001:000000000000000b:0000000000000071",
+        "serial_number": "0000000000000071",
+        "model_number": "dnv",
+        "ana_reporting": true,
+        "max_namespaces": 4,
+        "min_cntlid": 10000,
+        "max_cntlid": 14999
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "the transfer's namespace, of the transfer's own identity",
+      "method": "nvmf_subsystem_add_ns",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:4:0000000000000001:000000000000000b:0000000000000071",
+        "namespace": {
+          "bdev_name": "dnv-0000000000000001-00000000000000c1-c8-000000000000000b-0000000000000071",
+          "nsid": 1,
+          "uuid": "3e4f5a6b-7c8d-4e9f-a0b1-c2d3e4f5a6b7",
+          "nguid": "3E4F5A6B7C8D4E9FA0B1C2D3E4F5A6B7",
+          "anagrpid": 1
+        }
+      },
+      "expect": {"result": 1}
+    },
+    {
+      "note": "the listener and the host once the namespace stands",
+      "method": "nvmf_subsystem_add_listener",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:4:0000000000000001:000000000000000b:0000000000000071",
+        "listen_address": {"trtype": "TCP", "adrfam": "ipv4", "traddr": "${addr}", "trsvcid": "${port3}"},
+        "ana_state": "optimized"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_subsystem_add_host",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:4:0000000000000001:000000000000000b:0000000000000071",
+        "host": "nqn.2024-01.io.dnv:7:0000000000000001:000000000000000c:0000000000000072"
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "the clone source's controller of the same process, through the CN's own listener",
+      "method": "bdev_nvme_attach_controller",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000c1-c7-000000000000000c-0000000000000073",
+        "trtype": "TCP",
+        "adrfam": "ipv4",
+        "traddr": "${addr}",
+        "trsvcid": "${port3}",
+        "subnqn": "nqn.2024-01.io.dnv:4:0000000000000001:000000000000000b:0000000000000071",
+        "hostnqn": "nqn.2024-01.io.dnv:7:0000000000000001:000000000000000c:0000000000000072",
+        "multipath": "multipath",
+        "ctrlr_loss_timeout_sec": -1,
+        "reconnect_delay_sec": 1,
+        "fast_io_fail_timeout_sec": 1
+      },
+      "expect": {"result": ["dnv-0000000000000001-00000000000000c1-c7-000000000000000c-0000000000000073n1"]}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c7-000000000000000c-0000000000000073n1"},
+      "expect": {"result": [{"product_name": "NVMe disk", "uuid": "3e4f5a6b-7c8d-4e9f-a0b1-c2d3e4f5a6b7"}]}
+    },
+    {
+      "note": "the target lists the process's own controller",
+      "method": "nvmf_subsystem_get_controllers",
+      "params": {"nqn": "nqn.2024-01.io.dnv:4:0000000000000001:000000000000000b:0000000000000071"},
+      "expect": {"result": [{"hostnqn": "nqn.2024-01.io.dnv:7:0000000000000001:000000000000000c:0000000000000072"}]},
+      "wait_ms": 10000
+    },
+    {
+      "note": "the transfer goes whole: its controllers disconnected before its namespace goes, no namespace-change notice",
+      "method": "nvmf_delete_subsystem",
+      "params": {"nqn": "nqn.2024-01.io.dnv:4:0000000000000001:000000000000000b:0000000000000071"},
+      "expect": {"result": true},
+      "within_ms": 5000
+    },
+    {
+      "note": "the reactor answers at once: no host of the process waits on its own target",
+      "method": "nvmf_get_subsystems",
+      "params": {"nqn": "nqn.2024-01.io.dnv:4:0000000000000001:000000000000000b:0000000000000071"},
+      "expect": {"error": {"code": -32602, "class": "not_found"}},
+      "wait_ms": 10000,
+      "within_ms": 5000
+    },
+    {
+      "note": "the controller stays, its path down, and so does its namespace bdev",
+      "method": "bdev_nvme_get_controllers",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c7-000000000000000c-0000000000000073"},
+      "expect": {"result": [{"ctrlrs": {"$len": 1, "$all": {"state": {"$in": ["resetting", "reconnect_is_delayed", "failed"]}}}}]},
+      "wait_ms": 10000
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c7-000000000000000c-0000000000000073n1"},
+      "expect": {"result": [{"uuid": "3e4f5a6b-7c8d-4e9f-a0b1-c2d3e4f5a6b7"}]}
+    },
+    {
+      "note": "the gate is free once its subsystem is gone",
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c8-000000000000000b-0000000000000071"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_nvme_detach_controller",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c7-000000000000000c-0000000000000073"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_get_bdevs",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c7-000000000000000c-0000000000000073n1"},
+      "expect": {"error": {"class": "not_found"}},
+      "wait_ms": 10000
+    }
+  ],
+  "cleanup": [
+    {
+      "method": "bdev_nvme_detach_controller",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c7-000000000000000c-0000000000000073"}
+    },
+    {
+      "method": "nvmf_delete_subsystem",
+      "params": {"nqn": "nqn.2024-01.io.dnv:4:0000000000000001:000000000000000b:0000000000000071"}
+    },
+    {
+      "method": "dnv_gate_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000c1-c8-000000000000000b-0000000000000071"}
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {"name": "vol"}
+    }
+  ]
+}

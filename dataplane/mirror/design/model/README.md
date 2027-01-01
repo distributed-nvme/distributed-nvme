@@ -14,6 +14,14 @@ python3 -B sbmodel.py --config two-legs --limit 0   # a full run (see below)
 
 `-B` keeps Python from writing a `__pycache__` folder next to the script.
 
+`make check` in the dataplane folder ([README.md](../../../README.md), section 3) runs the model
+on the three configurations that finish below the default state limit, `two-legs-takeovers`,
+`one-leg-replaced` and `two-legs-one-replaced` (Results, below), each of which must end with an
+`ok:` line, and, as a negative control, the mutant `any-start` on `two-legs`, which the model must
+catch; `make check-model` runs that part alone, in about two minutes. The limit stays the
+default: a change of the rules that blows one of those state spaces up stops at the limit
+without an `ok:` line and fails the check. The larger configurations run by hand, as above.
+
 ## What it models
 
 - **Legs**: each has a superblock (term, generation, healthy set, orderly

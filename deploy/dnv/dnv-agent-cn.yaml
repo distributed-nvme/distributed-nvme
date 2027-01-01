@@ -32,6 +32,11 @@ tr-svc-id: "4420"
 # create", and no call changes it later; "0" lets the gateway take the
 # largest.
 capacity: "4398046511104"
+# The address this node's connections to the disk nodes' NVMe/TCP
+# listeners leave from, and those to the controller nodes it copies a
+# volume from: an address of this machine on the back network, here
+# grpc-address's. Unset, the machine's routing table picks the address.
+# leg-src-addr: 192.0.2.31
 # The RPC socket of the machine's CN-role dnv_tgt. The default is the socket
 # dnv-tgt@cn.service gives the process.
 # tgt-socket: /run/dnv-tgt-cn/tgt.sock

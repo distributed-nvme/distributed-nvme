@@ -26,7 +26,10 @@ md3 the metadata mirror's legs on dn1 .. dn3, d01 .. d03 the data mirror's.
 
   md_leg_fail_readd    (a) a write error injected under md2: catch-up
                        from the missed map; (b) md2's export listener removed longer than
-                       ctrlr_loss_timeout_sec: the controller deleted, the slot closed, the
+                       ctrlr_loss_timeout_sec: the controller deleted, the slot closed, md2's
+                       row missing in a fresh read of the primary, which names md2 when a TCP
+                       connect to its disk node's listener succeeds (the port stays open for
+                       the node's other exports) and is clean otherwise, the
                        listener back, re-attached, catch-up by the probe path; (c) md2 out and
                        held across an unclean restart of the primary: a compare re-add
   data_leg_fail_readd  (a) dn1 killed and back within 5 s under a
@@ -50,6 +53,10 @@ md3 the metadata mirror's legs on dn1 .. dn3, d01 .. d03 the data mirror's.
                        the leg and d02 goes; (f) the new leg alone serves
   leg_repair           dn3 dead, both mirrors repaired onto dn4 at once in
                        the order remove, then add (an add first is -ENOSPC)
+  leg_repair_restart   md3 and d03 out on a live dn3, the repair onto dn4 stopped
+                       between its remove and its add, the old legs still the record's bad
+                       legs; a takeover: each start refuses the old leg (ENOENT, removed),
+                       starts again without it, no error row; then the adds and the fills
   scrub                (a) clean scrubs over the data bitmap; (b) a corrupted data
                        copy found and repaired; (c) a corrupted metadata copy; (d) a read error
                        during a scrub
@@ -73,6 +80,7 @@ import errno
 import json
 import os
 import re
+import socket
 import time
 
 from . import PYTHON_DIR  # noqa: F401  (sets sys.path)
@@ -119,6 +127,12 @@ KERNEL_MAX_WRITE_MS = 2000              # data_leg_fail_readd (a): a kill is see
 SILENT_MAX_WRITE_MS = 8000              # a silent DN: the kernel writer's longest write
 STUCK_MAX_WRITE_MS = 8000               # a stuck leg: the host's longest write
 POLL_SLACK_S = 1.0                      # polls and RPCs on the lane on top of a bound
+REMOVED_SLOT_S = 10.0                   # leg_repair_restart: a removed leg's slot empties once
+                                        # its own copy is written
+# the start rule's verdict for a leg the array removed (dnv_start_verdict_str), and the start of a
+# refusal before any superblock write (tgt.MirrorNothingWritten)
+VERDICT_REMOVED = 'leg was removed from the array'
+MIRROR_NOTHING_WRITTEN = 'nothing written: '
 
 
 # -- bounds by the pool's own lease and leg deadline (a stuck or idle leg's: legflows) ---------
@@ -482,6 +496,59 @@ def repair_order(records, mirror, new_bdev, old_refs):
     return sorted(adds), sorted(rms)
 
 
+def term_starts(records, mirror, term):
+    """The calls of dnv_mirror_start of mirror at term among records (rpc_answers'), dry runs
+    left out, in their order: [(the legs given, the answer's code: 0 for a status, the
+    negative errno of a refusal, None for a call that did not answer; the message, without the
+    method and code around it and without MIRROR_NOTHING_WRITTEN)]. Pure."""
+    out = []
+    for x in records:
+        prm = flows.rpc_params(x)
+        if x.get('method') != 'dnv_mirror_start' or prm.get('name') != mirror or \
+                int(prm.get('term') or 0) != int(term) or prm.get('dry_run'):
+            continue
+        err = x.get('error')
+        if not err:
+            out.append((list(prm.get('legs') or ()), 0, ''))
+            continue
+        msg = str(err.get('message') or '')
+        msg = re.sub(r' \(code -?\d+\)$', '', msg)
+        if msg.startswith('dnv_mirror_start: '):
+            msg = msg[len('dnv_mirror_start: '):]
+        if msg.startswith(MIRROR_NOTHING_WRITTEN):
+            msg = msg[len(MIRROR_NOTHING_WRITTEN):]
+        out.append((list(prm.get('legs') or ()), err.get('code'), msg))
+    return out
+
+
+def forced_start_answers(records):
+    """The calls of dnv_mirror_start with force true among records (rpc_answers'), dry runs
+    (dry_run true: the InspectGrp of a person's confirmation) left out, in their order.
+    Pure."""
+    out = []
+    for x in records:
+        prm = flows.rpc_params(x)
+        if x.get('method') == 'dnv_mirror_start' and prm.get('force') and \
+                not prm.get('dry_run'):
+            out.append(x)
+    return out
+
+
+def restart_start_problems(starts, old_bdev):
+    """leg_repair_restart's check of one mirror's starts at the takeover's term (term_starts'):
+    a start refused with ENOENT as VERDICT_REMOVED naming old_bdev, and the last start given two
+    legs, old_bdev not among them, and answered with a status. Texts; [] = as wanted. Pure."""
+    out = []
+    named = 'start refused: %s: leg %s' % (VERDICT_REMOVED, old_bdev)
+    if not any(code == -errno.ENOENT and msg == named for _l, code, msg in starts):
+        out.append('no start refused naming %s as removed (ENOENT): %s' % (old_bdev, starts))
+    last = starts[-1] if starts else None
+    if last is None or last[1] != 0 or len(last[0]) != 2 or old_bdev in last[0]:
+        out.append('the last start is %s, want one given two legs, without %s, that answered'
+                   % (last, old_bdev))
+    return out
+
+
 # -- md_leg_fail_readd -----------------------------------------------------------------------------
 
 def _mdf_a(c):
@@ -529,6 +596,7 @@ def _mdf_b(c):
     if left > 0:
         time.sleep(left)
     check(cl.get_nvme_controller(cname) is None, '(b) %s came back before the listener' % cname)
+    _gone_leg_read(c, 'md2', '(b)')
     flows.sync_dns(w, [d2], what='(b) %s converge: the listener back' % d2)
     fw = legflows.FillWatch(w, p, c.md, md2, survivor=md1)
     legflows.converge_until(w, p, legflows.legs_healthy(w, p, [md2]), legflows.FILL_UNCAPPED_S,
@@ -536,6 +604,43 @@ def _mdf_b(c):
     fr = fw.done()
     check(fr['mode'] == 'catchup', '(b) md2 filled by %s, want catchup' % fr['mode'])
     end(c, 'b', fills=[fr], extra={'controller_gone_s': round(t_gone, 3), 'reason': reason})
+
+
+def _tcp_answers(addr, port, timeout=1.5):
+    """Whether a TCP connect to addr:port completes within timeout; the connection closes at
+    once."""
+    try:
+        socket.create_connection((addr, int(port)), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def _gone_leg_read(c, name, tag):
+    """The primary's fresh read of leg name, whose controller bdev_nvme gave up: its row reads
+    missing; when a TCP connect to its disk node's listener succeeds, the read's verdict is
+    the leftover code and names the leg, which a converge attaches again; else it is clean."""
+    w, r, p = c.w, c.r, c.p
+    leg = c.leg(name)
+    d = r.dn(leg.side.dn)
+    reply = goagents.fresh_cntlr_reply(w, p, r.primary(p))
+    info, verdict = reply.cntlr_info, reply.agent_reply
+    row = info.leg_id_to_leg[leg.id] if leg.id in info.leg_id_to_leg else None
+    status = goagents.pbconv.enum_name('ResStatus', row.status) if row is not None else None
+    check(status == 'RES_STATUS_MISSING', '%s %s\'s row %s with no controller, want '
+          'RES_STATUS_MISSING' % (tag, name, row))
+    answers = _tcp_answers(d.addr, d.port)
+    named = 'leg ' + names.hex16(leg.id) in verdict.details
+    if answers:
+        check(verdict.code == goagents.CODE_LEFTOVER and named,
+              '%s the read with %s:%s answering: code %d (%s), want %d naming %s'
+              % (tag, d.addr, d.port, verdict.code, verdict.details, goagents.CODE_LEFTOVER,
+                 name))
+    else:
+        check(verdict.code == 0, '%s the read with %s:%s silent: code %d (%s), want 0'
+              % (tag, d.addr, d.port, verdict.code, verdict.details))
+    log('%s %s: row %s (%s), listener %s, verdict code %d', tag, name, status, row.details,
+        'answers' if answers else 'silent', verdict.code)
 
 
 def _mdf_c(c):
@@ -1205,6 +1310,10 @@ def _dlr_e(c):
     fr = fw.done()
     check(fr['mode'] == 'copy', '(e) the fill: %s' % fr['mode'])
     check(d02 not in r.group(p, c.d0.id).legs, '(e) d02 still in the record after the replace')
+    # the reading that settled the group dropped d02 from the record: one converge more, whose
+    # request no longer names d02, so that the primary detaches d02's controller (and its DN
+    # drops its side) before the phase's check of the nodes against the record
+    legflows.converge(w, what='(e) d02 left the record')
     st = legflows.quiet(w, c.pc).get_mirror(mname) or {}
     left = legflows.find_slot(st, None, d02.uuid) if d02.uuid else None
     check(left is None, '(e) d02 still a slot of %s after the replace: %s' % (mname, left))
@@ -1309,6 +1418,111 @@ def leg_repair(w):
     end(c, 'repair', fills=frs, known={c.d0.id: answered_regions(frs[1])}, controls=ctl,
         extra={'enospc': enospc})
     return done(c, 'leg_repair')
+
+
+# -- leg_repair_restart ----------------------------------------------------------------------------
+
+def _removed_first(c, pairs):
+    """leg_repair_restart: after the primary's one pass, each old leg in no slot of its mirror
+    and its own superblock copy marking it removed (dnv_mirror_get and
+    dnv_mirror_read_superblock on the primary), each new leg in no slot, and the record still
+    holding the old legs. {old leg (hex): the term and generation of its own copy}."""
+    w, r, p = c.w, c.r, c.p
+    cl = legflows.quiet(w, c.pc)
+    out = {}
+    for g, old, new in pairs:
+        m = c.mirror(g)
+        ob, nb = legflows.leg_bdev(w, p, old), legflows.leg_bdev(w, p, new)
+
+        def held(st, bdev, uuid=None):
+            s = legflows.find_slot(st, bdev, uuid)
+            return s is not None and s.get('state') != 'empty'
+
+        def gone(m=m, old=old, ob=ob):
+            st = cl.get_mirror(m) or {}
+            return st if st and not held(st, ob, old.uuid) else None
+        st = common.wait_until(gone, REMOVED_SLOT_S, 0.2, '%s: leg %s in no slot after its '
+                               'remove' % (m, names.hex16(old.id)))
+        check(not held(st, nb), '%s: the new leg %s holds a slot before its add: %s'
+              % (m, names.hex16(new.id), legflows.describe(st)))
+        ans = oracle.sbdecode.read_superblock(cl, ob)
+        sb, why = oracle.sbdecode.pick_answer(ans)
+        check(sb is not None and sb.get('own_state') == 'removed', '%s: the old leg %s\'s own '
+              'superblock does not mark it removed: %s' % (m, names.hex16(old.id),
+                                                          why or {k: sb.get(k) for k in (
+                                                              'own_slot', 'own_state', 'term',
+                                                              'generation')}))
+        check(any(x.id == old.id for x in r.group(p, g.id).legs), '%s: the record no longer '
+              'holds the old leg %s' % (m, names.hex16(old.id)))
+        out[names.hex16(old.id)] = {'term': sb['term'], 'generation': sb['generation']}
+    return out
+
+
+def leg_repair_restart(w):
+    """A takeover between the remove and the add of a repair at 3 legs, both kinds of mirror:
+    the old leg out on a live DN, removed from its mirror by the agent's one pass (its own copy
+    marks it removed) while the record still names it, a member, the repair's bad leg; the new
+    primary's start refused it by name (ENOENT) and started again without it, no error row, the
+    term served; then the adds and both fills, and the raw compare."""
+    c = setup(w)
+    r, p = c.r, c.p
+    olds = [(c.md, c.leg('md3')), (c.d0, c.leg('d03'))]
+    for _g, old in olds:
+        legflows.fail_leg(w, p, old, 'rpc', hold=True)
+    news = [legflows.new_leg_side(w, p, g, 'dn4', hold=True) for g, _old in olds]
+    for _g, old in olds:
+        r.leave_leg(p, old)                 # the record's repair: the bad leg, a member
+    legflows.converge(w, what='new legs attached, held')
+    # one pass of the primary with the new legs released: at three legs the agent removes
+    # each old leg first and leaves the add to its next pass
+    for lg, _seed in news:
+        r.hold_leg(p, lg, False)
+    goagents.sync_cntlr(w, p, r.primary(p))
+    for lg, _seed in news:
+        r.hold_leg(p, lg)
+    pairs = [(g, old, lg) for (g, old), (lg, _seed) in zip(olds, news)]
+    removed = _removed_first(c, pairs)
+    # the primary's machine killed and the same cntlr promoted: its start is given every
+    # attached leg, the old one too
+    begin(c, 'restart', outage=True)
+    to = takeover(c)
+    c.gates0 = legflows.gate_counters(w, p)
+    recs = rpc_answers(w, c.pc, 0, 'dnv_mirror_start')
+    starts = {}
+    for g, old, _new in pairs:
+        m = c.mirror(g)
+        got = term_starts(recs, m, to['term'])
+        probs = restart_start_problems(got, legflows.leg_bdev(w, p, old))
+        check(not probs, 'the takeover\'s starts of %s: %s' % (m, '; '.join(probs)))
+        starts[m[-24:]] = [(len(legs), code) for legs, code, _msg in got]
+    (ym, _sm), (yd, sd) = news
+    r.set_rate(p, DATA_RATE)                # both fills long enough to be watched
+    legflows.converge(w, what='rate')
+    fws = [legflows.FillWatch(w, p, c.md, ym, survivor=c.leg('md1')),
+           legflows.FillWatch(w, p, c.d0, yd, survivor=c.leg('d01'))]
+    for lg in (ym, yd):
+        r.hold_leg(p, lg, False)
+    state = {}
+
+    def poll(sts):
+        for x in fws:
+            x.poll(sts)
+        f = [legflows.slot_of(w, p, x, sts)[0] for x in (ym, yd)]
+        if any(s and s.get('state') == 'filling' for s in f) and 'aw' not in state:
+            state['aw'] = True              # metadata writes into the metadata fill
+            md_writes(c, AW_FILL, 'restart')
+    legflows.converge_until(w, p, lambda rec, sts: legflows.group_settled(w, p, c.md)(rec, sts)
+                            and legflows.group_settled(w, p, c.d0)(rec, sts),
+                            legflows.fill_timeout(32, DATA_RATE) + 60.0,
+                            'the adds and fills after the takeover', poll=poll)
+    frs = [x.done() for x in fws]
+    r.set_rate(p, 0)
+    legflows.converge(w, what='rate 0')
+    ctl = controls_for(c, c.d0, frs[1], yd, sd)
+    end(c, 'restart', fills=frs, known={c.d0.id: answered_regions(frs[1])}, controls=ctl,
+        extra={'term': to['term'], 'takeover_s': to['s'], 'lease_wait_s': to['lease_wait_s'],
+               'removed': removed, 'starts': starts})
+    return done(c, 'leg_repair_restart')
 
 
 # -- scrub -----------------------------------------------------------------------------------------
@@ -1613,10 +1827,9 @@ def _forced_b(c, T, U, A1, B1):
     legflows.converge(w, what='(b) rate 0')
     legflows.converge_until(w, p, legflows.group_settled(w, p, U), legflows.FILL_UNCAPPED_S,
                             '(b) the other mirror whole again')
-    # the forced start answered (its record in the agent's log; the mirror's forced flag and
-    # term below, from its status)
-    forced = [x for x in rpc_answers(w, pa, mark3, 'dnv_mirror_start')
-              if (x.get('params') or {}).get('force')]
+    # the forced start answered (its record in the agent's log, the confirmation's dry run left
+    # out; the mirror's forced flag and term below, from its status)
+    forced = forced_start_answers(rpc_answers(w, pa, mark3, 'dnv_mirror_start'))
     check(forced and not forced[-1].get('error'), '(b) the forced start\'s answer: %s'
           % (forced[-1].get('error') if forced else 'no forced start'))
     st = legflows.statuses(w, p)[mt]
@@ -1773,6 +1986,7 @@ def data_bitmap_add_leg(w, pool, group, dname):
 # "Recorded cases"), and each one's World: dn4 for the 3-leg cases, none for the forced starts
 # (2-leg pools, dn3 the repair target)
 M6_FLOWS = ('md_leg_fail_readd', 'data_leg_fail_readd', 'leg_deadline', 'md_leg_replace',
-            'data_leg_replace', 'leg_repair', 'scrub', 'md_forced_start', 'data_forced_start')
+            'data_leg_replace', 'leg_repair', 'leg_repair_restart', 'scrub', 'md_forced_start',
+            'data_forced_start')
 M6_WORLD = {n: {'dn4': n not in ('md_forced_start', 'data_forced_start')} for n in M6_FLOWS}
 LAB_FLOWS = flows_m5.LAB_FLOWS + M6_FLOWS

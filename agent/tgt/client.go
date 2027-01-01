@@ -41,6 +41,12 @@ const (
 	// DefaultRemoveHostMs is the timeout_ms SPDK takes when
 	// nvmf_subsystem_remove_host names none.
 	DefaultRemoveHostMs = 15000
+	// DefaultProbeMs is the timeout_ms dnv_tgt takes when dnv_tgt_probe_bdev
+	// names none.
+	DefaultProbeMs = 2000
+	// ProbeMargin is what dnv_tgt_probe_bdev's call waits beyond the
+	// timeout_ms it gives dnv_tgt (ProbeTimeout).
+	ProbeMargin = 5 * time.Second
 	// MaxRequestBytes is the largest request dnv_tgt reads: SPDK's JSON-RPC
 	// server reads a request into a buffer of this size and drops the
 	// connection of one that does not fit, so the client refuses it unsent.
@@ -67,6 +73,17 @@ func RemoveHostTimeout(timeoutMs uint64) time.Duration {
 	return time.Duration(timeoutMs)*time.Millisecond + RemoveHostMargin
 }
 
+// ProbeTimeout is the timeout of a dnv_tgt_probe_bdev call that gives
+// dnv_tgt timeoutMs (0: dnv_tgt's own, DefaultProbeMs) for its read: that
+// wait plus ProbeMargin, so that dnv_tgt's own answer, its timeout included,
+// comes before the client's.
+func ProbeTimeout(timeoutMs uint32) time.Duration {
+	if timeoutMs == 0 {
+		timeoutMs = DefaultProbeMs
+	}
+	return time.Duration(timeoutMs)*time.Millisecond + ProbeMargin
+}
+
 // ErrClosed is the error of a call on a closed client.
 var ErrClosed = errors.New("tgt: client closed")
 
@@ -80,12 +97,35 @@ type Options struct {
 	// Timeout is the timeout of a call that names none, DefaultTimeout
 	// when 0.
 	Timeout time.Duration
+	// Bulk is the most calls marked bulk (WithBulk) in flight at once, all
+	// of them together: half of Conns when 0, never below 1. The calls not
+	// marked keep the rest of the pool for themselves.
+	Bulk int
+}
+
+// bulkKey is the context key of WithBulk.
+type bulkKey struct{}
+
+// WithBulk marks ctx and every ctx derived from it bulk: its calls take a
+// place among the client's Options.Bulk before they take a connection.
+func WithBulk(ctx context.Context) context.Context {
+	return context.WithValue(ctx, bulkKey{}, true)
+}
+
+// IsBulk says whether ctx is marked bulk (WithBulk).
+func IsBulk(ctx context.Context) bool {
+	b, _ := ctx.Value(bulkKey{}).(bool)
+	return b
 }
 
 // Client is a JSON-RPC 2.0 client of one dnv_tgt over its Unix socket, safe
 // for concurrent use. Each call holds a connection of its own from a pool of
 // Options.Conns, so concurrent calls never wait on each other's answers and an
 // answer is always the answer of the one request in flight on its connection.
+// A call whose ctx is marked bulk (WithBulk) first takes a place among
+// Options.Bulk, then its connection, so that bulk calls, however many, leave
+// the rest of the pool to the calls not marked; no call holds a connection
+// while it waits for a place, so the two waits cannot deadlock.
 // A connection opens on first need and, once its call has its answer, is kept
 // for the next call while fewer than Options.Idle are kept, and closed
 // otherwise; one that breaks, times out or whose call's context ends is closed
@@ -100,7 +140,10 @@ type Client struct {
 	timeout time.Duration
 	maxIdle int
 	slots   chan struct{}
-	nextID  atomic.Uint64
+	// bulk holds a place for each bulk call in flight or waiting for its
+	// connection (Options.Bulk).
+	bulk   chan struct{}
+	nextID atomic.Uint64
 
 	mu     sync.Mutex
 	idle   []*conn
@@ -131,7 +174,12 @@ func New(socketPath string, opts Options) *Client {
 	if idle <= 0 {
 		idle = DefaultIdle
 	}
-	return &Client{path: socketPath, timeout: t, maxIdle: idle, slots: make(chan struct{}, n)}
+	bulk := opts.Bulk
+	if bulk <= 0 {
+		bulk = max(n/2, 1)
+	}
+	return &Client{path: socketPath, timeout: t, maxIdle: idle,
+		slots: make(chan struct{}, n), bulk: make(chan struct{}, bulk)}
 }
 
 // SocketPath is the socket the client calls.
@@ -156,7 +204,8 @@ func (c *Client) Close() error {
 // timeout and ctx. Its errors are an *Error for an error answer, ErrNoAnswer
 // for no answer, and others for a request it did not send (ErrClosed, a
 // request over MaxRequestBytes, params that do not encode, ctx ended while
-// it waited for a connection) or a result that does not decode.
+// it waited for its bulk place or for a connection) or a result that does
+// not decode.
 func (c *Client) Call(ctx context.Context, method string, params, result any) error {
 	return c.CallTimeout(ctx, method, params, result, 0)
 }
@@ -236,8 +285,18 @@ func (c *Client) roundTrip(ctx context.Context, method string, params json.RawMe
 		return nil, fmt.Errorf("%s: a request of %d bytes exceeds the %d bytes dnv_tgt reads",
 			method, len(body), MaxRequestBytes)
 	}
-	// The wait for a free connection is bounded by ctx alone; the timeout
-	// counts from the moment the call has one.
+	// A bulk call takes its place among the bulk calls first, then its
+	// connection, never the other way round: no call holds a connection
+	// while it waits for a place. Both waits are bounded by ctx alone; the
+	// timeout counts from the moment the call has its connection.
+	if IsBulk(ctx) {
+		select {
+		case c.bulk <- struct{}{}:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%s: no bulk connection free: %w", method, ctx.Err())
+		}
+		defer func() { <-c.bulk }()
+	}
 	select {
 	case c.slots <- struct{}{}:
 	case <-ctx.Done():

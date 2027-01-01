@@ -86,6 +86,91 @@ func TestOnlyEilseqUnformattedCreatesAStore(t *testing.T) {
 	}
 }
 
+// A store whose create was cut short before its last write (the create lost
+// unanswered, what such a create leaves planted on the disk, dnv_tgt
+// restarted) loads as "no valid store": while the request says the node
+// never reported its store, the converge loads it, creates the store once,
+// after the load, and a side is made in it; once the request says the node
+// reported its store, the same disk is an error row that says so (never
+// created over), and nothing is created.
+func TestAStoreCreateCutShortIsMadeAgain(t *testing.T) {
+	// cutShort sends a SyncupDn whose store create is lost, then the ones
+	// of more (formatted), plants what a create cut short leaves on the
+	// disk and restarts dnv_tgt; it answers the call mark after the restart.
+	cutShort := func(t *testing.T, h *harness, more ...bool) int {
+		t.Helper()
+		h.addSides(1)
+		ref := h.fake.AddFault(tgtfake.Fault{
+			Method: tgt.MethodBdevLvolCreateLvstore, Times: 1,
+			Code: -int(syscall.EIO), NoAnswer: true})
+		reply, err := h.srv.SyncupDn(context.Background(), h.dnRequest(false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row := reply.GetDnInfo().GetLvstoreInfo(); row.GetStatus() ==
+			pb.ResStatus_RES_STATUS_OK {
+			t.Fatalf("store row %v with its create lost", row)
+		}
+		ref.Remove()
+		for _, formatted := range more {
+			h.syncupDn(formatted, 0)
+		}
+		if err := h.fake.PlantCutShortStore(h.ids().diskName()); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.fake.Restart(); err != nil {
+			t.Fatal(err)
+		}
+		return h.callMark()
+	}
+	// loadsAndCreates are the store loads and creates since mark.
+	loadsAndCreates := func(h *harness, mark int) (loads, creates []tgtfake.Call) {
+		for _, c := range h.fake.Calls()[mark:] {
+			switch c.Method {
+			case tgt.MethodBdevLvolLoadLvstore:
+				loads = append(loads, c)
+			case tgt.MethodBdevLvolCreateLvstore:
+				creates = append(creates, c)
+			}
+		}
+		return loads, creates
+	}
+	t.Run("never reported: made again", func(t *testing.T) {
+		h := newHarness(t, harnessOpts{})
+		mark := cutShort(t, h)
+		row := h.syncupDn(false, 0).GetDnInfo().GetLvstoreInfo()
+		if row.GetStatus() != pb.ResStatus_RES_STATUS_OK {
+			t.Fatalf("store row %v", row)
+		}
+		loads, creates := loadsAndCreates(h, mark)
+		if len(loads) != 1 || loads[0].Code != -int(syscall.EILSEQ) ||
+			len(creates) != 1 || creates[0].Seq < loads[0].Seq {
+			t.Fatalf("loads %v, creates %v", loads, creates)
+		}
+		mark = h.callMark()
+		side := h.syncupSide(h.sideReq(1, false, 0, 0), 0).GetSideInfo().
+			GetSideInfo()
+		if side.GetStatus() != pb.ResStatus_RES_STATUS_OK ||
+			!slices.Contains(h.methodsSince(mark), tgt.MethodBdevLvolCreate) {
+			t.Fatalf("side %v, calls %v", side, h.methodsSince(mark))
+		}
+	})
+	t.Run("reported: never created over", func(t *testing.T) {
+		h := newHarness(t, harnessOpts{})
+		mark := cutShort(t, h, true)
+		row := h.syncupDn(true, 0).GetDnInfo().GetLvstoreInfo()
+		if row.GetStatus() != pb.ResStatus_RES_STATUS_ERROR ||
+			!strings.Contains(row.GetDetails(), "the node reported its store before") {
+			t.Fatalf("store row %v", row)
+		}
+		loads, creates := loadsAndCreates(h, mark)
+		if len(loads) == 0 || loads[0].Code != -int(syscall.EILSEQ) ||
+			len(creates) != 0 {
+			t.Fatalf("loads %v, creates %v", loads, creates)
+		}
+	})
+}
+
 // A store that a load brings up under another name is no disk node's of
 // this cluster: the store row says so and nothing is made over it.
 func TestALoadedStoreOfAnotherNameIsNeverFormattedOver(t *testing.T) {

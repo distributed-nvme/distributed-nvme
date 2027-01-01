@@ -22,8 +22,8 @@ transfer. The promise covers only what a host reads through the volumes that
 layer gives it, and it needs a trusted network and trusted root users on the
 nodes.
 [`doc/human/scope.md`](doc/human/scope.md#3-the-promise-one-pool-never-reads-another-pools-bytes)
-lists the steps that can break the promise: steps a caller gets wrong and
-steps an operator forces. Root on a host can pose as another host and read
+lists what can break the promise: steps a caller gets wrong, steps an
+operator forces and a known defect of a disk node's store. Root on a host can pose as another host and read
 that host's volumes, which the promise does not cover, so keeping tenants
 apart also needs hosts where a tenant has no root.
 [The introduction](doc/human/introduction.md#status-and-limits) says who can
@@ -70,6 +70,9 @@ The documents for people who run dnv or build on it:
   Kubernetes on one machine: a one-node Kubernetes gets its volumes from dnv
   through `dnv-csi`, every command complete.
 - [`LICENSE`](LICENSE) — the MIT license dnv is released under.
+- [`dataplane/THIRD_PARTY_NOTICES`](dataplane/THIRD_PARTY_NOTICES) — the
+  licenses and copyright notices of SPDK, DPDK and ISA-L, which are built
+  into `dnv_tgt`; a release archive carries the file beside `LICENSE`.
 
 The design documents under `doc/llm/` are written for maintainers and LLM
 agents. The directory `dataplane/` holds `dnv_tgt` itself: its build on

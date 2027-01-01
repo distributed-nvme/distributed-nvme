@@ -1237,8 +1237,9 @@ func (c *controller) ValidateVolumeCapabilities(
 
 // GetCapacity reports what the class's cluster can still promise (csi.md,
 // Capacity): the gateway's space answer for a pool of the class's shape, its
-// legs, its cntlr count as the class states it and one slice, converted to
-// the volume model.
+// legs, its cntlr count as the class states it, one slice and the most data
+// groups the driver gives a volume (maxVolumeGroups), converted to the
+// volume model.
 func (c *controller) GetCapacity(
 	ctx context.Context,
 	req *csi.GetCapacityRequest,
@@ -1255,10 +1256,11 @@ func (c *controller) GetCapacity(
 	gctx, cancel := c.gwCtx(ctx)
 	defer cancel()
 	reply, err := c.gw.GetClusterCapacity(gctx, &pb.GetClusterCapacityRequest{
-		ClusterName: p.cluster,
-		LegCnt:      p.legs,
-		CntlrCnt:    p.cntlrs,
-		SliceCnt:    1,
+		ClusterName:   p.cluster,
+		LegCnt:        p.legs,
+		CntlrCnt:      p.cntlrs,
+		SliceCnt:      1,
+		MaxDataGroups: maxVolumeGroups,
 	})
 	if err != nil {
 		// A cluster that does not exist has nothing free (csi.md,

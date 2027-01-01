@@ -268,7 +268,7 @@ func TestWorkersRepairMovesOnUnderTheFlag(t *testing.T) {
 			} else {
 				_, err = FinishRepair(env.ctx, env.cli, env.cid, opsShard,
 					opsSpId, opsSpName, noExpectRev, opsWorkerRepName,
-					env.cc)
+					repId, env.cc)
 			}
 			if err != nil {
 				t.Fatalf("the worker's repair under the flag: %v", err)

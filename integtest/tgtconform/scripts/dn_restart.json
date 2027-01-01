@@ -1,0 +1,317 @@
+{
+  "name": "dn_restart",
+  "doc": "A DN-role dnv_tgt ended and started again, as the DN agent finds it after a crash or an orderly stop of the process: a kill, then a SIGTERM with an exit status of 0, each with the store loaded and a side exported. After each, a new instance id, the role config's TCP transport, no bdev, store or subsystem but the discovery one; the store's load answers ENODEV until the disk's bdev is made again, then finds the store with its two thick sides and the free clusters it had; and the side's export is made again under the same NQN with the namespace on the side.",
+  "role": "dn",
+  "setup": {"files": [{"name": "disk", "size_mib": 128}]},
+  "steps": [
+    {
+      "method": "dnv_tgt_get_info",
+      "expect": {"result": {"instance": {"$type": "uuid"}}},
+      "save": {"inst0": "instance"}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dk",
+        "filename": "${file.disk}",
+        "block_size": 4096
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dk"}
+    },
+    {
+      "method": "bdev_lvol_create_lvstore",
+      "params": {
+        "bdev_name": "dnv-0000000000000001-00000000000000d1-dk",
+        "lvs_name": "dnv-0000000000000001-00000000000000d1",
+        "cluster_sz": 4194304,
+        "clear_method": "none",
+        "num_md_pages_per_cluster_ratio": 100
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"lvs_uuid": ""}
+    },
+    {
+      "method": "bdev_lvol_create",
+      "params": {
+        "lvol_name": "d4-0000000000000005-0000000000000006",
+        "size_in_mib": 8,
+        "lvs_name": "dnv-0000000000000001-00000000000000d1",
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"side_a": ""}
+    },
+    {
+      "method": "bdev_lvol_create",
+      "params": {
+        "lvol_name": "d4-0000000000000005-0000000000000007",
+        "size_in_mib": 8,
+        "lvs_name": "dnv-0000000000000001-00000000000000d1",
+        "clear_method": "none"
+      },
+      "expect": {"result": {"$type": "uuid"}},
+      "save": {"side_b": ""}
+    },
+    {
+      "method": "bdev_lvol_get_lvstores",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {"result": [{"uuid": "${lvs_uuid}", "free_clusters": {"$gt": 0}}]},
+      "save": {"free0": "[0].free_clusters"}
+    },
+    {
+      "note": "the leg export of side a",
+      "method": "nvmf_create_subsystem",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000006",
+        "serial_number": "0000000000000006",
+        "model_number": "dnv",
+        "min_cntlid": 10000,
+        "max_cntlid": 14999
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_subsystem_add_ns",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000006",
+        "namespace": {
+          "bdev_name": "dnv-0000000000000001-00000000000000d1/d4-0000000000000005-0000000000000006",
+          "nsid": 1,
+          "uuid": "4e2a9c1d-6b3f-4a58-9d7e-1f0c2b3a4d5e",
+          "nguid": "4E2A9C1D6B3F4A589D7E1F0C2B3A4D5E"
+        }
+      },
+      "expect": {"result": 1}
+    },
+    {
+      "method": "nvmf_subsystem_add_listener",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000006",
+        "listen_address": {"trtype": "TCP", "adrfam": "ipv4", "traddr": "${addr}", "trsvcid": "${port}"}
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_subsystem_add_host",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000006",
+        "host": "nqn.2024-01.io.dnv:6:0000000000000001:0000000000000005:0000000000000007:3"
+      },
+      "expect": {"result": true}
+    },
+    {"note": "a crash: nothing is written at the end", "restart": "dn"},
+    {
+      "note": "a new instance",
+      "method": "dnv_tgt_get_info",
+      "expect": {"result": {"instance": {"$type": "uuid", "$ne": "${inst0}"}}},
+      "save": {"inst1": "instance"}
+    },
+    {
+      "note": "the role config made the transport again",
+      "method": "nvmf_get_transports",
+      "expect": {
+        "result": [
+          {
+            "trtype": "TCP",
+            "max_queue_depth": 128,
+            "max_io_qpairs_per_ctrlr": 32,
+            "in_capsule_data_size": 4096
+          }
+        ]
+      }
+    },
+    {"method": "bdev_get_bdevs", "expect": {"result": []}},
+    {"method": "bdev_lvol_get_lvstores", "expect": {"result": []}},
+    {"method": "nvmf_get_subsystems", "expect": {"result": [{"subtype": "Discovery"}]}},
+    {
+      "note": "no disk bdev yet: ENODEV, which the DN retries",
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"error": {"code": -19, "errno": "ENODEV"}}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dk",
+        "filename": "${file.disk}",
+        "block_size": 4096
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dk"}
+    },
+    {
+      "note": "the store the crash left, with both sides",
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {
+        "result": {
+          "uuid": "${lvs_uuid}",
+          "name": "dnv-0000000000000001-00000000000000d1",
+          "base_bdev": "dnv-0000000000000001-00000000000000d1-dk",
+          "lvols_found": 2,
+          "lvols_opened": 2
+        }
+      }
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_uuid": "${lvs_uuid}"},
+      "expect": {
+        "result": {
+          "$len": 2,
+          "$includes": [
+            {
+              "uuid": "${side_a}",
+              "name": "d4-0000000000000005-0000000000000006",
+              "is_thin_provisioned": false,
+              "num_allocated_clusters": 2
+            },
+            {
+              "uuid": "${side_b}",
+              "name": "d4-0000000000000005-0000000000000007",
+              "is_thin_provisioned": false,
+              "num_allocated_clusters": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "method": "bdev_lvol_get_lvstores",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {"result": [{"uuid": "${lvs_uuid}", "free_clusters": "${free0}"}]}
+    },
+    {
+      "note": "the export made again under the same NQN",
+      "method": "nvmf_create_subsystem",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000006",
+        "serial_number": "0000000000000006",
+        "model_number": "dnv",
+        "min_cntlid": 10000,
+        "max_cntlid": 14999
+      },
+      "expect": {"result": true}
+    },
+    {
+      "method": "nvmf_subsystem_add_ns",
+      "params": {
+        "nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000006",
+        "namespace": {
+          "bdev_name": "dnv-0000000000000001-00000000000000d1/d4-0000000000000005-0000000000000006",
+          "nsid": 1,
+          "uuid": "4e2a9c1d-6b3f-4a58-9d7e-1f0c2b3a4d5e",
+          "nguid": "4E2A9C1D6B3F4A589D7E1F0C2B3A4D5E"
+        }
+      },
+      "expect": {"result": 1}
+    },
+    {
+      "note": "the namespace is on the side's bdev, named by its UUID",
+      "method": "nvmf_get_subsystems",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000006"},
+      "expect": {
+        "result": [
+          {
+            "namespaces": [
+              {"nsid": 1, "bdev_name": "${side_a}", "uuid": "4e2a9c1d-6b3f-4a58-9d7e-1f0c2b3a4d5e"}
+            ]
+          }
+        ]
+      }
+    },
+    {"note": "an orderly stop: SIGTERM, exit status 0", "restart": "dn", "clean": true},
+    {
+      "note": "a new instance again",
+      "method": "dnv_tgt_get_info",
+      "expect": {"result": {"instance": {"$type": "uuid", "$ne": "${inst1}"}}}
+    },
+    {
+      "method": "nvmf_get_transports",
+      "expect": {
+        "result": [
+          {
+            "trtype": "TCP",
+            "max_queue_depth": 128,
+            "max_io_qpairs_per_ctrlr": 32,
+            "in_capsule_data_size": 4096
+          }
+        ]
+      }
+    },
+    {"method": "bdev_get_bdevs", "expect": {"result": []}},
+    {"method": "bdev_lvol_get_lvstores", "expect": {"result": []}},
+    {"method": "nvmf_get_subsystems", "expect": {"result": [{"subtype": "Discovery"}]}},
+    {
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"error": {"code": -19, "errno": "ENODEV"}}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dk",
+        "filename": "${file.disk}",
+        "block_size": 4096
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dk"}
+    },
+    {
+      "note": "the store the orderly stop unloaded",
+      "method": "bdev_lvol_load_lvstore",
+      "params": {"bdev_name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {
+        "result": {
+          "uuid": "${lvs_uuid}",
+          "name": "dnv-0000000000000001-00000000000000d1",
+          "base_bdev": "dnv-0000000000000001-00000000000000d1-dk",
+          "lvols_found": 2,
+          "lvols_opened": 2
+        }
+      }
+    },
+    {
+      "method": "bdev_lvol_get_lvols",
+      "params": {"lvs_uuid": "${lvs_uuid}"},
+      "expect": {
+        "result": {
+          "$len": 2,
+          "$includes": [
+            {
+              "uuid": "${side_a}",
+              "name": "d4-0000000000000005-0000000000000006",
+              "is_thin_provisioned": false,
+              "num_allocated_clusters": 2
+            },
+            {
+              "uuid": "${side_b}",
+              "name": "d4-0000000000000005-0000000000000007",
+              "is_thin_provisioned": false,
+              "num_allocated_clusters": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "method": "bdev_lvol_get_lvstores",
+      "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"},
+      "expect": {"result": [{"uuid": "${lvs_uuid}", "free_clusters": "${free0}"}]}
+    }
+  ],
+  "cleanup": [
+    {
+      "method": "nvmf_delete_subsystem",
+      "params": {"nqn": "nqn.2024-01.io.dnv:5:0000000000000001:0000000000000005:0000000000000006"}
+    },
+    {
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1/d4-0000000000000005-0000000000000006"}
+    },
+    {
+      "method": "bdev_lvol_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1/d4-0000000000000005-0000000000000007"}
+    },
+    {"method": "bdev_lvol_delete_lvstore", "params": {"lvs_name": "dnv-0000000000000001-00000000000000d1"}},
+    {"method": "bdev_aio_delete", "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"}}
+  ]
+}

@@ -45,6 +45,7 @@ READ_METHODS = frozenset([
     'rpc_get_methods',
     'spdk_get_version',
     'dnv_tgt_get_info',
+    'dnv_tgt_probe_bdev',
     'bdev_get_bdevs',
     'bdev_get_iostat',
     'bdev_nvme_get_controllers',
@@ -649,11 +650,13 @@ class RecordingClient(dnv_rpc.Client):
 
     def dnv_gate_create(self, name, num_blocks, uuid=None, block_size=None, base=None,
                         hold_on_error=None, hold_deadline_ms=None, hold_sc=None,
-                        queue_limit=None, lease_group=None, lease_term=None):
+                        queue_limit=None, lease_group=None, lease_term=None,
+                        hold_on_no_space=None):
         return self.call('dnv_gate_create', _params(
             name=name, num_blocks=num_blocks, uuid=uuid, block_size=block_size, base=base,
             hold_on_error=hold_on_error, hold_deadline_ms=hold_deadline_ms, hold_sc=hold_sc,
-            queue_limit=queue_limit, lease_group=lease_group, lease_term=lease_term))
+            queue_limit=queue_limit, lease_group=lease_group, lease_term=lease_term,
+            hold_on_no_space=hold_on_no_space))
 
     def dnv_gate_delete(self, name):
         return self.call('dnv_gate_delete', {'name': name})
@@ -681,10 +684,10 @@ class RecordingClient(dnv_rpc.Client):
                                                        lease_term=lease_term, clear=clear))
 
     def dnv_gate_set_options(self, name, hold_on_error=None, hold_deadline_ms=None,
-                             hold_sc=None, queue_limit=None):
+                             hold_sc=None, queue_limit=None, hold_on_no_space=None):
         return self.call('dnv_gate_set_options', _params(
             name=name, hold_on_error=hold_on_error, hold_deadline_ms=hold_deadline_ms,
-            hold_sc=hold_sc, queue_limit=queue_limit))
+            hold_sc=hold_sc, queue_limit=queue_limit, hold_on_no_space=hold_on_no_space))
 
     def dnv_gate_get(self, name=None):
         return self.call('dnv_gate_get', _params(name=name) or None)

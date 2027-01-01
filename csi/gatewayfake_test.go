@@ -1,8 +1,11 @@
 package csi
 
 import (
+	"cmp"
 	"context"
 	"maps"
+	"math"
+	"math/bits"
 	"net"
 	"slices"
 	"strings"
@@ -572,6 +575,10 @@ func (g *fakeGateway) CreateThinDevice(
 	if err := g.enter("CreateThinDevice"); err != nil {
 		return nil, err
 	}
+	c, err := g.cluster(req.GetClusterName())
+	if err != nil {
+		return nil, err
+	}
 	p, err := g.livePool(req.GetClusterName(), req.GetSpName(), true)
 	if err != nil {
 		return nil, err
@@ -587,6 +594,18 @@ func (g *fakeGateway) CreateThinDevice(
 		return nil, status.Errorf(codes.AlreadyExists, "td %q exists",
 			req.GetTdName())
 	}
+	// As the gateway, after the name: no larger than the pool can ever
+	// hold (architecture.md, Thin devices).
+	ceiling, err := c.volumeCeiling(p)
+	if err != nil {
+		return nil, status.Errorf(codes.Aborted,
+			"storage pool %q has no data group: %v", req.GetSpName(), err)
+	}
+	if req.GetSize() > ceiling {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"size %d is above %d, the most storage pool %q can ever hold",
+			req.GetSize(), ceiling, req.GetSpName())
+	}
 	td := &pb.ThinDevice{
 		TdId: p.nextTd,
 		Size: req.GetSize(),
@@ -594,6 +613,34 @@ func (g *fakeGateway) CreateThinDevice(
 	p.nextTd++
 	p.tds[req.GetTdName()] = td
 	return &pb.CreateThinDeviceReply{TdId: td.GetTdId()}, nil
+}
+
+// volumeCeiling is the largest volume a pool can ever hold, as the
+// gateway computes it (model.PoolVolumeCeiling): its slice count x
+// max_data_groups x the data size of its first data group, from the pool's
+// create request and the cluster's conf where the request names none,
+// saturating.
+func (c *fakeCluster) volumeCeiling(p *fakePool) (uint64, error) {
+	store := p.req.GetBdevConf().GetStoreConf()
+	clusterBdev := c.conf.GetBdevConf()
+	clusterSize := cmp.Or(store.GetClusterSize(),
+		clusterBdev.GetStoreConf().GetClusterSize())
+	groups := cmp.Or(store.GetMaxDataGroups(),
+		clusterBdev.GetStoreConf().GetMaxDataGroups())
+	region := cmp.Or(
+		p.req.GetBdevConf().GetRedundConf().GetRedundMirror().GetRegionSize(),
+		clusterBdev.GetRedundConf().GetRedundMirror().GetRegionSize())
+	dataSize, err := common.DataGroupSize(p.req.GetInitExtCnt(),
+		c.conf.GetDnBinConf().GetExtentSize(), region, clusterSize)
+	if err != nil {
+		return 0, err
+	}
+	hi, ceiling := bits.Mul64(uint64(p.req.GetSliceCnt())*uint64(groups),
+		dataSize)
+	if hi != 0 {
+		return math.MaxUint64, nil
+	}
+	return ceiling, nil
 }
 
 func (g *fakeGateway) ListThinDevices(

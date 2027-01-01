@@ -426,12 +426,18 @@ func TestStoreStep(t *testing.T) {
 			fault:  &tgtfake.Fault{Method: load, Code: -int(syscall.EIO)},
 			status: pb.ResStatus_RES_STATUS_ERROR, why: "load refused",
 			calls: []string{load}},
-		{name: "a created slice's refused load", created: true,
+		{name: "a created slice's load refused for another cause than no " +
+			"valid store", created: true,
 			setup:  made(lvs),
 			fault:  &tgtfake.Fault{Method: load, Code: -int(syscall.EIO)},
+			status: pb.ResStatus_RES_STATUS_ERROR, why: "load refused on",
+			calls: []string{load}},
+		{name: "a created slice whose base holds a blobstore of another type",
+			created: true, setup: made(lvs),
+			fault:  &tgtfake.Fault{Method: load, Code: -int(syscall.ENXIO)},
 			status: pb.ResStatus_RES_STATUS_ERROR,
 			reason: pb.ResReason_RES_REASON_STORE_LOAD_FAILED,
-			calls:  []string{load}},
+			why:    "no valid store", calls: []string{load}},
 		{name: "a created slice's load that does not answer", created: true,
 			setup:  made(lvs),
 			fault:  &tgtfake.Fault{Method: load, NoAnswer: true},
@@ -540,6 +546,90 @@ func TestStoreLoadTimeout(t *testing.T) {
 	b.concat = cname
 	if !p.store(b) {
 		t.Fatalf("store row %+v", storeRow(p, fmt.Sprintf("store.%d", testSlice)))
+	}
+}
+
+// A created slice's load that the client gave up on goes on in dnv_tgt: the
+// next converge's load meets it and is refused busy, the row of a failed
+// step with no reason, which the verdict names, and no create; once the
+// first load ends, the converge after finds the store listed and adopts it
+// with no load and no create.
+func TestStoreBusyAfterATimedOutLoadIsRetried(t *testing.T) {
+	h := storeHarness(t)
+	req := storeReq()
+	storeSliceOfReq(req).StoreCreated = true
+	storeMakeMirrors(t, h, req)
+	storeMakeConcat(t, h, storeMirror(testMdGrp), storeMirror(testDataGrp))
+	cname, lvs := storeNamesOf()
+	storeMakeStore(t, h, cname, lvs, 16<<20)
+	storeUnloadNow(t, h, lvs)
+	load, create := tgt.MethodBdevLvolLoadLvstore, tgt.MethodBdevLvolCreateLvstore
+	key := fmt.Sprintf("store.%d", testSlice)
+	wantFailed := func(p *pass, what, text string) {
+		t.Helper()
+		row := storeRow(p, key)
+		if row == nil || row.status != pb.ResStatus_RES_STATUS_ERROR ||
+			row.reason != pb.ResReason_RES_REASON_NONE || !row.failed ||
+			!strings.Contains(row.details, text) {
+			t.Fatalf("%s: store row %+v, want a failed step's %q", what, row,
+				text)
+		}
+		p.nameFailedSteps()
+		if d := p.sweep.Reply().GetDetails(); !strings.Contains(d, lvs) {
+			t.Errorf("%s: the verdict %q does not name the store", what, d)
+		}
+		if slices.Contains(storeMethods(h), create) {
+			t.Fatalf("%s: a create over a created slice", what)
+		}
+	}
+
+	// The first load is held past the end of the pass's ctx.
+	hold := tgtfake.NewHold()
+	defer hold.Release()
+	h.fake.AddFault(tgtfake.Fault{Method: load, Hold: hold, Times: 1})
+	h.fake.ResetCalls()
+	p := storePass(h, req)
+	ctx, cancel := context.WithTimeout(p.ctx, 200*time.Millisecond)
+	defer cancel()
+	p.ctx = ctx
+	b := storeBuild(p)
+	b.concat = cname
+	if p.store(b) {
+		t.Fatal("the store stands while its load did not answer")
+	}
+	wantFailed(p, "the load given up", "did not answer")
+
+	// The next converge's load meets the first one, still in progress.
+	h.fake.AddFault(tgtfake.Fault{Method: load, Code: -int(syscall.EBUSY),
+		Times: 1})
+	h.fake.ResetCalls()
+	p = storePass(h, req)
+	b = storeBuild(p)
+	b.concat = cname
+	if p.store(b) {
+		t.Fatal("the store stands while its load is refused busy")
+	}
+	wantFailed(p, "the load refused busy", "load refused on "+cname)
+
+	// The first load ends.
+	if _, err := h.client.BdevLvolLoadLvstore(h.ctx,
+		tgt.BdevLvolLoadLvstoreParams{BdevName: cname}, 0); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.ResetCalls()
+	p = storePass(h, req)
+	b = storeBuild(p)
+	b.concat = cname
+	if !p.store(b) || b.store != lvs {
+		t.Fatalf("store %q, row %+v once the first load ended", b.store,
+			storeRow(p, key))
+	}
+	if row := storeRow(p, key); row != nil {
+		t.Errorf("store row %+v once adopted", row)
+	}
+	if got := storeMethods(h); slices.Contains(got, load) ||
+		slices.Contains(got, create) {
+		t.Errorf("calls %v over a store the node lists", got)
 	}
 }
 

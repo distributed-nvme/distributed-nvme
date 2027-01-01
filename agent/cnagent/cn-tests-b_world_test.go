@@ -25,7 +25,7 @@ import (
 // exporting the harness's legs at 127.0.0.1:4421 (legsWorld). Its fence
 // watch never runs on its own (a test runs a round), and its waits shorter
 // than a minute wake every few milliseconds, so that a test that moves the
-// agent's clock sees a waiter end at once.
+// agent's clock sees a waiter end at once (unless tbOpts.ownSleep).
 type tbWorld struct {
 	*legsWorld
 }
@@ -48,6 +48,17 @@ type tbOpts struct {
 	// fakes.
 	dir   string
 	reuse *tbWorld
+	// testMethods makes the CN's fake the test build, whose methods the
+	// test calls by hand, answering the product build, so that the
+	// product agent accepts it.
+	testMethods bool
+	// callTimeout is the agent's harnessOpts.callTimeout.
+	callTimeout time.Duration
+	// ownSleep keeps the agent's own sleep: its waits pass in real time,
+	// so that the background loops of many cntlrs poll dnv_tgt at their
+	// own periods, and a waiter sees a move of the agent's clock only once
+	// its sleep ends.
+	ownSleep bool
 }
 
 func newTbWorldOpts(t *testing.T, o tbOpts) *tbWorld {
@@ -69,17 +80,23 @@ func newTbWorldOpts(t *testing.T, o tbOpts) *tbWorld {
 		dc = tgt.New(dn.Socket(), tgt.Options{Timeout: 5 * time.Second})
 		t.Cleanup(func() { dc.Close() })
 	}
-	ho := harnessOpts{noStart: true, dir: o.dir, reuse: cnFake}
+	ho := harnessOpts{noStart: true, dir: o.dir, reuse: cnFake,
+		callTimeout: o.callTimeout}
 	if cnFake == nil {
 		ho.fake = tgtfake.Options{Role: tgtfake.RoleCN, Network: n, Name: "cn"}
+		if o.testMethods {
+			ho.fake.Build, ho.fake.InfoBuild = tgtfake.BuildTest, tgt.BuildProduct
+		}
 	}
 	h := newHarness(t, ho)
 	h.s.fenceInterval = time.Hour
-	h.s.sleep = func(ctx context.Context, d time.Duration) error {
-		if d < time.Minute {
-			d = min(d, 2*time.Millisecond)
+	if !o.ownSleep {
+		h.s.sleep = func(ctx context.Context, d time.Duration) error {
+			if d < time.Minute {
+				d = min(d, 2*time.Millisecond)
+			}
+			return agent.SleepCtx(ctx, d)
 		}
-		return agent.SleepCtx(ctx, d)
 	}
 	h.start()
 	w := &tbWorld{legsWorld: &legsWorld{harness: h, dn: dn, dc: dc}}

@@ -447,9 +447,9 @@ the slice's data use passes half of its data space, until the data groups
 cover the volume: the plugin lets the pool grow to as many data groups as
 that takes. So the volumes of a cluster can be larger, together, than its
 free space. When a pool needs another data group and the disk nodes have
-no room left for it, a write in the pod that needs new space fails at once
-with "No space left on device", as for any full pool ([A pool's
-space](operations.md#a-pools-space)).
+no room left for it, a write in the pod that needs new space waits for the
+pool's gate hold on each try and then fails with "No space left on device",
+as for any full pool ([A pool's space](operations.md#a-pools-space)).
 
 Check: the claim is bound, the pool exists, the worker has provisioned its
 four sides, and the pool has one primary, which the call that created the

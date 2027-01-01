@@ -59,6 +59,24 @@ func (h *reactHarness) listRepairs() {
 	}
 }
 
+// The fixture's migrations for the SPD16 phase, listed out of name order
+// so that a batch that sorted them would show.
+const (
+	reactMigrA = "migr-b"
+	reactMigrB = "migr-a"
+)
+
+// listMigrations lists the fixture's two migrations in the SpConf and holds
+// their records in the state, as LoadSp leaves them.
+func (h *reactHarness) listMigrations() {
+	h.t.Helper()
+	h.state.Conf.MigrNameList = []string{reactMigrA, reactMigrB}
+	h.state.Migrs = map[string]*pb.Migration{
+		reactMigrA: {MigrId: 410, State: pb.MigrState_MIGR_STATE_COPYING},
+		reactMigrB: {MigrId: 411, State: pb.MigrState_MIGR_STATE_WHOLE},
+	}
+}
+
 // drainPaths are the two ways a drain step is reached: the reaction pass and
 // the drain's own wake-up (SPD6, CLD7). A test of what a step does runs
 // through both, so a step that behaves on one path and not on the other
@@ -71,14 +89,15 @@ var drainPaths = []struct {
 	{"wake-up", (*reactHarness).drainTick},
 }
 
-// TestDrainDerivation is SPD8, all six states, in the order the derivation
+// TestDrainDerivation is SPD8, every state, in the order the derivation
 // takes them. The phases are asserted through the OP SEQUENCE rather than
 // through the log, because the sequence is what an owner actually commits:
-// cntlrs first, then the repairs (SPD15), then one slice
-// at a time, then the final keys. Each state still lists every later phase's
-// records, so a derivation that took a later phase first fails.
+// cntlrs first, then the repairs (SPD15), then the migrations (SPD16), then
+// one slice at a time, then the final keys. Each state still lists every
+// later phase's records, so a derivation that took a later phase first
+// fails.
 //
-// The sixth state — not latched — is the control. Without it every row here
+// The last state — not latched — is the control. Without it every row here
 // would still pass on a pass that ran the drain unconditionally, which would
 // tear down every healthy SP in the cluster.
 func TestDrainDerivation(t *testing.T) {
@@ -86,6 +105,7 @@ func TestDrainDerivation(t *testing.T) {
 		h := newReactHarness(t, reactFixture(t))
 		h.latch()
 		h.listRepairs()
+		h.listMigrations()
 		h.rops.drainCntlrCnt = 2
 		h.pass()
 		h.wantOps("drain_cntlrs")
@@ -101,6 +121,7 @@ func TestDrainDerivation(t *testing.T) {
 		h.latch()
 		h.state.Conf.CntlrIdList = nil
 		h.listRepairs()
+		h.listMigrations()
 		h.rops.drainRepCnt = 2
 		h.pass()
 		calls := h.wantOps("drain_repairs")
@@ -112,6 +133,34 @@ func TestDrainDerivation(t *testing.T) {
 			t.Errorf("the batch was handed %v, want the cache's conf",
 				calls[0].cc)
 		}
+	})
+
+	// The batch is every listed migration, and the step takes the cache's
+	// conf for the capacity keys its releases maintain. With no slice left,
+	// a derivation that skipped the migrations would run D3 instead.
+	t.Run("repairs empty, a migration listed", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		h.latch()
+		h.state.Conf.CntlrIdList = nil
+		h.state.Conf.SliceIdList = nil
+		h.listMigrations()
+		h.rops.drainMigrCnt = 2
+		h.pass()
+		calls := h.wantOps("drain_migrations")
+		if !proto.Equal(calls[0].cc, reactClusterConf()) {
+			t.Errorf("the batch was handed %v, want the cache's conf",
+				calls[0].cc)
+		}
+	})
+
+	t.Run("a migration and a slice", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		h.latch()
+		h.state.Conf.CntlrIdList = nil
+		h.listMigrations()
+		h.rops.drainMigrCnt = 2
+		h.pass()
+		h.wantOps("drain_migrations")
 	})
 
 	t.Run("slices remain", func(t *testing.T) {
@@ -303,28 +352,28 @@ func TestDrainStepRecordsProgress(t *testing.T) {
 	}
 }
 
-// TestDrainSpd15StepRecords pins the records of the two SPD15 phases
+// drainBatchRow is one batch phase of the drain for wantBatchRecords: how
+// the fixture is listed, the phase, the record's batch attribute and its
+// value, and its count attribute, which the fake answers 2 for.
+type drainBatchRow struct {
+	name    string
+	prepare func(h *reactHarness)
+	phase   string
+	batch   string
+	batchOf any
+	cnt     string
+}
+
+// wantBatchRecords pins the records of batch phases of the drain
 // (dnv-worker.md, Log records): a batch whose call succeeded logs
 // `sp drain step` with its own phase, the batch it was handed and how many
 // records it removed; a batch whose call failed logs `sp drain failed` with
 // the same phase and batch, the refusal's reason and the error, and no step
 // record. Each row runs through the pass and through the wake-up.
-func TestDrainSpd15StepRecords(t *testing.T) {
+func wantBatchRecords(t *testing.T, rows []drainBatchRow) {
+	t.Helper()
 	refusal := &model.ErrPrecondition{Op: "DrainSp", Reason: "group not found"}
-	for _, tc := range []struct {
-		name    string
-		prepare func(h *reactHarness)
-		phase   string
-		batch   string
-		batchOf any
-		cnt     string
-	}{
-		{"repairs", func(h *reactHarness) {
-			h.listRepairs()
-			h.rops.drainRepCnt = 2
-		}, drainPhaseRepairs, "rep_names",
-			[]any{reactRepA, reactRepB}, "rep_cnt"},
-	} {
+	for _, tc := range rows {
 		for _, via := range drainPaths {
 			t.Run(tc.name+"/"+via.name+"/step", func(t *testing.T) {
 				h := newReactHarness(t, reactFixture(t))
@@ -383,6 +432,26 @@ func TestDrainSpd15StepRecords(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestDrainSpd15StepRecords pins the records of the SPD15 phase through
+// wantBatchRecords: the repairs of the first listed one's slice.
+func TestDrainSpd15StepRecords(t *testing.T) {
+	wantBatchRecords(t, []drainBatchRow{{"repairs", func(h *reactHarness) {
+		h.listRepairs()
+		h.rops.drainRepCnt = 2
+	}, drainPhaseRepairs, "rep_names",
+		[]any{reactRepA, reactRepB}, "rep_cnt"}})
+}
+
+// TestDrainMigrationStepRecords pins the records of the SPD16 phase through
+// wantBatchRecords: the batch is every listed migration, in list order.
+func TestDrainMigrationStepRecords(t *testing.T) {
+	wantBatchRecords(t, []drainBatchRow{{"migrations", func(h *reactHarness) {
+		h.listMigrations()
+		h.rops.drainMigrCnt = 2
+	}, drainPhaseMigrations, "migr_names",
+		[]any{reactMigrA, reactMigrB}, "migr_cnt"}})
 }
 
 // TestDrainArmsItsOwnTick is SPD6's self-tick: a step whose call succeeded and
@@ -464,6 +533,16 @@ func TestDrainStepArmsOnlyOnProgress(t *testing.T) {
 			h.state.Conf.CntlrIdList = nil
 			h.listRepairs()
 			h.rops.drainRepCnt = 0
+		}, false},
+		{"a migration batch removed migrations", func(h *reactHarness) {
+			h.state.Conf.CntlrIdList = nil
+			h.listMigrations()
+			h.rops.drainMigrCnt = 2
+		}, true},
+		{"a migration batch removed nothing", func(h *reactHarness) {
+			h.state.Conf.CntlrIdList = nil
+			h.listMigrations()
+			h.rops.drainMigrCnt = 0
 		}, false},
 		{"D2 removed groups", func(h *reactHarness) {
 			h.state.Conf.CntlrIdList = nil

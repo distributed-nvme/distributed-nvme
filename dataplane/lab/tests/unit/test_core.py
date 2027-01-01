@@ -279,7 +279,8 @@ class Rpc(unittest.TestCase):
         self.assertFalse(rpc.is_not_found(dnv_rpc.RpcError(-32602, 'Invalid parameters')))
 
     def test_read_methods_are_reads(self):
-        for m in rpc.READ_METHODS:
+        # dnv_tgt_probe_bdev reads one block of a bdev and changes nothing
+        for m in rpc.READ_METHODS - {'dnv_tgt_probe_bdev'}:
             self.assertTrue(m.endswith(('_get', 'get_bdevs', 'get_iostat', 'get_controllers',
                                         'get_lvstores', 'get_lvols', 'used_clusters',
                                         'allocated_clusters', 'get_subsystems',
@@ -553,7 +554,7 @@ class WorldClose(unittest.TestCase):
 
 def tgt_info(**kw):
     """A dnv_tgt_get_info answer of a newly started dnv_tgt, with kw over it."""
-    out = {'version': 'unknown', 'api_version': 1, 'spdk_version': 'SPDK v26.09',
+    out = {'version': 'unknown', 'api_version': 2, 'spdk_version': 'SPDK v26.09',
            'instance': str(uuid.uuid4()), 'pid': 4242, 'start_time': 1765000000}
     out.update(kw)
     return out
@@ -574,24 +575,42 @@ class WorldTgtInfo(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_client_sends_no_params(self):
-        with mock.patch.object(dnv_rpc.Client, 'call', return_value={'api_version': 1}) as m:
+        with mock.patch.object(dnv_rpc.Client, 'call', return_value={'api_version': 2}) as m:
             self.assertEqual(dnv_rpc.Client('/nonexistent/x.sock').dnv_tgt_get_info(),
-                             {'api_version': 1})
+                             {'api_version': 2})
         m.assert_called_once_with('dnv_tgt_get_info')
         self.assertIn('dnv_tgt_get_info', rpc.READ_METHODS)
         c = rpc.RecordingClient('/nonexistent/x.sock', 'dn1')
         with mock.patch.object(dnv_rpc.Client, 'call', return_value=tgt_info()):
             with c.reads_only():
-                self.assertEqual(c.dnv_tgt_get_info()['api_version'], 1)
+                self.assertEqual(c.dnv_tgt_get_info()['api_version'], 2)
+
+    def test_probe_sends_the_given_params(self):
+        answer = {'ok': True, 'write_cache': True}
+        with mock.patch.object(dnv_rpc.Client, 'call', return_value=answer) as m:
+            client = dnv_rpc.Client('/nonexistent/x.sock')
+            self.assertEqual(client.dnv_tgt_probe_bdev('d0'), answer)
+            client.dnv_tgt_probe_bdev('d0', offset_blocks=0, timeout_ms=500)
+        self.assertEqual(m.call_args_list,
+                         [mock.call('dnv_tgt_probe_bdev', {'name': 'd0'}),
+                          mock.call('dnv_tgt_probe_bdev',
+                                    {'name': 'd0', 'offset_blocks': 0, 'timeout_ms': 500})])
+        # A read: allowed in a client's read-only mode
+        c = rpc.RecordingClient('/nonexistent/x.sock', 'dn1')
+        with mock.patch.object(dnv_rpc.Client, 'call', return_value=answer):
+            with c.reads_only():
+                self.assertEqual(c.dnv_tgt_probe_bdev('d0'), answer)
 
     def test_problems(self):
         from dnvlab import world
         ok = tgt_info()
         self.assertEqual(world.tgt_info_problems(ok), [])
         self.assertEqual(world.tgt_info_problems(ok, tgt_info()), [])
-        self.assertEqual(world.tgt_info_problems(tgt_info(api_version=2)),
-                         ['api_version 2, want 1'])
-        for v in (None, True, '1', 1.0):
+        self.assertEqual(world.tgt_info_problems(tgt_info(api_version=3)),
+                         ['api_version 3, want 2'])
+        self.assertEqual(world.tgt_info_problems(tgt_info(api_version=1)),
+                         ['api_version 1, want 2'])
+        for v in (None, True, '2', 2.0):
             self.assertEqual(len(world.tgt_info_problems(tgt_info(api_version=v))), 1, v)
         u = 'c0ffee00-1234-4abc-8def-0123456789ab'
         self.assertEqual(world.tgt_info_problems(tgt_info(instance=u)), [])
@@ -647,8 +666,8 @@ class WorldTgtInfo(unittest.TestCase):
                 self.start(w, 'cn_a', dict(again))
             self.assertIn('cn_a: dnv_tgt_get_info: instance', str(cm.exception))
             with self.assertRaises(common.TestFail) as cm:
-                self.start(w, 'dn1', tgt_info(api_version=2))
-            self.assertIn('dn1: dnv_tgt_get_info: api_version 2, want 1', str(cm.exception))
+                self.start(w, 'dn1', tgt_info(api_version=3))
+            self.assertIn('dn1: dnv_tgt_get_info: api_version 3, want 2', str(cm.exception))
             self.assertNotIn('dn1', w.tgt_info)
             with self.assertRaises(common.TestFail) as cm:
                 self.start(w, 'dn2', tgt_info(instance='dn2'))

@@ -242,6 +242,8 @@ func (a *Agent) readAnswerLocked(
 		ans.code, ans.details = a.forcedCodeLocked(key), detailsForcedCode
 	case a.readLeft[key] != 0:
 		ans.code, ans.details = common.ReplyCodeLeftover, detailsReadLeftover
+	case a.rebuildDue[key]:
+		ans.code, ans.details = common.ReplyCodeLeftover, detailsRebuildDue
 	}
 	a.readingKey = key
 	ans.info = info()
@@ -328,6 +330,8 @@ func (a *Agent) startingErrLocked(keys ...string) error {
 const (
 	detailsForcedCode = "behavior.json reply_code"
 	detailsLeftover   = "behavior.json leftover_rounds"
+	detailsRebuildDue = "the data plane restarted: a new converge builds " +
+		"again what its last converge built"
 	// detailsReadLeftover is the details of a read that names the read
 	// leftover.
 	detailsReadLeftover = "behavior.json read_leftover"
@@ -438,6 +442,9 @@ func (a *Agent) infoCodeLocked(key string) (uint32, string) {
 	if a.leftoverLocked(key) {
 		return common.ReplyCodeLeftover, detailsLeftover
 	}
+	if a.rebuildDue[key] {
+		return common.ReplyCodeLeftover, detailsRebuildDue
+	}
 	return 0, ""
 }
 
@@ -545,6 +552,11 @@ func (a *Agent) checkGateLocked(key string) checkResult {
 		if a.leftRounds[key] == 0 {
 			delete(a.leftRounds, key)
 		}
+		return result
+	}
+	if a.rebuildDue[key] {
+		result.code = common.ReplyCodeLeftover
+		result.details = detailsRebuildDue
 	}
 	return result
 }
@@ -1162,6 +1174,9 @@ func (a *Agent) SyncupCntlr(
 			Revision:   a.syncupRevisionLocked(key, code),
 		}, nil
 	}
+	// The converge of an accepted request builds again what a restart of
+	// the data plane took.
+	delete(a.rebuildDue, key)
 	info := a.cntlrInfoLocked(key)
 	stamp, saveTime := a.syncupStampLocked(
 		ctx, key, code, details, info, apply)
@@ -1276,10 +1291,12 @@ func (a *Agent) GetCntlrInfo(
 // Has-data bitmap math); a cluster_cnt of zero reads to the end of the
 // part, the volume's size over the slice count in the pool's store
 // clusters. No cluster holds data unless the thin_bms lever's Allocated
-// names it. A read is refused, FAILED_PRECONDITION,
-// unless the cntlr serves as the primary and every namespace of the volume
-// is parked and drained, or when the lever's Refusal says so; an unknown
-// cntlr, volume or slice is NOT_FOUND and a window past the part
+// names it. A read is refused, FAILED_PRECONDITION, as the cn agent's
+// volumeQuiet refuses it, unless the cntlr serves as the primary, every
+// namespace of the volume is parked and drained, and no clone of the
+// request copies into the volume (none names it its destination, or its
+// clones lever says Detached), or when the lever's Refusal says so; an
+// unknown cntlr, volume or slice is NOT_FOUND and a window past the part
 // INVALID_ARGUMENT. The cn's hang lever holds the call and the Starting
 // lever of the cn or the cntlr fails it Unavailable (dnagent.md SH33).
 func (a *Agent) GetThinDeviceBm(
@@ -1343,6 +1360,16 @@ func (a *Agent) thinDeviceBmLocked(
 			return nil, status.Errorf(codes.FailedPrecondition,
 				"namespace %d (index %d) of thin device %d is not parked "+
 					"and drained", nsId, ns.GetNsIdx(), td.GetTdId())
+		}
+	}
+	for _, clone := range r.req.GetCloneList() {
+		if clone.GetDstTdId() != td.GetTdId() {
+			continue
+		}
+		if r.ob == nil || !r.ob.Clones[clone.GetCloneId()].Detached {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"thin device %d: clone %d still copies into the volume",
+				td.GetTdId(), clone.GetCloneId())
 		}
 	}
 	var lever ThinBmLever
@@ -1493,12 +1520,29 @@ func storedCntlrOf(
 	}
 }
 
-// nsParkedOf is the cn agent's effective-park rule, which a fake cannot
-// import: a namespace is parked iff its flag says so or an auto_suspend
-// transfer names it, unless an auto_resume clone fills its volume.
+// nsParkedOf is the park by the records alone, the rule of the cn agent's
+// GetCnStore parked list (agent/cnagent nsParked), which a fake cannot
+// import, and so of the fake's GetCnStore: a namespace is parked iff its
+// flag says so or an auto_suspend transfer names it, unless an auto_resume
+// clone that is not deleting fills its volume, parented or not. A deleting
+// clone, which the request carries until its record goes (dnv-worker.md
+// CLD5, CLD14), unparks nothing: its latch cleared the destination's
+// suspended flags already. The fake's readings park by the cn agent's pass
+// rule (cntlrReading.parkedNs, cnagent.md CN41), which parks more: an
+// auto_resume clone whose copy has not started unparks nothing there.
 func nsParkedOf(req *pb.SyncupCntlrRequest, ns *pb.Namespace) bool {
+	return nsParkedBy(req, ns, nil)
+}
+
+// nsParkedBy is nsParkedOf where an auto_resume clone that is not deleting
+// unparks its destination only when unparks says so; nil unparks every such
+// clone.
+func nsParkedBy(req *pb.SyncupCntlrRequest, ns *pb.Namespace,
+	unparks func(*pb.Clone) bool) bool {
 	for _, clone := range req.GetCloneList() {
-		if clone.GetAutoResume() && clone.GetDstTdId() == ns.GetTdId() {
+		if clone.GetAutoResume() && !clone.GetDeleting() &&
+			clone.GetDstTdId() == ns.GetTdId() &&
+			(unparks == nil || unparks(clone)) {
 			return false
 		}
 	}

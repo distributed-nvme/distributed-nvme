@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"os"
 	"path"
 	"slices"
 	"sort"
@@ -30,6 +31,9 @@ type tree struct {
 	// devNos are the block devices by path, with their numbers; a file of
 	// files that is not among them is no block device.
 	devNos map[string]string
+	// binds are the answers of a TCP bind by address: nil for an address
+	// the machine holds; an address not named is one it does not hold.
+	binds map[string]error
 
 	reads    []string
 	commands []string
@@ -48,7 +52,7 @@ type cmdAnswer struct {
 func newTree() *tree {
 	return &tree{files: map[string]string{}, dirs: map[string]bool{},
 		errs: map[string]error{}, cmds: map[string]cmdAnswer{},
-		devNos:  map[string]string{},
+		devNos: map[string]string{}, binds: map[string]error{},
 		written: map[string]string{}, modes: map[string]string{}}
 }
 
@@ -214,6 +218,16 @@ func (t *tree) osClient() *common.FakeOsClient {
 					Err: syscall.ENOTBLK}
 			}
 			return "", notThere(path)
+		},
+		BindTcpFn: func(_ context.Context, host string) error {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.reads = append(t.reads, "bind "+host)
+			if err, ok := t.binds[host]; ok {
+				return err
+			}
+			return fmt.Errorf("bind tcp %s: %w", host,
+				os.NewSyscallError("bind", syscall.EADDRNOTAVAIL))
 		},
 		ReadMtimeFn: func(_ context.Context, path string) (time.Time,
 			error) {

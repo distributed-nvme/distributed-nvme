@@ -114,3 +114,10 @@ Read on 2026-12-16 from a shallow clone of `https://github.com/spdk/spdk.git`, m
   clone whose channel to the source cannot be made waits inside the lvol bdev, retried every
   10 ms, and does not fail up to the destination's gate, which holds a failed read for the pool's
   `hold_ms` ([lab/README.md](../../lab/README.md), `lab.clone_source`).
+- **One dead path of several:** a clone's source is one multipath bdev with a path per cntlr of
+  the source pool, and a new channel is refused while one path cannot make its qpair, a disabled
+  path aside. The CN agent does not disable such a path: a `bdev_nvme_disable_controller` that
+  meets a failed reconnect's disconnect runs the controller's references down to 0 (draft 25). So
+  a thread that opens its first channel to the source while one path is down retries as above
+  until that path is back or the worker's request drops it (the repository's
+  `doc/llm/cnagent.md`, Known limits).

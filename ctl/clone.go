@@ -160,8 +160,10 @@ func cloneCreateCmd() *cobra.Command {
 // gateway must PROVE from the primary cntlr's report that the clone is
 // detached from its source before it tears the clone down, and an
 // unreachable agent is a refusal rather than a pass; with it that proof is
-// skipped, which is how a clone whose source has already gone away is
-// abandoned: the volume loses every cluster not copied yet.
+// skipped, which is how a copy is abandoned: the primary detaches the volume
+// from its source without the final check, so the volume keeps the clusters
+// copied and reads zeros in the others, and the clone's record goes once the
+// primary has detached the volume.
 func cloneDeleteCmd() *cobra.Command {
 	cmd := leaf("delete", "delete a clone (DeleteClone)",
 		func() (job, error) {
@@ -186,7 +188,9 @@ func cloneDeleteCmd() *cobra.Command {
 	flags.String("name", "", "clone_name")
 	flags.Bool("force", false,
 		"force — skip the \"detached\" proof on the primary; the volume "+
-			"loses every cluster not copied yet")
+			"keeps the clusters copied and reads zeros in the others, and "+
+			"the clone's record goes once the primary has detached the "+
+			"volume")
 	return cmd
 }
 

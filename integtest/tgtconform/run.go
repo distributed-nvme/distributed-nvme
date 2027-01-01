@@ -30,6 +30,19 @@ type Files interface {
 	Remove(role, path string) error
 }
 
+// Procs ends and starts the dnv_tgt of a role.
+type Procs interface {
+	// Restart ends the process of role, with SIGTERM and an exit status of 0
+	// wanted when clean is true, else with SIGKILL, and starts it again with
+	// the same role config, socket, core mask and memory; it returns once the
+	// new process serves its socket, or with why it does not.
+	Restart(ctx context.Context, role string, clean bool) error
+}
+
+// restartReady bounds the wait, after a restart, for the new process's
+// framework_wait_init to answer true.
+var restartReady = 90 * time.Second
+
 // osFiles makes the files on this machine, where both processes run.
 type osFiles struct{}
 
@@ -86,6 +99,11 @@ type Runner struct {
 	// or fail the script, and their pass is reported as a stale gap, which
 	// fails it.
 	Gaps map[string]string
+	// Procs restarts a role's process for a restart step; nil skips every
+	// script that holds one. The targets' clients are kept: a connection the
+	// end of a process breaks is closed and never used again, and the next
+	// call opens a new one.
+	Procs Procs
 }
 
 // Summary counts a run's outcome.
@@ -143,6 +161,9 @@ func (r *Runner) skip(s *Script) string {
 	}
 	if s.Setup.Peer && r.Targets[roleDN] == nil {
 		return "no dn-role process given for the peer"
+	}
+	if r.Procs == nil && s.hasRestart() {
+		return "needs a restart, which this run cannot make"
 	}
 	return ""
 }
@@ -209,18 +230,18 @@ func (r *Runner) RunScript(ctx context.Context, s *Script) (res scriptResult) {
 		case why == "" && isGap:
 			res.failedSteps++
 			fmt.Fprintf(r.Out, "FAIL %s %s %s: passes, but is listed as a known gap (%s)\n",
-				id, r.roleOf(s, st.On), label(st), gap)
+				id, stepRole(s, st), label(st), gap)
 			res.ok = false
 		case why == "":
-			fmt.Fprintf(r.Out, "ok   %s %s %s%s\n", id, r.roleOf(s, st.On), label(st), note(st))
+			fmt.Fprintf(r.Out, "ok   %s %s %s%s\n", id, stepRole(s, st), label(st), note(st))
 		case isGap:
 			res.gaps++
-			fmt.Fprintf(r.Out, "GAP  %s %s %s: %s [known: %s]\n", id, r.roleOf(s, st.On), label(st),
+			fmt.Fprintf(r.Out, "GAP  %s %s %s: %s [known: %s]\n", id, stepRole(s, st), label(st),
 				why, gap)
 		default:
 			res.failedSteps++
 			res.ok = false
-			fmt.Fprintf(r.Out, "FAIL %s %s %s%s: %s\n", id, r.roleOf(s, st.On), label(st), note(st), why)
+			fmt.Fprintf(r.Out, "FAIL %s %s %s%s: %s\n", id, stepRole(s, st), label(st), note(st), why)
 		}
 		if why != "" && !isGap {
 			break
@@ -281,8 +302,24 @@ func (r *Runner) roleOf(s *Script, on string) string {
 	return on
 }
 
+// stepRole is the role of the process a step goes to: the one it restarts,
+// the one it names, or the script's.
+func stepRole(s *Script, st *Step) string {
+	switch {
+	case st.Restart != "":
+		return st.Restart
+	case st.On != "":
+		return st.On
+	}
+	return s.Role
+}
+
 func label(st *Step) string {
 	switch {
+	case st.Restart != "" && st.Clean:
+		return "restart " + st.Restart + " term"
+	case st.Restart != "":
+		return "restart " + st.Restart + " kill"
 	case st.Join != "":
 		return "join " + st.Join
 	case st.Method == "":
@@ -310,6 +347,9 @@ func note(st *Step) string {
 // why not. bg holds the background calls not yet joined.
 func (r *Runner) runStep(ctx context.Context, s *Script, st *Step, vars map[string]json.RawMessage,
 	bg map[string]chan answer) string {
+	if st.Restart != "" {
+		return r.restart(ctx, st)
+	}
 	if st.Method == "" && st.Join == "" {
 		sleep(ctx, time.Duration(st.SleepMs)*time.Millisecond)
 		return ""
@@ -367,7 +407,13 @@ func (r *Runner) runStep(ctx context.Context, s *Script, st *Step, vars map[stri
 	}
 	deadline := time.Now().Add(time.Duration(st.WaitMs) * time.Millisecond)
 	for {
+		start := time.Now()
 		raw, callErr := target.CallRaw(ctx, st.Method, rawParams(params))
+		took := time.Since(start)
+		if bound := time.Duration(st.WithinMs) * time.Millisecond; bound > 0 && took > bound {
+			return fmt.Sprintf("answered after %d ms, want within %d ms", took.Milliseconds(),
+				st.WithinMs)
+		}
 		why, result := judge(raw, callErr, pattern, errWant)
 		if why == "" {
 			return save(result)
@@ -379,6 +425,38 @@ func (r *Runner) runStep(ctx context.Context, s *Script, st *Step, vars map[stri
 			return why
 		}
 		sleep(ctx, pollInterval)
+	}
+}
+
+// restart runs a restart step: the role's process ends and starts through
+// Procs, then the new process's framework_wait_init is asked until it answers
+// true, for restartReady at most. It returns "" once it does, else why not.
+func (r *Runner) restart(ctx context.Context, st *Step) string {
+	if r.Procs == nil {
+		return "no way to restart a process in this run"
+	}
+	if err := r.Procs.Restart(ctx, st.Restart, st.Clean); err != nil {
+		return "restart: " + err.Error()
+	}
+	target := r.Targets[st.Restart]
+	wctx, cancel := context.WithTimeout(ctx, restartReady)
+	defer cancel()
+	why := "no answer"
+	for {
+		raw, err := target.CallRaw(wctx, tgt.MethodFrameworkWaitInit, nil)
+		if err == nil && strings.TrimSpace(string(raw)) == "true" {
+			return ""
+		}
+		if wctx.Err() != nil {
+			return fmt.Sprintf("%s after the restart: %s (still after %s)", tgt.MethodFrameworkWaitInit,
+				why, restartReady)
+		}
+		if err != nil {
+			why = err.Error()
+		} else {
+			why = "answered " + string(raw)
+		}
+		sleep(wctx, pollInterval)
 	}
 }
 

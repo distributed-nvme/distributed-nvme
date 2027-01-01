@@ -257,7 +257,7 @@ var leafFlags = map[string][]string{
 	"cluster get":          {"name"},
 	"cluster list":         {"count", "page-token"},
 	"cluster advance-ids":  {"name"},
-	"cluster get-capacity": {"name", "leg-cnt", "cntlr-cnt", "slice-cnt"},
+	"cluster get-capacity": {"name", "leg-cnt", "cntlr-cnt", "slice-cnt", "max-data-groups"},
 	"cluster get-status":   {"name", "count", "page-token", "json"},
 	// dn — trConfFlags("") expands to the four unprefixed transport flags.
 	"dn create": {"addr", "location", "disabled",
@@ -336,7 +336,7 @@ var leafFlags = map[string][]string{
 	// migr
 	"migr create": {"name", "src-side", "dn-black", "dn-white"},
 	"migr finish": {"name"},
-	"migr cancel": {"name"},
+	"migr cancel": {"name", "force"},
 	"migr get":    {"name"},
 	// repair
 	"repair create": {"name", "grp", "bad-legs", "dn-black", "dn-white"},

@@ -139,7 +139,7 @@ func TestTbFenceWatchTearsDownADeposedPrimary(t *testing.T) {
 		}
 	}
 	w.fake.ResetCalls()
-	w.s.fenceRound(w.ctx)
+	w.runFenceRound()
 	muts := w.mutations()
 	freeze := lcIndex(muts, tgt.MethodDnvMirrorFreeze)
 	ana := lcIndex(muts, tgt.MethodNvmfSubsystemListenerSetAnaState)

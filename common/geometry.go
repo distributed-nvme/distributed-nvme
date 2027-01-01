@@ -63,6 +63,28 @@ const mdMaskHeader = 5
 // each growing md_size by less than the one before.
 const mdSizeRounds = 64
 
+// MaxStoreClusters is the most clusters a store counts: spdk_lvs_init, the
+// fork's store create, refuses a max_growable_size of more than UINT32_MAX
+// clusters with -EINVAL, its cluster counts being 32-bit.
+const MaxStoreClusters = math.MaxUint32
+
+// CheckStoreClusters refuses a max_growable_size whose clusters of
+// clusterSize bytes, rounded up, are more than MaxStoreClusters, as the
+// store's create refuses it; it is the one statement of that limit. A zero
+// clusterSize is refused too.
+func CheckStoreClusters(maxGrowableSize uint64, clusterSize uint64) error {
+	if clusterSize == 0 {
+		return fmt.Errorf("store cluster size is zero")
+	}
+	clusters := ceilDiv(maxGrowableSize, clusterSize)
+	if clusters > MaxStoreClusters {
+		return fmt.Errorf("max_growable_size %d is %d clusters of %d bytes, "+
+			"above the store's limit of %d", maxGrowableSize, clusters,
+			clusterSize, uint64(MaxStoreClusters))
+	}
+	return nil
+}
+
 // ceilDiv is ceil(a / b) on unsigned integers; b is never 0 at a call site.
 func ceilDiv(a uint64, b uint64) uint64 {
 	return a/b + min(a%b, 1)
@@ -330,9 +352,12 @@ func MdSizeFor(
 	for range mdSizeRounds {
 		reserve := ceilDiv(mdSize+maxDataGroups*dataSize, clusterSize)
 		atCreation := (mdSize + initialDataGroups*dataSize) / clusterSize
-		want := ceilDiv(ratio*reserve, 100)
-		need := roundUp(mulSat(MdAreaPages(want, atCreation, reserve, page),
-			page), a)
+		want := ceilDiv(mulSat(ratio, reserve), 100)
+		area := mulSat(MdAreaPages(want, atCreation, reserve, page), page)
+		if area > math.MaxUint64/4 {
+			break
+		}
+		need := roundUp(area, a)
 		if need <= mdSize {
 			return mdSize, nil
 		}
@@ -387,7 +412,10 @@ type SliceSizes struct {
 // NewSliceSizes computes every size of a slice whose data groups are
 // dataSize bytes each, from initialDataGroups data groups at creation up to
 // maxDataGroups, with ratio metadata pages per 100 clusters of the largest
-// store. An error is a size the stack refuses.
+// store. An error is a size the stack refuses, a store that would grow to
+// more clusters than it counts among them (CheckStoreClusters): the data
+// groups alone are checked first, so no sum below wraps, and the whole
+// max_growable_size once the metadata region is added.
 func NewSliceSizes(
 	dataSize uint64,
 	maxDataGroups uint64,
@@ -397,6 +425,10 @@ func NewSliceSizes(
 	regionSize uint64,
 	page uint64,
 ) (*SliceSizes, error) {
+	if err := CheckStoreClusters(mulSat(maxDataGroups, dataSize),
+		clusterSize); err != nil {
+		return nil, err
+	}
 	mdSize, err := MdSizeFor(dataSize, maxDataGroups, ratio,
 		initialDataGroups, clusterSize, regionSize, page)
 	if err != nil {
@@ -415,8 +447,11 @@ func NewSliceSizes(
 		MaxGrowableSize:   mdSize + maxDataGroups*dataSize,
 	}
 	z.ReserveClusters = ceilDiv(z.MaxGrowableSize, clusterSize)
+	if err := CheckStoreClusters(z.MaxGrowableSize, clusterSize); err != nil {
+		return nil, err
+	}
 	z.CreationClusters = z.StoreSize(initialDataGroups) / clusterSize
-	z.MdPagesWanted = ceilDiv(ratio*z.ReserveClusters, 100)
+	z.MdPagesWanted = ceilDiv(mulSat(ratio, z.ReserveClusters), 100)
 	if z.MdLen, err = MdLenFor(mdSize, z.CreationClusters, z.ReserveClusters,
 		clusterSize, page); err != nil {
 		return nil, err
@@ -619,4 +654,55 @@ func MdGroupExtCnt(
 		return 0, err
 	}
 	return ceilDiv(side, extentSize), nil
+}
+
+// SliceDataNeed is the most data space one slice's store can come to hold
+// for a pool's thin devices, in each of sliceCnt slices of a pool with store
+// clusters of clusterSize bytes: the sum over the devices of each one's
+// share of a slice, its size divided by the slice count rounded up, rounded
+// up to whole clusters, and the same share once more for each snapshot
+// volume, whose take leaves a hidden snapshot in each slice. tdSizes holds
+// every thin device's size; snapSizes holds the sizes of those that are
+// snapshot volumes, which each caller picks by the thin device's own origin.
+// It saturates at math.MaxUint64, and is 0 for no slice or a zero cluster
+// size. It is the covered rule's need, which the worker's auto-grow
+// (model.DataCovered) and the cn agent's hold on no-space share.
+func SliceDataNeed(tdSizes []uint64, snapSizes []uint64, sliceCnt uint64,
+	clusterSize uint64) uint64 {
+	if sliceCnt == 0 || clusterSize == 0 {
+		return 0
+	}
+	need := uint64(0)
+	for _, sizes := range [][]uint64{tdSizes, snapSizes} {
+		for _, size := range sizes {
+			need = addSat(need, mulSat(ceilDiv(ceilDiv(size, sliceCnt),
+				clusterSize), clusterSize))
+		}
+	}
+	return need
+}
+
+// GrowUncounted reports whether a store of storeDataBytes of data space does
+// not count its slice's newest data group yet, of groupDataSizes in order:
+// it holds no more than all the groups but the newest. Under two groups it
+// is false: a slice's first group is never pending. It is the pending rule,
+// which the worker's auto-grow (model.GrowUncounted) and the cn agent's
+// hold on no-space share.
+func GrowUncounted(groupDataSizes []uint64, storeDataBytes uint64) bool {
+	if len(groupDataSizes) < 2 {
+		return false
+	}
+	total := uint64(0)
+	for _, size := range groupDataSizes[:len(groupDataSizes)-1] {
+		total = addSat(total, size)
+	}
+	return storeDataBytes <= total
+}
+
+// addSat is a plus b, or math.MaxUint64 when the sum is past uint64.
+func addSat(a uint64, b uint64) uint64 {
+	if s := a + b; s >= a {
+		return s
+	}
+	return math.MaxUint64
 }

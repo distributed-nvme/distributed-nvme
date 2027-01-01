@@ -48,15 +48,16 @@ func fullShapeOpts() harnessOpts {
 		voteInterval: fullShapeVoteInterval,
 		graceTime:    fullShapeGraceTime,
 		tmo: &timeouts{
-			syncup:       10 * time.Second,
-			push:         10 * time.Second,
-			demotionHold: time.Second,
-			etcdOp:       2 * time.Second,
+			syncup:          10 * time.Second,
+			push:            10 * time.Second,
+			demotionHold:    time.Second,
+			handoverRelease: 3 * time.Second,
+			etcdOp:          2 * time.Second,
 		},
 	}
 }
 
-// skipFullShape skips a full-shape case under -short (plan decision 13).
+// skipFullShape skips a full-shape case under -short.
 func skipFullShape(t *testing.T) {
 	t.Helper()
 	if testing.Short() {
@@ -1057,8 +1058,9 @@ func (wp *widePool) assertCdcEntries(t *testing.T) {
 	}
 }
 
-// drainClones latches every clone as DeleteClone does (CLD4) and waits for
-// the worker's clone drain to remove each (CLD9): the clone records and
+// drainClones latches every clone as DeleteClone does (CLD4), has the
+// primary report each detached, which the drain waits for (CLD14), and waits
+// for the worker's clone drain to remove each (CLD9): the clone records and
 // names go, and no disk node's ledger moves, as a clone charges no node.
 func (wp *widePool) drainClones(t *testing.T) {
 	t.Helper()
@@ -1071,6 +1073,16 @@ func (wp *widePool) drainClones(t *testing.T) {
 		if _, err := plant.SetCloneDeleting(ctx, wp.h.cli, wp.cl, wp.sp.Ref, clone.Name); err != nil {
 			t.Fatalf("latch %s: %v", clone.Name, err)
 		}
+	}
+	detached := make(map[uint64]agentfake.CloneLever, len(wp.clones))
+	for _, clone := range wp.clones {
+		detached[clone.Id] = agentfake.CloneLever{Detached: true}
+	}
+	primary, primaryKey := wp.cntlrAgent(t, wp.primary(t))
+	if err := primary.Update(primaryKey, func(o *agentfake.Object) {
+		o.Clones = detached
+	}); err != nil {
+		t.Fatalf("report the clones detached: %v", err)
 	}
 	fullShapeWait(t, 60*time.Second, "every clone drained", func() (bool, string) {
 		if n := len(wp.load(t).Conf.GetCloneNameList()); n != 0 {

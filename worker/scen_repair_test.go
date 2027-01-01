@@ -150,7 +150,8 @@ func TestScenOperatorRepairToFinish(t *testing.T) {
 	c.setSlotLever(t, stdDataGrpId, rep.LegId,
 		pb.MirrorSlotState_MIRROR_SLOT_STATE_HEALTHY)
 	if _, err := model.FinishRepair(ctx, h.cli, c.cl.Id, stdSpShard,
-		stdSpId, c.sp.Ref.Name, 0, stdRepName, c.cl.Conf); err != nil {
+		stdSpId, c.sp.Ref.Name, 0, stdRepName, rep.Id,
+		c.cl.Conf); err != nil {
 		t.Fatalf("FinishRepair: %v", err)
 	}
 	c.waitConverged(t)
@@ -230,20 +231,22 @@ func requestMark(req *pb.SyncupCntlrRequest, grpId uint64) *pb.ForcedStart {
 // start through a whole worker: the mark the gateway's operation writes, at
 // the pool's new term, reaches every cntlr in its group's slice at the
 // mark's revision (RW14); while the primary's mirror of the group reads not
-// started with force the mark stands, and leg repair holds the group's due
-// leg with grp_forced_start, creating no repair, though the group's row
-// reads OK, the hold coming before the healthy-leg test (AR8); once the
-// primary reports the mirror started with force at the mark's term, in a
-// report of an observation after the mark's revision, the pool bumped in
-// between, the mark is cleared (AR13), the op handed the mark's own
-// revision, whose bump hands every cntlr the group without it, and leg
-// repair then creates its repair of the due leg.
+// started with force, so that the primary reports no forced term of the
+// group, the mark stands, and leg repair holds the group's due leg with
+// grp_forced_start, creating no repair, though the group's row reads OK, the
+// hold coming before the healthy-leg test (AR8); once the primary reports
+// that it force-started the group at the mark's term
+// (grp_id_to_forced_term), in a report of an observation after the mark's
+// revision, the pool bumped in between, the mark is cleared (AR13), the op
+// handed the mark's own revision, whose bump hands every cntlr the group
+// without it, and leg repair then creates its repair of the due leg.
 func TestScenForcedStartHoldsLegRepairUntilItsClear(t *testing.T) {
 	t.Parallel()
 	h := newWorkerHarness(t, harnessOpts{})
 	c := h.plantScen(t, repairShape)
 	agent, key := c.cntlrAgent(t, 1)
-	// The primary's mirror reads not started with force, so a mark stands.
+	// The primary's mirror reads not started with force, so the primary
+	// reports no forced term of the group and a mark stands.
 	notForced := false
 	setLever(t, agent, key, func(o *agentfake.Object) {
 		o.Mirrors = map[uint64]agentfake.MirrorLever{
@@ -315,8 +318,9 @@ func TestScenForcedStartHoldsLegRepairUntilItsClear(t *testing.T) {
 				"the primary at revision %d", req.GetRevision())
 		})
 
-	// The primary reports the mirror started with force at the mark's
-	// term: the mark is cleared, and leg 6 gets its repair.
+	// The primary's mirror reads started with force at the mark's term, so
+	// the primary reports the group force-started at that term: the mark is
+	// cleared, and leg 6 gets its repair.
 	setLever(t, agent, key, func(o *agentfake.Object) { o.Mirrors = nil })
 	cleared := h.waitRecord(t, 20*time.Second, w, msgForcedStartCleared,
 		and(numIs("grp_id", stdDataGrpId), numIs("leg_id", 7)))
@@ -329,6 +333,12 @@ func TestScenForcedStartHoldsLegRepairUntilItsClear(t *testing.T) {
 	}
 	if mark := c.dataGrp(t).GetForcedStart(); mark != nil {
 		t.Fatalf("the mark %v outlived its clear", mark)
+	}
+	// The clear's write records the group's forced term, the floor of its
+	// later ordinary starts.
+	if got := c.dataGrp(t).GetForcedTerm(); got != revision {
+		t.Fatalf("the group's forced_term is %d after the clear, want the "+
+			"mark's %d", got, revision)
 	}
 	h.waitCreated(t, w, 6)
 	h.waitUntil(t, 20*time.Second, "every cntlr carries the group with no "+
@@ -465,4 +475,110 @@ func TestScenAddRefusalIsLogged(t *testing.T) {
 			return rec.str("rep_name") == stdRepName &&
 				rec.str("stage") == pb.RepStage_REP_STAGE_STARTED.String()
 		})
+}
+
+// dropSlotLever has the primary's mirror of group grpId hold the leg legId
+// in no slot, as a mirror that dropped the leg.
+func (c *stdCluster) dropSlotLever(t *testing.T, grpId, legId uint64) {
+	t.Helper()
+	agent, key := c.cntlrAgent(t, c.primary(t))
+	setLever(t, agent, key, func(o *agentfake.Object) {
+		if o.Mirrors == nil {
+			o.Mirrors = make(map[uint64]agentfake.MirrorLever)
+		}
+		lever := o.Mirrors[grpId]
+		if lever.Slots == nil {
+			lever.Slots = make(map[uint64]agentfake.SlotLever)
+		}
+		lever.Slots[legId] = agentfake.SlotLever{Absent: true}
+		o.Mirrors[grpId] = lever
+	})
+}
+
+// TestScenStartedRepairWhoseNewLegDiesIsMadeAgain pins AR8's try-to-abort of
+// a STARTED worker's repair end to end: the copy onto the new leg runs, the
+// repair STARTED, and the new leg's disk node dies, so the primary's mirror
+// drops the new leg, keeps the bad one, and says the repair neither started
+// nor whole, while the new leg's side carries a health epoch. Past
+// side_unhealthy the worker tries to abort the repair (new_leg_unhealthy);
+// the primary confirms, the stage moves to ABORTED, and the drive step
+// cancels it, joined to the group's next create, whose scan avoids the dead
+// disk node; that repair runs to its finish on the third disk node, with no
+// operator's call.
+func TestScenStartedRepairWhoseNewLegDiesIsMadeAgain(t *testing.T) {
+	t.Parallel()
+	h := newWorkerHarness(t, harnessOpts{})
+	c := h.plantScen(t, repairShape)
+	w := h.startWorker(t, "w1")
+	h.waitOwnsAll(t, w)
+	c.waitConverged(t)
+
+	c.failLeg(t, 6)
+	created := h.waitCreated(t, w, 6)
+	repName := created.str("rep_name")
+	newLeg := created.num("new_leg_id")
+	deadDn := repairDnOf(created)
+	if deadDn == 0 {
+		t.Fatalf("the new leg went to %s, want dn 3 or dn 4",
+			created.str("addr_port"))
+	}
+	h.waitRecord(t, 20*time.Second, w, msgRepairStageMoved,
+		func(rec logRecord) bool {
+			return rec.str("rep_name") == repName &&
+				rec.str("stage") == pb.RepStage_REP_STAGE_STARTED.String()
+		})
+
+	// The new leg's disk node dies while its copy runs.
+	c.dropSlotLever(t, stdDataGrpId, newLeg)
+	dn := c.dnAgent(deadDn)
+	dn.Stop()
+	defer func() {
+		if err := dn.Start(agentfake.KeepStore); err != nil {
+			t.Errorf("restart dn %d: %v", deadDn, err)
+		}
+	}()
+	aborted := h.waitRecord(t, 30*time.Second, w, msgReactionApplied,
+		func(rec logRecord) bool {
+			return rec.str("kind") == reactionRepairAbort &&
+				rec.str("rep_name") == repName
+		})
+	if aborted.str("trigger") != triggerNewLegUnhealthy ||
+		aborted.num("leg_id") != newLeg {
+		t.Fatalf("the try-to-abort %v, want trigger %s on leg %d",
+			aborted.attrs, triggerNewLegUnhealthy, newLeg)
+	}
+	c.cancelByVerdict(t, w, repName)
+	cancelled := h.waitRecord(t, 5*time.Second, w, msgReactionApplied,
+		func(rec logRecord) bool {
+			return rec.str("kind") == reactionRepairCancel &&
+				rec.str("rep_name") == repName
+		})
+	avoided, _ := cancelled.attrs["avoided_addr_ports"].Any().([]string)
+	if !slices.Contains(avoided, stdDnAddr(deadDn)) {
+		t.Fatalf("the cancel %v avoided no dn %d: not joined to the next "+
+			"create", cancelled.attrs, deadDn)
+	}
+
+	second := h.waitRecord(t, 20*time.Second, w, msgReactionApplied,
+		func(rec logRecord) bool {
+			return rec.str("kind") == reactionRepairCreate &&
+				rec.str("rep_name") != repName
+		})
+	if got := repairDnOf(second); got == 0 || got == deadDn {
+		t.Fatalf("the second create %v, want the disk node outside the "+
+			"group other than dn %d", second.attrs, deadDn)
+	}
+	c.finishByVerdict(t, w, second.str("rep_name"))
+	if got := legIds(c.dataGrp(t).GetLegList()); !slices.Contains(got,
+		second.num("new_leg_id")) || slices.Contains(got, 6) {
+		t.Fatalf("the data group holds legs %v, want %d in place of 6", got,
+			second.num("new_leg_id"))
+	}
+	if n := h.creates(w); n != 2 {
+		t.Errorf("%d repairs created, want 2", n)
+	}
+	if n := h.countRecs(w, msgReactionApplied,
+		reactionIs(reactionRepairAbort, "")); n != 1 {
+		t.Errorf("%d try-to-aborts, want 1", n)
+	}
 }

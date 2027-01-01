@@ -11,7 +11,7 @@ import (
 	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
-// The sp drain (dnv-worker.md, The sp drain): the four worker-side ops
+// The sp drain (dnv-worker.md, The sp drain): the worker-side ops
 // that tear a LATCHED storage pool down in bounded steps.
 //
 // DeleteStoragePool commits `deleting = true` plus one SpRev bump and returns
@@ -29,13 +29,17 @@ import (
 //	D1  DrainSpCntlrs       every cntlr, in one STM, BEFORE any slice work
 //	    DrainSpRepairs      one batch of up to MaxDelRepPerTxn repairs of one
 //	                        slice
+//	    DrainSpMigrations   one batch of every listed migration, at most
+//	                        MaxMigrCntPerSp
 //	D2  DrainSpSlice        one batch of up to MaxDelGrpPerTxn groups of one
 //	                        slice
 //	D3  FinishSpDelete      sp_conf, sp_id_to_name, sp_rev and the shard bucket
 //
-// The repairs go before the slices because a side is given back by its
-// group's ext_cnt, which is gone once D2 pops the group. A deletable pool
-// holds no migration (DeleteStoragePool refuses one), so none is drained.
+// The repairs and the migrations go before the slices because each gives
+// its new leg's side back by its group's ext_cnt, which is gone once D2
+// pops the group. DeleteStoragePool latches a pool whatever migrations it
+// holds, so a migration a mirror that cannot run would keep COPYING for
+// ever still leaves with its pool.
 //
 // Cntlrs go first deliberately, inverting the naive slices-first order (SPD9):
 // every cntlr stacks the WHOLE SP on its CN and the coordinator keeps syncing
@@ -49,13 +53,14 @@ import (
 // outrun physical teardown; the DN orphan sweep and the CN wrapper sweep are the
 // crash-window backstops, exactly as for every other mutation.
 
-// The Op names of the four drain ops. They are the exported function names, so
+// The Op names of the drain ops. They are the exported function names, so
 // that a log record names something greppable.
 const (
-	opDrainSpCntlrs  = "DrainSpCntlrs"
-	opDrainSpRepairs = "DrainSpRepairs"
-	opDrainSpSlice   = "DrainSpSlice"
-	opFinishSpDelete = "FinishSpDelete"
+	opDrainSpCntlrs     = "DrainSpCntlrs"
+	opDrainSpRepairs    = "DrainSpRepairs"
+	opDrainSpMigrations = "DrainSpMigrations"
+	opDrainSpSlice      = "DrainSpSlice"
+	opFinishSpDelete    = "FinishSpDelete"
 )
 
 // loadSpConfForDrain is SPD2: the inverse of loadSpConfForOp's "sp deleting"
@@ -383,6 +388,107 @@ func DrainSpRepairs(
 }
 
 // ---------------------------------------------------------------------------
+// The migrations
+// ---------------------------------------------------------------------------
+
+// DrainSpMigrations deletes the migrations of a latched SP in one STM and
+// returns how many it deleted (dnv-worker.md SPD16): the first
+// common.MaxMigrCntPerSp names of migr_name_list, in list order, which is
+// every one, since no pool lists more. A migration in any state goes:
+// COPYING, WHOLE or ABORTED.
+//
+// For each, the Migration key is read — a listed name whose key is missing
+// is refused ("migration record missing"), as DrainSpRepairs refuses a lost
+// repair, since the record is what says which side to give back — and the
+// group of its moved side is found by a walk of the slices
+// (sliceGroupOfSide); a moved side no group holds is refused with the words
+// endMigrationIn uses. The new leg's side goes back to its disk node through
+// the DN ledger by the group's ext_cnt, the key and its list entry go
+// together, and SpRev is bumped once. No slice is written: no group field
+// names a migration, and a mark of the new leg goes with its group in D2.
+// The old leg's side goes with its group in D2 as well, so every side of a
+// pool with a WHOLE migration is released exactly once.
+//
+// It refuses while cntlrs remain, SPD8's order made a precondition as
+// DrainSpRepairs makes it: no cntlr's request ever shows a group whose
+// migration vanished. An empty list is nothing to do and writes nothing,
+// the idempotent pop of a two-owner overlap. cc is the cluster's stored
+// conf, gated at the top as DrainSpSlice gates it.
+func DrainSpMigrations(
+	ctx context.Context,
+	cli *etcdutil.Client,
+	cid uint64,
+	shard uint32,
+	spId uint64,
+	spName string,
+	cc *pb.ClusterConf,
+) (int, error) {
+	removed := 0
+	err := cli.RunSTM(ctx, func(s etcdutil.STM) error {
+		removed = 0
+		if err := ValidateClusterConf(cc); err != nil {
+			return fail(opDrainSpMigrations, err.Error())
+		}
+		conf, err := loadSpConfForDrain(
+			s, opDrainSpMigrations, cid, spName, spId)
+		if err != nil {
+			return err
+		}
+		if len(conf.GetCntlrIdList()) != 0 {
+			return fail(opDrainSpMigrations, "cntlrs not drained")
+		}
+		names := conf.GetMigrNameList()
+		if len(names) > common.MaxMigrCntPerSp {
+			names = names[:common.MaxMigrCntPerSp]
+		}
+		if len(names) == 0 {
+			return nil
+		}
+		names = append([]string(nil), names...)
+		type drained struct {
+			migr   *pb.Migration
+			extCnt uint64
+		}
+		batch := make([]drained, 0, len(names))
+		for _, name := range names {
+			migr := &pb.Migration{}
+			if !s.Get(MigrationKey(cid, spId, name), migr) {
+				return fail(opDrainSpMigrations, "migration record missing")
+			}
+			_, _, grp, _, err := sliceGroupOfSide(
+				s, opDrainSpMigrations, cid, conf, migr.GetSrcSideId())
+			if err != nil {
+				return err
+			}
+			if grp == nil {
+				return fail(opDrainSpMigrations,
+					"migration's old leg is in no group")
+			}
+			batch = append(batch, drained{migr, grp.GetExtCnt()})
+		}
+		// --- effects: every record was read first, so that a refusal
+		// returns without having staged a write (EU4) ---
+		rel := newDnReleaser(s, cid, cc)
+		for idx, name := range names {
+			releaseLeg(rel, spId, batch[idx].migr.GetNewLeg(),
+				batch[idx].extCnt)
+			s.Del(MigrationKey(cid, spId, name))
+			conf.MigrNameList = removeName(conf.GetMigrNameList(), name)
+		}
+		s.Put(SpConfKey(cid, spName), conf)
+		if err := rel.flush(opDrainSpMigrations); err != nil {
+			return err
+		}
+		removed = len(names)
+		return BumpSpRev(s, opDrainSpMigrations, shard, cid, spId)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
+// ---------------------------------------------------------------------------
 // D2 — DrainSpSlice (SPD10, SPD11)
 // ---------------------------------------------------------------------------
 
@@ -404,8 +510,8 @@ func DrainSpRepairs(
 // For every removed group, each leg's sides are released through the DN
 // ledger — per distinct DN once per STM: DnConf put with the pointer gone and
 // the extents back, dn_capacity del + put, one DnRev bump. A group has no
-// repair here: the batch refuses while the pool lists one, so its new leg's
-// side went back in the phase before.
+// repair and no migration here: the batch refuses while the pool lists
+// either, so a new leg's side went back in a phase before.
 //
 // If both group lists are empty after the pop, the SAME transaction deletes the
 // `slice` key and removes the id from slice_id_list; otherwise it puts the
@@ -455,6 +561,10 @@ func DrainSpSlice(
 		// group's ext_cnt, which the pop takes away.
 		if len(conf.GetRepairNameList()) != 0 {
 			return fail(opDrainSpSlice, "repairs not drained")
+		}
+		// Nor while a migration survives, for the same reason (SPD16).
+		if len(conf.GetMigrNameList()) != 0 {
+			return fail(opDrainSpSlice, "migrations not drained")
 		}
 		if !containsId(conf.GetSliceIdList(), sliceId) {
 			// Another owner's batch already emptied and removed this slice.
@@ -635,7 +745,8 @@ func removeSidePtr(
 // `sp_id_to_name` and `sp_rev`, plus GW12's deletion half on the cluster's
 // SpGlobal so that DeleteCluster's bucket-sum gate stays exact.
 //
-// It refuses while any cntlr, any repair or any slice survives. That guard is what makes the drain safe under the accepted
+// It refuses while any cntlr, any repair, any migration or any slice
+// survives. That guard is what makes the drain safe under the accepted
 // two-owner overlap: an owner whose snapshot is one step behind cannot skip to
 // the end and strand the keys the other owner is still popping.
 //
@@ -662,6 +773,9 @@ func FinishSpDelete(
 		}
 		if len(conf.GetRepairNameList()) != 0 {
 			return fail(opFinishSpDelete, "repairs remain")
+		}
+		if len(conf.GetMigrNameList()) != 0 {
+			return fail(opFinishSpDelete, "migrations remain")
 		}
 		if len(conf.GetSliceIdList()) != 0 {
 			return fail(opFinishSpDelete, "slices remain")

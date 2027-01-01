@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"time"
 
 	"github.com/distributed-nvme/distributed-nvme/common"
 	"github.com/distributed-nvme/distributed-nvme/etcdutil"
@@ -565,7 +566,11 @@ func planDeleteCntlr(
 // (dnv-worker.md HL2): its cn agent converged the standby shape while it was
 // disabled and now builds the primary stack from it, the work
 // a promotion does, so AR5 must not judge that build by primary_unhealthy
-// alone.
+// alone. It writes the primary's primary_epoch with the call's clock too, as
+// a promotion does: the bound of a term not served (dnv-worker.md HL10)
+// counts from it, and an older epoch would judge the new build at once. For
+// the same reason it clears an err_epoch dated at the primary_epoch it
+// replaces, the verdict of the old one's term not served (restartBound).
 //
 // A request that asks for the state already stored writes NOTHING and bumps
 // NOTHING (GW6): a no-op that bumped SpRev would invalidate every client's
@@ -584,6 +589,7 @@ func (s *Server) UpdateCntlrEnabled(
 	if err := validateName("sp_name", req.GetSpName()); err != nil {
 		return nil, err
 	}
+	now := uint64(time.Now().Unix())
 	err := s.cli.RunSTM(ctx, func(stm etcdutil.STM) error {
 		sc, err := openSp(stm, req.GetClusterName(), req.GetSpName(),
 			req.GetSpRev())
@@ -600,8 +606,10 @@ func (s *Server) UpdateCntlrEnabled(
 		}
 		cntlr.Disabled = want
 		if req.GetEnabled() && cntlr.GetPrimary() {
-			// A re-enabled primary settles again (HL2), as a promoted one.
+			// A re-enabled primary settles again (HL2), as a promoted one,
+			// and its bound of a term not served starts again (HL10).
 			cntlr.Settling = true
+			restartBound(cntlr, now)
 		}
 		stm.Put(key, cntlr)
 		// The listing rule ([D18]): a disable takes the cntlr out of every

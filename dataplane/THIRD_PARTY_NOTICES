@@ -1,0 +1,549 @@
+THIRD-PARTY NOTICES OF dnv_tgt
+
+dnv_tgt, the data plane program of the dnv release archive, links the
+code of three other projects statically: SPDK, with dnv's fork of SPDK's
+lib/blob, lib/lvol and module/bdev/lvol in place of SPDK's own, whose files
+keep SPDK's license and notices; the DPDK that SPDK builds; and ISA-L, the
+Intelligent Storage Acceleration Library. Their licenses ask a
+distribution in binary form to reproduce their copyright notices, their
+conditions and their disclaimer. So this file carries the license files of
+each project whole, as the SPDK tree that dnv_tgt is built against holds
+them. ISA-L's license file holds its copyright notice. SPDK and DPDK keep
+theirs in the header of each source file, so their parts end with the
+copyright notices of the source files of the libraries that dnv_tgt links
+and of the headers those are built with, each part naming its folders.
+
+This file covers that code alone. dnv's own code is under dnv's LICENSE
+file, which the release archive carries beside this file and dnv's source
+tree holds at its top. The shared libraries that dnv_tgt takes from the
+node at run time are not in the archive, and the Go modules linked into
+the archive's Go programs are not covered here.
+
+
+========================================================================
+SPDK 26.09.0
+========================================================================
+
+With dnv's fork of lib/blob, lib/lvol and module/bdev/lvol.
+
+------------------------------------------------------------------------
+LICENSE
+------------------------------------------------------------------------
+
+The SPDK repo contains multiple git submodules each with its own
+license info.
+
+Submodule license info:
+dpdk: see dpdk/license
+intel-ipsec-mb: see intel-ipsec-mb/LICENSE
+isa-l: see isa-l/LICENSE
+libvfio-user: see libvfio-user/LICENSE
+ocf: see ocf/LICENSE
+
+The rest of the SPDK repository uses the Open Source BSD-3-Clause
+license.  SPDK also uses SPDX Unique License Identifiers to eliminate
+the need to copy the license text into each individual file.
+
+Any new file contributions to SPDK shall adhere to the BSD-3-Clause
+license and use SPDX identifiers. Exceptions are subject to usual
+review and must be listed in this file.
+
+Exceptions:
+
+* include/linux/* header files are BSD-3-Clause but do not use SPDX
+  identifier to keep them identical to the same header files in the
+  Linux kernel source tree.
+
+* include/spdk/tree.h and include/spdk/queue_extras are BSD-2-Clause,
+  since there were primarily imported from FreeBSD.  tree.h uses an SPDX
+  identifier but also the license text to reduce differences from the
+  FreeBSD source tree.
+
+* lib/util/base64_neon.c is BSD-2-Clause.
+
+* lib/mlx5/mlx5_ifc.h is BSD-2-Clause .
+
+------------------------------------------------------------------------
+licenses/bsd-3-clause.txt
+------------------------------------------------------------------------
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------
+licenses/bsd-2-clause.txt
+------------------------------------------------------------------------
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+    1. Redistributions of source code must retain the above copyright notice,
+       this list of conditions and the following disclaimer.
+
+    2. Redistributions in binary form must reproduce the above copyright
+       notice, this list of conditions and the following disclaimer in the
+       documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------
+Copyright notices of the source files
+------------------------------------------------------------------------
+
+The copyright notices of SPDK's C sources and headers under these
+folders of the SPDK tree, each notice once: include/, lib/accel/,
+lib/bdev/, lib/blob/, lib/dma/, lib/env_dpdk/, lib/event/, lib/init/,
+lib/json/, lib/jsonrpc/, lib/keyring/, lib/log/, lib/lvol/,
+lib/notify/, lib/nvme/, lib/nvmf/, lib/rpc/, lib/sock/, lib/thread/,
+lib/trace/, lib/util/, module/bdev/aio/, module/bdev/lvol/,
+module/bdev/nvme/, module/blob/bdev/, module/env_dpdk/,
+module/event/subsystems/accel/, module/event/subsystems/bdev/,
+module/event/subsystems/iobuf/, module/event/subsystems/keyring/,
+module/event/subsystems/nvmf/, module/event/subsystems/scheduler/,
+module/event/subsystems/sock/, module/sock/posix/.
+
+Copyright (C) 2001-2007 Miklos Szeredi. All rights reserved.
+Copyright (C) 2001-2008  Miklos Szeredi <miklos@szeredi.hu>
+Copyright (C) 2008-2012 Daisuke Aoyama <aoyama@peach.ne.jp>.
+Copyright (C) 2014 Red Hat, Inc.
+Copyright (C) 2015 Intel Corporation.
+Copyright (C) 2015 Intel Corporation. All rights reserved.
+Copyright (C) 2016 Intel Corporation.
+Copyright (C) 2016 Intel Corporation.  All rights reserved.
+Copyright (C) 2016 Intel Corporation. All rights reserved.
+Copyright (C) 2017 Intel Corporation.
+Copyright (C) 2017 Intel Corporation. All rights reserved.
+Copyright (C) 2018 Intel Corporation.
+Copyright (C) 2018 Intel Corporation. All rights reserved.
+Copyright (C) 2019 Intel Corporation.
+Copyright (C) 2019 Intel Corporation. All rights reserved.
+Copyright (C) 2020 Intel Corporation.
+Copyright (C) 2020 Intel Corporation. All rights reserved.
+Copyright (C) 2021 Intel Corporation.
+Copyright (C) 2021 Intel Corporation.  All rights reserved.
+Copyright (C) 2021 Intel Corporation. All rights reserved.
+Copyright (C) 2022 Intel Corporation.
+Copyright (C) 2022 Intel Corporation. All rights reserved.
+Copyright (C) 2023 Intel Corporation. All rights reserved.
+Copyright (C) 2024 Advanced Micro Devices, Inc. All rights reserved.
+Copyright (C) 2024 Intel Corporation. All rights reserved.
+Copyright (C) 2024 Nutanix Inc. All rights reserved.
+Copyright (C) 2024 Samsung Electonrics Co., Ltd. All rights reserved.
+Copyright (C) 2024 Samsung Electronics Co., Ltd. All rights reserved.
+Copyright (C) 2025 Advanced Micro Devices, Inc. All rights reserved.
+Copyright (C) 2025 Dell Inc, or its subsidiaries. All rights reserved.
+Copyright (C) 2025 Google LLC All rights reserved.
+Copyright (c) 1991, 1993 The Regents of the University of California.  All rights reserved.
+Copyright (c) 2005-2007, Nick Galbreath
+Copyright (c) 2013-2017, Alfred Klomp
+Copyright (c) 2015-2017, Wojciech Mula
+Copyright (c) 2016 FUJITSU LIMITED, All rights reserved.
+Copyright (c) 2016-2017, Matthieu Darbois All rights reserved.
+Copyright (c) 2017, IBM Corporation. All rights reserved.
+Copyright (c) 2018-2019 Broadcom.  All Rights Reserved.
+Copyright (c) 2018-2019 Mellanox Technologies LTD. All rights reserved.
+Copyright (c) 2018-2019, 2021 Mellanox Technologies LTD. All rights reserved.
+Copyright (c) 2018-2021 Mellanox Technologies LTD. All rights reserved.
+Copyright (c) 2019 Mellanox Technologies LTD. All rights reserved.
+Copyright (c) 2019, 2020 Mellanox Technologies LTD. All rights reserved.
+Copyright (c) 2019, 2021 Mellanox Technologies LTD. All rights reserved.
+Copyright (c) 2019-2021 Mellanox Technologies LTD. All rights reserved.
+Copyright (c) 2019-2022, Nutanix Inc. All rights reserved.
+Copyright (c) 2020 Mellanox Technologies LTD. All rights reserved.
+Copyright (c) 2020, 2021 Mellanox Technologies LTD. All rights reserved.
+Copyright (c) 2020, Western Digital Corporation. All rights reserved.
+Copyright (c) 2021 Mellanox Technologies LTD.
+Copyright (c) 2021 Mellanox Technologies LTD. All rights reserved.
+Copyright (c) 2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2021, 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2021, 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2021, 2023, 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2021-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2021-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2022 Dell Inc, or its subsidiaries.
+Copyright (c) 2022 Dell Inc, or its subsidiaries. All rights reserved.
+Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES All rights reserved.
+Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2022 Red Hat, Inc.
+Copyright (c) 2022, 2023 NVIDIA CORPORATION & AFFILIATES All rights reserved.
+Copyright (c) 2022, 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2022, 2023, 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2022, 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2022-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2022-2024, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2023 Samsung Electronics Co., Ltd. All rights reserved.
+Copyright (c) 2023, 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2023, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2024 Intel Corporation
+Copyright (c) 2024 Intel Corporation.  All rights reserved.
+Copyright (c) 2024 Intel Corporation. All rights reserved.
+Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2024 Samsung Electronics Co., Ltd. All rights reserved.
+Copyright (c) 2025 Dell Inc, or its subsidiaries.
+Copyright (c) 2025 Nutanix Inc.
+Copyright (c) 2025, Oracle and/or its affiliates.
+Copyright (c) 2026 Alibaba Cloud and its affiliates. All rights reserved.
+Copyright (c) 2026 Dell Inc, or its subsidiaries.
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2026, Oracle and/or its affiliates.
+Copyright (c) Mellanox Technologies LTD. All rights reserved.
+Copyright (c) NetApp, Inc.
+Copyright 2002 Niels Provos <provos@citi.umich.edu> All rights reserved.
+Copyright 2013-2014 6WIND S.A.
+Copyright 2016 NXP
+Copyright IBM Corp. 2007
+Copyright Rusty Russell IBM Corporation 2007.
+Copyright(c) 2010-2015 Intel Corporation.
+Copyright(c) 2010-2015 Intel Corporation. All rights reserved.
+Copyright(c) 2010-2016 Intel Corporation. All rights reserved.
+Copyright(c) 2014 6WIND S.A.
+Copyright(c) ARM Limited. 2021 All rights reserved.
+
+
+========================================================================
+DPDK 26.03.0
+========================================================================
+
+------------------------------------------------------------------------
+dpdk/license/README
+------------------------------------------------------------------------
+
+The DPDK uses the Open Source BSD-3-Clause license for the core libraries and
+drivers. The kernel components are naturally GPL-2.0 licensed.
+
+Including big blocks of License headers in all files blows up the
+source code with mostly redundant information.  An additional problem
+is that even the same licenses are referred to by a number of
+slightly varying text blocks (full, abbreviated, different
+indentation, line wrapping and/or white space, with obsolete address
+information, ...) which makes validation and automatic processing a nightmare.
+
+To make this easier, DPDK uses a single line reference to Unique License
+Identifiers in source files as defined by the Linux Foundation's SPDX project
+(https://spdx.org/).
+
+Adding license information in this fashion, rather than adding full license
+text, can be more efficient for developers; decreases errors; and improves
+automated detection of licenses. The current set of valid, predefined SPDX
+identifiers is set forth on the SPDX License List at https://spdx.org/licenses/.
+
+DPDK uses first line of the file to be SPDX tag. In case of *#!* scripts, SPDX
+tag can be placed in 2nd line of the file.
+
+For example, to label a file as subject to the BSD-3-Clause license,
+the following text would be used:
+
+SPDX-License-Identifier: BSD-3-Clause
+
+To label a file as GPL-2.0 (e.g., for code that runs in the kernel), the
+following text would be used:
+
+SPDX-License-Identifier: GPL-2.0
+
+To label a file as dual-licensed with BSD-3-Clause and GPL-2.0 (e.g., for code
+that is shared between the kernel and userspace), the following text would be
+used:
+
+SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0
+
+To label a file as dual-licensed with BSD-3-Clause and LGPL-2.1 (e.g., for code
+that is shared between the kernel and userspace), the following text would be
+used:
+
+SPDX-License-Identifier: BSD-3-Clause OR LGPL-2.1
+
+Any new file contributions in DPDK shall adhere to the above scheme.
+It is also being recommended to replace the existing license text in the code
+with SPDX-License-Identifiers.
+
+Any exception to the DPDK IP policies shall be approved by DPDK Tech Board and
+DPDK Governing Board. Steps for any exception approval:
+1. Mention the appropriate license identifier form SPDX. If the license is not
+   listed in SPDX Licenses. It is the submitters responsibility to get it
+   first listed.
+2. Get the required approval from the DPDK Technical Board. Technical Board may
+   advise the author to check alternate means first. If no other alternative
+   are found and the merit of the contributions are important for DPDK's
+   mission, it may decide on such exception with two-thirds vote of the members.
+3. Technical Board then approach Governing Board for such limited approval for
+   the given contribution only.
+
+Any approvals shall be documented in "license/exceptions.txt" with record dates.
+
+DPDK project supported licenses are:
+
+1. BSD 3-clause "New" or "Revised" License
+	SPDX-License-Identifier: BSD-3-Clause
+	URL: http://spdx.org/licenses/BSD-3-Clause#licenseText
+	DPDK License text: license/bsd-3-clause.txt
+2. GNU General Public License v2.0 only
+	SPDX-License-Identifier: GPL-2.0
+	URL: http://spdx.org/licenses/GPL-2.0.html#licenseText
+	DPDK License text: license/gpl-2.0.txt
+3. GNU Lesser General Public License v2.1
+	SPDX-License-Identifier: LGPL-2.1
+	URL: http://spdx.org/licenses/LGPL-2.1.html#licenseText
+	DPDK License text: license/lgpl-2.1.txt
+
+------------------------------------------------------------------------
+dpdk/license/bsd-3-clause.txt
+------------------------------------------------------------------------
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------
+dpdk/license/exceptions.txt
+------------------------------------------------------------------------
+
+This file will record any exceptions in DPDK Project with respect to DPDK
+IP License policy as defined in DPDK Charter available at:
+
+	https://www.dpdk.org/charter/
+
+Note that following licenses are not exceptions:-
+	- BSD-3-Clause
+	- BSD-3-Clause OR GPL-2.0
+	- BSD-3-Clause OR LGPL-2.1
+	- GPL-2.0  (*Only for kernel code*)
+
+---------------------------------------------------------------------------------------------------------
+SPDX Identifier                 | TB Approval Date | GB Approval Date | File name
+---------------------------------------------------------------------------------------------------------
+MIT                             | 10/23/2019       | 02/10/2020       | lib/eal/windows/include/dirent.h
+BSD-2-Clause                    | 10/23/2019       | 12/18/2019       | lib/eal/windows/include/getopt.h
+ISC AND BSD-2-Clause            | 10/23/2019       | 12/18/2019       | lib/eal/windows/getopt.c
+BSD-2-Clause                    | 28/05/2025       | 30/05/2025       | lib/eal/windows/include/getline.h
+BSD-2-Clause                    | 28/05/2025       | 30/05/2025       | lib/eal/windows/getline.c
+MIT                             | 10/19/2022       | 10/18/2022       | drivers/net/gve/base/*
+GPL-2.0 WITH Linux-syscall-note | 12/11/2024       | 04/14/2025       | kernel/linux/uapi/linux/*
+---------------------------------------------------------------------------------------------------------
+
+------------------------------------------------------------------------
+Copyright notices of the source files
+------------------------------------------------------------------------
+
+The copyright notices of DPDK's C sources and headers under these
+folders of the SPDK tree, each notice once: dpdk/config/,
+dpdk/drivers/bus/pci/, dpdk/drivers/mempool/ring/,
+dpdk/drivers/power/acpi/, dpdk/drivers/power/amd_pstate/,
+dpdk/drivers/power/cppc/, dpdk/drivers/power/intel_pstate/,
+dpdk/drivers/power/intel_uncore/, dpdk/drivers/power/kvm_vm/,
+dpdk/kernel/linux/, dpdk/lib/argparse/, dpdk/lib/eal/,
+dpdk/lib/ethdev/, dpdk/lib/kvargs/, dpdk/lib/log/, dpdk/lib/mbuf/,
+dpdk/lib/mempool/, dpdk/lib/meter/, dpdk/lib/net/, dpdk/lib/pci/,
+dpdk/lib/power/, dpdk/lib/ring/, dpdk/lib/telemetry/, dpdk/lib/timer/.
+
+Copyright (C) 1996, 1997 Theodore Ts'o.
+Copyright (C) 1996, 1997, 1998 Theodore Ts'o.
+Copyright (C) 2006-2012 Toni Ronkko
+Copyright (C) 2012 Red Hat, Inc.  All rights reserved.
+Copyright (C) 2022 Microsoft Corporation
+Copyright (C) Cavium, Inc. 2015.
+Copyright (C) IBM Corporation 2014,2021
+Copyright (C) IBM Corporation 2014.
+Copyright (C) IBM Corporation 2016.
+Copyright (C) IBM Corporation 2019.
+Copyright (C) IBM Corporation 2024
+Copyright (C) Mellanox 2020.
+Copyright (c) 1987, 1991, 1993 The Regents of the University of California.  All rights reserved.
+Copyright (c) 1989, 1993, 1994 The Regents of the University of California.  All rights reserved.
+Copyright (c) 1991, 1993 The Regents of the University of California.  All rights reserved.
+Copyright (c) 1998 Doug Rabson
+Copyright (c) 1998 Doug Rabson All rights reserved.
+Copyright (c) 2000 The NetBSD Foundation, Inc. All rights reserved.
+Copyright (c) 2001 Benno Rice
+Copyright (c) 2001 David E. O'Brien
+Copyright (c) 2002 Todd C. Miller <Todd.Miller@courtesan.com>
+Copyright (c) 2007,2008 Kip Macy kmacy@freebsd.org All rights reserved.
+Copyright (c) 2007-2009 Kip Macy kmacy@freebsd.org
+Copyright (c) 2007-2009 Kip Macy kmacy@freebsd.org All rights reserved.
+Copyright (c) 2008 Marcel Moolenaar
+Copyright (c) 2010-2015 Intel Corporation
+Copyright (c) 2010-2017 Intel Corporation
+Copyright (c) 2010-2020 Intel Corporation
+Copyright (c) 2011 The NetBSD Foundation, Inc. All rights reserved.
+Copyright (c) 2017,2018 HXT-semitech Corporation.
+Copyright (c) 2019 Arm Limited
+Copyright (c) 2019 Intel Corporation All rights reserved.
+Copyright (c) 2020 Arm Limited
+Copyright (c) 2020 Dmitry Kozlyuk
+Copyright (c) 2021 Arm Limited All rights reserved.
+Copyright (c) 2021 IBM Corporation
+Copyright (c) 2022 Red Hat, Inc.
+Copyright (c) 2023 NVIDIA Corporation & Affiliates
+Copyright (c) 2024 NVIDIA Corporation & Affiliates
+Copyright (c) 2024 Robin Jarry All rights reserved.
+Copyright (c) 2025 Red Hat, Inc.
+Copyright 2011-2015 Samy Al Bahra.
+Copyright 2013-2014 6WIND S.A.
+Copyright 2014 6WIND S.A.
+Copyright 2014-2016 6WIND S.A.
+Copyright 2015-2016 Intel Corporation.
+Copyright 2016 6WIND S.A.
+Copyright 2016 Mellanox Technologies, Ltd
+Copyright 2016 NXP
+Copyright 2017 Cavium
+Copyright 2017 Intel Corporation
+Copyright 2017 Mellanox Technologies, Ltd
+Copyright 2017 NXP
+Copyright 2018 Gaëtan Rivet
+Copyright 2018 Mellanox Technologies, Ltd
+Copyright 2018 NXP
+Copyright 2018 Red Hat, Inc.
+Copyright 2019 6WIND S.A.
+Copyright 2020 Mellanox Technologies, Ltd
+Copyright 2021 Mellanox Technologies, Ltd
+Copyright(C) 2019 Marvell International Ltd.
+Copyright(C) 2020 Marvell International Ltd.
+Copyright(C) 2021 Marvell International Ltd.
+Copyright(C) 2021 Marvell.
+Copyright(C) 2022 Marvell International Ltd.
+Copyright(C) 2022 Marvell.
+Copyright(C) 2023 Marvell International Ltd.
+Copyright(C) 2023 Marvell.
+Copyright(C) 2024 Ericsson AB.
+Copyright(c) 1982, 1986, 1990, 1993 The Regents of the University of California.
+Copyright(c) 1987, 1991, 1993 The Regents of the University of California.  All rights reserved.
+Copyright(c) 2010-2013 Intel Corporation.
+Copyright(c) 2010-2014 Intel Corporation
+Copyright(c) 2010-2014 Intel Corporation.
+Copyright(c) 2010-2014 Intel Corporation. All rights reserved.
+Copyright(c) 2010-2015 Intel Corporation
+Copyright(c) 2010-2015 Intel Corporation.
+Copyright(c) 2010-2016 Intel Corporation
+Copyright(c) 2010-2016 Intel Corporation.
+Copyright(c) 2010-2017 Intel Corporation
+Copyright(c) 2010-2018 Intel Corporation
+Copyright(c) 2010-2018 Intel Corporation.
+Copyright(c) 2010-2019 Intel Corporation
+Copyright(c) 2010-2021 Intel Corporation
+Copyright(c) 2012,2013 Intel Corporation
+Copyright(c) 2012-2013 6WIND S.A.
+Copyright(c) 2012-2014 6WIND S.A.
+Copyright(c) 2013 6WIND S.A.
+Copyright(c) 2013 6WIND S.A. All rights reserved.
+Copyright(c) 2014 6WIND S.A.
+Copyright(c) 2014 6WIND S.A. All rights reserved.
+Copyright(c) 2014 IBM Corporation
+Copyright(c) 2015 Cavium, Inc
+Copyright(c) 2015 Intel Corporation
+Copyright(c) 2015 Neil Horman <nhorman@tuxdriver.com>. All rights reserved.
+Copyright(c) 2015 RehiveTech. All rights reserved.
+Copyright(c) 2015-2016 Intel Corporation
+Copyright(c) 2016 6WIND S.A.
+Copyright(c) 2016 Cavium, Inc
+Copyright(c) 2016 Intel Corporation.
+Copyright(c) 2016-2018 Intel Corporation
+Copyright(c) 2017 6WIND S.A.
+Copyright(c) 2017 Brocade Communications Systems, Inc.
+Copyright(c) 2017 Cavium, Inc
+Copyright(c) 2017 Cavium.
+Copyright(c) 2017 Intel Corporation
+Copyright(c) 2017 Intel Corporation.
+Copyright(c) 2017 NXP.
+Copyright(c) 2017-2018 Intel Corporation
+Copyright(c) 2017-2020 Intel Corporation
+Copyright(c) 2018 Gaëtan Rivet
+Copyright(c) 2018 Intel Corporation
+Copyright(c) 2018 Solarflare Communications Inc.
+Copyright(c) 2018-2019 Intel Corporation
+Copyright(c) 2019 Arm Limited
+Copyright(c) 2019 Ericsson AB
+Copyright(c) 2019 Intel Corporation
+Copyright(c) 2020 Arm Limited
+Copyright(c) 2020 Dmitry Kozlyuk
+Copyright(c) 2020 Intel Corporation
+Copyright(c) 2020 Intel Corporation.
+Copyright(c) 2020 Mellanox Technologies, Ltd
+Copyright(c) 2021 Arm Limited
+Copyright(c) 2021 Intel Corporation
+Copyright(c) 2021 Intel Corporation.
+Copyright(c) 2021 Mellanox Technologies, Ltd
+Copyright(c) 2021 Microsoft Corp. All rights reserved.
+Copyright(c) 2021 Microsoft Corporation
+Copyright(c) 2021 Red Hat, Inc.
+Copyright(c) 2022 Ericsson AB
+Copyright(c) 2022 Intel Corporation
+Copyright(c) 2022 Loongson Technology Corporation Limited
+Copyright(c) 2022 Red Hat, Inc.
+Copyright(c) 2022 Semihalf
+Copyright(c) 2022 Semihalf All rights reserved.
+Copyright(c) 2022 SiFive
+Copyright(c) 2022 SmartShare Systems
+Copyright(c) 2022 StarFive
+Copyright(c) 2023 AMD Corporation
+Copyright(c) 2023 Ericsson AB
+Copyright(c) 2023 Microsoft Corporation
+Copyright(c) 2024 Advanced Micro Devices, Inc.
+Copyright(c) 2024 Ericsson AB
+Copyright(c) 2024 HiSilicon Limited
+Copyright(c) 2024 Huawei Technologies Co., Ltd
+Copyright(c) 2024 NVIDIA Corporation & Affiliates
+Copyright(c) 2025 Intel Corporation
+Copyright(c) 2025 Intel Corporation.
+Copyright(c) Hannes Frederic Sowa All rights reserved.
+
+
+========================================================================
+ISA-L v2.32.1
+========================================================================
+
+------------------------------------------------------------------------
+isa-l/LICENSE
+------------------------------------------------------------------------
+
+  Copyright(c) 2011-2024 Intel Corporation All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions
+  are met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in
+      the documentation and/or other materials provided with the
+      distribution.
+    * Neither the name of Intel Corporation nor the names of its
+      contributors may be used to endorse or promote products derived
+      from this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+  "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+  A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+  OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+  LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+  THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+  SPDX-License-Identifier: BSD-3-Clause

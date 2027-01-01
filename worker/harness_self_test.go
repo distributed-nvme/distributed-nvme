@@ -272,12 +272,13 @@ func TestHarnessShortensTheSyncupTimeout(t *testing.T) {
 }
 
 // TestHarnessShortensTheDemotionHold tests the harness's seam, not a
-// scenario: the worker's demotion hold (RW22) lasts the harness's hold, not
+// scenario: the worker's demotion hold (RW22) lasts the harness's bound, not
 // the production one. cn 1's fake holds every syncup of cntlr 1, so the old
 // primary never reports its demotion applied and the hold ends by its timer:
-// the "sp demotion unsynced" record names cntlr 1 about one harness hold
-// after the commit of the role's move (a handover or a failover, AR5), and
-// only then are the sides sent that revision.
+// the "sp demotion unsynced" record names cntlr 1 about one harness bound
+// after the commit of the role's move — the release wait for a handover,
+// whose old primary's request carries its release in HOLD, the demotion hold
+// for a failover (AR5) — and only then are the sides sent that revision.
 func TestHarnessShortensTheDemotionHold(t *testing.T) {
 	t.Parallel()
 	h := newWorkerHarness(t, harnessOpts{})
@@ -318,12 +319,16 @@ func TestHarnessShortensTheDemotionHold(t *testing.T) {
 	}
 	// The hold starts when the coordinator takes the failover's revision,
 	// a moment after the commit, and ends by its timer.
-	hold := h.tmo.demotionHold
+	hold, prod := h.tmo.demotionHold, common.DemotionHoldTimeout*time.Second
+	if applied.str("kind") == reactionHandover {
+		hold = h.tmo.handoverRelease
+		prod = common.HandoverReleaseTimeout * time.Second
+	}
 	round := harnessInterval * time.Second
 	if took < hold-250*time.Millisecond || took > hold+round {
-		t.Errorf("the hold ended %v after the commit, want about the "+
-			"harness's hold %v and at most one round more (production %v)",
-			took, hold, common.DemotionHoldTimeout*time.Second)
+		t.Errorf("the %s's hold ended %v after the commit, want about the "+
+			"harness's bound %v and at most one round more (production %v)",
+			applied.str("kind"), took, hold, prod)
 	}
 
 	sideSent := make(map[uint64]logRecord)

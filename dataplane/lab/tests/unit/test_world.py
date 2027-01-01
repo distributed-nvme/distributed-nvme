@@ -29,7 +29,7 @@ BDF = '0000:00:1f.0'
 
 
 def tgt_info():
-    return {'version': 'unknown', 'api_version': 1, 'spdk_version': 'SPDK v26.09',
+    return {'version': 'unknown', 'api_version': 2, 'spdk_version': 'SPDK v26.09',
             'instance': str(uuid.uuid4()), 'pid': 4242, 'start_time': 1765000000}
 
 
@@ -187,13 +187,20 @@ class AgentCommands(Base):
             '--tr-type', 'tcp', '--adr-fam', 'ipv4', '--tr-addr', '127.0.0.12',
             '--tr-svc-id', '4430',
             '--local-store', os.path.join(w.dir, 'agents', 'cn_b', 'store'),
-            '--log-level', 'debug',
+            '--log-level', 'debug', '--leg-src-addr', '127.0.0.12',
             '--test-hold-dir', os.path.join(w.dir, 'agents', 'cn_b', 'hold')])
         self.assertEqual(w.node_id('cn_b'), w.record.cn('cn_b').id)
         with self.assertRaises(ValueError):
             w.agent_command('host')
         with self.assertRaises(ValueError):
             w.node_id('host')
+        # with every process on 127.0.0.1 a CN's legs carry no source address of their own
+        w = self.world('one')
+        self.assertFalse(w.per_node_addrs())
+        for n in w.cn_names():
+            self.assertNotIn('--leg-src-addr', w.agent_command(n))
+        # and a DN's agent never takes the flag
+        self.assertNotIn('--leg-src-addr', self.world('dn', addrs=True).agent_command('dn1'))
 
     def test_ports_distinct(self):
         w = self.world(dn4=True)
@@ -338,7 +345,8 @@ class AgentLogs(Base):
     def test_is_read(self):
         for m in ('bdev_get_bdevs', 'framework_get_config', 'dnv_tgt_get_info',
                   'dnv_mirror_get', 'nvmf_subsystem_get_controllers',
-                  'bdev_lvol_get_lvstores', 'dnv_mirror_read_superblock', 'dnvtest_read_raw'):
+                  'bdev_lvol_get_lvstores', 'dnv_tgt_probe_bdev', 'dnv_mirror_read_superblock',
+                  'dnvtest_read_raw'):
             self.assertTrue(world.is_read_method(m), m)
         for m in ('bdev_lvol_create', 'nvmf_subsystem_add_host', 'dnv_mirror_start',
                   'dnv_gate_suspend', 'bdev_getx', 'target_get', ''):

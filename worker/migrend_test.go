@@ -73,6 +73,11 @@ func TestLegRepairEndsAGroupsMigration(t *testing.T) {
 				h.setGrpInfo(reactDataGrp, true, reactDataLegA,
 					reactDataLegB, migrNewLeg)
 			}
+			if tc.state == pb.MigrState_MIGR_STATE_WHOLE {
+				// The report proves the finish again: the new leg
+				// HEALTHY, the moved leg B in no slot.
+				wholeReading(h)
+			}
 			h.dnCands(reactDnC)
 			h.pass()
 			if tc.op == "" {
@@ -130,6 +135,150 @@ func TestLegRepairEndsAGroupsMigration(t *testing.T) {
 				"create", ops)
 		}
 	})
+}
+
+// wholeReading installs the data group's reading of a migration of leg B
+// that is whole: leg A and the new leg HEALTHY, leg B in no slot.
+func wholeReading(h *reactHarness) {
+	h.t.Helper()
+	h.setGrpInfo(reactDataGrp, false, reactDataLegA, migrNewLeg)
+	info := h.w.cntlrs[reactCntlrA].driver.lastInfo.
+		GrpIdToMirrorInfo[reactDataGrp]
+	var slots []*pb.MirrorInfo_Slot
+	for _, slot := range info.SlotList {
+		if slot.LegId != reactDataLegB {
+			slot.State = pb.MirrorSlotState_MIRROR_SLOT_STATE_HEALTHY
+			slots = append(slots, slot)
+		}
+	}
+	info.SlotList = slots
+	h.setActed(reactDataGrp, 0)
+}
+
+// TestLegRepairWaitsForAWholeMigrationsProof pins AR8's proof of a WHOLE
+// migration's finish from the current primary's report (migrationWholeNow):
+// the finish runs on a running mirror that holds the new leg HEALTHY and the
+// moved leg in no slot, and on a report whose row of the group's mirror
+// comes with no mirror reading and says no mirror is there (MISSING or
+// PENDING), where the stored state decides; it waits, logging `reaction
+// skipped` under the finish's kind with its reason, on a running mirror
+// that holds the moved leg HEALTHY (as after a forced start from it), on a
+// mirror that is listed and not running, and on no current report: none,
+// one behind the pool, one with no row of the group's mirror, a dead
+// stream's, whose rows read RES_STATUS_UNKNOWN and whose readings are
+// dropped while its revision stays, and one whose row reads OK or ERROR with
+// no reading, as a read whose mirror listing did not answer writes after a
+// reading that showed the mirror running on the moved leg.
+func TestLegRepairWaitsForAWholeMigrationsProof(t *testing.T) {
+	setup := func(t *testing.T) *reactHarness {
+		h := newReactHarness(t, reactFixture(t))
+		h.legOf(reactDataLegA).ErrEpoch = h.ago(9000)
+		withMigration(h, reactSideDataB, pb.MigrState_MIGR_STATE_WHOLE)
+		h.dnCands(reactDnC)
+		return h
+	}
+	for _, status := range []pb.ResStatus{
+		pb.ResStatus_RES_STATUS_MISSING,
+		pb.ResStatus_RES_STATUS_PENDING,
+	} {
+		t.Run("a report with no mirror of the group, "+status.String(),
+			func(t *testing.T) {
+				h := setup(t)
+				h.setPrimaryInfo(reactCntlrA, &pb.CntlrInfo{})
+				h.setGrpRow(reactDataGrp, status)
+				h.inSyncAll = false
+				h.pass()
+				h.wantOps("finish_migration")
+			})
+	}
+	// listingSilent is a read whose mirror listing did not answer, after a
+	// reading that showed the mirror running on the moved leg B: the row is
+	// the one given, the reading of the group gone.
+	listingSilent := func(status pb.ResStatus) func(h *reactHarness) {
+		return func(h *reactHarness) {
+			h.setGrpInfo(reactDataGrp, false, reactDataLegA, reactDataLegB)
+			h.setActed(reactDataGrp, 0)
+			h.setGrpRow(reactDataGrp, status)
+			h.inSyncAll = false
+			delete(h.w.cntlrs[reactCntlrA].driver.lastInfo.GrpIdToMirrorInfo,
+				reactDataGrp)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		arm    func(h *reactHarness)
+		reason string
+	}{
+		{"the moved leg healthy", func(h *reactHarness) {
+			h.setGrpInfo(reactDataGrp, false, reactDataLegA, reactDataLegB)
+			h.setActed(reactDataGrp, 0)
+		}, reasonMigrationNotWholeNow},
+		{"the new leg filling", func(h *reactHarness) {
+			wholeReading(h)
+			info := h.w.cntlrs[reactCntlrA].driver.lastInfo.
+				GrpIdToMirrorInfo[reactDataGrp]
+			for _, slot := range info.SlotList {
+				if slot.LegId == migrNewLeg {
+					slot.State = pb.MirrorSlotState_MIRROR_SLOT_STATE_FILLING
+				}
+			}
+		}, reasonMigrationNotWholeNow},
+		{"the mirror starting", func(h *reactHarness) {
+			wholeReading(h)
+			h.w.cntlrs[reactCntlrA].driver.lastInfo.
+				GrpIdToMirrorInfo[reactDataGrp].State =
+				pb.MirrorState_MIRROR_STATE_STARTING
+		}, reasonMigrationMirrorNotRunning},
+		{"no report", func(h *reactHarness) {
+			h.inSyncAll = false
+			delete(h.w.cntlrs, reactCntlrA)
+		}, reasonMigrationReportStale},
+		{"a report behind the pool", func(h *reactHarness) {
+			wholeReading(h)
+			h.state.SpRevision = reactMarkRevision
+			h.w.cntlrs[reactCntlrA].driver.infoRev = reactMarkRevision - 1
+		}, reasonMigrationReportStale},
+		{"a report with no row of the group's mirror", func(h *reactHarness) {
+			h.setPrimaryInfo(reactCntlrA, &pb.CntlrInfo{})
+			h.inSyncAll = false
+		}, reasonMigrationReportStale},
+		{"a dead stream's report", func(h *reactHarness) {
+			// The last real report showed the mirror running on the
+			// moved leg; the stream then died.
+			h.setGrpInfo(reactDataGrp, false, reactDataLegA, reactDataLegB)
+			h.setActed(reactDataGrp, 0)
+			h.setGrpRow(reactDataGrp, pb.ResStatus_RES_STATUS_OK)
+			h.inSyncAll = false
+			markCntlrUnknown(h.w.cntlrs[reactCntlrA].driver.lastInfo)
+		}, reasonMigrationReportStale},
+		{"an OK row with no reading",
+			listingSilent(pb.ResStatus_RES_STATUS_OK),
+			reasonMigrationReportStale},
+		{"an ERROR row with no reading",
+			listingSilent(pb.ResStatus_RES_STATUS_ERROR),
+			reasonMigrationReportStale},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := setup(t)
+			tc.arm(h)
+			h.pass()
+			h.wantOps()
+			h.wantNoRecord(msgReactionApplied)
+			recs := h.logs.withMsg(msgReactionSkipped)
+			found := false
+			for _, rec := range recs {
+				if rec["kind"] == reactionMigrationFinish &&
+					rec["reason"] == tc.reason &&
+					rec["migr_name"] == migrEndName {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("skips %v, want the finish skipped with %s", recs,
+					tc.reason)
+			}
+		})
+	}
 }
 
 // TestMigrationStateMovedFromTheMirror pins the migration's state move: a

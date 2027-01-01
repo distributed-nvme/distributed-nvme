@@ -11,7 +11,7 @@ import (
 // can use in it, with no scan and with the pass going on to the other
 // reactions, as past a full group list; one cluster of need beyond that and
 // the grow runs; a thin device the state lists without a record holds the
-// rule off; and a snapshot counts in full.
+// rule off; and a snapshot volume counts twice.
 func TestReactionDataGrowStopsWhenCovered(t *testing.T) {
 	held := reactDataSize(t, 2)
 	heldClusters := reactDataClusters(t, 2)
@@ -70,16 +70,23 @@ func TestReactionDataGrowStopsWhenCovered(t *testing.T) {
 			h.wantApplied(reactionGrowData)
 		})
 
-	t.Run("a snapshot counts in full", func(t *testing.T) {
-		// td0 and its snapshot td1 together need exactly the held size:
-		// covered. One more cluster on the snapshot: not covered.
+	t.Run("a snapshot counts twice", func(t *testing.T) {
+		// td0 and its snapshot td1, both of size s, need 3s: its own lvol
+		// and the hidden snapshot its take leaves count the snapshot twice.
+		// Held clusters of 3s are covered; one cluster less grows, though
+		// the two volumes' sizes alone, 2s, are far below it.
+		if heldClusters%3 != 0 {
+			t.Fatalf("the fixture's group holds %d clusters, want a "+
+				"multiple of three", heldClusters)
+		}
+		s := heldClusters / 3 * testClusterSize
 		for _, tc := range []struct {
-			name     string
-			snapshot uint64
-			covered  bool
+			name    string
+			short   uint64
+			covered bool
 		}{
-			{"origin and snapshot fill the groups", heldClusters - 10, true},
-			{"the snapshot needs one cluster more", heldClusters - 9, false},
+			{"the groups hold 3s", 0, true},
+			{"the groups hold 3s less one cluster", testClusterSize, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				h := newReactHarness(t, reactFixture(t))
@@ -87,9 +94,14 @@ func TestReactionDataGrowStopsWhenCovered(t *testing.T) {
 				h.state.Conf.TdNameList = []string{"td0", "td1"}
 				h.state.TdNames = []string{"td0", "td1"}
 				h.state.Tds = []*pb.ThinDevice{
-					{TdId: 500, Size: 10 * testClusterSize},
-					{TdId: 501, OriginTdId: 500,
-						Size: tc.snapshot * testClusterSize},
+					{TdId: 500, Size: s},
+					{TdId: 501, OriginTdId: 500, Size: s},
+				}
+				grp := h.state.Slices[reactSliceId].DataGrpList[0]
+				grp.DataSize -= tc.short
+				if grp.GetDataSize() != 3*s-tc.short {
+					t.Fatalf("the group holds %d bytes, want %d",
+						grp.GetDataSize(), 3*s-tc.short)
 				}
 				over(h)
 				h.pass()

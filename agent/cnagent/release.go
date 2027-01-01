@@ -77,9 +77,10 @@ func (p *pass) releaseHold(o poolObjects, tf *pb.StackTerm) bool {
 }
 
 // holdNeeded reports whether the pool holds anything a release ends: a
-// stack object, or a gate with a base.
+// stack object (stackToEnd: a clone source's controller the teardown keeps
+// for another pool's reader is none), or a gate with a base.
 func holdNeeded(p *pass, o poolObjects) bool {
-	if len(o.stack()) > 0 {
+	if len(p.stackToEnd(o)) > 0 {
 		return true
 	}
 	for _, name := range o.gates {

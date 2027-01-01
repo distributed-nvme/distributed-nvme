@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"syscall"
 	"testing"
 
+	"github.com/distributed-nvme/distributed-nvme/agent"
 	"github.com/distributed-nvme/distributed-nvme/agent/tgt"
 	"github.com/distributed-nvme/distributed-nvme/integtest/tgtfake"
 )
@@ -30,6 +32,7 @@ var (
 	commonRows = []string{settingsName, hugepagesName, coreMaskName,
 		memlockName, binaryName, processName, capsName}
 	pcieRows = []string{iommuName, vfioName}
+	diskRows = []string{blockName, wcacheName}
 )
 
 // A node prepared as the kit and the node preparation leave it, with the
@@ -45,13 +48,13 @@ func TestPreparedNodePasses(t *testing.T) {
 		rows  []string
 	}{
 		{"dn", false, []string{RoleDn}, RoleDn,
-			append(append([]string{}, commonRows...), blockName)},
+			append(append([]string{}, commonRows...), diskRows...)},
 		{"dn pcie", true, []string{RoleDn}, RoleDn,
 			append(append(append([]string{}, commonRows...),
-				pcieRows...), blockName)},
+				pcieRows...), diskRows...)},
 		{"cn", false, []string{RoleCn}, RoleCn, commonRows},
 		{"both, check dn", false, both, RoleDn,
-			append(append([]string{}, commonRows...), blockName)},
+			append(append([]string{}, commonRows...), diskRows...)},
 		{"both, check cn", false, both, RoleCn, commonRows},
 	} {
 		n := newNode(t, tc.pcie, tc.roles...)
@@ -86,6 +89,18 @@ type rowCase struct {
 	level  Level
 	detail string
 }
+
+// testBuildLevel and testBuildDetail are the process row of a dnv_tgt of
+// the test build with the role's settings: a failure that names the build
+// where the agent runs on the product build alone, ok and naming the build
+// where it runs on the test build too (agent.TakesTestBuild).
+var testBuildLevel, testBuildDetail = func() (Level, string) {
+	if agent.TakesTestBuild {
+		return LevelOk, "(api_version 2, SPDK v26.09, test build), instance"
+	}
+	return LevelFail, `answers build "test"; this agent runs on the ` +
+		"product build alone"
+}()
 
 func setFile(path, data string) func(*node) {
 	return func(n *node) { n.tree.files[path] = data }
@@ -143,6 +158,24 @@ func restartWith(role string, change func(*tgtfake.Config),
 		}
 		n.t.Cleanup(func() { f.Close() })
 		n.fakes[role] = f
+	}
+}
+
+// maxSubsystems sets the nvmf_set_max_subsystems of a start-up config.
+func maxSubsystems(v int) func(*tgtfake.Config) {
+	return func(c *tgtfake.Config) {
+		for i := range c.Subsystems {
+			for j, e := range c.Subsystems[i].Config {
+				if e.Method != tgt.MethodNvmfSetMaxSubsystems {
+					continue
+				}
+				b, err := json.Marshal(map[string]any{"max_subsystems": v})
+				if err != nil {
+					panic(err)
+				}
+				c.Subsystems[i].Config[j].Params = b
+			}
+		}
 	}
 }
 
@@ -275,8 +308,21 @@ var rowCases = []rowCase{
 		}, tgtfake.Options{}), processName, LevelFail,
 		"zero_on_allocate is not true"},
 	{"another API version", false, dnOnly, RoleDn,
-		restartWith(RoleDn, nil, tgtfake.Options{APIVersion: 2}),
-		processName, LevelFail, "answers api_version 2"},
+		restartWith(RoleDn, nil, tgtfake.Options{APIVersion: 3}),
+		processName, LevelFail, "answers api_version 3"},
+	{"a raised subsystem limit", false, dnOnly, RoleDn,
+		restartWith(RoleDn, maxSubsystems(8192), tgtfake.Options{}),
+		processName, LevelOk, "the dn role's settings"},
+	{"a subsystem limit below the role's", false, dnOnly, RoleDn,
+		restartWith(RoleDn, maxSubsystems(2048), tgtfake.Options{}),
+		processName, LevelFail, "max_subsystems is 2048, below 4096"},
+	{"the test build", false, dnOnly, RoleDn,
+		restartWith(RoleDn, nil, tgtfake.Options{Build: tgtfake.BuildTest}),
+		processName, testBuildLevel, testBuildDetail},
+	{"the product build", false, cnOnly, RoleCn,
+		restartWith(RoleCn, nil, tgtfake.Options{Build: tgtfake.BuildProduct}),
+		processName, LevelOk,
+		"(api_version 2, SPDK v26.09, product build), instance"},
 
 	// The transport caps.
 	{"no start-up config", false, dnOnly, RoleDn,
@@ -306,6 +352,20 @@ var rowCases = []rowCase{
 			"the disk node role's cap of 32"},
 	{"a disk node alone", false, dnOnly, RoleDn, nil, capsName, LevelOk,
 		"no controller node role on this machine"},
+
+	// The leg source address of a controller node.
+	{"a leg source address of this machine", false, cnOnly, RoleCn,
+		legSrc("192.0.2.31", nil), legSrcName, LevelOk,
+		"192.0.2.31: an address of this machine"},
+	{"a leg source address the machine does not hold", false, cnOnly,
+		RoleCn, func(n *node) { n.legSrc = "192.0.2.33" }, legSrcName,
+		LevelFail, "192.0.2.33 is no address of this machine"},
+	{"a bind refused otherwise", false, cnOnly, RoleCn,
+		legSrc("192.0.2.34", syscall.EACCES), legSrcName, LevelWarn,
+		"not read: permission denied"},
+	{"a leg source address that is no IP address", false, cnOnly, RoleCn,
+		func(n *node) { n.legSrc = "cn0" }, legSrcName, LevelFail,
+		`--leg-src-addr "cn0" is no IPv4 or IPv6 address`},
 
 	// A pcie disk.
 	{"the IOMMU off", true, dnOnly, RoleDn,
@@ -386,6 +446,112 @@ var rowCases = []rowCase{
 				map[string]any{"name": "lab-drive"})
 		}, blockName, LevelWarn, "not read: dnv_tgt has no controller of " +
 			"0000:01:00.0 attached"},
+
+	// The write cache.
+	{"an aio disk that writes back", false, dnOnly, RoleDn,
+		setFile("/sys/dev/block/"+labDevNo+"/queue/write_cache",
+			"write back\n"), wcacheName, LevelFail,
+		labDisk + " reports a volatile write cache: dnv sends no flush"},
+	{"an aio disk that writes through", false, dnOnly, RoleDn, nil,
+		wcacheName, LevelOk, labDisk + ": no volatile write cache"},
+	{"an aio disk with no write_cache file", false, dnOnly, RoleDn,
+		dropFile("/sys/dev/block/" + labDevNo + "/queue/write_cache"),
+		wcacheName, LevelWarn, "not read: block device " + labDisk +
+			" (259:0) has no"},
+	{"an aio disk not there", false, dnOnly, RoleDn,
+		func(n *node) { delete(n.tree.devNos, labDisk) }, wcacheName,
+		LevelFail, labDisk + " is not there"},
+	{"an aio file", false, dnOnly, RoleDn,
+		func(n *node) {
+			delete(n.tree.devNos, labDisk)
+			n.tree.files[labDisk] = ""
+			n.tree.cmd("stat -L -c %s|%F "+labDisk,
+				"1073741824|regular file\n", "", 0)
+		}, wcacheName, LevelWarn, labDisk + " is a file: the file system " +
+			"and the device under it are not checked"},
+	{"a pcie drive with no volatile write cache", true, dnOnly, RoleDn,
+		nil, wcacheName, LevelOk,
+		"0000:01:00.0 (bdev lab-driven1): no volatile write cache"},
+	{"a pcie drive that reports a volatile write cache", true, dnOnly,
+		RoleDn, func(n *node) {
+			n.invoke(RoleDn, tgt.MethodBdevNvmeDetachController,
+				map[string]any{"name": "lab-drive"})
+			n.media.AddDrive(labDrive, 1<<30, 4096).WriteCache = true
+			n.invoke(RoleDn, tgt.MethodBdevNvmeAttachController,
+				map[string]any{"name": "lab-drive", "trtype": "PCIe",
+					"traddr": labDrive})
+		}, wcacheName, LevelFail, "0000:01:00.0 (bdev lab-driven1) " +
+			"reports a volatile write cache"},
+	{"a pcie drive the kernel drives, writing back", true, dnOnly, RoleDn,
+		all(func(n *node) {
+			n.invoke(RoleDn, tgt.MethodBdevNvmeDetachController,
+				map[string]any{"name": "lab-drive"})
+		}, setFile(devDir(labDrive)+"/nvme/nvme0/nvme0c0n1/queue/"+
+			"write_cache", "write back\n")), wcacheName, LevelFail,
+		"0000:01:00.0 (namespace nvme0c0n1 of the nvme driver) reports a " +
+			"volatile write cache"},
+	{"a pcie drive the kernel drives, writing through", true, dnOnly,
+		RoleDn, all(func(n *node) {
+			n.invoke(RoleDn, tgt.MethodBdevNvmeDetachController,
+				map[string]any{"name": "lab-drive"})
+		}, setFile(devDir(labDrive)+"/nvme/nvme0/nvme0c0n1/queue/"+
+			"write_cache", "write through\n")), wcacheName, LevelOk,
+		"0000:01:00.0 (namespace nvme0c0n1 of the nvme driver): no " +
+			"volatile write cache"},
+	{"a pcie drive no one drives, its write cache", true, dnOnly, RoleDn,
+		func(n *node) {
+			n.invoke(RoleDn, tgt.MethodBdevNvmeDetachController,
+				map[string]any{"name": "lab-drive"})
+		}, wcacheName, LevelWarn, "not read: dnv_tgt has no controller of " +
+			"0000:01:00.0 attached, and the nvme driver does not drive it"},
+	{"a pcie drive whose probe is busy", true, dnOnly, RoleDn,
+		func(n *node) {
+			n.fakes[RoleDn].AddFault(tgtfake.Fault{
+				Method: tgt.MethodDnvTgtProbeBdev, Code: -int(syscall.EBUSY)})
+		}, wcacheName, LevelWarn, "not read: dnv_tgt_probe_bdev: Device " +
+			"or resource busy"},
+}
+
+// --ignore-write-cache turns the failure of a disk that reports a volatile
+// write cache into a warning, so that the check exits 0 when nothing else
+// failed; without it the check exits 1.
+func TestCheckIgnoreWriteCache(t *testing.T) {
+	for _, ignore := range []bool{false, true} {
+		n := newNode(t, false, RoleDn)
+		n.tree.files["/sys/dev/block/"+labDevNo+"/queue/write_cache"] =
+			"write back\n"
+		opts := n.opts(RoleDn)
+		opts.IgnoreWriteCache = ignore
+		rep, err := Check(context.Background(), n.tree.env(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, _ := resultNamed(rep, wcacheName)
+		level, code, says := LevelFail, ExitFailed, "dnv sends no flush"
+		if ignore {
+			level, code, says = LevelWarn, ExitOk, "passed by "+
+				"--ignore-write-cache: a power cut can lose writes"
+		}
+		if res.Level != level || !strings.Contains(res.Detail, says) ||
+			!strings.Contains(res.Fix, "--ignore-write-cache turns this "+
+				"failure into a warning") {
+			t.Errorf("ignore %v: %s %q (fix %q), want %s holding %q",
+				ignore, res.Level, res.Detail, res.Fix, level, says)
+		}
+		if rep.exitCode() != code || rep.Failures != code {
+			t.Errorf("ignore %v: exit %d with %d failures, want %d",
+				ignore, rep.exitCode(), rep.Failures, code)
+		}
+	}
+}
+
+// legSrc gives the controller node's check the leg source address addr,
+// whose bind answers err.
+func legSrc(addr string, err error) func(*node) {
+	return func(n *node) {
+		n.legSrc = addr
+		n.tree.binds[addr] = err
+	}
 }
 
 func TestCheckRows(t *testing.T) {
@@ -407,6 +573,52 @@ func TestCheckRows(t *testing.T) {
 		}
 		if res.Level != LevelOk && res.Fix == "" {
 			t.Errorf("%s: %s is %s with no fix", tc.name, tc.row, res.Level)
+		}
+	}
+}
+
+// A dnv_tgt of the test build fails the process row with a fix that names
+// the product build, the file a release ships, and the role's unit, where
+// the agent runs on the product build alone, whatever its settings; where
+// it runs on the test build too (agent.TakesTestBuild), the test build of
+// the role's settings is ok and one below the role's least max_subsystems
+// keeps the settings' fix. One of the product build below that least
+// keeps the settings' fix.
+func TestProcessRowFixOfABuild(t *testing.T) {
+	buildFix := "install the product build of dnv_tgt, the file a release " +
+		"ships, and restart dnv-tgt@dn"
+	settingsFix := "start it with the role's start-up config"
+	testFix, testBelowFix := buildFix, buildFix
+	if agent.TakesTestBuild {
+		testFix, testBelowFix = "", settingsFix
+	}
+	for _, tc := range []struct {
+		name  string
+		opts  tgtfake.Options
+		cfg   func(*tgtfake.Config)
+		level Level
+		fix   string
+	}{
+		{"test build", tgtfake.Options{Build: tgtfake.BuildTest}, nil,
+			testBuildLevel, testFix},
+		{"test build, below the limit",
+			tgtfake.Options{Build: tgtfake.BuildTest}, maxSubsystems(1),
+			LevelFail, testBelowFix},
+		{"product build, below the limit",
+			tgtfake.Options{Build: tgtfake.BuildProduct}, maxSubsystems(1),
+			LevelFail, settingsFix},
+	} {
+		n := newNode(t, false, RoleDn)
+		restartWith(RoleDn, tc.cfg, tc.opts)(n)
+		res, ok := resultNamed(n.check(RoleDn), processName)
+		fixOk := strings.HasPrefix(res.Fix, tc.fix)
+		if tc.fix == "" {
+			fixOk = res.Fix == ""
+		}
+		if !ok || res.Level != tc.level || !fixOk {
+			t.Errorf("%s: %s is %s: %q, fix %q, want %s with fix %q",
+				tc.name, processName, res.Level, res.Detail, res.Fix,
+				tc.level, tc.fix)
 		}
 	}
 }
@@ -633,13 +845,19 @@ func TestCheckExitsAndPrints(t *testing.T) {
 
 // The node check reads; it changes nothing on the node that outlasts it: it
 // writes no file, starts no child, runs only stat and readlink, and calls
-// dnv_tgt's reads alone.
+// dnv_tgt's reads alone; a controller node's leg source address is tested
+// by a bind, which leaves nothing behind.
 func TestCheckChangesNothing(t *testing.T) {
 	for _, tc := range []struct {
-		pcie bool
-		role string
-	}{{false, RoleDn}, {true, RoleDn}, {false, RoleCn}} {
+		pcie   bool
+		role   string
+		legSrc string
+	}{{false, RoleDn, ""}, {true, RoleDn, ""}, {false, RoleCn, ""},
+		{false, RoleCn, "192.0.2.31"}} {
 		n := newNode(t, tc.pcie, both...)
+		if tc.legSrc != "" {
+			legSrc(tc.legSrc, nil)(n)
+		}
 		for _, f := range n.fakes {
 			f.ResetCalls()
 		}

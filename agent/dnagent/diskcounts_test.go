@@ -136,15 +136,19 @@ func TestDiskCountsSurviveARestart(t *testing.T) {
 }
 
 // A GetDnInfo with read_io_stats reads the disk bdev's counters at the call
-// and carries them beside the observation; one without the flag carries
-// none. Counters that do not read carry the read's text, never zeros. The
-// flagged read takes no lock: it answers while the node write lock is held.
+// and carries them beside the observation, every counter bdev_get_iostat
+// answers (agent.ReadBdevIoStat): the counts, the copies, the latencies and
+// the failed IOs; one without the flag carries none. Counters that do not
+// read carry the read's text, never zeros. The flagged read takes no lock:
+// it answers while the node write lock is held.
 func TestInspectReadsTheDisksCounters(t *testing.T) {
 	h := newHarness(t, harnessOpts{})
 	h.ready(1, 1)
 	if err := h.fake.AddIO(h.ids().diskBdev(), tgtfake.IoStat{
 		BytesRead: 4096, NumReadOps: 1, BytesWritten: 8192,
-		NumWriteOps: 2}); err != nil {
+		NumWriteOps: 2, WriteLatencyTicks: 900, MaxWriteLatencyTicks: 600,
+		MinWriteLatencyTicks: 300, NumCopyOps: 1, BytesCopied: 4096,
+		IoError: map[string]uint32{"failed": 2}}); err != nil {
 		t.Fatal(err)
 	}
 	read := func(flag bool) *pb.GetDnInfoReply {
@@ -168,7 +172,9 @@ func TestInspectReadsTheDisksCounters(t *testing.T) {
 	}
 	h.srv.locks.Node().Unlock()
 	if got.GetBdevName() != h.ids().diskBdev() || got.GetBytesRead() != 4096 ||
-		got.GetNumWriteOps() != 2 || got.GetReadError() != "" {
+		got.GetNumWriteOps() != 2 || got.GetReadError() != "" ||
+		got.GetWriteLatencyTicks() < 900 || got.GetMinWriteLatencyTicks() == 0 ||
+		got.GetNumCopyOps() != 1 || got.GetIoError()["failed"] != 2 {
 		t.Errorf("counters %v", got)
 	}
 	h.fake.AddFault(tgtfake.Fault{Method: tgt.MethodBdevGetIostat, Times: 1,

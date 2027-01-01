@@ -186,6 +186,38 @@ const (
 	MinLeaseMarginMs   = 500
 	LeasePollsPerLease = 16
 	LegDeadlinePollMs  = 100
+	// The ends of each timer, which TimerProblems judges beside the
+	// relations, at a pool's or a cluster's create only.
+	//
+	// MinLeaseMs: with the deadline's floor the relations already need a
+	// lease above 872 ms, and a mirror polls its lease every sixteenth of
+	// it only from a lease of 160 ms up, its poll never faster than 10 ms,
+	// so the relations' lease poll is the module's from the floor up.
+	//
+	// MaxLeaseMs: twice the mirror module's own default lease; at it the
+	// least margin the relations admit keeps a new primary's wait, lease
+	// plus margin, below HostIoTimeoutMs, and the relation of the lease and
+	// the hold still leaves a hold above MinGateHoldMs.
+	//
+	// MinDeadlineMs: five periods of the mirror's deadline poller
+	// (LegDeadlinePollMs), so that the poller's step is at most a fifth of
+	// the deadline; it is also the bound SPDK gives a Fabrics Connect,
+	// which every attach of a leg replaces by the pool's leg deadline.
+	//
+	// MaxMarginMs: twice HostIoTimeoutMs. The margin is slack for clock
+	// rate and delay over one lease poll (MinLeaseMarginMs): no step of a
+	// failover needs more, and every unplanned failover of the pool waits
+	// lease plus margin, so a larger value is a unit typed wrongly.
+	//
+	// MinGateHoldMs: two periods of the cn agent's watch
+	// (CnFenceCheckInterval), which resumes a held gate, while the gate
+	// itself takes any hold from one millisecond: a shorter hold can reach
+	// its deadline between two passes of the watch, and then holds nothing.
+	MinLeaseMs    = 1000
+	MaxLeaseMs    = 20000
+	MinDeadlineMs = 500
+	MaxMarginMs   = 60000
+	MinGateHoldMs = 2000
 
 	MaxDnCntPerCluster   = 1024
 	MaxCnCntPerCluster   = 1024
@@ -208,7 +240,19 @@ const (
 	DefaultSliceCntPerSp = 1
 	MaxCloneCntPerSp     = 64
 	MaxXferCntPerSp      = 4
-	MaxMigrCntPerSp      = 4
+	// MaxMigrCntPerSp is also the size of the sp drain's migration batch
+	// (dnv-worker.md SPD16), which deletes every migration of a latched
+	// pool in one transaction. Its fixed part is four compares, the SpConf
+	// and SpRev read and written; the walk that finds each moved side reads
+	// every slice once at most; and each migration costs its own key read
+	// and deleted plus the one side its new leg gives back, at most six
+	// compares on a DN of its own. So
+	//
+	//	4 + MaxSliceCntPerSp + 8 x MaxMigrCntPerSp <= EtcdMaxTxnOps
+	//
+	// which gateway/txnbudget_test.go asserts from the named constants, and
+	// model/migrationdrain_test.go commits at the widest shape.
+	MaxMigrCntPerSp = 4
 	// MaxSideCntPerDn is the most sides one disk node holds: a DN's store
 	// sizes its metadata pages for that many lvols.
 	MaxSideCntPerDn  = 1024
@@ -375,7 +419,8 @@ const (
 
 	// Default cap on the number of in-flight OsClient operations
 	// (commands + directory listings + modification-time reads +
-	// device-number reads + file I/O + proto I/O combined). See osclient.md.
+	// device-number reads + exclusive opens + dials + binds + file I/O +
+	// proto I/O combined). See osclient.md.
 	DefaultOsClientLimit = 32
 
 	// Maximum number of characters of string file data included in a log
@@ -511,11 +556,27 @@ const (
 	DnStoreTestInterval = 60 * time.Second
 	DnStoreTestSize     = 4096
 
+	// DnDiskProbeInterval is the least time between two probes of a disk
+	// node's disk by its agent's read passes (dnagent.md DN50): five check
+	// rounds at DefaultHealthCheckInterval, a constant because a
+	// SyncupDnRequest carries no check interval. DnDiskProbeTimeoutMs is the
+	// timeout_ms the probe gives dnv_tgt's read of one block, the value of
+	// DefaultDeadlineMs. A time.Duration and milliseconds.
+	DnDiskProbeInterval  = 10 * time.Second
+	DnDiskProbeTimeoutMs = 2000
+
 	// CnFenceCheckInterval is the period of the cn agent's fence watch loop:
 	// a read of the mirrors and the lease of each pool the node is primary
 	// of, whose loss starts the deposed teardown on the node itself, since a
 	// node cut off from the worker gets no call.
 	CnFenceCheckInterval = 1 * time.Second
+
+	// LegDialTimeoutMs is the bound, in milliseconds, of one TCP dial a cn
+	// agent makes of a disk node's listener in a check read (cnagent.md
+	// CN10): the read names a leg whose controller is gone only once its
+	// disk node answers. It outlives one lost SYN, which Linux sends again
+	// after a second, and stays below CmdSoftTimeout.
+	LegDialTimeoutMs = 1500
 
 	// dnv-worker (dnv-worker.md, Constants this document owns), plus one
 	// constant this block holds for another document: EtcdMaxTxnOps is the
@@ -543,6 +604,12 @@ const (
 	// enough for a host running nvme-stas to drop the path the failover took
 	// out of the discovery records before the sides fence it.
 	DemotionHoldTimeout = 3
+	// Seconds a fan-out that demotes a primary by a planned handover holds
+	// its sides and its other cntlrs for the old primary to report its
+	// release ended (RW22). It stays below MaxGateSuspendMs: the old
+	// primary's gates hold the hosts' IO for that long from the HOLD, and
+	// the rest is for the fence round and the promotion.
+	HandoverReleaseTimeout = 15
 	// The bound of a fence round, in cntlr_intervals (RW24): the round ends
 	// at once when every side whose disk node answers reports its fence
 	// confirmed at the new term, so the bound costs time only when such a
@@ -631,7 +698,10 @@ const (
 	// (4 compares more for each further one). gateway/txnbudget_test.go
 	// asserts each from the named constants, and model's tests commit the
 	// drain's, the flip's and ReplaceCntlr's against a real etcd at their
-	// ceilings.
+	// ceilings. The sp drain's migration batch (SPD16,
+	// 4 + MaxSliceCntPerSp + 8 x MaxMigrCntPerSp = 68; see MaxMigrCntPerSp)
+	// stays below etcd's default, and gateway/txnbudget_test.go asserts it
+	// there.
 	//
 	// The shipped etcd unit, deploy/systemd/dnv-etcd.service, carries this
 	// value (common/deploy_test.go). The Go test etcd launchers pass it from
@@ -695,7 +765,8 @@ const (
 	// GetThinDeviceBitmap's check of the parks, the bitmap reads, the
 	// GetCntlrInfo and InspectGrp behind InspectGroup, and the
 	// GetCnStore behind CheckControllerNodeRestore), in seconds; the status
-	// read's calls take StatusAgentTimeout instead. Applied with
+	// read's calls, and the GetCntlrInfo behind CancelMigration's forced
+	// cancel, take StatusAgentTimeout instead. Applied with
 	// context.WithTimeout around each dial and its calls (AG2), so
 	// InspectGroup's two calls share one budget; chosen equal to
 	// DefaultEtcdOpTimeout so a hung agent and a hung etcd bound an RPC
@@ -718,6 +789,9 @@ const (
 	// DefaultGatewayAgentTimeout: short enough that a page with a node
 	// that does not answer still answers inside dnvctl's default deadline,
 	// since the read calls an address that failed once in a read no more.
+	// The forced cancel of a migration bounds its read of the primary's
+	// report by it too, so that a primary whose machine is off, which lets
+	// the cancel through, leaves the write time inside that deadline.
 	StatusAgentTimeout = 3
 	// StatusFanOut is how many pools one status read loads and calls at
 	// once (gateway.md GW20): a bound per request, which keeps the replies

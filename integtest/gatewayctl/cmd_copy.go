@@ -344,12 +344,16 @@ func setupFinishMigr(fs *flag.FlagSet) job {
 
 // setupCancelMigr drives CancelMigration, the abort in two steps: on a
 // COPYING migration it sets the abort flag, on an ABORTED one it deletes the
-// record and frees the new leg's side (CancelMigrationRequest).
+// record and frees the new leg's side (CancelMigrationRequest). --force is
+// sent as typed: the forced cancel ends a COPYING migration whose group's
+// mirror does not run, and the reply carries its loss.
 func setupCancelMigr(fs *flag.FlagSet) job {
 	spName := fs.String("sp", "", "sp_name")
 	var rev hexUint
 	fs.Var(&rev, "rev", "sp_rev token")
 	migrName := fs.String("name", "", "migr_name")
+	force := fs.Bool("force", false,
+		"force: end a COPYING migration whose group's mirror does not run")
 	return func(
 		ctx context.Context,
 		client pb.GatewayClient,
@@ -360,6 +364,7 @@ func setupCancelMigr(fs *flag.FlagSet) job {
 			SpName:      *spName,
 			SpRev:       &pb.SpRev{Revision: uint64(rev)},
 			MigrName:    *migrName,
+			Force:       *force,
 		})
 	}
 }

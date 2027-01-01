@@ -119,14 +119,21 @@ type DnAgentServer struct {
 	// changes them: a fence's controller poll (pollInterval), its bound
 	// inside a call (inCallBound) and its waiter's bound from the record's
 	// start (backgroundBound), the sweep's grace (grace), the wait between
-	// two looks at a data plane the agent does not accept (tgtRetry), and
-	// the store test's interval (storeTestInterval).
+	// two looks at a data plane the agent does not accept (tgtRetry), the
+	// store test's interval (storeTestInterval), and the least time between
+	// two probes of the disk (probeInterval).
 	pollInterval      time.Duration
 	inCallBound       time.Duration
 	backgroundBound   time.Duration
 	grace             time.Duration
 	tgtRetry          time.Duration
 	storeTestInterval time.Duration
+	probeInterval     time.Duration
+	// probes lets a read pass probe the disk (DN50), and probeTimeoutMs is
+	// the time each probe gives dnv_tgt's read. A unit test clears probes
+	// to keep the calls of its passes as they are without the probe.
+	probes         bool
+	probeTimeoutMs uint32
 
 	// bg tracks every background goroutine: the reads check rounds start,
 	// the fence waiters, the data plane loop and the store test loop, so
@@ -158,6 +165,9 @@ type DnAgentServer struct {
 	// poolKey: when its unconfirmed record began in this process and
 	// whether a waiter runs (DN42).
 	pools map[string]*poolState
+	// writeCacheLogged says this process logged that its disk reports a
+	// volatile write cache (DN51).
+	writeCacheLogged bool
 	// waiterGen numbers the fence waiters of the process, so that a waiter
 	// that ends never takes a later waiter's state for its own.
 	waiterGen uint64
@@ -233,6 +243,8 @@ type dnState struct {
 	req     atomic.Pointer[pb.SyncupDnRequest]
 	tracker *agent.ResTracker
 	obs     agent.ObsSlot[*pb.DnInfo]
+	// probe is the disk's last probe verdict (DN50), under mu.
+	probe diskProbe
 }
 
 // sideState is one side the agent holds.
@@ -270,6 +282,9 @@ func NewDnAgentServer(opts Options) *DnAgentServer {
 		grace:             common.OrphanGrace,
 		tgtRetry:          tgtRetryInterval,
 		storeTestInterval: common.DnStoreTestInterval,
+		probeInterval:     common.DnDiskProbeInterval,
+		probes:            true,
+		probeTimeoutMs:    common.DnDiskProbeTimeoutMs,
 		stop:              make(chan struct{}),
 		wake:              make(chan struct{}, 1),
 		dns:               map[string]*dnState{},

@@ -109,7 +109,7 @@ func TestAPoolsFenceLockGoesWithItsLastSide(t *testing.T) {
 	before := h.srv.locks.ObjCount()
 	h.addSides(1)
 	h.syncupDn(false, 0)
-	h.syncupSide(h.sideReq(1, true, 0, 0), 0)
+	h.ready(1, 0)
 	if got := h.srv.locks.ObjCount(); got != before+2 {
 		t.Fatalf("%d lock entries, want the side's and the pool's", got)
 	}

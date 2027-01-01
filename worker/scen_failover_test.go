@@ -750,12 +750,15 @@ func TestFailoverBackWaitsWhileTheNewPrimarySettles(t *testing.T) {
 	})
 }
 
-// TestFailoverNewPrimarySettlesOverACloneSourceFault pins HL2's settle on a
-// clone row with the source-fault reason: a new primary whose
-// clone_id_to_target row reads MISSING with no reason, a build still to
-// come, stays settling over clean rounds at the revision it is driven at;
-// the same row with the source-fault reason reads as built, and the primary
-// settles. A MISSING row sets no health epoch either way (HL2).
+// TestFailoverNewPrimarySettlesOverACloneSourceFault pins HL2's settle over
+// the rows a cn agent writes while a clone's source is not ready: a new
+// primary reports the source row MISSING, the clone's lvol row PENDING and
+// the gate row of the namespace over the clone's volume PENDING, as the cn
+// agent writes them. With the source-fault reason on the source and the gate
+// rows but none on the lvol row, a wait on something else, it stays settling
+// over clean rounds at the revision it is driven at; with the reason on every
+// one of them it reads as built, and the primary settles. No such row sets a
+// health epoch (HL2).
 func TestFailoverNewPrimarySettlesOverACloneSourceFault(t *testing.T) {
 	t.Parallel()
 	h := newWorkerHarness(t, harnessOpts{})
@@ -767,44 +770,60 @@ func TestFailoverNewPrimarySettlesOverACloneSourceFault(t *testing.T) {
 	c.waitConverged(t)
 
 	newAgent, newKey := c.cntlrAgent(t, 2)
-	rowKey := fmt.Sprintf("clone_id_to_source.%d", clone.Id)
-	foLever(t, newAgent, newKey, func(o *agentfake.Object) {
-		foSetRow(o, rowKey, rowLever(pb.ResStatus_RES_STATUS_MISSING,
-			"no namespace 1 on nqn.2026-10.io.dnv-wh:src", true))
-	})
+	srcKey := fmt.Sprintf("clone_id_to_source.%d", clone.Id)
+	lvolKey := fmt.Sprintf("td_id_to_volume.%d.slice_id_to_lvol.%d", c.td.Id,
+		stdSliceId)
+	gateKey := fmt.Sprintf("ns_id_to_gate.%d", c.ss.NsIds[0])
+	reason := pb.ResReason_RES_REASON_SOURCE_FAULT
+	// waitRows are the cn agent's rows of the wait, the lvol row with the
+	// source-fault reason or with none.
+	waitRows := func(lvolReason bool) func(o *agentfake.Object) {
+		return func(o *agentfake.Object) {
+			src := rowLever(pb.ResStatus_RES_STATUS_MISSING,
+				"no source bdev yet; paths not attached", true)
+			src.Reason = &reason
+			foSetRow(o, srcKey, src)
+			lvol := rowLever(pb.ResStatus_RES_STATUS_PENDING,
+				"its source is not attached", true)
+			if lvolReason {
+				lvol.Reason = &reason
+			}
+			foSetRow(o, lvolKey, lvol)
+			gate := rowLever(pb.ResStatus_RES_STATUS_PENDING,
+				"volume not ready: no base", true)
+			gate.Reason = &reason
+			foSetRow(o, gateKey, gate)
+		}
+	}
+	foLever(t, newAgent, newKey, waitRows(false))
 	foSetDisabled(t, c, 1, true)
 	applied := foWaitFailover(t, h, w, 1, 2, 20*time.Second)
 	foWaitCntlrSynced(t, h, w, 2, applied.num("revision"), 20*time.Second)
-	// Clean rounds of the new primary at the driven revision: the row holds
-	// the settle.
+	// Clean rounds of the new primary at the driven revision: the lvol row
+	// with no reason holds the settle.
 	h.waitRounds(t, newAgent, 3, newKey)
 	if cntlr := c.cntlr(t, 2); !cntlr.GetPrimary() || !cntlr.GetSettling() ||
 		cntlr.GetErrEpoch() != 0 {
-		t.Fatalf("cntlr 2 over a target row MISSING with no reason: primary "+
+		t.Fatalf("cntlr 2 over an lvol row PENDING with no reason: primary "+
 			"%t, settling %t, err_epoch %d; want a settling primary with no "+
 			"health epoch", cntlr.GetPrimary(), cntlr.GetSettling(),
 			cntlr.GetErrEpoch())
 	}
 	for _, rec := range h.records(w, msgCntlrSettled) {
 		if foIsCntlr(2)(rec) {
-			t.Fatalf("cntlr 2 settled over a target row MISSING with no " +
+			t.Fatalf("cntlr 2 settled over an lvol row PENDING with no " +
 				"reason")
 		}
 	}
 
-	foLever(t, newAgent, newKey, func(o *agentfake.Object) {
-		row := rowLever(pb.ResStatus_RES_STATUS_MISSING,
-			"no namespace 1 on nqn.2026-10.io.dnv-wh:src", true)
-		reason := pb.ResReason_RES_REASON_SOURCE_FAULT
-		row.Reason = &reason
-		foSetRow(o, rowKey, row)
-	})
+	foLever(t, newAgent, newKey, waitRows(true))
 	h.waitRecord(t, 10*time.Second, w, msgCntlrSettled, foIsCntlr(2))
 	h.waitUntil(t, 10*time.Second, "cntlr 2's settling cleared",
 		func() (bool, string) {
 			cntlr := c.cntlr(t, 2)
 			if cntlr.GetErrEpoch() != 0 {
-				t.Fatalf("cntlr 2's health epoch set over a MISSING row")
+				t.Fatalf("cntlr 2's health epoch set over the rows of a " +
+					"wait on a clone's source")
 			}
 			return !cntlr.GetSettling(), "still settling"
 		})

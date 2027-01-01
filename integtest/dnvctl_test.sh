@@ -1091,11 +1091,12 @@ EOF
 
 	# The capacity read (architecture.md, Clusters): no --name, so the
 	# group falls back to the global --cluster, and no token travels; the
-	# three counts name the pool shape of the space answer, each sent as
+	# four counts name the pool shape of the space answer, each sent as
 	# typed.
 	sweep_step 06 GetClusterCapacity \
-		"{\"cluster_name\":\"$CLUSTER\",\"leg_cnt\":2,\"cntlr_cnt\":1,\"slice_cnt\":1}" \
-		cluster get-capacity --leg-cnt 2 --cntlr-cnt 1 --slice-cnt 1
+		"{\"cluster_name\":\"$CLUSTER\",\"leg_cnt\":2,\"cntlr_cnt\":1,\"slice_cnt\":1,\"max_data_groups\":16}" \
+		cluster get-capacity --leg-cnt 2 --cntlr-cnt 1 --slice-cnt 1 \
+		--max-data-groups 16
 
 	# --- `dn` — `ctl/dn.go` --------------------------------------------
 	sweep_step 07 CreateDiskNode \
@@ -1368,10 +1369,13 @@ EOF
 		"{\"cluster_name\":\"$CLUSTER\",\"sp_name\":\"$SP\",
 		  \"sp_rev\":{\"revision\":\"7\"},\"migr_name\":\"m0\"}" \
 		migr finish --name m0 --rev 7
+	# --force reaches the wire as force true: the forced cancel of a
+	# migration whose group's mirror does not run.
 	sweep_step 55 CancelMigration \
 		"{\"cluster_name\":\"$CLUSTER\",\"sp_name\":\"$SP\",
-		  \"sp_rev\":{\"revision\":\"7\"},\"migr_name\":\"m0\"}" \
-		migr cancel --name m0 --rev 7
+		  \"sp_rev\":{\"revision\":\"7\"},\"migr_name\":\"m0\",
+		  \"force\":true}" \
+		migr cancel --name m0 --force --rev 7
 	sweep_step 56 GetMigration \
 		"{\"cluster_name\":\"$CLUSTER\",\"sp_name\":\"$SP\",
 		  \"migr_name\":\"m0\"}" \

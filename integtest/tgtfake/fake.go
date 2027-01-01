@@ -38,18 +38,25 @@
 // detail is unclear.
 //
 // The test's hands. Calls and Mutations list what the agent sent (Mutations
-// every method agent/tgt's IsRead refuses); AddFault answers a matching call
-// with an error, holds it until released, delays it, or applies it and
-// closes the connection unanswered; Stop, Boot and Restart end and start
-// instances; the levers play a host or a remote node (ConnectHost,
-// SetControllerState, LoseLease, CorruptSuperblock, ...).
+// every method agent/tgt's IsRead refuses, but a dnv_mirror_start with
+// dry_run, which decides only); AddFault answers a matching call with an
+// error, holds it until released, delays it, or applies it and closes the
+// connection unanswered (a held or delayed call of a method with a heldHook
+// keeps busy meanwhile what the call holds in dnv_tgt: a bdev_lvol_hydrate
+// its lvol); Stop, Boot and Restart end and start instances; the
+// levers play a host or a remote node (ConnectHost, SetControllerState,
+// LoseLease, CorruptSuperblock, ...).
 //
 // Limits. There is no data path: no bdev carries blocks, the IO counters
-// move only through AddIO, and an injected IO error fails only the abstract
-// IO that a module's metadata write or read resolves (Fake.mediumOf). Every
-// handler runs to completion at once under the lock; time passes only
-// through faults and the waits a handler defers (the answer of
-// nvmf_subsystem_remove_host). A start-up Config holds no batch entry, and
+// move only through AddIO, the clusters a hydrate copies from an external
+// snapshot and the block a probe reads (dnv_tgt_probe_bdev), and an
+// injected IO error fails only the abstract IO that a module's metadata
+// write or read, a mirror fill's IO on its leg, or a probe, resolves
+// (Fake.mediumOf). Every handler runs
+// to completion at once under the lock; time passes only through faults
+// and the waits a handler defers (the answer of
+// nvmf_subsystem_remove_host, a hydrate or a probe over a delay bdev with
+// a read latency). A start-up Config holds no batch entry, and
 // framework_get_config writes none, with_batches or not. A bdev module's
 // examine never runs: as with bdev_auto_examine off, nothing assembles
 // itself, bdev_wait_for_examine answers at once, and a deferred vbdev (an
@@ -95,9 +102,14 @@ const (
 type Build int
 
 const (
+	// BuildDefault is the build that matches the test binary's own tag: the
+	// product build in a plain test binary, the test build in one built
+	// with the tag dnvtest, so that the agent of each binary accepts the
+	// fake it runs over (agent.TakesTestBuild).
+	BuildDefault Build = iota
 	// BuildTest is the test build: the product's methods, the error, delay
 	// and passthru bdevs and the dnvtest RPCs.
-	BuildTest Build = iota
+	BuildTest
 	// BuildProduct is the product build: a test build's method is answered
 	// CodeMethodNotFound.
 	BuildProduct
@@ -106,16 +118,28 @@ const (
 // maxSocketPath is the longest path a Unix socket takes.
 const maxSocketPath = 107
 
-// Options shapes a Fake; the zero value is a test build with no start-up
-// config, its own Media and its own Network.
+// Options shapes a Fake; the zero value is the build of the binary's own
+// tag (BuildDefault) with no start-up config, its own Media and its own
+// Network.
 type Options struct {
 	// Name names the fake in messages and in its Network; default the
 	// role's name, or "tgt".
 	Name string
 	// Role selects the start-up config RoleConfig makes, when Config is nil.
 	Role Role
-	// Build is the build played.
+	// Build is the build played: the methods served and the build
+	// dnv_tgt_get_info answers. BuildDefault is replaced by the build of
+	// the binary's own tag when New makes the fake. A test that calls a
+	// test build's method names BuildTest.
 	Build Build
+	// OmitInfoBuild leaves the member build out of dnv_tgt_get_info's
+	// answer, as a dnv_tgt that does not say its build answers.
+	OmitInfoBuild bool
+	// InfoBuild, when not empty, is answered as dnv_tgt_get_info's build in
+	// place of the build played, so that a test can call a test build's
+	// method by hand on the fake a product agent runs over (Build
+	// BuildTest, InfoBuild tgt.BuildProduct).
+	InfoBuild string
 	// Config is the start-up config, in place of the role's.
 	Config *Config
 	// WaitForRPC starts every instance in the start-up state, as
@@ -191,11 +215,18 @@ type state struct {
 	// deferred are the start-up config's runtime entries, applied when the
 	// framework starts.
 	deferred []tgt.ConfigEntry
+	// bdevNames are the bdevs of bdevs by name and by each alias, the
+	// index lookupBdev reads: registerBdev and addAlias add to it, and a
+	// bdev's names leave it with the bdev (dropBdev).
+	bdevNames map[string]*bdev
 }
 
 // New is a fake dnv_tgt; Start serves it. It panics when opts.Media serves
 // the fakes of another Network than opts.Network.
 func New(opts Options) *Fake {
+	if opts.Build == BuildDefault {
+		opts.Build = defaultBuild
+	}
 	m := opts.Media
 	if m == nil {
 		m = NewMedia()
@@ -382,6 +413,7 @@ func (f *Fake) bootLocked() error {
 		modules:  map[string]any{},
 		set:      newSettings(),
 	}
+	f.st.bdevNames = map[string]*bdev{}
 	names := make([]string, 0, len(modules))
 	for n := range modules {
 		names = append(names, n)
@@ -838,8 +870,9 @@ func parseRequest(raw json.RawMessage) (*request, *rpcErr) {
 
 // dispatch records a request, matches it to a fault and handles it: at once
 // on the connection's own goroutine, so that a connection's requests apply
-// in order, or, when a fault delays or holds it, on a goroutine of its own.
-// A deferred answer (await) waits on a goroutine of its own too.
+// in order, or, when a fault delays or holds it, on a goroutine of its own,
+// its method's heldHook marking what the call keeps busy meanwhile. A
+// deferred answer (await) waits on a goroutine of its own too.
 func (f *Fake) dispatch(c *serverConn, req *request) {
 	f.w.mu.Lock()
 	if !f.running || f.gen != c.gen {
@@ -848,34 +881,63 @@ func (f *Fake) dispatch(c *serverConn, req *request) {
 	}
 	call := f.recordLocked(req.method, req.params)
 	ft := f.matchFaultLocked(req.method, req.params)
-	f.w.mu.Unlock()
 	if ft != nil && (ft.Delay > 0 || ft.Hold != nil) {
+		undo := f.heldLocked(req.method, req.params)
+		f.w.mu.Unlock()
 		f.wg.Add(1)
 		go func() {
 			defer f.wg.Done()
-			f.finish(c, req, call, ft)
+			f.finish(c, req, call, ft, undo)
 		}()
 		return
 	}
-	f.finish(c, req, call, ft)
+	f.w.mu.Unlock()
+	f.finish(c, req, call, ft, nil)
 }
 
-// finish applies a request after its fault's delay or hold, and answers it.
-func (f *Fake) finish(c *serverConn, req *request, call *Call, ft *Fault) {
+// heldLocked runs the heldHook of method, when this build serves it in this
+// state, for a call a fault delays or holds; it answers the undo, nil for
+// none. The caller holds the lock.
+func (f *Fake) heldLocked(method string, params json.RawMessage) func() {
+	s := f.spec(method)
+	if s == nil || s.held == nil || s.phases&f.st.phase == 0 {
+		return nil
+	}
+	return s.held(f, params)
+}
+
+// finish applies a request after its fault's delay or hold, and answers it;
+// undo (nil: none) ends what the call kept busy while it waited, as it is
+// applied or dropped.
+func (f *Fake) finish(c *serverConn, req *request, call *Call, ft *Fault, undo func()) {
+	dropped := func() {
+		f.w.mu.Lock()
+		if undo != nil {
+			undo()
+		}
+		call.Ended = true
+		f.w.mu.Unlock()
+	}
 	if ft != nil {
 		if ft.Delay > 0 {
 			select {
 			case <-time.After(ft.Delay):
 			case <-c.done:
+				dropped()
 				return
 			}
 		}
 		if ft.Hold != nil && !ft.Hold.wait(c.done) {
+			dropped()
 			return
 		}
 	}
 	f.w.mu.Lock()
+	if undo != nil {
+		undo()
+	}
 	if !f.running || f.gen != c.gen {
+		call.Ended = true
 		f.w.mu.Unlock()
 		return
 	}
@@ -888,6 +950,7 @@ func (f *Fake) finish(c *serverConn, req *request, call *Call, ft *Fault) {
 	}
 	var end *instanceEnds
 	if errors.As(err, &end) {
+		call.Ended = true
 		f.endLocked(true)
 		f.w.mu.Unlock()
 		return
@@ -901,6 +964,10 @@ func (f *Fake) finish(c *serverConn, req *request, call *Call, ft *Fault) {
 			defer f.wg.Done()
 			if raw, e, ok := f.waitAwait(aw, c.gen, c.done); ok {
 				f.complete(c, req, call, ft, raw, e)
+			} else {
+				f.w.mu.Lock()
+				call.Ended = true
+				f.w.mu.Unlock()
 			}
 		}()
 		return
@@ -917,6 +984,7 @@ func (f *Fake) complete(c *serverConn, req *request, call *Call, ft *Fault,
 	answered := !(ft != nil && ft.NoAnswer)
 	f.w.mu.Lock()
 	call.Answered = answered
+	call.Ended = true
 	if e != nil {
 		call.Code = e.code
 	}

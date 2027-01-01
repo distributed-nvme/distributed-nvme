@@ -176,6 +176,14 @@ func TestValidateOptions(t *testing.T) {
 	if err := ValidateOptions(good); err != nil {
 		t.Fatalf("good options: %v", err)
 	}
+	// A leg source address is an IPv4 or IPv6 address, or none.
+	for _, src := range []string{"192.0.2.31", "fd00::31", ""} {
+		o := good
+		o.LegSrcAddr = src
+		if err := ValidateOptions(o); err != nil {
+			t.Errorf("leg source address %q: %v", src, err)
+		}
+	}
 	for _, tc := range []struct {
 		edit func(*Options)
 		want string
@@ -184,6 +192,10 @@ func TestValidateOptions(t *testing.T) {
 		{func(o *Options) { o.TrConf = &pb.NvmeTrConf{TrType: "rdma", AdrFam: "ipv4", TrAddr: "a", TrSvcId: "1"} }, "--tr-type"},
 		{func(o *Options) { o.TrConf = &pb.NvmeTrConf{TrType: "tcp", AdrFam: "ib", TrAddr: "a", TrSvcId: "1"} }, "--adr-fam"},
 		{func(o *Options) { o.TrConf = &pb.NvmeTrConf{TrType: "tcp", AdrFam: "ipv4"} }, "--tr-addr"},
+		{func(o *Options) { o.LegSrcAddr = "cn0" },
+			`--leg-src-addr must be an IPv4 or IPv6 address of this node, got "cn0"`},
+		{func(o *Options) { o.LegSrcAddr = "192.0.2.31:4420" }, "--leg-src-addr"},
+		{func(o *Options) { o.LegSrcAddr = "0.0.0.0" }, "--leg-src-addr"},
 	} {
 		o := good
 		tc.edit(&o)

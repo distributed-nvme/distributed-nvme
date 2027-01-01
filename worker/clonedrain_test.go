@@ -18,18 +18,30 @@ import (
 // called drainClones directly would keep passing if either stopped calling
 // it.
 
-// latchClone marks one clone of the fixture as being deleted.
+// latchClone marks one clone of the fixture as being deleted and gives the
+// primary's report its detach, which a drain step of a clone whose volume
+// the pool holds waits for (CLD14).
 func (h *reactHarness) latchClone(name string) {
+	h.t.Helper()
+	clone := h.deletingClone(name)
+	h.setCloneInfo(clone.GetCloneId(), true)
+}
+
+// deletingClone marks one clone of the fixture as being deleted, with no
+// report of its detach, and returns it.
+func (h *reactHarness) deletingClone(name string) *pb.Clone {
 	h.t.Helper()
 	clone, ok := h.state.Clones[name]
 	if !ok {
 		h.t.Fatalf("no clone %q in the fixture", name)
 	}
 	clone.Deleting = true
+	return clone
 }
 
 // withClone adds one clone with the given chunk pairs to a reaction fixture,
-// whose SP carries none.
+// whose SP carries none, onto the fixture's first thin device, so that a
+// deleting clone stays in the requests (cloneInRequests).
 func (h *reactHarness) withClone(name string, id uint64, pairs [][2]uint32) {
 	h.t.Helper()
 	// reactFixture's SP carries no clone at all, so the two maps are nil.
@@ -39,8 +51,13 @@ func (h *reactHarness) withClone(name string, id uint64, pairs [][2]uint32) {
 	if h.state.CloneBmIdx == nil {
 		h.state.CloneBmIdx = make(map[string][]model.BmChunk)
 	}
+	if len(h.state.Tds) == 0 {
+		h.t.Fatalf("the fixture holds no thin device for clone %q", name)
+	}
 	h.state.Conf.CloneNameList = append(h.state.Conf.GetCloneNameList(), name)
-	h.state.Clones[name] = &pb.Clone{CloneId: id}
+	h.state.Clones[name] = &pb.Clone{
+		CloneId: id, DstTdId: h.state.Tds[0].GetTdId(),
+	}
 	chunks := make([]model.BmChunk, 0, len(pairs))
 	for _, pair := range pairs {
 		chunks = append(chunks, model.BmChunk{
@@ -439,19 +456,50 @@ func TestCloneDrainArmsAfterACommittedBatch(t *testing.T) {
 	}
 }
 
-// TestCloneExclusionFromThePlans is CLD5: a latched clone is fully absent from
-// every cntlr's clone_list and from the primary's chunk-push plans, at every
-// sp_level, while a sibling clone of the same SP keeps converging.
+// TestDeletingCloneStaysInThePlans is CLD5: a latched clone stays in every
+// cntlr's clone_list, its `deleting` set, with its entry in
+// clone_id_to_src_paths, at every sp_level, while the pool holds its
+// destination, so the primary detaches its volume from the source before
+// the record goes (CLD14); it is in no chunk-push plan, while a sibling clone
+// of the same SP keeps converging. With its thin device gone from the pool it
+// is in none of them, and a load that lacks a listed thin device keeps it.
 //
-// Full absence is deliberately distinct from level suppression. A
-// level-suppressed clone (SP_LEVEL_NO_CLONE) keeps its local chunk files for a
-// later rebuild; a deleting one must lose them, and the cn agent's sweep
-// drops them precisely when the clone id is absent from the
-// plan. That sweep, and the build phase after it, are the whole teardown on the
-// cntlrs (CLD5), so a clone an exclusion left in a cntlr's clone_list would
-// keep its chunk files there, and on the primary what the level leaves of its
-// stack, until the final STM (CLD9) takes it out of the plan.
-func TestCloneExclusionFromThePlans(t *testing.T) {
+// The standbys carry it too: a standby carries the full state (RW16), and a
+// new primary detaches a deleting clone it finds in its request.
+func TestDeletingCloneStaysInThePlans(t *testing.T) {
+	srcPath := &pb.NvmeTrConf{TrType: "tcp", TrAddr: "10.9.9.9", TrSvcId: "4420"}
+	fixture := func(level pb.SpLevel) *model.SpState {
+		state := spFixture()
+		state.Conf.SpLevel = level
+		// A second clone that is NOT being deleted, so the chunk plans'
+		// exclusion cannot be satisfied by "no clone reaches the plan".
+		state.Conf.CloneNameList = append(
+			state.Conf.GetCloneNameList(), "clone1")
+		state.Clones["clone1"] = &pb.Clone{
+			CloneId: spCloneId + 1, DstTdId: spTdOpen,
+		}
+		state.CloneBmIdx["clone1"] = []model.BmChunk{{SliceIdx: 0, Idx: 0}}
+		deleting := state.Clones[spCloneNm]
+		deleting.Deleting = true
+		deleting.DstTdId = spTdDone
+		deleting.SrcNqn = "nqn.2024-01.io.other:src"
+		deleting.SrcTrConfList = []*pb.NvmeTrConf{srcPath}
+		return state
+	}
+	carries := func(req *pb.SyncupCntlrRequest) (bool, bool) {
+		inList := false
+		for _, clone := range req.GetCloneList() {
+			if clone.GetCloneId() == spCloneId {
+				inList = clone.GetDeleting()
+				if !inList {
+					t.Errorf("the latched clone reached clone_list without " +
+						"its deleting flag")
+				}
+			}
+		}
+		_, hasPaths := req.GetCloneIdToSrcPaths()[spCloneId]
+		return inList, hasPaths
+	}
 	for _, level := range []pb.SpLevel{
 		pb.SpLevel_SP_LEVEL_READWRITE,
 		pb.SpLevel_SP_LEVEL_NO_CLONE,
@@ -459,29 +507,15 @@ func TestCloneExclusionFromThePlans(t *testing.T) {
 	} {
 		t.Run(level.String(), func(t *testing.T) {
 			captureLogs(t)
-			state := spFixture()
-			state.Conf.SpLevel = level
-			// A second clone that is NOT being deleted, so "excluded" cannot
-			// be satisfied by "no clone reaches the plan".
-			state.Conf.CloneNameList = append(
-				state.Conf.GetCloneNameList(), "clone1")
-			state.Clones["clone1"] = &pb.Clone{CloneId: spCloneId + 1}
-			state.CloneBmIdx["clone1"] = []model.BmChunk{{SliceIdx: 0, Idx: 0}}
-			state.Clones[spCloneNm].Deleting = true
-
+			state := fixture(level)
 			w := spTestWorker(nil)
 			plan := w.buildPlan(context.Background(), state, nil)
 			primary := plan.cntlrs[spCntlrPrimary]
 			if primary == nil {
 				t.Fatalf("no plan for the primary cntlr")
 			}
-			for _, clone := range primary.req.GetCloneList() {
-				if clone.GetCloneId() == spCloneId {
-					t.Errorf("the deleting clone reached clone_list")
-				}
-			}
-			if len(primary.req.GetCloneList()) != 1 {
-				t.Errorf("clone_list = %v, want only the live clone",
+			if len(primary.req.GetCloneList()) != 2 {
+				t.Errorf("clone_list = %v, want both clones",
 					primary.req.GetCloneList())
 			}
 			for _, cp := range primary.clones {
@@ -493,19 +527,295 @@ func TestCloneExclusionFromThePlans(t *testing.T) {
 				t.Errorf("chunk plans = %v, want only the live clone",
 					primary.clones)
 			}
-			// Every OTHER cntlr too: a standby carries the full state (RW16),
-			// so an exclusion applied only to the primary would keep telling
-			// the standbys about a clone that is going away.
 			for cntlrId, cp := range plan.cntlrs {
-				for _, clone := range cp.req.GetCloneList() {
-					if clone.GetCloneId() == spCloneId {
-						t.Errorf("cntlr %d still carries the deleting clone",
-							cntlrId)
-					}
+				inList, hasPaths := carries(cp.req)
+				if !inList || !hasPaths {
+					t.Errorf("cntlr %d: the deleting clone in clone_list %v, "+
+						"in clone_id_to_src_paths %v; want both", cntlrId,
+						inList, hasPaths)
 				}
 			}
 		})
 	}
+
+	t.Run("its thin device gone", func(t *testing.T) {
+		captureLogs(t)
+		state := fixture(pb.SpLevel_SP_LEVEL_READWRITE)
+		state.Conf.TdNameList = []string{"td0"}
+		state.Tds = state.Tds[:1]
+		state.TdNames = state.TdNames[:1]
+		plan := spTestWorker(nil).buildPlan(context.Background(), state, nil)
+		if len(plan.cntlrs) == 0 {
+			t.Fatalf("no cntlr plan")
+		}
+		for cntlrId, cp := range plan.cntlrs {
+			inList, hasPaths := carries(cp.req)
+			if inList || hasPaths {
+				t.Errorf("cntlr %d: the deleting clone in clone_list %v, "+
+					"in clone_id_to_src_paths %v; want neither", cntlrId,
+					inList, hasPaths)
+			}
+			if len(cp.req.GetCloneList()) != 1 {
+				t.Errorf("cntlr %d: clone_list = %v, want the live clone",
+					cntlrId, cp.req.GetCloneList())
+			}
+		}
+	})
+
+	t.Run("a load that lacks a listed thin device", func(t *testing.T) {
+		state := fixture(pb.SpLevel_SP_LEVEL_READWRITE)
+		clone := state.Clones[spCloneNm]
+		if !cloneInRequests(state, clone) {
+			t.Fatalf("the deleting clone left the requests with its thin " +
+				"device loaded")
+		}
+		state.Tds = state.Tds[:1]
+		state.TdNames = state.TdNames[:1]
+		if !cloneInRequests(state, clone) {
+			t.Fatalf("the deleting clone left the requests on a load that " +
+				"lacks a listed thin device")
+		}
+		state.Conf.TdNameList = []string{"td0"}
+		if cloneInRequests(state, clone) {
+			t.Fatalf("the deleting clone stayed in the requests with its " +
+				"thin device gone")
+		}
+	})
+}
+
+// TestCloneDrainWaitsForTheDetach is CLD14: a deleting clone whose volume the
+// pool holds gets no drain step, through the pass or the wake-up, until the
+// current primary's latest report shows it detached, and logs `clone drain
+// waits` once per change of its reason, not once per pass: not_detached for
+// a report that does not show the detach, no_report for a primary with no
+// report, or a child that drives the standby plan. Once the report shows the
+// detach, the next pass runs a batch. With its thin device gone from the
+// pool, a batch runs with no report; a load that lacks a listed thin device
+// drains nothing.
+func TestCloneDrainWaitsForTheDetach(t *testing.T) {
+	waitRecords := func(h *reactHarness) []map[string]any {
+		return h.logs.withMsg(msgCloneDrainWaits)
+	}
+	wantWaits := func(t *testing.T, h *reactHarness, reasons ...string) {
+		t.Helper()
+		recs := waitRecords(h)
+		if len(recs) != len(reasons) {
+			t.Fatalf("%q records = %v, want %v", msgCloneDrainWaits, recs,
+				reasons)
+		}
+		for idx, reason := range reasons {
+			rec := recs[idx]
+			if rec["reason"] != reason || rec["clone_name"] != "c0" ||
+				rec["clone_id"] != float64(700) {
+				t.Fatalf("record %d = %v, want clone c0 (700) with reason %s",
+					idx, rec, reason)
+			}
+		}
+	}
+	idle := func(h *reactHarness) {
+		h.pass()
+		h.pass()
+		h.pass()
+		h.drainTick()
+	}
+
+	t.Run("not detached", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		h.withClone("c0", 700, [][2]uint32{{0, 0}})
+		h.deletingClone("c0")
+		h.setCloneInfo(700, false)
+		idle(h)
+		h.wantOps()
+		wantWaits(t, h, cloneWaitNotDetached)
+		// A child that drives the standby plan gives no report: a second
+		// record, and none more while that lasts.
+		h.w.cntlrs[reactCntlrA].plan.primary = false
+		idle(h)
+		h.wantOps()
+		wantWaits(t, h, cloneWaitNotDetached, cloneWaitNoReport)
+		h.w.cntlrs[reactCntlrA].plan.primary = true
+		h.pass()
+		h.wantOps()
+		wantWaits(t, h, cloneWaitNotDetached, cloneWaitNoReport,
+			cloneWaitNotDetached)
+		// The detach reported: the next pass runs a batch, the wake-up the
+		// next.
+		h.setCloneInfo(700, true)
+		h.pass()
+		h.wantOps("drain_clone_bm")
+		h.drainTick()
+		h.wantOps("drain_clone_bm", "drain_clone_bm")
+		if got := len(waitRecords(h)); got != 3 {
+			t.Fatalf("%q records = %d after the detach, want 3",
+				msgCloneDrainWaits, got)
+		}
+	})
+
+	t.Run("no report", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		h.inSyncAll = false
+		h.withClone("c0", 700, nil)
+		h.deletingClone("c0")
+		idle(h)
+		h.wantOps()
+		wantWaits(t, h, cloneWaitNoReport)
+	})
+
+	t.Run("its thin device gone", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		h.inSyncAll = false
+		h.withClone("c0", 700, [][2]uint32{{0, 0}})
+		h.deletingClone("c0")
+		h.state.Conf.TdNameList = nil
+		h.state.Tds, h.state.TdNames = nil, nil
+		h.pass()
+		h.wantOps("drain_clone_bm")
+		wantWaits(t, h)
+	})
+
+	t.Run("a load that lacks a listed thin device", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		h.withClone("c0", 700, [][2]uint32{{0, 0}})
+		h.deletingClone("c0")
+		h.setCloneInfo(700, false)
+		h.state.Tds, h.state.TdNames = nil, nil
+		h.state.Missing = append(h.state.Missing,
+			model.ThinDeviceKey(testCid, testSpId, "td0"))
+		h.pass()
+		h.drainTick()
+		h.wantOps()
+		wantWaits(t, h, cloneWaitNotDetached)
+	})
+}
+
+// setCloneStarted marks one clone's typed reading on the primary as started,
+// the field CLD15 reads: every slice's lvol an esnap clone of its source.
+func (h *reactHarness) setCloneStarted(cloneId uint64) {
+	h.t.Helper()
+	child, ok := h.w.cntlrs[reactCntlrA]
+	if !ok {
+		h.setPrimaryInfo(reactCntlrA, &pb.CntlrInfo{})
+		child = h.w.cntlrs[reactCntlrA]
+	}
+	info := child.driver.lastInfo
+	if info.CloneIdToCloneInfo == nil {
+		info.CloneIdToCloneInfo = map[uint64]*pb.CntlrInfo_CloneInfo{}
+	}
+	if info.CloneIdToCloneInfo[cloneId] == nil {
+		info.CloneIdToCloneInfo[cloneId] = &pb.CntlrInfo_CloneInfo{
+			Total: 1024,
+		}
+	}
+	info.CloneIdToCloneInfo[cloneId].Parented = true
+}
+
+// TestCloneParentedFollowsTheReport pins CLD15: a clone, neither deleting
+// nor parented, whose typed reading in the current primary's latest report
+// shows its copy started gets `parented` through the op, once a pass, at
+// every sp_level and beside a reaction, logged with the revision the op's
+// own STM committed; a deleting clone, a parented one, a reading not
+// started, a primary with no report and a standby's report write nothing
+// and log nothing. A refusal logs `clone parented skipped` with the op's
+// reason and name, and an op that finds the clone parented already logs
+// nothing.
+func TestCloneParentedFollowsTheReport(t *testing.T) {
+	t.Run("a started copy", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		h.withClone("c0", 700, [][2]uint32{{0, 0}})
+		h.reportAt(reactSpRevision)
+		h.setCloneStarted(700)
+		h.pass()
+		calls := h.wantOps("set_clone_parented")
+		if calls[0].cloneName != "c0" || calls[0].cloneId != 700 {
+			t.Fatalf("the op was handed %+v, want c0 (700)", calls[0])
+		}
+		rec := h.wantLatchRecord(msgCloneParented, "c0", 700)
+		if rec["revision"] != float64(reactSpRevision+1) {
+			t.Fatalf("record %v, want the op's own revision %d", rec,
+				reactSpRevision+1)
+		}
+	})
+	for _, level := range []pb.SpLevel{
+		pb.SpLevel_SP_LEVEL_NO_CLONE, pb.SpLevel_SP_LEVEL_NO_STORE,
+		pb.SpLevel_SP_LEVEL_DISABLE,
+	} {
+		t.Run(level.String(), func(t *testing.T) {
+			h := newReactHarness(t, reactFixture(t))
+			h.state.Conf.SpLevel = level
+			h.withClone("c0", 700, nil)
+			h.setCloneStarted(700)
+			h.pass()
+			h.wantOps("set_clone_parented")
+		})
+	}
+	t.Run("beside a reaction", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		h.withClone("c0", 700, nil)
+		h.setCloneStarted(700)
+		h.state.Cntlrs[reactCntlrA].ErrEpoch = h.ago(10)
+		h.pass()
+		h.wantOps("set_clone_parented", "failover")
+	})
+	for _, tc := range []struct {
+		name  string
+		setup func(h *reactHarness)
+	}{
+		{"a deleting clone", func(h *reactHarness) {
+			h.setCloneStarted(700)
+			h.deletingClone("c0")
+		}},
+		{"a parented clone", func(h *reactHarness) {
+			h.setCloneStarted(700)
+			h.state.Clones["c0"].Parented = true
+		}},
+		{"a copy not started", func(h *reactHarness) {
+			h.setCloneInfo(700, false)
+		}},
+		{"no report", func(h *reactHarness) {
+			h.inSyncAll = false
+		}},
+		{"a standby's report", func(h *reactHarness) {
+			h.setCloneStarted(700)
+			h.w.cntlrs[reactCntlrA].plan.primary = false
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newReactHarness(t, reactFixture(t))
+			h.withClone("c0", 700, nil)
+			tc.setup(h)
+			h.pass()
+			h.wantOps()
+			h.wantNoRecord(msgCloneParented)
+			h.wantNoRecord(msgCloneParentedSkipped)
+		})
+	}
+	t.Run("a refusal", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		h.withClone("c0", 700, nil)
+		h.reportAt(reactSpRevision)
+		h.setCloneStarted(700)
+		h.rops.parentedErr = &model.ErrPrecondition{
+			Op: "SetCloneParented", Reason: "clone id changed",
+		}
+		h.pass()
+		rec := h.wantLatchRecord(msgCloneParentedSkipped, "c0", 700)
+		if rec["reason"] != "clone id changed" ||
+			rec["op"] != "SetCloneParented" {
+			t.Fatalf("record %v, want the op's reason and name", rec)
+		}
+		h.pass()
+		h.wantOps("set_clone_parented", "set_clone_parented")
+	})
+	t.Run("a clone written first", func(t *testing.T) {
+		h := newReactHarness(t, reactFixture(t))
+		h.withClone("c0", 700, nil)
+		h.setCloneStarted(700)
+		h.rops.parentedSkip = true
+		h.pass()
+		h.wantOps("set_clone_parented")
+		h.wantNoRecord(msgCloneParented)
+		h.wantNoRecord(msgCloneParentedSkipped)
+	})
 }
 
 // setCloneInfo installs one clone's typed reading on the primary, the field

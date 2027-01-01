@@ -3,6 +3,8 @@ package tgtfake
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -407,6 +409,84 @@ func TestIostat(t *testing.T) {
 	}
 }
 
+// bdev_get_iostat answers every counter SPDK writes: the sums of what IO
+// added, each maximum the larger, each minimum the smaller one that is not
+// 0 (0 while no IO of the kind ran), and io_error as an object, empty while
+// no IO failed; reset_mode clears what SPDK's reset of that mode clears,
+// after the answer.
+func TestIostatLatenciesAndErrors(t *testing.T) {
+	f, c := aioFake(t, 4096)
+	ctx := context.Background()
+	raw := func() map[string]json.RawMessage {
+		t.Helper()
+		var out struct {
+			Bdevs []map[string]json.RawMessage `json:"bdevs"`
+		}
+		if err := c.Call(ctx, tgt.MethodBdevGetIostat, map[string]any{"names": []string{"dk"}},
+			&out); err != nil || len(out.Bdevs) != 1 {
+			t.Fatalf("%+v %v", out, err)
+		}
+		return out.Bdevs[0]
+	}
+	if got := string(raw()["io_error"]); got != "{}" {
+		t.Fatalf("io_error with no IO failed: %s", got)
+	}
+	errs := map[string]uint32{"failed": 2}
+	for _, d := range []IoStat{
+		{NumReadOps: 1, ReadLatencyTicks: 30, MaxReadLatencyTicks: 30, MinReadLatencyTicks: 30,
+			NumCopyOps: 1, BytesCopied: 4096, CopyLatencyTicks: 9, MaxCopyLatencyTicks: 9,
+			MinCopyLatencyTicks: 9, IoError: errs},
+		{NumReadOps: 2, ReadLatencyTicks: 50, MaxReadLatencyTicks: 40, MinReadLatencyTicks: 10,
+			IoError: map[string]uint32{"failed": 1, "nomem": 3}},
+	} {
+		if err := f.AddIO("dk", d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	errs["failed"] = 7
+	st, err := c.BdevGetIostat(ctx, "dk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := st.Bdevs[0]
+	if b.NumReadOps != 3 || b.ReadLatencyTicks != 80 || b.MaxReadLatencyTicks != 40 ||
+		b.MinReadLatencyTicks != 10 || b.NumCopyOps != 1 || b.BytesCopied != 4096 ||
+		b.MinCopyLatencyTicks != 9 || b.MinWriteLatencyTicks != 0 || b.MaxWriteLatencyTicks != 0 ||
+		string(b.IoError) != `{"failed":3,"nomem":3}` {
+		t.Fatalf("%+v io_error %s", b, b.IoError)
+	}
+	for _, tc := range []struct {
+		mode  string
+		check func(tgt.BdevIoCounters) bool
+	}{
+		{"none", func(b tgt.BdevIoCounters) bool { return b.MaxReadLatencyTicks == 40 }},
+		{"error", func(b tgt.BdevIoCounters) bool {
+			return string(b.IoError) == `{"failed":3,"nomem":3}`
+		}},
+		{"maxmin", func(b tgt.BdevIoCounters) bool {
+			return string(b.IoError) == "{}" && b.MaxReadLatencyTicks == 40
+		}},
+		{"all", func(b tgt.BdevIoCounters) bool {
+			return b.MaxReadLatencyTicks == 0 && b.MinReadLatencyTicks == 0 && b.NumReadOps == 3
+		}},
+		{"", func(b tgt.BdevIoCounters) bool {
+			errs := string(b.IoError)
+			b.IoError = nil
+			return errs == "{}" && reflect.DeepEqual(b, tgt.BdevIoCounters{Name: "dk"})
+		}},
+	} {
+		var out tgt.BdevIostat
+		params := map[string]any{"names": []string{"dk"}}
+		if tc.mode != "" {
+			params["reset_mode"] = tc.mode
+		}
+		if err := c.Call(ctx, tgt.MethodBdevGetIostat, params, &out); err != nil || !tc.check(out.Bdevs[0]) {
+			t.Fatalf("reset_mode %q, read before it: %+v io_error %s, %v", tc.mode, out.Bdevs[0],
+				out.Bdevs[0].IoError, err)
+		}
+	}
+}
+
 func TestClaimsAndDescriptors(t *testing.T) {
 	f, _ := aioFake(t, 4096)
 	f.w.mu.Lock()
@@ -453,6 +533,75 @@ func TestClaimsAndDescriptors(t *testing.T) {
 	if removed != 1 || !r3.closed || f.lookupBdev("dk") != nil {
 		t.Fatalf("removed %d closed %v", removed, r3.closed)
 	}
+}
+
+// The shared claim, as spdk_bdev_module_claim_bdev_desc grants and refuses
+// a read_many_write_shared one: writers of one key share it, each on a
+// descriptor it promotes to writing; refused for key 0, for another key, for
+// a descriptor that claimed already, beside a claim of another type, and,
+// unclaimed, beside a writer without a claim; the bdev stays claimed until
+// its last claimer closes.
+func TestClaimShared(t *testing.T) {
+	f, _ := aioFake(t, 4096)
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	const key, other = 0x646e765f67617465, 7
+	open := func(write bool) *desc {
+		t.Helper()
+		d, err := f.openBdev("dk", write, "x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	want := func(what string, err error, e syscall.Errno) {
+		t.Helper()
+		if rpcCode(err) != -int(e) {
+			t.Fatalf("%s: %v, want -%d", what, err, e)
+		}
+	}
+	// Unclaimed beside a writer without a claim: refused; key 0 first.
+	w := open(true)
+	a := open(false)
+	want("key 0", a.claimShared(0, "a"), syscall.EINVAL)
+	want("beside a writer", a.claimShared(key, "a"), syscall.EPERM)
+	w.close()
+	// Granted: the descriptor writes; a second of the same key shares it.
+	if err := a.claimShared(key, "a"); err != nil || !a.write || !a.claimed {
+		t.Fatalf("claim: %v, write %v claimed %v", err, a.write, a.claimed)
+	}
+	want("twice", a.claimShared(key, "a"), syscall.EPERM)
+	b := open(false)
+	want("another key", b.claimShared(other, "b"), syscall.EPERM)
+	if err := b.claimShared(key, "b"); err != nil || !b.write {
+		t.Fatalf("second claimer: %v", err)
+	}
+	if _, err := f.openBdev("dk", true, "y", nil); rpcCode(err) != -int(syscall.EPERM) {
+		t.Fatalf("a write open of a shared-claimed bdev: %v", err)
+	}
+	r := open(false)
+	for _, typ := range []string{claimExclWrite, claimReadManyWriteOne, claimReadManyWriteNone} {
+		want(typ+" beside a shared claim", r.claim(typ, "r"), syscall.EPERM)
+	}
+	r.close()
+	// The claim stays with its last claimer, and its key with it.
+	a.close()
+	if bd := f.lookupBdev("dk"); bd.claimType != claimReadManyWriteShared || bd.claimKey != key {
+		t.Fatalf("after one claimer closed: %q %#x", bd.claimType, bd.claimKey)
+	}
+	b.close()
+	if bd := f.lookupBdev("dk"); bd.claimType != "" || bd.claimKey != 0 {
+		t.Fatalf("after the last claimer closed: %q %#x", bd.claimType, bd.claimKey)
+	}
+	// Beside a claim of another type: refused.
+	x := open(false)
+	if err := x.claim(claimReadManyWriteNone, "x"); err != nil {
+		t.Fatal(err)
+	}
+	s := open(false)
+	want("beside read_many_write_none", s.claimShared(key, "s"), syscall.EPERM)
+	s.close()
+	x.close()
 }
 
 func TestCleanStopUnregistersTheStack(t *testing.T) {
@@ -519,5 +668,188 @@ func TestRegisterBdevAddsTheUUIDAlias(t *testing.T) {
 	if b := getBdev(t, c, "up"); b.UUID != "11111111-2222-4333-8444-55555555aaaa" ||
 		b.Aliases[0] != b.UUID {
 		t.Fatalf("%+v", b)
+	}
+}
+
+// probeWantErr fails the test unless err is an error answer of code whose
+// message holds text.
+func probeWantErr(t *testing.T, err error, code int, text string) {
+	t.Helper()
+	if e := asTgtError(t, err); e.Code != code || !strings.Contains(e.Message, text) {
+		t.Fatalf("got %v, want code %d with %q", err, code, text)
+	}
+}
+
+// TestProbeBdev: dnv_tgt_probe_bdev answers the read of one block with
+// write_cache as the bdev reports it (an aio bdev always, a namespace bdev
+// its drive's WriteCache), and the C handler's errors: -ENODEV, -EINVAL for
+// the timeout and the offset, -32602 for params that do not decode, -EIO
+// for a disk whose reads fail and an error bdev's injected read failure.
+func TestProbeBdev(t *testing.T) {
+	f, c := aioFake(t, 4096)
+	ctx := context.Background()
+	probe := func(p tgt.DnvTgtProbeBdevParams) (*tgt.BdevProbe, error) {
+		return c.DnvTgtProbeBdev(ctx, p)
+	}
+	if r, err := probe(tgt.DnvTgtProbeBdevParams{Name: "dk"}); err != nil || !r.Ok || !r.WriteCache {
+		t.Fatalf("%+v %v", r, err)
+	}
+	// By alias, and the last block.
+	u := getBdev(t, c, "dk").UUID
+	if r, err := probe(tgt.DnvTgtProbeBdevParams{Name: u, OffsetBlocks: (64<<20)/4096 - 1,
+		TimeoutMs: 60000}); err != nil || !r.Ok {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if st, err := c.BdevGetIostat(ctx, "dk"); err != nil || st.Bdevs[0].NumReadOps != 2 ||
+		st.Bdevs[0].BytesRead != 2*4096 {
+		t.Fatalf("iostat %+v %v", st, err)
+	}
+	_, err := probe(tgt.DnvTgtProbeBdevParams{Name: "absent"})
+	probeWantErr(t, err, -int(syscall.ENODEV), "no bdev named absent")
+	if !tgt.IsErrno(err, syscall.ENODEV) {
+		t.Fatalf("%v", err)
+	}
+	_, err = probe(tgt.DnvTgtProbeBdevParams{Name: "dk", OffsetBlocks: (64 << 20) / 4096})
+	probeWantErr(t, err, -int(syscall.EINVAL), "block 16384 is beyond the end of dk (16384 blocks)")
+	for _, ms := range []int64{0, 60001} {
+		err = c.Call(ctx, tgt.MethodDnvTgtProbeBdev, map[string]any{"name": "dk", "timeout_ms": ms}, nil)
+		probeWantErr(t, err, -int(syscall.EINVAL), "timeout_ms must be 1 to 60000")
+	}
+	for _, params := range []any{nil, map[string]any{}, map[string]any{"name": "dk", "x": 1},
+		map[string]any{"name": 7}, map[string]any{"name": "dk", "timeout_ms": -1}} {
+		err = c.Call(ctx, tgt.MethodDnvTgtProbeBdev, params, nil)
+		probeWantErr(t, err, codeInvalidParams, "Invalid parameters")
+	}
+	// A disk whose reads fail, and then read again.
+	f.Media().File("/disk").FailReads(true)
+	_, err = probe(tgt.DnvTgtProbeBdevParams{Name: "dk"})
+	probeWantErr(t, err, -int(syscall.EIO), "the read of block 0 of dk failed: nvme status sct 0 sc 6, aio result -5")
+	f.Media().File("/disk").FailReads(false)
+	if r, err := probe(tgt.DnvTgtProbeBdevParams{Name: "dk"}); err != nil || !r.Ok {
+		t.Fatalf("%+v %v", r, err)
+	}
+	// An error bdev's injected read failure fails one probe.
+	if err := c.BdevErrorCreate(ctx, tgt.BdevErrorCreateParams{BaseName: "dk"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.BdevErrorInjectError(ctx, tgt.BdevErrorInjectErrorParams{Name: "EE_dk", IoType: "read",
+		ErrorType: "failure", Num: 1}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = probe(tgt.DnvTgtProbeBdevParams{Name: "EE_dk"})
+	probeWantErr(t, err, -int(syscall.EIO), "the read of block 0 of EE_dk")
+	if r, err := probe(tgt.DnvTgtProbeBdevParams{Name: "EE_dk"}); err != nil || !r.Ok || !r.WriteCache {
+		t.Fatalf("%+v %v", r, err)
+	}
+	// A namespace bdev reports its drive's volatile write cache.
+	for i, wc := range []bool{false, true} {
+		bdf := fmt.Sprintf("0000:5e:00.%d", i)
+		f.Media().AddDrive(bdf, 1<<30, 4096).WriteCache = wc
+		name := fmt.Sprintf("nv%d", i)
+		if _, err := c.BdevNvmeAttachController(ctx, tgt.BdevNvmeAttachControllerParams{Name: name,
+			Trtype: "PCIe", Traddr: bdf}); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := probe(tgt.DnvTgtProbeBdevParams{Name: name + "n1"}); err != nil || !r.Ok ||
+			r.WriteCache != wc {
+			t.Fatalf("drive %s: %+v %v", bdf, r, err)
+		}
+		f.Media().Drive(bdf).FailReads(true)
+		_, err = probe(tgt.DnvTgtProbeBdevParams{Name: name + "n1"})
+		probeWantErr(t, err, -int(syscall.EIO), "the read of block 0 of "+name+"n1 failed")
+		f.Media().Drive(bdf).FailReads(false)
+	}
+	// Both builds serve it, once the framework runs.
+	_, pc := startFake(t, Options{Role: RoleDN, Build: BuildProduct})
+	_, err = pc.DnvTgtProbeBdev(ctx, tgt.DnvTgtProbeBdevParams{Name: "absent"})
+	probeWantErr(t, err, -int(syscall.ENODEV), "no bdev named absent")
+	_, sc := startFake(t, Options{Role: RoleDN, WaitForRPC: true})
+	_, err = sc.DnvTgtProbeBdev(ctx, tgt.DnvTgtProbeBdevParams{Name: "absent"})
+	if !tgt.IsWrongState(err) || asTgtError(t, err).Message != MsgOnlyAfterInit {
+		t.Fatalf("before the framework starts: %v", err)
+	}
+}
+
+// TestProbeBdevSlowRead: a read through a delay bdev takes its read
+// latency; one that outlasts timeout_ms answers -ETIMEDOUT after it and
+// stays in flight, and a call meanwhile answers at once with no read,
+// -ETIMEDOUT when that read is at least its own timeout_ms old and -EBUSY
+// when it is younger; once the read ended a probe reads again.
+func TestProbeBdevSlowRead(t *testing.T) {
+	f, c := aioFake(t, 4096)
+	ctx := context.Background()
+	if _, err := c.BdevDelayCreate(ctx, tgt.BdevDelayCreateParams{Name: "dl", BaseBdevName: "dk",
+		AvgReadLatency: 400000, P99ReadLatency: 400000}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err := c.DnvTgtProbeBdev(ctx, tgt.DnvTgtProbeBdevParams{Name: "dl", TimeoutMs: 100})
+	probeWantErr(t, err, -int(syscall.ETIMEDOUT), "the read of block 0 of dl did not end within 100 ms")
+	// Answered at its own timeout, not at the read's end.
+	if d := time.Since(start); d < 100*time.Millisecond || d >= 400*time.Millisecond {
+		t.Fatalf("answered after %v", d)
+	}
+	_, err = c.DnvTgtProbeBdev(ctx, tgt.DnvTgtProbeBdevParams{Name: "dl", TimeoutMs: 50})
+	probeWantErr(t, err, -int(syscall.ETIMEDOUT), "a probe read of dl begun ")
+	probeWantErr(t, err, -int(syscall.ETIMEDOUT), " ms ago has not ended")
+	_, err = c.DnvTgtProbeBdev(ctx, tgt.DnvTgtProbeBdevParams{Name: "dl", TimeoutMs: 10000})
+	probeWantErr(t, err, -int(syscall.EBUSY), "a probe read of dl is in flight")
+	if !tgt.IsErrno(err, syscall.EBUSY) {
+		t.Fatalf("%v", err)
+	}
+	// The bdev under it is another bdev: its probe reads at once.
+	if r, err := c.DnvTgtProbeBdev(ctx, tgt.DnvTgtProbeBdevParams{Name: "dk"}); err != nil || !r.Ok {
+		t.Fatalf("%+v %v", r, err)
+	}
+	// Wait for the read in flight to end, by the fake's own note of it.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.w.mu.Lock()
+		r, ok := f.probes().reads[f.lookupBdev("dl")]
+		f.w.mu.Unlock()
+		if !ok || !time.Now().Before(r.end) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the probe read of dl has not ended: %+v", r)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	start = time.Now()
+	if r, err := c.DnvTgtProbeBdev(ctx, tgt.DnvTgtProbeBdevParams{Name: "dl", TimeoutMs: 10000}); err != nil ||
+		!r.Ok || !r.WriteCache {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if d := time.Since(start); d < 400*time.Millisecond {
+		t.Fatalf("answered after %v", d)
+	}
+	// A restart ends a read in flight with its instance, its call
+	// unanswered: the new instance has no read in flight.
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := c.DnvTgtProbeBdev(ctx, tgt.DnvTgtProbeBdevParams{Name: "dl", TimeoutMs: 10000})
+		errCh <- err
+	}()
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		f.w.mu.Lock()
+		n := len(f.probes().reads)
+		f.w.mu.Unlock()
+		if n == 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := f.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errCh; !tgt.IsNoAnswer(err) {
+		t.Fatalf("a probe its instance ended: %v", err)
+	}
+	f.w.mu.Lock()
+	n := len(f.probes().reads)
+	f.w.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("the new instance holds %d probe reads", n)
 	}
 }

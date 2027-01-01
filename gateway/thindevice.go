@@ -23,10 +23,11 @@ import (
 // is set true exactly once by the sp-worker, when a cntlr has reported that
 // td's lvol RES_STATUS_OK in EVERY slice of the SP. Snapshot creation is
 // gated on it because a snapshot is taken of the origin's lvol in each slice
-// store, which must be there, and origin deletion is gated on it because the
-// primary's sweep runs before its build, so an origin leaving td_list in the
-// converge that would first take its snapshot would delete the origin's lvols
-// before the snapshot is taken and lose the snapshot for good.
+// store, which must be there, and origin deletion is gated on it because a
+// converge builds, then sweeps (cnagent.md CN9), and a take that waits
+// (cnagent.md CN47) is not made in its converge, so an origin leaving td_list
+// in the converge that would first take its snapshot would lose its lvols to
+// that converge's sweep before the take, and the snapshot for good.
 
 // The op names the model helpers put into their error messages and the bump
 // helpers cite; they are the RPC names so a log line names something
@@ -61,6 +62,11 @@ const msgSnapshotNotCreated = "snapshot %s of %s is not created yet"
 // geometry and on the origin, so it is state-dependent and
 // runs inside the transaction (gateway.md, Thin devices). A snapshot is a
 // snapshot of its origin's lvols, so a size it names must be its origin's.
+// After the unit, a volume with no origin must fit what its pool can ever
+// hold: slice_cnt × max_data_groups × the data size of the first slice's
+// first data group (model.PoolVolumeCeiling), which costs the transaction
+// one read of that slice. A snapshot is not judged against the ceiling: its
+// size is its origin's, judged at the origin's create.
 //
 // architecture.md, Thin devices, names a refusal of this RPC that must write
 // literally nothing: a snapshot whose origin has `created == false`. Nothing
@@ -185,6 +191,35 @@ func (s *Server) CreateThinDevice(
 				size, unit, spSliceCnt(sc.Conf),
 				bdev.GetStripeConf().GetUnit(),
 				bdev.GetStoreConf().GetClusterSize())
+		}
+		// A volume no larger than its pool can ever grow to (architecture.md,
+		// Thin devices): the slice store keeps an array of 8 bytes for each
+		// cluster of an lvol's size, written or not, so a size past what the
+		// slices can ever hold costs the primary's dnv_tgt memory for space
+		// that never exists. The first slice stands for every slice: a pool's
+		// slices share one geometry. A snapshot takes its origin's size,
+		// judged at the origin's create, and is not judged again.
+		if origin == nil {
+			sliceKey := model.SliceKey(sc.Cid, sc.SpId(),
+				sc.Conf.GetSliceIdList()[0])
+			slice := &pb.Slice{}
+			if !stm.Get(sliceKey, slice) {
+				return errAborted("slice key %q is missing", sliceKey)
+			}
+			ceiling, dataSize, ok := model.PoolVolumeCeiling(sc.Conf, slice)
+			if !ok {
+				return errAborted("storage pool %q: slice %d has no data "+
+					"group", req.GetSpName(), sc.Conf.GetSliceIdList()[0])
+			}
+			if size > ceiling {
+				return errInvalid(
+					"size %d is above %d, the most storage pool %q can "+
+						"ever hold: slice_cnt %d x max_data_groups %d x %d "+
+						"bytes of one data group",
+					size, ceiling, req.GetSpName(), spSliceCnt(sc.Conf),
+					spBdevConf(sc.Conf).GetStoreConf().GetMaxDataGroups(),
+					dataSize)
+			}
 		}
 		minter := newSpIdMinter(sc.Conf)
 		tdId = minter.mint()
@@ -399,7 +434,7 @@ func decideDeleteThinDevice(
 				"thin device %s backs namespace %d of subsystem %s",
 				req.GetTdName(), nsIdx, nqn)
 		}
-		cloneName, found, err := tdCloneRef(stm, sc, td.GetTdId())
+		cloneName, found, err := tdLiveCloneRef(stm, sc, td.GetTdId())
 		if err != nil {
 			return err
 		}
@@ -526,12 +561,15 @@ func tdNamespaceRef(
 	return "", 0, false, nil
 }
 
-// tdCloneRef is the second delete guard of architecture.md, Thin devices, and
-// the walk behind GetThinDeviceBitmap's refusal to read a clone destination:
-// the name of the first clone of the SP whose dst_td_id is tdId.
+// tdCloneRef is the walk behind GetThinDeviceBitmap's refusal to read a clone
+// destination and CreateTransfer's refusal of a clone-filled origin: the
+// name of the first clone of the SP whose dst_td_id is tdId, deleting or
+// not, since a deleting clone's volume reads its source until the primary
+// detaches it.
 //
 // A clone hydrates INTO its destination td, so deleting that td would leave a
-// hydrator copying into a volume the pool no longer holds. The walk is
+// hydrator copying into a volume the pool does not hold; the delete guard
+// reads the clones that are not deleting (tdLiveCloneRef). The walk is
 // clone_name_list, bounded by MaxCloneCntPerSp; a listed clone whose key is
 // gone is ABORTED for the same reason as a missing subsystem.
 func tdCloneRef(
@@ -539,11 +577,41 @@ func tdCloneRef(
 	sc *spScope,
 	tdId uint64,
 ) (string, bool, error) {
+	return tdCloneRefOf(stm, sc, tdId, false)
+}
+
+// tdLiveCloneRef is the second delete guard of architecture.md, Thin devices:
+// tdCloneRef left to the clones that are not `deleting`. The destination of
+// a deleting clone may go once no namespace lies on it: the clone's copy is
+// abandoned already, and the delete ends the clone's wait for the primary's
+// detach (dnv-worker.md CLD14), which a pool with no primary, or a lvol that
+// opened without its source, would keep for ever; the volume's lvols and the
+// clone's views and source go with the clone out of the requests.
+func tdLiveCloneRef(
+	stm etcdutil.STM,
+	sc *spScope,
+	tdId uint64,
+) (string, bool, error) {
+	return tdCloneRefOf(stm, sc, tdId, true)
+}
+
+// tdCloneRefOf is the walk of tdCloneRef and tdLiveCloneRef: the name of the
+// first clone of the SP whose dst_td_id is tdId, a deleting one left out when
+// liveOnly says so.
+func tdCloneRefOf(
+	stm etcdutil.STM,
+	sc *spScope,
+	tdId uint64,
+	liveOnly bool,
+) (string, bool, error) {
 	for _, name := range sc.Conf.GetCloneNameList() {
 		key := model.CloneKey(sc.Cid, sc.SpId(), name)
 		clone := &pb.Clone{}
 		if !stm.Get(key, clone) {
 			return "", false, errAborted("clone key %q is missing", key)
+		}
+		if liveOnly && clone.GetDeleting() {
+			continue
 		}
 		if clone.GetDstTdId() == tdId {
 			return name, true, nil

@@ -409,9 +409,12 @@ type ForceStart struct {
 // which the worker suite drives with no gateway; with Cancel it withdraws
 // the mark instead, and the legs and overrides are not read. The group is
 // looked up among the pool's slices, as the gateway looks a group up
-// (findPlantedGrp), and the op runs with no revision token. It returns the
-// revision the mark carries, the pool's new term, zero for a cancel, and
-// the pool's revision after it.
+// (findPlantedGrp), and the op runs with no revision token and a zero
+// primary_epoch, as every planted primary has: no bound of a term not served
+// (dnv-worker.md HL10). The op carries the pool's other standing marks to
+// the new term, as it does for the gateway, with no dry run of them. It
+// returns the revision the mark carries, the pool's new term, zero for a
+// cancel, and the pool's revision after it.
 func ForceStartGroup(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -423,9 +426,9 @@ func ForceStartGroup(
 	if err != nil {
 		return 0, 0, err
 	}
-	revision, err := model.ForceStartGroup(ctx, cli, cl.Id, target.Shard,
+	revision, _, err := model.ForceStartGroup(ctx, cli, cl.Id, target.Shard,
 		target.Id, target.Name, 0, sliceId, start.GrpId, start.LegId,
-		start.ExtraLegs, start.Cancel, start.Overrides)
+		start.ExtraLegs, start.Cancel, start.Overrides, 0)
 	if err != nil {
 		return 0, 0, err
 	}

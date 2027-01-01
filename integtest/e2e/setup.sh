@@ -1844,10 +1844,11 @@ swrite_kill() {
 # writing 4 KiB blocks with direct IO at a fixed rate, every write <stride>
 # bytes after the last, so that each lands in a pool block no write mapped
 # before, and, with <fsync> 1, following each write with an fsync of the
-# device, whose flush makes the pool commit the block's mapping. Each block
-# carries a header: the bytes ca ac, then at byte 16 its offset as a
-# little-endian 64-bit number, its write's number and its job's, the rest
-# random. Each job logs every operation with the times this host read
+# device, which it times: the fsync sends no flush, as every volume dnv
+# exports reports no volatile write cache (architecture.md, The write
+# cache). Each block carries a header: the bytes ca ac, then at byte 16 its
+# offset as a little-endian 64-bit number, its write's number and its job's,
+# the rest random. Each job logs every operation with the times this host read
 # around it: "w <n> <offset> <issued> <written> <synced>" (synced "-" with
 # no fsync), and on a failure "e <n> <offset> <issued> <failed> write|fsync
 # <errno>", after which the job stops, as fio's would. fsync_judge then reads
@@ -1867,8 +1868,9 @@ FSYNC_WATCH_MISSES=4
 # fsync_start <uuid> <jobs> <writes a job> <stride bytes> <iops a job>
 # [<fsync 1|0|dsync> [<offset bytes>]] starts the writer DETACHED (fsync_run):
 # `fsync=started pid=<pid> node=<node>`. With <fsync> 0 the writes take no
-# fsync, and the pool commits their mappings on its own, about once a
-# second, which is the writer of the react case's group cut; with dsync each
+# fsync: each is durable once it completes, its block's mapping with it, as
+# every write a host sees acknowledged is (architecture.md, The write
+# cache), which is the writer of the react case's group cut; with dsync each
 # write goes out with O_DSYNC and takes no fsync, so it completes only once
 # it is durable; <offset> is where the first job's region starts.
 fsync_start() {
@@ -3666,14 +3668,18 @@ setup_infra() {
 	assert_eq "$n" "$want" "agents running ($CN_CNT cn, $DN_TOTAL dn)"
 }
 
-# setup_node_check is the node check (e2e_integtest.md, Preflight; plan
-# 3.10): once, in the first setup, after every node started and before the
+# setup_node_check is the node check (e2e_integtest.md, Preflight; dnagent.md
+# CM5): once, in the first setup, after every node started and before the
 # pool create, `dnv-agent check dn` against each disk node machine's
 # dnv_tgt with its first agent's image file, and `dnv-agent check cn` against
 # each controller node's (lanesuite.sh's ls_node_check: the settings folder
-# holds what each dnv_tgt runs with). A check that does not exit 0 fails the
-# run with its report; a row the lane cannot hold by its nature (the shared
-# hugepage pool, a role with no peer role's files) is judged by node_check_ok.
+# holds what each dnv_tgt runs with, and a controller node's check takes the
+# role's address as its leg source address). A check that does not exit 0
+# fails the run with its report; a row the lane cannot hold by its nature
+# (the shared hugepage pool, a role with no peer role's files) is judged by
+# node_check_ok. A controller node's report holds its `leg source address`
+# row once, and the row is ok: a missing row (the check given no address), a
+# warning (the bind not read) or a second row fails the run.
 setup_node_check() {
 	CASE=setup
 	stage 03c "dnv-agent check on every disk node machine and controller node"
@@ -3686,7 +3692,7 @@ setup_node_check() {
 	for v in "${!CN[@]}"; do
 		rc=0
 		out=$(ls_node_check "cn$v") || rc=$?
-		node_check_ok "cn$v" "$out" "$rc"
+		node_check_ok "cn$v" "$out" "$rc" 'leg source address'
 	done
 }
 
@@ -3696,12 +3702,17 @@ setup_node_check() {
 # ls_setup), and its count against one role's -s is not this role's; the
 # transport caps are judged against the controller nodes' configs of
 # /etc/dnv, which a role's settings folder holds only for its own role. A
-# failed such row is logged, not fatal; every other failed row is.
+# failed such row is logged, not fatal; every other failed row is. Both rows
+# are held where they can pass: the runner's nodecheck run
+# (integtest/nodecheck_lane.sh) checks each role's dnv_tgt with the kit's
+# files as a machine of both roles holds them, on the pool node.env asks,
+# and fails on either row.
 NODE_CHECK_LANE_ROWS='hugepage|transport'
 
-# node_check_ok judges one node's check report.
-node_check_ok() { # <node> <json> <rc>
-	local failed lane warned
+# node_check_ok judges one node's check report; <row>, when given, names a
+# row the report must hold once, at level ok, whose detail it logs.
+node_check_ok() { # <node> <json> <rc> [row]
+	local failed lane warned n row
 	failed=$(printf '%s' "$2" | "$JQ" -r --arg x "$NODE_CHECK_LANE_ROWS" '[.results[]
 		| select(.level == "fail") | select(.name | test($x) | not)
 		| "\(.name): \(.detail) (fix: \(.fix))"] | join("; ")' 2>/dev/null) ||
@@ -3715,6 +3726,18 @@ node_check_ok() { # <node> <json> <rc>
 		die "$1: the node check exits $3 with no failed row: $2"
 	fi
 	[ -z "$lane" ] || log "  $1: rows the lane cannot hold by its nature fail: $lane"
+	if [ -n "${4:-}" ]; then
+		n=$(printf '%s' "$2" | "$JQ" -r --arg r "$4" \
+			'[.results[] | select(.name == $r)] | length')
+		row=$(printf '%s' "$2" | "$JQ" -r --arg r "$4" '[.results[]
+			| select(.name == $r) | "\(.level): \(.detail)"] | join("; ")')
+		[ "$n" = 1 ] ||
+			die "$1: the node check reports $n rows '$4', not one${row:+: $row}"
+		case $row in
+		'ok: '*) log "  $1: $4 ${row#ok: }" ;;
+		*) die "$1: the node check's row '$4' is not ok: $row" ;;
+		esac
+	fi
 	warned=$(jq_of "$2" '[.results[] | select(.level == "warn") |
 		"\(.name): \(.detail)"] | join("; ")')
 	[ -z "$warned" ] || log "  $1: node check warns: $warned"
@@ -3846,7 +3869,7 @@ setup_register_nodes() {
 # defaulting.
 sp_thresholds() { # <case name>
 	case "$1" in
-	react)
+	react | legs3)
 		THR_SET=reacting
 		THR_PRIMARY=$THR_REACT_PRIMARY
 		THR_CNTLR=$THR_REACT_CNTLR
@@ -3904,7 +3927,7 @@ sp_thresholds() { # <case name>
 # gives every mirror of the pool and sets again at every converge): the copy
 # case's COPY_FILL_RATE_MIB_S, which holds its copies slow enough to be
 # watched, the react case's REACT_FILL_RATE, which holds a fill in flight
-# until the fault of react 07 and 10 meets it, and none for any other case
+# until the fault of react 07b and 10 meets it, and none for any other case
 # (no cap).
 SP_FILL_RATE=""
 
@@ -4362,9 +4385,10 @@ setup_connect_host0() {
 # ---------------------------------------------------------------------------
 
 # setup_zeroing_scope looks at what the create wrote, after host0 connects
-# and before any host writes into the pool: only the store's metadata region
-# and the mirror's superblock area are zeroed, and the controller node's
-# zero-on-allocate zeroes each new data cluster.
+# and before any host writes into the pool: only the store's metadata region,
+# the mirror's superblock area and the first MiB of each leg's data area (the
+# mirror's create zeroes it, where the store's super block goes) are zeroed,
+# and the controller node's zero-on-allocate zeroes each new data cluster.
 #
 # THE HOST HALF. host0 reads the whole of $TD0 and must see only zeros: no
 # host has written it, so the volume has no cluster allocated, and a thin
@@ -4445,7 +4469,7 @@ setup_zeroing_scope() {
 					out=$(helper_dn "$v" side_raw "$alias" "$want" 16) ||
 						die "$what: the side_raw verb failed"
 					assert_eq "$out" "sha=$DN_PAT_SHA" \
-						"$what: its tail still holds the planted pattern (nothing zeroes a side)"
+						"$what: its tail still holds the planted pattern (nothing zeroes a side's tail)"
 					data_cnt=$((data_cnt + 1))
 				else
 					meta_cnt=$((meta_cnt + 1))
@@ -4660,9 +4684,9 @@ setup_between_cases() {
 #     host0 drops the head disk; a subsystem that disappears under a live
 #     controller leaves it retrying.
 #  b. `sp delete` is REFUSED while the pool still holds a thin device, a
-#     subsystem, a clone, a transfer or a migration, so case_teardown asserts
-#     first that the case left exactly one subsystem, one namespace and one
-#     thin device.
+#     subsystem, a clone or a transfer, so case_teardown asserts first that
+#     the case left exactly one subsystem, one namespace and one thin
+#     device.
 #  c. `sp delete` LATCHES and returns: NOT_FOUND from `sp get` is the only
 #     completion signal.
 # ---------------------------------------------------------------------------
@@ -4851,8 +4875,8 @@ case_teardown() {
 	ctl_exec sp delete
 	if [ "$CTL_RC" != 0 ]; then
 		die "\`sp delete\` was refused, so the case left an object behind that" \
-			"the teardown does not pre-check (a clone, a transfer or a" \
-			"migration): $CTL_ERR"
+			"the teardown does not pre-check (a clone or a transfer):" \
+			"$CTL_ERR"
 	fi
 	assert_eq "$CTL_ERR" "" "stderr of: dnvctl sp delete must be empty"
 	assert_parses "$CTL_OUT" "dnvctl sp delete"
@@ -4977,10 +5001,12 @@ read_lane_space() {
 # case_space_guard is E2E5, run after every case.
 #
 #   DN_CAP_BYTES  ALLOCATED bytes of ONE image file: its store's metadata,
-#                 the planted pattern, the superblock areas and the metadata
-#                 regions the create wrote through its sides, and every
-#                 byte written into them since the file was made (a fresh one
-#                 per case). Nothing discards a freed side's extents.
+#                 the planted pattern, the superblock areas, the first MiB
+#                 of each mirror's data area (the mirror's create zeroes it)
+#                 and the metadata regions the create wrote through its
+#                 sides, and every byte written into them since the file was
+#                 made (a fresh one per case). Nothing discards a freed
+#                 side's extents.
 #   RUN_CAP_BYTES everything the run folder holds on the lane.
 case_space_guard() {
 	stage 92 "space guard (E2E5): the per-file and whole-run allocation caps"

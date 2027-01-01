@@ -1009,6 +1009,22 @@ func TestMigrationOpsTxnBudget(t *testing.T) {
 			maxCompares: 45,
 		},
 		{
+			name: "ForceCancelMigration",
+			stm:  "model.ForceCancelMigration's STM and endMigrationIn",
+			// CancelMigration's delete of an ABORTED migration, for a
+			// COPYING one too: SpRev, SpConf, the Migration, and the new
+			// side's DnConf and DnRev read; its DN given back, the Slice
+			// put, the Migration delete, SpConf and SpRev written. The
+			// COPYING branch's look-up of the group for its forced-start
+			// mark reads the same slices the end walks.
+			fixedReads:  5,
+			fixedWrites: 8,
+			terms: []txnTerm{
+				{"slice", 1, common.MaxSliceCntPerSp, 32},
+			},
+			maxCompares: 45,
+		},
+		{
 			name: "SetMigrationState",
 			stm:  "model.SetMigrationState's STM",
 			// SpConf, the Migration and SpRev.
@@ -1103,13 +1119,45 @@ func TestSpDrainRepairBatchBudget(t *testing.T) {
 	}.check(t)
 }
 
+// TestSpDrainMigrationBatchBudget is the tripwire of model.DrainSpMigrations,
+// the sp drain's migration batch (dnv-worker.md SPD16), SPD14's arithmetic
+// half for it: every migration of the pool, at most MaxMigrCntPerSp, each
+// with one new leg of one side on a DN of its own at the widest, and every
+// slice read once by the walk that finds the moved sides.
+// model/migrationdrain_test.go's TestDrainSpMigrationsAtTheCeiling commits
+// this shape against a real etcd.
+func TestSpDrainMigrationBatchBudget(t *testing.T) {
+	txnShape{
+		name: "DrainSpMigrations",
+		stm: "model.DrainSpMigrations's STM, sliceGroupOfSide and the " +
+			"dnReleaser",
+		// SpConf and SpRev.
+		fixedReads: 2,
+		// The SpConf and SpRev puts.
+		fixedWrites: 2,
+		terms: []txnTerm{
+			// Every slice, read by the walk that finds a moved side.
+			{"slice", 1, common.MaxSliceCntPerSp, 32},
+			// The Migration read and delete; its new leg's DnConf and DnRev
+			// read, and its DnConf put, dn_capacity delete and put and DnRev
+			// put.
+			{"migration", 8, common.MaxMigrCntPerSp, 4},
+		},
+		maxCompares: 68,
+		overDefault: false,
+	}.check(t)
+}
+
 // TestRepairOpsTxnBudget is the tripwire of the repair operations
 // (model/repair.go), the forced start's two (model/forcedstart.go) and the
 // lineage confirmation (model/lineage.go): each reads the records of one
 // repair, the one slice that holds its group and at most one DN. The create
 // reads every migration of the pool, since a group's legs change one at a
-// time, and the forced start reads the pool's cntlrs for its primary and the
-// migrations for the legs it may name. model/repair_test.go,
+// time, and the forced start reads the pool's cntlrs for its primary, the
+// migrations for the legs it may name, and every other slice for the
+// standing marks it carries, each slice written when it carries one; each
+// carried mark whose group names a repair reads that repair too, one compare
+// more each, which no ceiling caps. model/repair_test.go,
 // model/forcedstart_test.go, model/lineage_test.go and
 // model/operatorincharge_test.go commit each against a real etcd.
 func TestRepairOpsTxnBudget(t *testing.T) {
@@ -1172,8 +1220,11 @@ func TestRepairOpsTxnBudget(t *testing.T) {
 				{"cntlr", 1, common.MaxCntlrCntPerSp, 4},
 				// Every Migration, read for the legs the mark may name.
 				{"migration", 1, common.MaxMigrCntPerSp, 4},
+				// Every other Slice, read for the marks the write carries
+				// and written when it carries one.
+				{"other slice", 2, common.MaxSliceCntPerSp - 1, 31},
 			},
-			maxCompares: 15,
+			maxCompares: 77,
 		},
 		{
 			name: "ClearForcedStart",

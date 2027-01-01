@@ -293,6 +293,27 @@ func TestGatherDumpsTgt(t *testing.T) {
 			t.Fatalf("%s: %v", call.method, err)
 		}
 	}
+	// A subsystem of the controller node that reports ANA, with a listener
+	// whose state the test sets: the gather records it.
+	const anaNqn = "nqn.2016-06.io.spdk:gather-ana"
+	listen := map[string]any{"trtype": "TCP", "adrfam": "IPv4",
+		"traddr": "127.0.0.1", "trsvcid": "4420"}
+	for _, call := range []struct {
+		method string
+		params any
+	}{
+		{tgt.MethodNvmfCreateSubsystem, map[string]any{"nqn": anaNqn,
+			"ana_reporting": true}},
+		{tgt.MethodNvmfSubsystemAddListener, map[string]any{"nqn": anaNqn,
+			"listen_address": listen}},
+		{tgt.MethodNvmfSubsystemListenerSetAnaState, map[string]any{
+			"nqn": anaNqn, "listen_address": listen,
+			"ana_state": tgt.AnaInaccessible}},
+	} {
+		if _, err := cn.Invoke(call.method, call.params); err != nil {
+			t.Fatalf("%s: %v", call.method, err)
+		}
+	}
 	none := filepath.Join(dir, "none.sock")
 	tr := gatherTree()
 	tr.files[meminfoPath] = "Hugepagesize:       2048 kB\n"
@@ -307,7 +328,8 @@ func TestGatherDumpsTgt(t *testing.T) {
 		folder := tgtFolder(f.Socket())
 		for _, method := range append(slices.Clone(tgtReads),
 			tgt.MethodFrameworkGetConfig,
-			tgt.MethodNvmfSubsystemGetControllers) {
+			tgt.MethodNvmfSubsystemGetControllers,
+			tgt.MethodNvmfSubsystemGetListeners) {
 			body, ok := files[folder+method+".json"]
 			if !ok || !json.Valid([]byte(body)) {
 				t.Errorf("%s%s.json: %v %q", folder, method, ok, body)
@@ -336,8 +358,29 @@ func TestGatherDumpsTgt(t *testing.T) {
 		t.Errorf("nvmf_subsystem_get_controllers per subsystem: %v %v",
 			ctrls, err)
 	}
+	// The listeners of each subsystem by its NQN, with the ANA state of
+	// each group where the subsystem reports ANA.
+	var listeners map[string][]tgt.NvmfListener
+	cnListeners := files[tgtFolder(cn.Socket())+
+		tgt.MethodNvmfSubsystemGetListeners+".json"]
+	if err := json.Unmarshal([]byte(cnListeners), &listeners); err != nil ||
+		len(listeners[anaNqn]) != 1 ||
+		len(listeners[anaNqn][0].AnaStates) == 0 ||
+		listeners[anaNqn][0].AnaStates[0].AnaState != tgt.AnaInaccessible ||
+		listeners[anaNqn][0].Address.Trsvcid != "4420" ||
+		!strings.Contains(cnListeners, `"ana_state"`) {
+		t.Errorf("nvmf_subsystem_get_listeners per subsystem: %s %v",
+			cnListeners, err)
+	}
+	var dnListeners map[string][]tgt.NvmfListener
+	if err := json.Unmarshal([]byte(files[dnFolder+
+		tgt.MethodNvmfSubsystemGetListeners+".json"]), &dnListeners); err != nil ||
+		dnListeners[nqn] == nil {
+		t.Errorf("nvmf_subsystem_get_listeners of a subsystem with no "+
+			"listener: %v %v", dnListeners, err)
+	}
 	if !strings.Contains(files[dnFolder+"dnv_tgt_get_info.json"],
-		`"api_version": 1`) {
+		`"api_version": 2`) {
 		t.Errorf("dnv_tgt_get_info.json = %s",
 			files[dnFolder+"dnv_tgt_get_info.json"])
 	}

@@ -22,20 +22,22 @@ CN unless the case says otherwise; the destination's primary on cn_b). The worke
                                  has-data chunks pushed to the cntlrs, PushCloneBitmap), the CNs
                                  converged: its lvols made as esnap clones of the source (or of
                                  member views over several slices), served at once once a
-                                 namespace names it
+                                 namespace names it; the scripted worker marks the clone parented
+                                 once the primary reports every lvol an esnap clone of the source
+                                 (CloneInfo.parented), and the agent detaches only such a clone
   wait_detached(w, dst, td)      converge rounds until the scripted worker reads the clone
                                  detached from the primary's reply (CloneInfo.detached: the
                                  agent's hydrator, its final check, the detach under the gates'
                                  suspend)
   end_transfer(w, src, xfer)     the removal: the transfer's export goes (refused while a
-                                 clone of it is not detached)
+                                 clone of it is not detached, latched for deletion or not)
   tune, hold                     the hydration's batch and pause (the clones' HydrateConf in
                                  the SyncupCntlr); held: the slowest the protocol has (one
                                  cluster per call, 10 s apart)
   hydration(w, pool, td)         the clone's typed CloneInfo (hydrated, total, detached,
-                                 degraded) and the hydrate calls its agent logged
+                                 degraded, parented) and the hydrate calls its agent logged
 
-The cases (one slice but clone and clone_takeover, also at four):
+The cases (one slice but clone, clone_takeover and clone_force_delete, also at four):
 
   transfer        the source exported under the transfer's own NQN and identity, read-only
                   (a write fails), to the destination's host only (another host is refused);
@@ -53,6 +55,21 @@ The cases (one slice but clone and clone_takeover, also at four):
                   standby makes the source and the views before its stores load, the lvols are
                   not degraded, hydration goes on from the allocated map; the journaled load
                   loses nothing
+  clone_force_delete
+                  (a) a clone latched for deletion (the record's latch_clone, dnv's DeleteClone
+                  with force) a share into its copy under a journaled load, while a hydrate call
+                  of its slowed source runs: the primary stops the copy after that call and, in
+                  the same converge, detaches every slice under the gates' suspend, with no
+                  final check, then drops the views and the source, and the record drops the
+                  clone;
+                  copied clusters read the source's data, the others zeros, unallocated; (b, c,
+                  d) one takeover of the destination: the detached clone's lvols plain and its
+                  content kept, with no source; a second clone latched while the primary is
+                  killed before it converges: the new primary attaches its source before its
+                  stores load and detaches it; a third clone dropped from the record (forget_clone)
+                  and its transfer removed: its lvols open degraded, an error row
+                  (RES_REASON_VOLUME_DEGRADED), the gate with no base, never attached, until the
+                  volume's delete
   clone_source    (a) the source's export cut (its listener removed on the source's
                   primary) and given back: hydration waits and resumes, host reads of clusters
                   not copied are held and complete, no host error; (c) the source's path silent
@@ -61,7 +78,9 @@ The cases (one slice but clone and clone_takeover, also at four):
                   at once, the others are held and complete once the drops end (the agent's
                   source_reset event in its log); (b) a planned
                   handover of the source pool in mid-clone: hydrate calls cross it and go on
-                  through the new source primary
+                  through the new source primary; (e) a second clone of a source slowed by a
+                  read limit, so that one hydrate call runs past its 10 s bound: the agent reads
+                  the source's completed reads (source_slow), resets nothing, and the copy ends
   clone_snapshot  a snapshot asked for on a hydrating volume waits (a pending row), and is
                   taken after the detach
   live_migration  the destination subsystem under the source's NQN,
@@ -80,7 +99,7 @@ import re
 import time
 
 from . import PYTHON_DIR  # noqa: F401  (sets sys.path)
-from . import bitmap, faults, flows, flows_m8, goagents, names, oracle, pbconv
+from . import bitmap, faults, flows, flows_m8, goagents, names, oracle, pbconv, world
 from . import failover as fo
 from . import loads
 from . import rpc as lrpc
@@ -103,8 +122,10 @@ DISCARD_WRITE = (21, 34)                # discarded, then written, before their 
 DISCARD_ONLY = (13,)                    # discarded alone before its copy (not remembered)
 RACE = (1, 2, 5, 8, 60)                 # under a running hydration: discard, write, read
 RACE_S = 10.0                           # at most this long (it ends when the clone is hydrated)
-SLOW_BATCH, SLOW_PAUSE_S = 1, 0.3       # a hydration that lasts (clone_takeover, clone_source)
+SLOW_BATCH, SLOW_PAUSE_S = 1, 0.3       # a hydration that lasts
 HANDOVER_PAUSE_S = 1.5                  # clone_source (b): its calls cross the handover
+FORCE_PAUSE_S = 0.05                    # clone_force_delete (a): calls of its slowed source all
+                                        # but back to back, so that one runs at the latch
 DETACH_WAIT_S = 300.0
 HYDRATE_BATCH = 4                       # the CN agent's default (common.DefaultHydrateBatch)
 HYDRATE_PAUSE_S = 0.05                  # (common.DefaultHydratePauseMs)
@@ -113,6 +134,12 @@ HOLD_BATCH, HOLD_PAUSE_MS = 1, 10000    # a held hydration: the slowest HydrateC
 SRC_KATO_S = 10.0                       # a hydrate call's bound: a silent source's probe
 BUSY_WAIT_S = 30.0                      # an lvol's reads refused while a hydrate call runs
 TIMELINE = 'cn timeline'                # the CN agent's record of a timeline event
+DETACH_DEADLINE_MS = 10000              # a detach's gate suspend (cloneDetachDeadlineMs)
+SLOW_MIB_S = 1                          # clone_source (e), clone_force_delete (a): the source's
+                                        # read limit (MiB/s): a cluster about a second
+SLOW_CLUSTERS = tuple(range(24))        # (e): its source's written clusters, one run
+SLOW_SOURCE_BATCH = 32                  # (e): clusters per call, a call of many seconds
+DEGRADED = 'RES_REASON_VOLUME_DEGRADED'
 
 
 def add_args(ap):
@@ -247,6 +274,77 @@ def silent_source(c, v, exp, hc, seeds):
             'reads': {k: checker.describe_io(x_) for k, x_ in res.items()}}
 
 
+def slow_source(c):
+    """clone_source (e): a source that answers slowly is not reset. A second source volume v2
+    with SLOW_CLUSTERS written (one run of clusters), its transfer, and a read limit of
+    SLOW_MIB_S on its bdev at the source pool's primary (bdev_set_qos_limit r_mbytes_per_sec, a
+    stock RPC): a clone c2 of it, copied at SLOW_SOURCE_BATCH clusters per call, so that one
+    hydrate call runs past its bound (SRC_KATO_S) while the source completes a read about every
+    second. The destination's agent reads those reads (its timeline event source_slow), resets
+    nothing (no source_reset), and the copy completes: the detach, every cluster allocated and
+    reading the source's seed. The limit goes, then the transfer."""
+    w, r = c.w, c.r
+    p1 = r.pool(SRC)
+    v2, seeds2, _ns2 = source_volume(w, p1, 'v2', SLOW_CLUSTERS)
+    x2 = start_transfer(w, p1, v2.id, DST)
+    hd2, _vcs = has_data(w, p1, v2.id, DST)
+    source_read_limit(w, p1, v2, SLOW_MIB_S)
+    dcn = c.prim(DST)
+    try:
+        hold(w, DST)
+        tune(w, DST, SLOW_SOURCE_BATCH, SLOW_PAUSE_S)
+        v, _exp = start_clone(w, DST, 'c2', SRC, x2, hd2, export=False)
+        mark = w.agent_mark(dcn)
+        hold(w, DST, False)
+        det_s = wait_detached(w, DST, v.id)
+        slow = clone_events(w, dcn, mark, 'source_slow')
+        reset = clone_events(w, dcn, mark, 'source_reset')
+        calls, errs = hydrate_calls(w, DST, v.id, dcn, mark)
+    finally:
+        source_read_limit(w, p1, v2, 0)
+    check(slow, '(e) no source_slow event: no hydrate call of c2 ran past its %.0f s bound '
+          '(%d calls answered, %d not)' % (SRC_KATO_S, calls, errs))
+    check(not reset, '(e) the slow source was reset: %s' % reset[:2])
+    check_detached(c, DST, v.id, SLOW_CLUSTERS, {}, '(e)')
+    for k, seed in sorted(seeds2.items()):
+        check(read_cn(w, DST, v.id, k) == seed, '(e) cluster %d of c2' % k)
+    end_transfer(w, SRC, x2)
+    return {'detach_s': det_s, 'source_slow': len(slow), 'calls': calls, 'call_errors': errs,
+            'limit_mib_s': SLOW_MIB_S}
+
+
+def source_read_limit(w, pool, v, mib_s):
+    """A read limit of mib_s MiB/s on source volume v's bdev at pool's primary
+    (bdev_set_qos_limit r_mbytes_per_sec, a stock RPC; 0 removes it): every read of a clone's
+    from that source, a hydrate call's or a host's, is slowed there (at SLOW_MIB_S a cluster
+    takes about a second)."""
+    pc = flows.prim_name(w, pool)
+    flows.clients(w)(pc).call('bdev_set_qos_limit', {
+        'name': flows.volume_bdev(w, pool, v, pc), 'r_mbytes_per_sec': mib_s})
+
+
+def wait_hydrate_call(w, pool, td, what, timeout=30.0):
+    """Until a read of the allocated clusters of one of volume td's lvols on pool's primary
+    answers -EBUSY: a hydrate call of the agent's hydrator runs on that lvol now (the fork
+    refuses the read while it runs, busy_retry). Another error ends the wait."""
+    r = w.record
+    p = r.pool(pool)
+    cl = flows.clients(w)(flows.prim_name(w, p))
+    al = sorted(clone_aliases(w, p, td))
+
+    def busy():
+        for a in al:
+            try:
+                cl.call('bdev_lvol_get_allocated_clusters', {'name': a, 'max_ranges': 1})
+            except lrpc.RpcError as e:
+                if e.code == -errno.EBUSY:
+                    return a
+                raise TestFail('%s: the allocated clusters of %s: %s' % (what, a, e)) from None
+        return None
+    return common.wait_until(busy, timeout, 0.01, '%s: a hydrate call of %s running'
+                             % (what, names.hex16(td)))
+
+
 def _hydrate(w):
     """The case's hydration knobs: {'conf': {sp: (batch, pause_ms)}, 'held': {sp}}."""
     st = getattr(w, '_m10_hydrate', None)
@@ -322,9 +420,9 @@ def hydrate_calls(w, pool, td, node=None, since=0):
 
 def hydration(w, pool, td):
     """Clone td's hydration on pool's primary: its typed CloneInfo of a fresh read (hydrated,
-    total, detached, degraded; state 'hydrated' once every has-data cluster is copied, else
-    'copying') and the hydrate calls its agent logged (calls answered, errors); None while the
-    primary reports no such clone."""
+    total, detached, degraded, parented; state 'hydrated' once every has-data cluster is copied,
+    else 'copying') and the hydrate calls its agent logged (calls answered, errors); None while
+    the primary reports no such clone."""
     r = w.record
     p = r.pool(pool)
     info = flows.fresh_info(w, p)
@@ -334,7 +432,7 @@ def hydration(w, pool, td):
     ci = info.clone_id_to_clone_info[tid]
     calls, errs = hydrate_calls(w, p, tid)
     return {'hydrated': int(ci.hydrated), 'total': int(ci.total), 'detached': ci.detached,
-            'degraded': ci.degraded, 'calls': calls, 'errors': errs,
+            'degraded': ci.degraded, 'parented': ci.parented, 'calls': calls, 'errors': errs,
             'state': 'hydrated' if ci.total and ci.hydrated >= ci.total else 'copying'}
 
 
@@ -372,14 +470,15 @@ def host_nqns(w, pool):
     return [pbconv.clone_src_host_nqn(r.cluster, p.id, ct.id) for ct in p.cntlrs]
 
 
-def start_transfer(w, src, td, dst, hosts=None):
+def start_transfer(w, src, td, dst, hosts=None, allow=None):
     """The transfer of volume td of pool src to pool dst's cntlrs (the record's hosts: their
     clone-source host NQNs, which the SyncupCntlr also derives once a clone of dst names the
-    transfer); the CNs converged. The volume must be exported by a host-facing namespace (a
-    transfer names its origin namespace), parked if it must stay quiet."""
+    transfer); the CNs converged (allow: the rows they may leave not ok). The volume must be
+    exported by a host-facing namespace (a transfer names its origin namespace), parked if it
+    must stay quiet."""
     r = w.record
     x = r.add_transfer(src, td, hosts_of(w, dst) if hosts is None else hosts)
-    flows.sync_cns(w, what='CN converge (transfer %s)' % x.nqn)
+    flows.sync_cns(w, what='CN converge (transfer %s)' % x.nqn, allow=allow)
     return x
 
 
@@ -387,10 +486,12 @@ def hosts_of(w, dst):
     return host_nqns(w, dst)
 
 
-def end_transfer(w, src, xfer):
+def end_transfer(w, src, xfer, allow=None):
+    """The transfer's export removed (the record refuses while a clone of it is not detached),
+    the CNs converged (allow: the rows they may leave not ok)."""
     r = w.record
     r.remove_transfer(src, getattr(xfer, 'id', xfer))
-    flows.sync_cns(w, what='CN converge (transfer removed)')
+    flows.sync_cns(w, what='CN converge (transfer removed)', allow=allow)
 
 
 def source_volume(w, pool, name, clusters, ss=None):
@@ -655,6 +756,208 @@ def check_holes(io, holes, what):
         check(z is None, '%s: hole cluster %d reads data at block %s' % (what, k, z))
 
 
+def _calls(recs, method):
+    """[(position, params, error)] of the "tgt rpc" records of method in recs."""
+    return [(i, flows.rpc_params(x), x.get('error')) for i, x in enumerate(recs)
+            if x.get('msg') == world.MSG_TGT_RPC and x.get('method') == method]
+
+
+def _detached_event(recs, td):
+    """The position and record of the agent's timeline event clone_detached of volume td in
+    recs, or (None, None)."""
+    for i, x in enumerate(recs):
+        if x.get('msg') == TIMELINE and x.get('event') == 'clone_detached' and \
+                x.get('td') == names.hex16(td):
+            return i, x
+    return None, None
+
+
+def detach_problems(w, pool, td, node, since=0, forced=None):
+    """What node's agent log from mark since on does not show of clone volume td's detach: the
+    agent holds a clone detached only once a bdev_lvol_detach_parent_bdev of every slice's lvol
+    answered with no error in its process (with the source as parent, or a confirming call with
+    none), so each such answer comes before its timeline event clone_detached of the volume
+    (forced: the event's flag, when given), whose report the record reads. [] when it shows
+    them."""
+    al = clone_aliases(w, pool, td)
+    recs = w.agent_records(node, since)
+    ev, rec = _detached_event(recs, td)
+    if ev is None:
+        return ['%s: no clone_detached event of volume %s' % (node, names.hex16(td))]
+    out = []
+    if forced is not None and bool(rec.get('forced')) != forced:
+        out.append('%s: clone_detached of %s with forced %s, want %s'
+                   % (node, names.hex16(td), rec.get('forced'), forced))
+    done = {q.get('name') for i, q, err in _calls(recs, 'bdev_lvol_detach_parent_bdev')
+            if i < ev and not err}
+    for a in sorted(set(al) - done):
+        out.append('%s: no bdev_lvol_detach_parent_bdev of %s answered before the volume\'s '
+                   'clone_detached' % (node, a))
+    return out
+
+
+def forced_detach_problems(w, pool, td, exp, node, since=0):
+    """What node's agent log from mark since on does not show of the forced detach of clone
+    volume td (a clone latched for deletion; exp: its namespace's exp_of, or None): its gate on
+    node suspended (deadline DETACH_DEADLINE_MS, action resume) before the first detach and
+    resumed after the last; no bdev_lvol_hydrate of its lvols from that suspend (or the first
+    detach) on: the hydrator is stopped, after its call in flight, before the detach; no
+    timeline event source_reset of the clone (the forced pass resets the source when a read of
+    the lvols answers busy: a hydrate call still runs, of a hydrator not stopped); exactly one
+    detach per slice's lvol, each naming its source as parent and answered, before the event
+    clone_detached with forced; then the member views deleted (several slices) and the source's
+    controller detached. A hydrator not stopped shows only while a call of it runs at the pass
+    (clone_force_delete (a) latches during one, over a slowed source). [] when it shows
+    them."""
+    r = w.record
+    p = r.pool(pool)
+    cn = r.cn(node).id
+    al = clone_aliases(w, p, td)
+    recs = w.agent_records(node, since)
+    out = list(detach_problems(w, p, td, node, since, forced=True))
+    resets = [x for x in recs if x.get('msg') == TIMELINE and x.get('event') == 'source_reset'
+              and x.get('clone_id') == names.hex16(td)]
+    if resets:
+        out.append('%s: source_reset of clone %s during the forced detach: %s' % (
+            node, names.hex16(td), [{k: x.get(k) for k in ('why', 'cause', 'alias', 'reset')
+                                     if x.get(k)} for x in resets[:2]]))
+    det = [(i, q) for i, q, err in _calls(recs, 'bdev_lvol_detach_parent_bdev')
+           if q.get('name') in al]
+    for a in sorted(al):
+        mine = [q for _i, q in det if q.get('name') == a]
+        if len(mine) != 1 or not mine[0].get('parent'):
+            out.append('%s: the detaches of %s: %s, want one naming its source as parent'
+                       % (node, a, mine))
+    if not det:
+        return out
+    first, last = det[0][0], det[-1][0]
+    begin = first
+    if exp is not None:
+        gate = names.ns_gate(r.cluster, cn, p.id, exp.ns)
+        sus = [(i, q) for i, q, err in _calls(recs, 'dnv_gate_suspend')
+               if q.get('name') == gate and not err]
+        ours = [i for i, q in sus if i < first and q.get('action') == 'resume' and
+                int(q.get('deadline_ms', 0)) == DETACH_DEADLINE_MS]
+        if not ours:
+            out.append('%s: no suspend of gate %s (deadline %d ms, action resume) before the '
+                       'detach: %s' % (node, gate, DETACH_DEADLINE_MS, sus))
+        else:
+            begin = ours[-1]
+        if not any(i > last for i, q, err in _calls(recs, 'dnv_gate_resume')
+                   if q.get('name') == gate and not err):
+            out.append('%s: no resume of gate %s after the detach' % (node, gate))
+    hyd = sorted({q.get('name') for i, q, _e in _calls(recs, 'bdev_lvol_hydrate')
+                  if i > begin and q.get('name') in al})
+    if hyd:
+        out.append('%s: bdev_lvol_hydrate of %s during the forced detach' % (node, hyd))
+    if len(p.slices) > 1:
+        gone = {q.get('name') for i, q, err in _calls(recs, 'dnv_stripe_view_delete')
+                if i > last and not err}
+        for x in p.slices:
+            view = names.clone_view(r.cluster, cn, p.id, td, x.idx)
+            if view not in gone:
+                out.append('%s: member view %s not deleted after the detach' % (node, view))
+    ctrlr = names.clone_src_ctrlr(r.cluster, cn, p.id, td)
+    if not any(i > last and q.get('name') == ctrlr and not err
+               for i, q, err in _calls(recs, 'bdev_nvme_detach_controller')):
+        out.append('%s: the source\'s controller %s not detached after the detach'
+                   % (node, ctrlr))
+    return out
+
+
+def clone_objects(w, node, pool, td):
+    """The source controller and, over several slices, the member views of clone volume td of
+    pool that CN node lists."""
+    r = w.record
+    p = r.pool(pool)
+    cn = r.cn(node).id
+    cl = flows.clients(w)(node)
+    ctrlr = names.clone_src_ctrlr(r.cluster, cn, p.id, td)
+    out = [ctrlr] if ctrlr in lstatus.nvme_controllers(cl) else []
+    if len(p.slices) > 1:
+        bd = lstatus.bdevs(cl)
+        out += [n for n in (names.clone_view(r.cluster, cn, p.id, td, x.idx) for x in p.slices)
+                if n in bd]
+    return out
+
+
+def wait_clone_gone(w, node, pool, td, what, allow=None, timeout=60.0):
+    """Converge rounds until CN node lists neither the source controller nor a member view of
+    clone volume td: the detach drops them (the next converge's sweep, when one is still held
+    after its pass)."""
+    def gone():
+        flows.sync_cns(w, what='CN converge (%s)' % what, allow=allow or allow_clone)
+        return not clone_objects(w, node, pool, td)
+    common.wait_until(gone, timeout, 1.0, '%s: the source and views of %s gone from %s'
+                      % (what, names.hex16(td), node))
+
+
+def source_ctrlrs(w, node, pool):
+    """The clone-source controllers (kind c7) of pool that CN node lists."""
+    r = w.record
+    p = r.pool(pool)
+    out = []
+    for n in lstatus.nvme_controllers(flows.clients(w)(node)):
+        b = names.parse_dm(n)
+        if b is not None and b.kind == names.KIND_CLONE_SRC and b.ids and b.ids[0] == p.id:
+            out.append(n)
+    return sorted(out)
+
+
+def wait_parented(w, pool, td, what, timeout=60.0):
+    """Converge rounds until the record holds clone volume td parented: the scripted worker
+    writes it from the primary's CloneInfo.parented once every slice's lvol is an esnap clone of
+    the source (a set-up check: the agent detaches no clone whose request lacks it)."""
+    r = w.record
+
+    def done():
+        flows.sync_cns(w, what='CN converge (%s)' % what, allow=allow_clone)
+        return bool(r.volume(pool, td).clone.get('parented'))
+    common.wait_until(done, timeout, 1.0, '%s: the record\'s clone %s parented'
+                      % (what, names.hex16(td)))
+
+
+def allow_degraded(w, pool, td):
+    """allow_clone(), and the rows of volume td while its lvols opened without their source and
+    no clone of the request names it: its lvols' error rows (RES_REASON_VOLUME_DEGRADED), the
+    pending rows of its lvols and of its namespaces and their gates (no base), and, over
+    several slices, its stripe's row, which reads missing ("no stripe"): the volume gets no
+    base, so the node lists no stripe of it (cnagent.md CN14)."""
+    r = w.record
+    p = r.pool(pool)
+    nss = {n.id for _s, n in r.namespaces_of_volume(p, td)}
+    sp = names.hex16(p.id)
+
+    def allow(row):
+        if allow_clone(row):
+            return True
+        f, ids = str(row.get('field', '')), row.get('ids') or ()
+        if sp not in str(row.get('object', '')) or not ids:
+            return False            # another pool's row, whose ids may be the same numbers
+        if f.startswith('td_id_to_volume') and ids[0] == td:
+            if f == 'td_id_to_volume.stripe_info' and row['status'] == 'missing':
+                return True
+            return row['status'] == 'pending' or (row['status'] == 'error' and
+                                                  row.get('reason') == DEGRADED)
+        return f in ('ns_id_to_gate', 'ns_id_to_namespace') and ids[0] in nss and \
+            row['status'] == 'pending'
+    return allow
+
+
+def volume_rows(rows, pool, td, field):
+    """The rows of field (td_id_to_volume.slice_id_to_lvol, ns_id_to_gate, ...) whose first id
+    is td, of pool (its id in the row's object)."""
+    sp = names.hex16(pool.id)
+    return [x for x in rows if x.get('field') == field and (x.get('ids') or (None,))[0] == td
+            and sp in str(x.get('object', ''))]
+
+
+def lvol_rows_by_slice(rows):
+    """{slice id: (status, reason, text)} of lvol rows (field
+    td_id_to_volume.slice_id_to_lvol): what a converge and a read of the same lvols compare."""
+    return {x['ids'][1]: (x['status'], x.get('reason'), x.get('text')) for x in rows}
+
+
 def spdk_load(w, exp, name):
     """A journaled load of the host process on the load's clusters of exp's namespace."""
     ld = loads.SpdkLoad.for_world(w, exp.sp, exp.ss, exp.nsid, name=name,
@@ -761,8 +1064,7 @@ def takeover_unserved(c, pool):
     promote = next((e for e in faults.timeline(w)[nw:] if e['event'] == 'promote'
                     and int(e.get('term', -1)) == to.term), None)
     probs = served_problems(w, pool, new, mark, to.term, promote)
-    check(not probs, 'plan 8.8: the takeover of %s (no namespace): %s' % (p.name,
-                                                                         '; '.join(probs)))
+    check(not probs, 'the takeover of %s (no namespace): %s' % (p.name, '; '.join(probs)))
     cmp_ = {names.hex16(g.id): oracle.compare_legs(w, pool, g, what='after the takeover')
             .get('seconds') for _s, g in r.groups(r.pool(pool))}
     fo.come_back(w, old)
@@ -1032,9 +1334,256 @@ def clone_takeover(w):
     return out
 
 
+def check_force_deleted(c, io, td, seeds, what):
+    """After a forced detach of clone volume td: no slice an esnap clone, degraded or naming an
+    external snapshot; of the has-data clusters outside the load's region, the allocated ones
+    read the source's seed and the others zeros, unallocated (some of each); the holes zeros,
+    unallocated; nothing allocated beyond the has-data clusters and the load's region.
+    {'copied': [...], 'zeros': [...]}."""
+    st = lvol_state(c.w, DST, td)
+    for i, x in sorted(st.items()):
+        check(not x['esnap'] and not x['degraded'] and not x['external'],
+              '%s: slice %d after the forced detach: esnap %s, degraded %s, external %s'
+              % (what, i, x['esnap'], x['degraded'], x['external']))
+    alloc = allocated(st)
+    load = set(range(LOAD_FIRST, LOAD_FIRST + LOAD_CLUSTERS))
+    want = sorted(set(HAS_DATA) - load)
+    copied = [k for k in want if k in alloc]
+    zeros = [k for k in want if k not in alloc]
+    check(copied and zeros, '%s: has-data clusters copied %s, not copied %s: want some of each'
+          % (what, copied, zeros))
+    for k in copied:
+        got = flows.read_back(io, k * CPB + PAT, 1)
+        check(got == [seeds[k]], '%s: copied cluster %d reads %s, want the source\'s %d'
+              % (what, k, got, seeds[k]))
+    for k in zeros + list(HOLES):
+        z = io.zeros(k * CPB, CPB)
+        check(z is None, '%s: cluster %d, never copied, reads data at block %s' % (what, k, z))
+    check(not set(HOLES) & alloc, '%s: holes %s allocated' % (what, sorted(set(HOLES) & alloc)))
+    extra = sorted(alloc - set(HAS_DATA) - load)
+    check(not extra, '%s: clusters %s allocated that neither the source nor the load holds'
+          % (what, extra))
+    return {'copied': copied, 'zeros': zeros}
+
+
+def clone_force_delete(w):
+    """The clone_force_delete case (lab/README.md, `lab.clone_force_delete`): a clone deleted
+    with force is detached from its source, without the final check, before the record drops
+    it (a); then one takeover of the destination shows the detached clone kept (b), a clone
+    latched while the primary dies detached by the new one (c), and a volume left an esnap
+    clone of a source no request names refused as degraded until its delete (d)."""
+    c = setup(w)
+    r = c.r
+    out = c.out
+    tune(w, DST, SLOW_BATCH, FORCE_PAUSE_S)
+    p1 = r.pool(SRC)
+    v1, seeds, _ns1 = source_volume(w, p1, 'v1', HAS_DATA)
+    load = set(range(LOAD_FIRST, LOAD_FIRST + LOAD_CLUSTERS))
+    want = set(HAS_DATA) - load
+    # (a) a slow copy under a journaled load, a share copied, then the latch while a hydrate
+    # call runs
+    x = start_transfer(w, p1, v1.id, DST)
+    hd, _vcs = has_data(w, p1, v1.id, DST)
+    hold(w, DST)
+    v, exp = start_clone(w, DST, 'c1', SRC, x, hd)
+    io = flows.host_ios(w, exp, sh=c.sh)
+    st0 = lvol_state(w, DST, v.id)
+    check(all(s['esnap'] and not s['degraded'] for s in st0.values()),
+          '(a) set-up: the clone\'s lvols: %s' % st0)
+    wait_parented(w, DST, v.id, '(a) set-up')
+    ld = spdk_load(w, exp, 'force_delete')
+    # the load's writes allocate its clusters before the source slows: its IO then stays on the
+    # destination, and the source's reads are the hydrator's alone
+    common.wait_until(lambda: load <= allocated(lvol_state(w, DST, v.id)), 30.0, 0.2,
+                      '(a) set-up: the load\'s clusters allocated')
+    quarter = max(1, len(want) // 4)
+    dcn = c.prim(DST)
+    # the source slowed: each hydrate call (one cluster) takes about a second, the pause
+    # between two is FORCE_PAUSE_S, so that a call nearly always runs
+    source_read_limit(w, p1, v1, SLOW_MIB_S)
+    try:
+        hold(w, DST, False)
+        mk0 = w.agent_mark(dcn)
+
+        def some():
+            # two calls since the let-go: the hydrator reads its pause as a round starts, so the
+            # round of the second ran at FORCE_PAUSE_S, and so do the rounds after it
+            flows.sync_cns(w, what='CN converge (hydrating)', allow=allow_clone)
+            return sum(hydrate_calls(w, DST, v.id, dcn, mk0)) >= 2 and \
+                len(allocated(lvol_state(w, DST, v.id)) & want) >= quarter
+        common.wait_until(some, 120.0, 0.2, '(a) a quarter of the clone hydrated, the copy '
+                          'running')
+        left = sorted(want - allocated(lvol_state(w, DST, v.id)))
+        # the call running at the latch, and the next one when the forced pass is slower than a
+        # call, copy two of them after this read: a third stays not copied
+        check(len(left) >= 3, '(a) set-up: %d has-data clusters left at the latch, want 3 or '
+              'more (the call running at the latch, and the next one if the forced pass is '
+              'slower than a call, copy two of them)' % len(left))
+        # the latch while a hydrate call runs, its lvol read busy: the forced pass stops the
+        # hydrator and the stop waits for that call (logged before the suspend), so the final
+        # check's reads answer and the pass detaches every slice in its one converge. A pass
+        # that left the hydrator running reads that lvol busy, resets the source (source_reset)
+        # and detaches nothing; one whose read came after the call nearly always meets the next
+        # call (it starts within FORCE_PAUSE_S) at its suspend or its detach; a pass that ends
+        # inside that pause is not caught
+        busy = wait_hydrate_call(w, DST, v.id, '(a) the latch')
+        mk = w.agent_mark(dcn)
+        r.latch_clone(DST, v.id)
+        t0 = time.monotonic()
+        goagents.push_cntlr(w, DST, r.primary(r.pool(DST)))    # the forced pass
+        forced_s = time.monotonic() - t0
+        probs = detach_problems(w, DST, v.id, dcn, mk, forced=True)
+        probs += ['%s: source_reset %s' % (dcn, {k: x_.get(k) for k in ('why', 'cause', 'alias')
+                                                 if x_.get(k)})
+                  for x_ in clone_events(w, dcn, mk, 'source_reset')[:2]]
+        check(not probs, '(a) the forced pass on %s, latched while a hydrate call of %s ran: %s'
+              % (dcn, busy, '; '.join(probs)))
+        t1 = time.monotonic()
+        flows.sync_cns(w, what='CN converge (c1 deleted with force)', allow=allow_clone,
+                       until=lambda: not r.is_clone_destination(DST, v.id))
+    finally:
+        source_read_limit(w, p1, v1, 0)
+    out['a'] = {'left_at_latch': len(left), 'limit_mib_s': SLOW_MIB_S,
+                'forced_pass_s': round(forced_s, 3),
+                'detach_s': round(forced_s + time.monotonic() - t1, 3)}
+    # the copies of c2 and c3 held: c2 still copies at its latch, c3 never detaches
+    hold(w, DST)
+    wait_clone_gone(w, dcn, DST, v.id, '(a) c1 detached')
+    probs = forced_detach_problems(w, DST, v.id, exp, dcn, mk)
+    check(not probs, '(a) the forced detach on %s: %s' % (dcn, '; '.join(probs)))
+    rows, _n = goagents.push_cntlr(w, DST, r.primary(r.pool(DST)))
+    flows.check_rows(rows, '(a) %s after the forced detach' % dcn)
+    check(rows.codes == [goagents.CODE_OK], '(a) %s reply codes %s after the forced detach, '
+          'want 0' % (dcn, rows.codes))
+    req = pbconv.syncup_cntlr(r, r.pool(DST), r.primary(r.pool(DST)))
+    check(v.id not in [x_.clone_id for x_ in req.clone_list], '(a) the request still carries '
+          'c1 after its detach')
+    out['a']['load'] = end_load(ld, 'clone_force_delete (a)')
+    out['a'].update(check_force_deleted(c, io, v.id, seeds, '(a)'))
+    out['a']['compare'] = compare_dst_legs(w, 'clone_force_delete after the forced detach')
+    # (b)'s set-up: the detached clone's transfer goes
+    end_transfer(w, SRC, x)
+    # (d)'s set-up: a third clone c3 of a transfer x3, dropped from the record with no detach
+    # (no path of dnv's leads there), x3 removed: c3's lvols stay esnap clones on the primary,
+    # over a source no request names, whose controller the sweep keeps (reply code 4)
+    x3 = start_transfer(w, p1, v1.id, DST)
+    hd3, _vcs = has_data(w, p1, v1.id, DST)
+    v3, exp3 = start_clone(w, DST, 'c3', SRC, x3, hd3)
+    st3 = lvol_state(w, DST, v3.id)
+    check(all(s['esnap'] and not s['degraded'] for s in st3.values()),
+          '(d) set-up: c3\'s lvols: %s' % st3)
+    r.forget_clone(DST, v3.id)
+    flows.sync_cns(w, what='CN converge (c3 dropped from the record)', allow=allow_clone)
+    end_transfer(w, SRC, x3, allow=allow_clone)
+    st3 = lvol_state(w, DST, v3.id)
+    check(all(s['esnap'] and not s['degraded'] for s in st3.values()),
+          '(d) set-up: c3\'s lvols with its transfer gone: %s, want esnap clones still' % st3)
+    # (c)'s set-up: a second clone c2 of a transfer x2, its copy held, latched in the record
+    # with no converge before the kill
+    x2 = start_transfer(w, p1, v1.id, DST, allow=allow_clone)
+    hd2, _vcs = has_data(w, p1, v1.id, DST)
+    v2, _exp2 = start_clone(w, DST, 'c2', SRC, x2, hd2)
+    wait_parented(w, DST, v2.id, '(c) set-up')
+    h2 = hydration(w, DST, v2.id) or {}
+    check(h2.get('state') == 'copying' and not h2.get('detached'),
+          '(c) set-up: c2 before its latch: %s, want copying' % h2)
+    r.latch_clone(DST, v2.id)
+    # one takeover: kill -9 of the destination's primary before it converges the latch
+    allow_d = allow_degraded(w, DST, v3.id)
+    old = dcn
+    new = fo.other_cn(w, r.pool(DST))
+    to = fo.takeover(w, DST, to_cn=new, allow=allow_d, checks=False)
+    mnew = to.marks[new]
+    q = r.pool(DST)
+    cid = r.cn(new).id
+    out['takeover'] = {'old': old, 'new': to.new, 'term': to.term, 'total_s': to.total_s}
+    # (c) the new primary attaches c2's source before its stores load, then detaches c2
+    out['c'] = {'detach_s': wait_detached(w, DST, v2.id, allow=allow_d)}
+    recs = w.agent_records(new, mnew)
+    probs = detach_problems(w, q, v2.id, new, mnew, forced=True)
+    src2 = names.clone_src_ctrlr(r.cluster, cid, q.id, v2.id)
+    att = [i for i, p_, err in _calls(recs, 'bdev_nvme_attach_controller')
+           if p_.get('name') == src2 and not err]
+    lds = [i for i, p_, _e in _calls(recs, 'bdev_lvol_load_lvstore')
+           if names.hex16(q.id) in str(p_.get('bdev_name', ''))]
+    if not att or not lds or att[0] > lds[0]:
+        probs.append('%s: c2\'s source attached at %s, the first store load at %s: want the '
+                     'attach first' % (new, att[:1], lds[:1]))
+    check(not probs, '(c) %s' % '; '.join(probs))
+    st2 = lvol_state(w, DST, v2.id)
+    check(all(not s['esnap'] and not s['degraded'] and not s['external'] for s in st2.values()),
+          '(c) c2\'s lvols after its forced detach: %s' % st2)
+    wait_clone_gone(w, new, DST, v2.id, '(c) c2 detached', allow=allow_d)
+    # (b) the clone detached in (a): its lvols plain on the new primary, no source attached,
+    # the same content
+    src1 = names.clone_src_ctrlr(r.cluster, cid, q.id, v.id)
+    check(not [i for i, p_, _e in _calls(recs, 'bdev_nvme_attach_controller')
+               if p_.get('name') == src1], '(b) the new primary attached c1\'s source')
+    st1 = lvol_state(w, DST, v.id)
+    check(all(not s['esnap'] and not s['degraded'] and not s['external'] for s in st1.values()),
+          '(b) c1\'s lvols on the new primary: %s' % st1)
+    for k in out['a']['copied']:
+        check(flows.read_back(io, k * CPB + PAT, 1) == [seeds[k]], '(b) copied cluster %d on '
+              'the new primary' % k)
+    for k in out['a']['zeros']:
+        z = io.zeros(k * CPB, CPB)
+        check(z is None, '(b) cluster %d, never copied, reads data at block %s on the new '
+              'primary' % (k, z))
+    out['b'] = {'verify': ld.verify()}
+    # (d) c3's lvols opened without their source: an error row (RES_REASON_VOLUME_DEGRADED),
+    # the gate with no base, no attach of it over three converges, a read writes the same
+    ns3 = exp3.ns
+    gate3 = names.ns_gate(r.cluster, cid, q.id, ns3)
+    ct = r.cntlr(q, new)
+    seen = []
+    for i in range(3):
+        rows, _n = goagents.push_cntlr(w, q, ct)
+        lv = volume_rows(rows, q, v3.id, 'td_id_to_volume.slice_id_to_lvol')
+        gr = volume_rows(rows, q, ns3, 'ns_id_to_gate')
+        check(len(lv) == len(q.slices) and all(x_['status'] == 'error' and
+                                                x_.get('reason') == DEGRADED for x_ in lv),
+              '(d) converge %d: c3\'s lvol rows %s, want an error with %s in each slice'
+              % (i + 1, flows.rows_text(lv) or lv, DEGRADED))
+        check(gr and all(x_['status'] == 'pending' and 'no base' in (x_.get('text') or '')
+                         for x_ in gr),
+              '(d) converge %d: c3\'s gate rows %s, want pending with no base'
+              % (i + 1, flows.rows_text(gr) or gr))
+        seen.append(lvol_rows_by_slice(lv))
+    rd = goagents.info_rows(flows.fresh_info(w, q))
+    lv = volume_rows(rd, q, v3.id, 'td_id_to_volume.slice_id_to_lvol')
+    got = lvol_rows_by_slice(lv)
+    check(len(lv) == len(q.slices) and all(x_['status'] == 'error' and
+                                            x_.get('reason') == DEGRADED for x_ in lv)
+          and got == seen[-1],
+          '(d) a read: c3\'s lvol rows %s, want the last converge\'s %s' % (got, seen[-1]))
+    att3 = [i for i, p_, _e in _calls(w.agent_records(new, mnew), 'dnv_gate_attach')
+            if p_.get('name') == gate3]
+    check(not att3, '(d) %d dnv_gate_attach of %s since the takeover, want none' % (len(att3),
+                                                                                gate3))
+    out['d'] = {'rows': [t for _sid, (_st, _rs, t) in sorted(seen[-1].items())], 'gate': gate3}
+    # the old primary back as a standby; c3's namespace and volume deleted: nothing of it left
+    fo.come_back(w, old)
+    r.remove_namespace(q, ns3)
+    r.remove_volume(q, v3.id)
+    flows.sync_cns(w, what='CN converge (c3\'s namespace and volume deleted)')
+    for n in (new, old):
+        cl = flows.clients(w)(n)
+        for x_ in q.slices:
+            a = names.volume_alias(r.cluster, q.id, x_.id, v3.id)
+            check(a not in lstatus.lvols(cl, names.slice_store(r.cluster, q.id, x_.id)),
+                  '(d) %s: c3\'s lvol %s left after its volume\'s delete' % (n, a))
+        check(not source_ctrlrs(w, n, q), '(d) %s: clone-source controllers %s left'
+              % (n, source_ctrlrs(w, n, q)))
+    end_transfer(w, SRC, x2)
+    flows.assert_model(w, DST, 'after clone_force_delete')
+    c.save('clone_force_delete')
+    flows.finish(w, c.kh, c.sh)
+    return out
+
+
 def clone_source(w):
     """The clone_source case (lab/README.md, `lab.clone_source`): the source cut (a), silent
-    (c, DECISIONS row 73), and handed over (b)."""
+    (c, DECISIONS row 73), handed over (b), and slow (e: slow_source)."""
     c = setup(w)
     r = c.r
     out = c.out
@@ -1143,6 +1692,7 @@ def clone_source(w):
         check(flows.read_back(io, k * CPB + PAT, 1) == [seed], '(b) cluster %d' % k)
     hc.close()
     end_transfer(w, SRC, x)
+    out['slow'] = slow_source(c)
     c.save('clone_source')
     flows.finish(w, c.kh, c.sh)
     return out
@@ -1283,10 +1833,10 @@ def check_one_head(c, exp, p1, p2):
     return {'paths': got, 'ranges': want}
 
 
-M10_FLOWS = ('transfer', 'clone', 'clone_takeover', 'clone_source', 'clone_snapshot',
-             'live_migration')
-# the clone and transfer cases that run at one slice only (clone and clone_takeover run at four
-# slices too)
+M10_FLOWS = ('transfer', 'clone', 'clone_takeover', 'clone_force_delete', 'clone_source',
+             'clone_snapshot', 'live_migration')
+# the clone and transfer cases that run at one slice only (clone, clone_takeover and
+# clone_force_delete run at four slices too)
 M10_ONE_SLICE = ('transfer', 'clone_source', 'clone_snapshot', 'live_migration')
 # the suite's order: flows_m8.LAB_FLOWS (every case before these), then M10_FLOWS
 # (lab/tests/run_lab.py, scripts/vm-run.sh LANE_CASES[lab]); the one-slice cases: the leg

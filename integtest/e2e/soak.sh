@@ -187,8 +187,11 @@ soak_pools() {
 		--hosts "${HOST_NQN[0]},${HOST_NQN[1]}"
 	for i in 0 1; do
 		many_in "$i" ctl_ok td create --name "$SOAK_TD" --size "$SOAK_TD_SIZE"
+		# The NGUID is the uuid's 16 bytes, so that host1's bdev of the
+		# namespace carries its uuid (many.sh, the comment of MANY_UUID_BASE).
 		many_in "$i" ctl_ok ns create --nqn "${MANY_SS[$i]}" \
-			--idx "${MANY_NSIDX[$i]}" --td "$SOAK_TD" --uuid "${MANY_UUID[$i]}"
+			--idx "${MANY_NSIDX[$i]}" --td "$SOAK_TD" --uuid "${MANY_UUID[$i]}" \
+			--nguid "${MANY_UUID[$i]//-/}"
 		id=$(jq_of "$CTL_OUT" '.ns_id')
 		case "$id" in
 		'' | *[!0-9]*) die "ns create on ${MANY_SS[$i]} returned ns_id '$id'" ;;
@@ -348,7 +351,7 @@ soak_reactions() { # <epoch>
 	lines=$(many_worker_recs '"msg":"reaction applied"') ||
 		die "cannot read the reaction records in the worker's log"
 	[ -n "$lines" ] || return 0
-	printf '%s\n' "$lines" | "$JQ" -R -r "$MANY_EPOCH_JQ"'
+	printf '%s\n' "$lines" | "$JQ" -R -r "$LOG_EPOCH_JQ"'
 		fromjson? // empty | (.time | epoch) as $t | select($t >= '"$1"')
 		| "\(.kind) \(.sp_id) \($t)"'
 }
@@ -461,7 +464,8 @@ soak_migration() { # <cycle>
 	many_in 0 wait_until "$WAIT_PROVISION" \
 		"migration $name's copy onto side $dst to be whole" \
 		soak_migr_whole "$name"
-	many_in 0 ctl_ok migr finish --name "$name"
+	many_in 0 ctl_migr_finish "$name" ||
+		die "migr finish --name $name failed: ${CTL_ERR:-dnvctl exit code $CTL_RC}"
 	many_in 0 sp_refresh
 	assert_field "$SP_JSON" \
 		".slice_list[0].data_grp_list[0].leg_list | map(.side_list[0].side_id) | index(\"$dst\") != null" \
@@ -513,13 +517,15 @@ soak_h1_vol_is() { # <present|absent>
 }
 
 # soak_volume exports a new thin device of setup's pool to both hosts as its
-# namespace 3 and deletes it again.
+# namespace 3 and deletes it again; the namespace's NGUID is its uuid's 16
+# bytes, as soak_pools gives its namespaces, so that host1 finds its bdev by
+# the uuid.
 soak_volume() { # <cycle>
 	local name="vo$1" id
 	many_in 0 ctl_ok td create --name "$name" --size "$((4 * TD_UNIT))"
 	many_in 0 wait_until "$WAIT_PROVISION" "$name to report created" td_created "$name"
 	many_in 0 ctl_ok ns create --nqn "${MANY_SS[0]}" --idx 3 --td "$name" \
-		--uuid "$SOAK_VOL_UUID"
+		--uuid "$SOAK_VOL_UUID" --nguid "${SOAK_VOL_UUID//-/}"
 	id=$(jq_of "$CTL_OUT" '.ns_id')
 	many_in 0 sp_refresh
 	many_in 0 sp_read_roles

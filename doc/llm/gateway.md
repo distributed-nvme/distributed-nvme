@@ -25,14 +25,18 @@ agents only for `GetDnSize` and `GetCnSize`; the `Get*Info` behind its
 `Inspect*` RPCs; the `force` false proof of `DeleteDiskNode` and
 `DeleteControllerNode` that the node is clean; the `force` false proof of
 `DeleteClone` that the copy is detached; `FinishRepair`'s proof that the
-replace is whole; `ForceStartGroup`'s loss guard, the primary's dry run of
-the start through `InspectGrp` and the other cntlrs' reports;
+replace is whole; `FinishMigration`'s proof that the running mirror holds
+the copy; the forced `CancelMigration`'s read of the primary's report,
+which lets the cancel through while the group's mirror does not run;
+`ForceStartGroup`'s loss guard, the primary's dry run of the
+start through `InspectGrp`, the other cntlrs' reports and the dry runs of
+the standing marks it carries;
 `ConfirmLegWipe`'s read of the primary's hold of the leg; `GetMigration`'s
 read of the group's mirror; `GetThinDeviceBitmap`'s check of the parks and
 its `GetThinDeviceBm` read; the `GetCntlrInfo` and `InspectGrp` behind
-`InspectGroup`, with, for a dry run, the other cntlrs' `GetCntlrInfo` of
-the loss guard; the primaries' `GetCntlrInfo` behind the status read,
-`GetClusterStatus`; and the `GetCnStore` read behind the restore check,
+`InspectGroup`, with, for a dry run, the loss guard's reads; the `GetCntlrInfo` of the primaries and of the enabled
+standbys with no health epoch behind the status read, `GetClusterStatus`;
+and the `GetCnStore` read behind the restore check,
 `CheckControllerNodeRestore` (Agent calls). It is one of the three
 co-located control-plane processes — gateway, worker, cdc — that any number
 of control-plane servers may run. This document covers `gateway/` and
@@ -47,7 +51,8 @@ reused, never duplicated (`dnv-worker.md` MD8): `GrowSlice` and
 `CancelRepair` and `SetRepairAbort`; `ForceStartGroup`, `ConfirmLegWipe`
 and `SetGrpOperatorInCharge`, which take the group through the slice their
 caller found (`dnv-worker.md` MD6); and the migration operations
-`CreateMigration`, `FinishMigration` and `CancelMigration`. `DeleteClone`'s
+`CreateMigration`, `FinishMigration`, `CancelMigration` and
+`ForceCancelMigration`. `DeleteClone`'s
 deciding STM stages `model.LatchClone`, the body the sp worker's latch of a
 whole copy stages too.
 
@@ -100,21 +105,28 @@ authoritative for their comments.
 `DefaultGatewayAgentTimeout` is the per-call budget, in seconds, of the
 gateway's agent RPCs — `GetDnSize` and `GetCnSize`; the `Get*Info` behind
 `Inspect*` and behind the `force` false proof of the node deletes; the
-proofs of `DeleteClone`, `FinishRepair` and `ConfirmLegWipe`;
-`ForceStartGroup`'s dry run and its reads of the other cntlrs;
+proofs of `DeleteClone`, `FinishRepair`, `FinishMigration` and
+`ConfirmLegWipe`; `ForceStartGroup`'s dry run and its loss guard's reads;
 `GetMigration`'s read; `GetThinDeviceBitmap`'s check of the parks and its
 bitmap read; the `GetCntlrInfo` and `InspectGrp` behind `InspectGroup`,
-with its dry run's reads of the other cntlrs; and the `GetCnStore` behind `CheckControllerNodeRestore` — applied as a timeout
-around each dial and its calls (AG2), so `InspectGroup`'s two calls to the
-primary share one budget. It equals `DefaultEtcdOpTimeout`, so a hung agent and a hung
-etcd bound an RPC alike. The status read's calls take `StatusAgentTimeout`
-instead.
+with its dry run's loss guard's reads; and the `GetCnStore` behind
+`CheckControllerNodeRestore` — applied as a timeout around each dial and
+its calls (AG2), so `InspectGroup`'s two calls to the primary share one
+budget. The loss guard's reads, the pool's other cntlrs and the dry runs of
+the carried marks, are made at once and share one more budget
+(`readGuard`), so a controller node that does not answer costs the call one
+budget however many there are. It equals `DefaultEtcdOpTimeout`, so a hung agent and a hung
+etcd bound an RPC alike. The status read's calls, and the forced cancel's
+read of the primary's report, take `StatusAgentTimeout` instead.
 
 `StatusAgentTimeout` is the per-call budget, in seconds, of the status
 read's agent calls (GW20). It is shorter than `DefaultGatewayAgentTimeout`
 because one read calls many nodes: with a node that does not answer, a
 page still answers inside dnvctl's default deadline, since the read calls
-an address that failed once in a read no more.
+an address that failed once in a read no more. It also bounds the forced
+cancel's read of the primary's report (Migrations, CancelMigration): a
+primary that does not answer lets that cancel through, so the read must
+leave the write time inside dnvctl's default deadline.
 
 `StatusFanOut` is how many pools one status read loads and calls at once
 (GW20): a bound of one request, which keeps the primary reports a read
@@ -148,8 +160,10 @@ worker's cntlr replacement (`dnv-worker.md` MD6, AR7), each of which reads
 every clone of its pool with the pool it copies from and bumps the pools
 its cntlr set links (GW21). Their tripwires count one pool that clones from
 each transfer of the pool; nothing caps how many pools clone from one
-transfer, and each further one costs a few compares more, far inside the
-widest create. The worker's own bounded transactions past etcd's default —
+transfer, and each further one costs four compares more: about 410 such
+pools fit `EtcdMaxTxnOps` beside a pool at its widest shape, and past them
+etcd refuses the three transactions on every try (`architecture.md`, Known
+limits). The worker's own bounded transactions past etcd's default —
 the sp drain's group and repair batches and the created flip among them —
 are `dnv-worker.md`'s (Constants this document owns), and each is held to
 its count by a tripwire like the create's. The gateway's other transactions
@@ -245,9 +259,11 @@ not all zero, a size that must be a power of two and is not
 and the stripe unit) and a transport conf whose `tr_type` or `adr_fam` is
 not one dnv takes, and it checks the rules between the members of a
 `bdev_conf` (`validateBdevConf`: the store cluster below the mirror region,
-and the timer rule of `common.TimerProblems` once all four timers are set),
-which `CreateCluster` judges once more on its resolved conf, still before
-any read (Clusters). The list `count` is the one bounded numeric GW11 does
+and the timer rule of `common.TimerProblems` once all four timers are set,
+its relations and each timer's ends, `MinLeaseMs` to `MaxLeaseMs`,
+`MinDeadlineMs`, `MaxMarginMs` and `MinGateHoldMs` to `MaxGateHoldMs`, by
+`dataplane.md` DP23), which `CreateCluster` judges once more on its
+resolved conf, still before any read (Clusters). The list `count` is the one bounded numeric GW11 does
 not cover, because it reaches no stored message at all: `pageLimit` refuses
 a value above `MaxListCnt` (`INVALID_ARGUMENT`, never a silent cap) and
 turns a zero into `DefaultListCnt` per request, and `validatePageArgs` runs
@@ -357,9 +373,10 @@ the check (`dnv-worker.md` MD6); a mismatch is an `ErrPrecondition` with
 zero exactly when the request carried no token message — and zero means
 "skip" there just as absence does here, so the two layers agree by
 construction; what the worker's own calls pass is `dnv-worker.md` MD6's.
-`ForceStartGroup` without `cancel` is the one exception: it passes its
-planning snapshot's revision whatever the request carried, since its loss
-guard judged the pool of that snapshot (Repairs). A token that is merely
+`ForceStartGroup` without `cancel` and `FinishMigration` once it has read
+the primary's report are the two exceptions: each passes its planning
+snapshot's revision whatever the request carried, since its loss guard or
+its proof judged the pool of that snapshot (Repairs, Migrations). A token that is merely
 *present* with a zero revision never reaches `model`: this check refuses it
 first.
 
@@ -712,7 +729,9 @@ NQN, so the pool of a clone's source is parsed from its `src_nqn`
 (`cloneXferOf`, `cloneSrcPool`), and the clones of a transfer are found by
 one range over the cluster's clone records (`readClusterClones`, under
 `model.ClonePrefix`), outside any transaction, since a transaction cannot
-range. The range serves the two RPCs whose rule needs the clones of a
+range. A range that fails, or a clone record that does not decode, is
+`ABORTED`, since a read that cannot say which clones exist must not go on.
+The range serves the two RPCs whose rule needs the clones of a
 transfer. The cntlr set of a pool is an input of other pools' requests
 (`architecture.md`, Cntlrs, Clones), so `CreateCntlr` and `DeleteCntlr`
 bump, in their STM, the `SpRev` of the source pool of each clone their pool
@@ -721,12 +740,14 @@ clone of one of their pool's transfers (`planCntlrLinks`, the range made
 only when the planning read saw a transfer of the pool), each once and their
 own pool by their own write (`bumpLinkedPools`); a linked pool whose
 id-to-name record, `SpConf` or rev key is gone has nothing to bump.
-`DeleteTransfer` refuses a transfer that a clone of the cluster copies from
-and that clone is not latched (`transferClone`), naming the clone and its
-pool (`poolLabel`). `CreateClone` needs no range: it bumps the `SpRev` of
-its source's pool of this cluster beside its own (`bumpCloneSrcPool`), and
-the clone drain's last step bumps it again (`dnv-worker.md`, The clone
-drain). The range is a plan, and its deciding STM holds it to the pool's
+`DeleteTransfer` refuses a transfer that a clone record of the cluster
+names as its source, `deleting` or not (`transferClone`), naming the clone
+and its pool (`poolLabel`): the record goes only by the clone drain, once
+the primary has detached the clone's volume from the source, or once that
+volume is deleted (`dnv-worker.md` CLD14). `CreateClone` needs no range: it
+bumps the `SpRev` of its source's pool of this cluster beside its own
+(`bumpCloneSrcPool`), and the clone drain's last step bumps it again
+(`dnv-worker.md`, The clone drain). The range is a plan, and its deciding STM holds it to the pool's
 `sp_id` and revision as GW9 holds a plan: a clone of one of the pool's
 transfers made or drained since the range bumped that revision, so an
 unchanged revision proves the range whole, and a moved one sends the unit
@@ -780,15 +801,18 @@ and field-level rules stay in the cited section of `architecture.md`,
   Reply the cluster id and the count of pools whose `SpConf` it moved.
 * **GetClusterCapacity** — validate the name (GW4) and the pool shape
   (`validateCapacityShape`: the three counts against the bounds
-  `CreateStoragePool` holds, before any read); the plain `ClusterConf` read
+  `CreateStoragePool` holds, and `max_data_groups` against
+  `MaxMaxDataGroups`, before any read); the plain `ClusterConf` read
   of the cluster-scoped lists for the cluster id (GW5) and the stored-conf
   gate (GW11); a plain `SpGlobal` read for the pool count; then two plain
   ranges, `DnConfPrefix` and `CnConfPrefix` of that id, outside any STM,
   each record decoded and copied into its entry: the counts, the flags and
   the pointer count, never the pointer list. The zero counts are resolved
   as `CreateStoragePool` resolves them, the legs from the stored
-  `bdev_conf` (`legCntOf`), and `model.ClusterSpaceOf` computes the space
-  answer from the decoded records. Reply the defaulted name, the extent
+  `bdev_conf` (`legCntOf`) and a zero `max_data_groups` from the stored
+  `bdev_conf` resolved (`model.ResolveBdevConf`), and
+  `model.ClusterSpaceOf` computes the space answer from the decoded records
+  for that `max_data_groups`, which the space echoes. Reply the defaulted name, the extent
   size, the two entry maps and the space (`architecture.md`, Clusters).
 * **GetClusterStatus** — validate the name and the page arguments (GW4,
   GW10); GW20's reads and calls, with no STM. Reply the defaulted name, the
@@ -832,15 +856,19 @@ snapshot, as the sp worker loads it, so its lost records are the ones the
 worker meets (`dnv-worker.md` MD3); a pool whose `SpConf` went since the
 page's range is passed over, and one whose load fails gives one row of
 status UNKNOWN. A deleting pool gives one row and is called for nothing.
-Then the pool's one call runs: the primary's `GetCntlrInfo`, without the
-counters (`callPrimary`); a pool with no primary calls no agent, and a
-standby holds no stack, so no other cntlr is asked. After it, one point read
+Then the pool's calls run, at once: the primary's `GetCntlrInfo`, without
+the counters (`callPrimary`), and the same call of each enabled standby
+with no health epoch, whose report says what it reaches (`standbyRows`;
+`architecture.md`, Clusters, GetClusterStatus); a pool with no primary
+calls its standbys alone, and a disabled cntlr or one with a health epoch
+is not asked. After them, one point read
 of the pool's id-to-name record (`model.SpNameKey`), which no list names
 and so `LoadSp` does not report missing, gives its lost-record row; it is
 not made when the call has used up the pool's time. The rows are computed
-from the state and the answer (`statusPoolRows`), every decision on a
-typed field of a record or of the primary's report and none on a row's
-text: the stored-conf validator `model.ValidateBdevConf` gives the pool's
+from the state and the answers (`statusPoolRows`), every decision on a
+typed field of a record, of the primary's report or of a standby's report
+(`standbyRows`; `dnv-worker.md` AR5) and none on a row's text: the
+stored-conf validator `model.ValidateBdevConf` gives the pool's
 row of a conf the worker refuses, and then no grow is judged; the store
 rows come from the typed store fields of the report, a store with no free
 cluster and one whose metadata pages reach `common.MdPagesWarnPct`; the
@@ -850,11 +878,25 @@ order the sp worker's grow takes them (`dnv-worker.md` AR6), the disk node
 scan last (`dnRoom`), its answer kept for the request by the extent and leg
 counts; the legs' and groups' rows merge each leg's and side's health
 epochs with its row and its slot of the group's mirror, a leg the lineage
-rule holds naming the record and the call that confirms its wipe, a running
-mirror whose scrub found mismatching regions giving their count (from the
-report's scrub fields; `architecture.md`, The scrub); a group's marks in
-its record give a row each, its `operator_in_charge` flag and a forced-start
-mark that stands (`architecture.md`, Repairs); and a repair's wait comes from `model.RepairWaitReason`, the worker's own rule
+rule holds naming the record and the call that confirms its wipe, the leg a
+WHOLE migration moved saying why its health epoch is set, a running mirror
+whose scrub found mismatching regions giving their count (from the report's
+scrub fields; `architecture.md`, The scrub), a running mirror whose fill
+stopped for want of a readable source naming both legs and the region while
+the group still fills the filled leg, as a leg of its list or the new leg
+of a repair or migration that is not aborted, and the leg waits on that
+stop: its slot out or failing with the failure `fill_io`, or filling with
+that failure or none, or, for a new leg, no slot but a removed one holds
+it; a leg healthy since and out again for another failure gives no row
+(`fill_stop`; the mirror keeps the record for its instance, and the agent
+names by 0 a leg its request does not hold, which gives no row; a source
+it names by 0 is worded with no id), and a mirror whose start waits
+for a leg of the group's last forced start (`RES_REASON_BELOW_FORCED_TERM`)
+naming the term; a group's marks in its record give a row each, its
+`operator_in_charge` flag and a forced-start mark that stands, which reads
+by the pool's term, the primary's `primary_revision`: behind it the mark
+does not act and the next forced start of the pool carries it
+(`architecture.md`, Repairs); and a repair's wait comes from `model.RepairWaitReason`, the worker's own rule
 (`dnv-worker.md` AR17). Every text that carries a record's, an error's or an
 agent's words goes through `common.CutRowText`, the agents' cut of the row
 text cap. The bounds, each the request's own: `StatusFanOut` pools are read
@@ -1012,8 +1054,10 @@ update-disabled and inspect; and a seventh with no disk node twin:
   slices' groups and the new legs of the repairs and the migrations; past
   the backup it also reads the `Cntlr` record of the row's cntlr when
   `cntlr_id_list` names it, every `Clone`, and every `Subsystem` and
-  `Transfer`, parking each namespace by `nsParked`, the effective-suspend
-  rule of `architecture.md`, Namespace suspend semantics, over the clones
+  `Transfer`, parking each namespace by `nsParked`, the records reading of
+  the effective-suspend rule (`architecture.md`, Namespace suspend
+  semantics: a reader of the records alone, which takes every
+  `auto_resume` clone not latched as filling its volume), over the clones
   that are not latched. `breakReasons` gives one text per cause, in order:
   a held layout with a higher largest side id or another count; a held
   role other than the restored one; and the namespaces the restored state
@@ -1061,7 +1105,9 @@ update-disabled and inspect; and a seventh with no disk node twin:
   metadata region at the pool's ratio and `max_data_groups`, the data group
   of `init_ext_cnt` extents and the largest data size its side holds, and
   the store's `max_growable_size`), a geometry it cannot lay out being
-  `INVALID_ARGUMENT`; and `validatePrimaryThreshold`; then come the name
+  `INVALID_ARGUMENT`, a `max_growable_size` of more clusters than a store
+  counts (`common.CheckStoreClusters`) among them; and
+  `validatePrimaryThreshold`; then come the name
   (`spNameUnused`) on a plain read of its own, and on another of `SpGlobal`
   the pool count ceiling and then whether its id counter has an id left
   (`spCntBelowCeiling`). The plan (`planSpGroups`) is GW15's order of
@@ -1106,8 +1152,10 @@ update-disabled and inspect; and a seventh with no disk node twin:
   `Side` with its DN's `dn_id` and `nvme_tr_conf` and `provisioned` false),
   one `Cntlr` per pick (the first `primary` and `settling`, `dnv-worker.md`
   HL2, with the revision the create gives `SpRev`, `model.SpFirstRevision`,
-  as its `primary_revision`, the pool's first term (`firstTerm`); the
-  `cntlid_slot` the next unused slot in list order), the `SpConf` (that
+  as its `primary_revision`, the pool's first term (`firstTerm`), and the
+  create's clock, read before the STM, as its `primary_epoch`
+  (`firstEpoch`, HL10); the `cntlid_slot` the next unused slot in list
+  order), the `SpConf` (that
   `bdev_conf`; `event_threshold` exactly as the request sent it — GW11's
   read-time exception; the lists, `next_id`, `deleting` false), the
   `SpName` and the `SpRev` holding the `sp_name` and the first revision;
@@ -1126,14 +1174,16 @@ and a re-run of the STM closure on the same picks and reads (GW8)
 reproduces exactly the same write set.
 
 * **DeleteStoragePool** — it LATCHES, and the sp worker drains
-  (`dnv-worker.md` SPD9 to SPD12, SPD15). STM: `openSpFlags` with the
+  (`dnv-worker.md` SPD9 to SPD12, SPD15, SPD16). STM: `openSpFlags` with the
   `deleting` gate off — resolve, read the `SpRev`, run GW6's token check; if
   `deleting` is ALREADY true return OK here, with **no writes and no bump**
   (a repeat delete must not invalidate every client's token to force a
   pointless re-resolve; the token check has already run, so a stale token
-  still ABORTs first); else all five name lists (`td_name_list`,
-  `nqn_list`, `clone_name_list`, `xfer_name_list`, `migr_name_list`) empty,
-  else `FAILED_PRECONDITION`; put the `SpConf` with `deleting` true;
+  still ABORTs first); else all four name lists (`td_name_list`,
+  `nqn_list`, `clone_name_list`, `xfer_name_list`) empty, else
+  `FAILED_PRECONDITION`, whatever `migr_name_list` holds, since the drain
+  deletes a migration as it deletes a repair; put the `SpConf` with
+  `deleting` true;
   `BumpSpRev`. Reply `sp_id` — the repeat-delete no-op replies with it too,
   since the RPC resolved the SP before short-circuiting and
   `DeleteStoragePoolReply` carries nothing else. The emptiness check and the
@@ -1142,7 +1192,7 @@ reproduces exactly the same write set.
   child can appear after the check, ever; no path writes `deleting` false
   back on an existing SP, so the latch is one-way across restarts of every
   component. Nothing else is written: the SP, its cntlrs, its slices, its
-  repairs and every extent they charge survive the reply. Why the teardown
+  repairs, its migrations and every extent they charge survive the reply. Why the teardown
   is a drain and not one transaction, and what a caller sees while it runs,
   is `architecture.md`, Storage pools.
 * **GetStoragePool** — one STM: the `SpConf`, the `SpRev`, every listed
@@ -1157,7 +1207,13 @@ reproduces exactly the same write set.
   the pool uses is `INVALID_ARGUMENT` naming the cntlr, the slots in use
   read from the pool's cntlrs alone, since a side takes no slot
   (`architecture.md`, cntlid slots); write; `BumpSpRev`. Reply `sp_id`.
-* **UpdateStoragePoolLevel** — STM: resolve; token; set `sp_level`;
+* **UpdateStoragePoolLevel** — STM: resolve; token; on a move from a stored
+  level at or above `SP_LEVEL_NO_STORE` to one below it, read each cntlr of
+  the pool and put the primary's `Cntlr` with its `primary_epoch` written
+  with the call's clock, read before the STM, and an `err_epoch` equal to
+  the `primary_epoch` it replaces cleared (`restartPrimaryEpoch`,
+  `restartBound`; `dnv-worker.md` HL10), none for a pool with no primary;
+  set `sp_level`;
   `BumpSpRev`. Reply `sp_id`.
 * **FindStoragePoolNames** — an `etcdutil` snapshot (one store revision, no
   STM): the `ClusterConf` to the cluster id, then per requested `sp_id` a
@@ -1273,7 +1329,11 @@ reproduces exactly the same write set.
   requested state (GW6); else set `disabled` to the negation of `enabled` —
   an enable of a cntlr that is still `primary` also sets `settling`
   (`dnv-worker.md` HL2: the re-enabled primary builds its stack from the
-  standby shape, as a promoted one does) — put the `Cntlr`, and then set
+  standby shape, as a promoted one does) and writes its `primary_epoch`
+  with the call's clock, read before the STM, clearing an `err_epoch` equal
+  to the `primary_epoch` it replaces (`restartBound`; HL10) — put the
+  `Cntlr`, and
+  then set
   every `CdcEntry` by the listing rule (`syncCdcEntries`;
   `architecture.md` [D18]); `BumpSpRev`. Reply `cntlr_id` and `enabled`.
   The disable writes no handover: the sp worker moves a disabled primary's
@@ -1330,11 +1390,17 @@ reproduces exactly the same write set.
   `ori_name` is set: read the origin (`NOT_FOUND` if absent), and its
   `created` false is `FAILED_PRECONDITION` **writing nothing** (no id
   consumed, no bump — `architecture.md`, Thin devices), then the size rule
-  of GW17; mint `td_id` (GW12), with `origin_td_id` the origin's `td_id` or
-  zero; put the `ThinDevice` with `created` false; append to
-  `td_name_list`; `BumpSpRev`. Reply `td_id`. A snapshot of a clone's
-  destination is accepted: the primary takes it once the clone has
-  detached (`architecture.md`, Clones).
+  of GW17; the volume unit; for a volume with no origin, read the SP's
+  first slice (its key missing, or a slice with no data group, is
+  `ABORTED`) and refuse a `size` above `model.PoolVolumeCeiling` of the
+  stored conf and that slice, `INVALID_ARGUMENT`; mint `td_id` (GW12), with
+  `origin_td_id` the origin's `td_id` or zero; put the `ThinDevice` with
+  `created` false; append to `td_name_list`; `BumpSpRev`. Reply `td_id`.
+  The slice read adds one key to the transaction, and a concurrent
+  `GrowSlice` of that slice conflicts it and runs it again. A snapshot is
+  not judged against the ceiling (GW17: its size is its origin's). A
+  snapshot of a clone's destination is accepted: the primary takes it once
+  the clone has detached (`architecture.md`, Clones).
 
 GW17. **A snapshot takes its origin's size.** `CreateThinDevice` accepts a
 `size` of zero exactly when `ori_name` is set, and the snapshot then takes
@@ -1362,7 +1428,10 @@ code.
   revision, which passes the token check and re-plans. Then the td
   (`NOT_FOUND`); `FAILED_PRECONDITION` when it is referenced by any
   `Namespace.td_id` (walk `nqn_list` to each `Subsystem`'s `ns_list`), by
-  any `Clone.dst_td_id` (walk `clone_name_list`), or when a td the plan
+  the `dst_td_id` of any `Clone` whose `deleting` is false (walk
+  `clone_name_list`, `tdLiveCloneRef`: a deleting clone's destination may
+  go, which ends the clone's wait for the primary's detach,
+  `architecture.md`, Thin devices), or when a td the plan
   named still has this td's `td_id` as its `origin_td_id` and `created`
   false (re-read those keys only); delete the key, remove the name from the
   list, `BumpSpRev`. Reply `td_id`. The match is on `td_id`, which is never
@@ -1418,7 +1487,11 @@ are those of `architecture.md`, Subsystems, namespaces.
   the subsystem by NQN; the `MaxNsCntPerSs` ceiling; `ns_idx` unused in this
   subsystem; no transfer naming the place as its origin (`nsTransferRef`);
   the td by `td_name`; no transfer whose origin namespace lies on that td
-  (`tdTransferRef`); mint `ns_id`; defaults: an empty `dev_uuid` is a random
+  (`tdTransferRef`); no namespace of the pool that carries a supplied
+  `dev_uuid` or `dev_nguid`, letter case ignored (`devIdentityRef`: the walk
+  of `nqn_list` and each subsystem's `ns_list` that `tdNamespaceRef` makes, a
+  listed key that is missing `ABORTED`; a hit `INVALID_ARGUMENT` naming the
+  namespace and its subsystem); mint `ns_id`; defaults: an empty `dev_uuid` is a random
   RFC 4122 version 4 UUID in the canonical dashed form, an empty `dev_nguid`
   a random NGUID in hex; append to `ns_list`. Reply `ns_id`.
 * **DeleteNamespace** — the NQN checked for length alone, as for
@@ -1483,7 +1556,12 @@ below name.
   (`resolveHydrateConf`, GW11) and `auto_resume`; append to `clone_name_list`;
   bump the source pool's `SpRev` when the source is a transfer of another pool
   of this cluster (`bumpCloneSrcPool`, GW21); `BumpSpRev`. The STM reads no
-  `ClusterConf`, no slice, no cntlr and no node. Reply `clone_id`.
+  `ClusterConf`, no slice, no cntlr and no node. Reply `clone_id`. The
+  gateway cannot see whether a host wrote the destination, nor the size of
+  a source of another cluster: the primary checks both and refuses such a
+  clone with an `ERROR` row on its source (`RES_REASON_CLONE_REFUSED`),
+  copying nothing, so the clone is accepted here and deleted with `force`
+  (`architecture.md`, Clones).
 * **DeleteClone** — it LATCHES, and the sp worker drains (`dnv-worker.md`,
   The clone drain). Two-phase (AG4). Phase 1, a read-only `Snapshot`:
   resolve, through `openSpRead` and so without the SP's `deleting` gate,
@@ -1493,9 +1571,11 @@ below name.
   answer); the clone (`loadClone`); **if the clone's `deleting` is already
   true, return OK here** — with no writes, no bump and NO agent call. The
   short-circuit sits before the agent call and not in phase 2 for a reason
-  that is not an optimization: after the latch the primary has torn the
-  clone down, so `GetCntlrInfo` does not report it and a proof would
-  wedge every repeat delete in `FAILED_PRECONDITION` for ever. Otherwise,
+  that is not an optimization: a clone latched with force reports no
+  detach until the primary has detached its volume, which may wait on the
+  source or on the primary for long, and its record goes soon after, so a
+  proof would answer a repeat delete `FAILED_PRECONDITION` all that time
+  (`dnv-worker.md` CLD14). Otherwise,
   when `force` is false, also resolve the **primary** cntlr's `addr_port`
   and `cn_id` — an SP with no primary cntlr is `FAILED_PRECONDITION`: there
   is nobody to prove the copy with, and a promotion makes the retry succeed
@@ -1524,16 +1604,23 @@ below name.
   worker's latch of a whole copy stages too (`dnv-worker.md` CLD13), whose
   every refusal, a listed subsystem's key or the revision key gone, is
   `ABORTED`. Reply `clone_id`. A delete after the worker's latch is the
-  no-op above, and after its drain `NOT_FOUND`.
+  no-op above, and after its drain `NOT_FOUND`. With `force` the primary
+  detaches the latched clone's volume from the source without the final
+  check, so the volume keeps the clusters copied and reads zeros in the
+  others. The clone stays in the cntlrs' requests until the drain removes
+  its record, once the primary has reported that detach, or until its
+  volume is deleted (`dnv-worker.md` CLD5, CLD14; `architecture.md`,
+  Clones).
 
   The latch does NOT delete the `Clone` key, does not touch a chunk key and
   does not shrink `clone_name_list`: the name must survive until the
   drain's last transaction, because `model.LoadSp` fetches clones by
   iterating it. The latch is one-way: no path writes `deleting` false back
-  on a `Clone`. The resume rides the LATCH so that it and the fan-out
-  exclusion arrive in one `SpRev` bump; deferred, the destination namespace
-  would stay inaccessible for the whole drain. What a caller meets while
-  the clone drains is `architecture.md`, Clones.
+  on a `Clone`. The resume rides the LATCH so that it and the clone's
+  `deleting` flag in the cntlrs' requests arrive in one `SpRev` bump;
+  deferred, the destination namespace would stay inaccessible for the
+  whole drain. What a caller meets while the clone drains is
+  `architecture.md`, Clones.
 * **loadLiveClone** — the gate the two clone mutators that ADDRESS an
   existing clone open with: `UpdateCloneTrConf` and `AppendCloneBitmap`
   answer `FAILED_PRECONDITION` when `deleting` is true. (`CreateClone`
@@ -1597,10 +1684,11 @@ cluster itself), and appends to `xfer_name_list`. **DeleteTransfer** is a
 candidate unit (GW9) of a planning read and a deciding STM: the planning
 read (`planDeleteTransfer`) opens the pool with `openSp` and resolves the
 transfer, so a deleting pool, a stale token and an unknown transfer are
-refused first, then refuses a transfer that a clone of this cluster copies
-from while that clone is not latched, with `force` or without (GW21; the
-abort order of `architecture.md`, Transfers, deletes the clone first); the
-deciding STM holds the plan to the pool's `sp_id` and revision. With
+refused first, then refuses a transfer that a clone record of this cluster
+names as its source, `deleting` or not, with `force` or without (GW21; the
+abort order of `architecture.md`, Transfers, deletes the clone first and
+waits for `GetClone` to answer `NOT_FOUND`); the deciding STM holds the
+plan to the pool's `sp_id` and revision. With
 `force` false it *finalizes*: it additionally sets `suspended` true on the
 origin namespace in the same STM; with `force` true it *aborts* (the
 origin untouched); both delete the `Transfer` and its list entry and
@@ -1645,29 +1733,72 @@ the sp worker writes its state from the primary's report.
   `model.ReasonMigrationExists` and `model.ReasonMigrationCeiling`, met by
   a write committed after the snapshot, are answered as the planning read
   answers them. Reply `migr_id` and `new_leg_id`.
-* **FinishMigration** — the planning read (`migrOpenChecks`): `openSp`, the
-  stored `ClusterConf` gated (`releaseConfGate`, GW11), the migration
-  (`getMigration`, `NOT_FOUND`); a state other than `MIGR_STATE_WHOLE` is
-  `FAILED_PRECONDITION` — an ABORTED one saying to cancel it, a COPYING one
-  saying `GetMigration` shows the copy. There is no forced finish and no
-  agent call: the sp worker writes WHOLE only from a report of the
-  primary's running mirror holding the new leg healthy and the old leg in
-  no slot, which is the copy's proof (`architecture.md`, Migrations). Then
-  `model.FinishMigration` with the token's revision and the record's
-  `migr_id`, the write the sp worker's finish runs too (`dnv-worker.md`
-  MD6): it checks the state again and refuses a record of another
-  `migr_id`, a migration made again under the name since the planning read
-  (`model.ReasonMigrationGone`, `ABORTED`, `migrModelErr`), and a name the
-  pool does not list (`model.ReasonMigrationNotFound`, `NOT_FOUND`); it puts the
-  new leg in the old leg's place and gives the old leg's side back to its
-  DN. Reply `migr_id`.
+* **FinishMigration** — two-phase (AG4) when the pool has a primary. The
+  planning read (`migrOpenChecks`): `openSp`, the stored `ClusterConf` gated
+  (`releaseConfGate`, GW11), the migration (`getMigration`, `NOT_FOUND`),
+  and, for the proof, the group and the old leg of its source side and the
+  pool's primary (`migrFinishRead`); a state other than `MIGR_STATE_WHOLE`
+  is `FAILED_PRECONDITION` — an ABORTED one saying to cancel it, a COPYING
+  one saying `GetMigration` shows the copy. There is no forced finish. The
+  sp worker writes WHOLE only from a report of the primary's running mirror
+  holding the new leg healthy and the old leg in no slot, but the record
+  trails the mirror: a forced start from the old leg after it runs the
+  mirror on the leg the finish frees. So, between the phases, the primary's
+  latest report proves the finish again (`migrFinishProof`, AG3): an agent
+  that does not answer, answers a code or holds no observation is
+  `FAILED_PRECONDITION`; a report with no mirror of the group, or one that
+  is stopped or being deleted, leaves the stored state to decide; a report
+  of a revision below the snapshot's `SpRev`, and a mirror listed and not
+  running, are `FAILED_PRECONDITION` asking again; a running mirror proves
+  the finish only when it holds the new leg healthy and no slot holds the
+  old leg, else `FAILED_PRECONDITION` naming both slots. A pool with no
+  primary reads nothing and the stored state decides. Then
+  `model.FinishMigration` with the record's `migr_id` and, once a report
+  was read, the planning snapshot's revision whatever the token (GW6), else
+  the token's: a token-less request whose pool moved since is `ABORTED`
+  saying the pool changed after the read of the report, one with a token
+  the stale revision. It is the write the sp worker's finish runs too
+  (`dnv-worker.md` MD6): it checks the state again and refuses a record of
+  another `migr_id`, a migration made again under the name since the
+  planning read (`model.ReasonMigrationGone`, `ABORTED`, `migrModelErr`),
+  and a name the pool does not list (`model.ReasonMigrationNotFound`,
+  `NOT_FOUND`); it puts the new leg in the old leg's place and gives the
+  old leg's side back to its DN. Reply `migr_id`.
 * **CancelMigration** — two steps, as a repair's abort is: the same
   planning read; a WHOLE migration is `FAILED_PRECONDITION`, since only the
   finish ends it; then `model.CancelMigration`, which on a COPYING
   migration sets its abort flag (a flag already set answers OK with no
   write, GW6) and on an ABORTED one deletes the record and gives the new
   leg's side back, the write the sp worker's pass makes too; its reasons
-  answer as `FinishMigration`'s do. Reply `migr_id`.
+  answer as `FinishMigration`'s do. It calls no agent. Reply `migr_id`.
+  With `force` the request goes to `forceCancelMigration`, two-phase
+  (AG4): the planning read is `migrOpenChecks`' with the finish's reads
+  (`migrFinishRead`), so no second snapshot is opened; a WHOLE migration
+  is `FAILED_PRECONDITION` as above, and a migration whose moved side is in
+  no leg `ABORTED`. For a COPYING migration, between the phases,
+  `forceCancelProof` reads the primary's report, one `GetCntlrInfo` under
+  `StatusAgentTimeout`: a pool with no primary reads nothing and lets the
+  cancel through, and so does a primary that gives no reading — a call
+  that fails, a reply whose code is neither 0 nor the leftover code, or one
+  that holds no observation; silence allows here where AG3's proofs refuse
+  on it, since a primary that does not answer cannot be shown to run the
+  mirror and waiting for it is what keeps the migration open for ever. A
+  report that shows the group's mirror running (`mirrorRuns`: starting,
+  running or stopping) is `FAILED_PRECONDITION` naming the cancel without
+  force, at any revision; one that shows it not running at a revision below
+  the snapshot's `SpRev` is `FAILED_PRECONDITION` asking again; otherwise
+  the cancel goes on. Then `model.ForceCancelMigration` with the record's
+  `migr_id`, held to the planning snapshot's revision whatever the token
+  (GW6): a token-less request whose pool moved since is `ABORTED` saying
+  the pool changed after the forced cancel read it, whatever the state and
+  whether or not a report was read, one with a token the stale revision; it
+  refuses a WHOLE record and a COPYING
+  one whose group's forced-start mark names the new leg
+  (`FAILED_PRECONDITION`), and ends the migration as an aborted one ends.
+  An ABORTED migration reads no agent and is ended the same way. The reply
+  of an ended COPYING migration carries `loss`, `lossForcedCancel` and the
+  condition that let the cancel through (`architecture.md`, Migrations,
+  Known limits).
 * **GetMigration** — one read-only `Snapshot` behind `openSpRead`: the
   migration, the group whose leg it moves and the pool's primary
   (`primaryTarget`). Then, outside it, one `GetCntlrInfo` of the primary
@@ -1698,7 +1829,7 @@ checks (GW4), the planning reads' resolution, token and refusals, and
 answers before `mapModelErr` (`modelReason`) with the code and the words
 the gateway's own check of the same refusal gives. `FinishRepair`,
 `ForceStartGroup` and `ConfirmLegWipe` read an agent between their planning
-read and their op (Agent calls). The two reads and `InspectGroup` open with
+read and their op (Agent calls), as `FinishMigration` does (Migrations). The two reads and `InspectGroup` open with
 `openSpRead`, so a deleting pool's repairs and groups still answer.
 
 * **CreateRepair** — the pure checks first (GW4): `rep_name` by the common
@@ -1727,13 +1858,17 @@ read and their op (Agent calls). The two reads and `InspectGroup` open with
   `repair_name_list` (`loadListedRepair`, `NOT_FOUND`), a stage other than
   STARTED `FAILED_PRECONDITION` naming the stage, and the pool's primary
   (`grpPrimaryTarget`, none being `FAILED_PRECONDITION`). Between the
-  phases, the primary's latest report (`readCntlrInfo`) must give the
-  repair's verdict `whole` — the new leg healthy and the bad leg gone from
-  the mirror — else `FAILED_PRECONDITION`, as is an agent that does not
-  answer (AG3). Then `model.FinishRepair` with that conf, which makes
-  every record check again. The name passes the common name rule alone
-  (`validateRepairRef`), so an operator can finish a repair the sp worker
-  created. Reply `rep_id`.
+  phases, the primary's latest report (`readCntlrInfo`) must be of a
+  `revision` at or past the snapshot's `SpRev`, else
+  `FAILED_PRECONDITION` naming both and asking for the call again, and
+  must give the repair's verdict `whole` — the new leg healthy and the bad
+  leg gone from the mirror — else `FAILED_PRECONDITION`, as is an agent
+  that does not answer (AG3). Then `model.FinishRepair` with that conf and
+  the `rep_id` the planning read found, which makes every record check
+  again and refuses another repair made under the name meanwhile
+  (`repair id changed`, `FAILED_PRECONDITION`). The name passes the common
+  name rule alone (`validateRepairRef`), so an operator can finish a repair
+  the sp worker created. Reply `rep_id`.
 * **CancelRepair** — the planning read, the stored `ClusterConf` gated
   there (`releaseConfGate`, GW11); then `model.CancelRepair`, which refuses
   any stage but ABORTED and gives the new leg's side back through the
@@ -1755,37 +1890,54 @@ read and their op (Agent calls). The two reads and `InspectGroup` open with
   order: the level gate at `SP_LEVEL_NO_MIRROR`, the group through
   `locateGrp`, each leg the mark names (`forceStartLegChecks`: a leg of the
   group's `leg_list` or the new leg of its open repair or migration that is
-  not ABORTED), the primary (`grpPrimaryTarget`) and its being enabled
-  (`forceStartPrimaryChecks`, which also reads the pool's term, the
-  primary's `primary_revision`), and the pool's other cntlrs with their CNs
-  (`cntlrTargets`). Outside any STM the loss guard of `architecture.md`,
-  Repairs, runs (`checkForcedStartSafe`): the primary's dry run of this very
-  start, one `InspectGrp` with the legs and the overrides, whose refusal,
-  or a refusal of its list the overrides do not name (`dryRunRefusal`),
-  refuses the call, as does a primary that does not answer; then each
-  other cntlr's report (`otherCntlrsRefusal`), one `GetCntlrInfo` each,
-  judged by `otherCntlrRefusal` — code zero, an observation, a held request
-  at or above the pool's term, no `stack_left`, and no mirror of the group
-  in a state that may still write its legs (`mirrorPresent`) — a cntlr
-  whose call ends Unavailable or `DEADLINE_EXCEEDED` passed over
-  (`agentSilent`) and any other failure of the call refusing. Last
+  not ABORTED, by `grpLegChecks`, never the bad leg of its STARTED repair
+  nor the leg its WHOLE migration moved, each `FAILED_PRECONDITION`), the
+  primary
+  (`grpPrimaryTarget`) and its being enabled (`forceStartPrimaryChecks`,
+  which also reads the pool's term, the primary's `primary_revision`), the
+  pool's other cntlrs with their CNs (`cntlrTargets`), and every other
+  group's standing mark, which the write carries (`carriedMarks`), each
+  mark's legs passing `forceStartLegChecks` (`carriedLegsRefusal`). Outside
+  any STM the loss guard of `architecture.md`, Repairs, runs
+  (`checkForcedStartSafe`): the primary's dry run of this very start, one
+  `InspectGrp` with the legs and the overrides, whose refusal, or a
+  refusal of its list the overrides do not name (`dryRunRefusal`), refuses
+  the call, as does a primary that does not answer; then, at once under one
+  deadline (`readGuard`), one `GetCntlrInfo` of each other cntlr and one
+  `InspectGrp` of the primary for each carried mark, with that mark's legs
+  and overrides. The other cntlrs' reports are judged in their order
+  (`othersRefusal`) by `otherCntlrRefusal` — code zero, an observation, a
+  held request at or above the pool's term, no `stack_left`, and no mirror
+  of the group in a state that may still write its legs (`mirrorPresent`)
+  — a cntlr whose call ends Unavailable or `DEADLINE_EXCEEDED` passed over
+  (`agentSilent`) and any other failure of the call refusing; then each
+  carried mark in its order (`carriedRefusal`): its dry run by
+  `dryRunRefusal` with its own overrides, a call that failed refusing, and
+  the other cntlrs' reports for its group. A carried mark's refusal is
+  `FAILED_PRECONDITION` naming its group, its legs and its term and saying
+  to withdraw it or to wait for the worker's clear (`errCarriedMark`). Last
   `model.ForceStartGroup` with the group's slice, the legs, the cancel
-  flag and `override_list`, held to the planning snapshot's revision
-  whatever the token (GW6): a token-less request whose pool moved since is
-  `ABORTED` saying to ask again (`errForceStartMoved`), one with a token
-  the stale revision; its `model.ReasonPrimaryDisabled`,
-  `model.ReasonLegNotNamable` and `model.ReasonCopyTarget` are answered
+  flag, `override_list` and the call's clock, held to the planning
+  snapshot's revision whatever the token (GW6): a token-less request whose
+  pool moved since is `ABORTED` saying to ask again
+  (`errForceStartMoved`), one with a token the stale revision; its
+  `model.ReasonPrimaryDisabled`, `model.ReasonLegNotNamable`,
+  `model.ReasonCopyTarget` and `model.ReasonCarriedMark` are answered
   `FAILED_PRECONDITION` in the gateway's words (`modelReason`). The op makes
   the revision it commits the primary's `primary_revision`, the pool's new
-  term, and writes the mark at it. A
-  cancel stops the planning read after the group, reads no agent, is held
-  to the request's token alone, and the op answers a group with no mark
-  with no write and no bump. Reply `grp_id` and `revision` as the op
-  returns it.
+  term, writes the call's clock as the primary's `primary_epoch`
+  (`dnv-worker.md` HL10), writes the mark at it, and carries every other
+  standing mark to it. A cancel stops the planning read after the group,
+  reads no agent, carries nothing, is held to the request's token alone,
+  and the op answers a group with no mark with no write and no bump. Reply
+  `grp_id`, `revision` as the op returns it, and `carried_grp_id_list`, the
+  groups whose marks the op carried.
 * **ConfirmLegWipe** — two-phase (AG4). The pure checks first (GW4): the
   names, and a non-zero `grp_id`, `leg_id` and `forced_term`. Then the
   planning read behind `openSp`: the group through `locateGrp`, the leg by
-  `forceStartLegChecks`, and the pool's primary (`grpPrimaryTarget`).
+  `grpLegChecks` (a leg of the group's `leg_list` or the new leg of its
+  open repair or migration that is not ABORTED), and the pool's primary
+  (`grpPrimaryTarget`).
   Between the phases, the primary's latest report must list the leg held
   by exactly the forced-start record the request names (`legHeld`, over
   `held_leg_list`), else `FAILED_PRECONDITION`, as is an agent that does not
@@ -1815,9 +1967,10 @@ read and their op (Agent calls). The two reads and `InspectGroup` open with
   (`grpPrimaryTarget`, a pool with none being `FAILED_PRECONDITION`); and,
   with a leg in the request, the refusals `ForceStartGroup`'s planning read
   would make of a start from those legs — the pool being deleted, the
-  level, the legs (`forceStartRefusal`), a disabled primary — keeping the
-  first for the dry run instead of failing the call, and the pool's term
-  and other cntlrs for the loss guard. Then one connection to the
+  level, the legs (`forceStartRefusal`), a disabled primary, a carried
+  mark's leg — keeping the first for the dry run instead of failing the
+  call, and the pool's term, its other cntlrs and the marks a call would
+  carry for the loss guard. Then one connection to the
   primary's agent: `GetCntlrInfo`, for each leg's row, the report's stamp
   and the revision of the request the agent holds, and `InspectGrp`, for
   the group's mirror and each member's superblock read and, with a leg,
@@ -1828,11 +1981,13 @@ read and their op (Agent calls). The two reads and `InspectGroup` open with
   row; the group's mirror, the agent's or else the report's; the stamp;
   both revisions; and, with a leg, the dry run (`inspectDryRun`): the first
   planning refusal, word for word the call's, else the agent's dry run
-  when it refuses, else the loss guard's read of the other cntlrs, as
-  `ForceStartGroup` reads them; a gateway refusal stands whole as the dry
-  run's refusal beside the agent's list of the refusals an override passes,
-  and the agent's dry run stands as the agent wrote it otherwise. Nothing is
-  written.
+  when it refuses, else the loss guard's reads, the other cntlrs and the
+  carried marks, as `ForceStartGroup` makes them; a gateway refusal stands
+  whole as the dry run's refusal beside the agent's findings — its list of
+  the refusals an override passes, the legs the start would keep, the legs
+  the mirror refuses by name and the legs it leaves out — and the agent's
+  dry run stands as the agent wrote it otherwise; either way the dry run
+  lists the groups a call would carry the marks of. Nothing is written.
 
 ### Bitmap reads
 
@@ -1877,8 +2032,10 @@ AG1. **Placement.** Agent calls happen outside STMs (`architecture.md`, STM
 discipline); the matrix below places each one. A `DeleteClone` whose clone
 is ALREADY `deleting` answers in phase 1 and makes no agent call at all
 (Clones), and neither does a `ForceStartGroup` with `cancel` (Repairs), a
-`GetMigration` of a pool with no primary (Migrations), a
-`GetThinDeviceBitmap` of a volume no namespace of the pool exports, which
+`GetMigration`, a `FinishMigration` or a `CancelMigration` with `force` of
+a pool with no primary, nor a `FinishMigration` refused for its state or a
+`CancelMigration` with `force` of a migration that is not COPYING
+(Migrations), a `GetThinDeviceBitmap` of a volume no namespace of the pool exports, which
 reads no report of a park (Bitmap reads), `GetClusterStatus` for a pool
 being deleted or with no primary (GW20), nor a node delete with `force`
 (Disk nodes). The two pre-STM size calls take the cluster id from a plain
@@ -1898,27 +2055,34 @@ interceptors and the limit are mandatory on every dnv connection
 keeps no connection cache like the worker's (`dnv-worker.md` RW7). One
 handler, `InspectGroup`, makes two calls on one dial, under the one
 timeout of that dial (InspectGroup, above); every other call of a handler
-that makes several, `ForceStartGroup`'s reads of the other cntlrs and
-`GetThinDeviceBitmap`'s two among them, dials on its own.
+that makes several, `ForceStartGroup`'s loss guard's reads and
+`GetThinDeviceBitmap`'s two among them, dials on its own, the loss guard's
+reads at once under one shared deadline besides their own (`readGuard`).
 `GetClusterStatus` bounds each of its calls by `StatusAgentTimeout`
-instead, inside the same per-call dial (GW20).
+instead, inside the same per-call dial (GW20), and so does the forced
+cancel's read of the primary (Migrations, CancelMigration).
 
 AG3. **Failure mapping.** A transport or non-OK status maps to the code the
 RPC's specification names: `ABORTED` everywhere except the calls whose
 answer a caller needs as proof, where an unreachable agent is
 `FAILED_PRECONDITION`, since silence proves nothing: `DeleteClone`'s
 `force` false check (the copy is not proven detached); `FinishRepair`'s
-check (the replace is not proven whole); `ConfirmLegWipe`'s check (the hold
+check (the replace is not proven whole); `FinishMigration`'s check (the
+finish is not proven safe), which also refuses a reply with a non-zero code
+or no observation; `ConfirmLegWipe`'s check (the hold
 is not proven); `ForceStartGroup`'s dry run on the primary (the start is
-not proven safe); the `force` false proof of the node deletes (the node is
+not proven safe), and a carried mark's dry run, which refuses the call; the `force` false proof of the node deletes (the node is
 not proven clean), which also refuses a reply with a non-zero code; the
 restore check's `GetCnStore` (what the restore loses is not known), which
 also refuses a reply with any code but zero and the unknown object of an
 agent that holds no node of the cluster; and `GetThinDeviceBitmap`'s check
 of the parks (the volume is not proven to take no writes), which also
 refuses a reply with a non-zero code or one of a request below the pool's
-revision. `ForceStartGroup`'s reads of the pool's other cntlrs map the
-other way round: a call that ends Unavailable or `DEADLINE_EXCEEDED` is
+revision. The forced cancel's read of the primary maps no failure to a
+refusal: an agent that does not answer, answers a code other than 0 and
+the leftover code, or holds no observation gives no reading, which lets
+the cancel through (Migrations, CancelMigration). `ForceStartGroup`'s reads
+of the pool's other cntlrs map the other way round: a call that ends Unavailable or `DEADLINE_EXCEEDED` is
 passed over, since a node down or cut off is fenced by the term the start
 gives the primary, and any other failure of the call refuses the start
 (`architecture.md`, Repairs). `GetMigration` maps no failure at all: an
@@ -1936,8 +2100,9 @@ with no row (`architecture.md`, Repairs).
 
 AG4. **Two-phase rule.** Any handler with a mid-flight agent call re-runs
 **full resolution and the token check** in its deciding STM, save that the
-ones whose deciding STM is a `model` op — `FinishRepair`, `ForceStartGroup`
-and `ConfirmLegWipe` — re-read the pool under the cluster id their planning
+ones whose deciding STM is a `model` op — `FinishRepair`,
+`FinishMigration`, `ForceStartGroup` and `ConfirmLegWipe` — re-read the pool
+under the cluster id their planning
 snapshot resolved and never read `ClusterConf` again (GW5). No facts from
 phase 1 are trusted in phase 2 except as hints; for a request that carries
 a token, the token check makes any interleaved mutation visible as
@@ -1951,8 +2116,13 @@ token. The node deletes and `DeleteClone` prove a fact of one object, so
 their deciding STM compares the ids it read, a node's cluster id, node id
 and revision, a clone's id, with the planning snapshot's, and answers
 `ABORTED` when one moved (Disk nodes, Clones). `ForceStartGroup` proves the
-start safe for the primary and the term of its planning snapshot, so its
-op is held to that snapshot's revision (GW6; Repairs). `FinishRepair`'s and
+start safe for the primary, the term and the carried marks of its planning
+snapshot, so its op is held to that snapshot's revision (GW6; Repairs), and
+`FinishMigration` proves its finish from the primary's report of that
+snapshot's pool, so its op is held there too once a report was read, and
+`CancelMigration` with `force` judges the primary and the mirror of that
+snapshot's pool, so its op is held there whatever it read (GW6;
+Migrations). `FinishRepair`'s and
 `ConfirmLegWipe`'s ops re-check the repair's stage and the group's leg
 themselves, and a confirmation names a forced-start record, which is
 unique, so a stale one is harmless (`architecture.md`, Repairs).
@@ -1972,12 +2142,14 @@ The complete call matrix:
 | `DeleteControllerNode` with `force` false | `GetCnInfo` | between the snapshot and the STM |
 | `DeleteClone` with `force` false | `GetCntlrInfo` | between the phases |
 | `FinishRepair` | `GetCntlrInfo` | between the snapshot and the op |
-| `ForceStartGroup` without `cancel` | `InspectGrp` of the primary, then `GetCntlrInfo` of each other cntlr | between the snapshot and the op |
+| `FinishMigration` of a WHOLE migration, when the pool has a primary | `GetCntlrInfo` | between the snapshot and the op |
+| `CancelMigration` with `force` of a COPYING migration, when the pool has a primary | `GetCntlrInfo` | between the snapshot and the op |
+| `ForceStartGroup` without `cancel` | `InspectGrp` of the primary, then at once `GetCntlrInfo` of each other cntlr and `InspectGrp` of the primary for each carried mark | between the snapshot and the op |
 | `ConfirmLegWipe` | `GetCntlrInfo` | between the snapshot and the op |
 | `GetMigration`, when the pool has a primary | `GetCntlrInfo` | after the snapshot |
-| `InspectGroup` | `GetCntlrInfo`, then `InspectGrp`, and with a leg that neither refuses, `GetCntlrInfo` of each other cntlr | after the snapshot |
+| `InspectGroup` | `GetCntlrInfo`, then `InspectGrp`, and with a leg that neither refuses, at once `GetCntlrInfo` of each other cntlr and `InspectGrp` of the primary for each carried mark | after the snapshot |
 | `GetThinDeviceBitmap` | `GetCntlrInfo`, when a namespace exports the td, then `GetThinDeviceBm` | after the snapshot |
-| `GetClusterStatus` | `GetCntlrInfo` of each pool's primary | after each pool's snapshot |
+| `GetClusterStatus` | `GetCntlrInfo` of each pool's primary and of each enabled standby with no health epoch | after each pool's snapshot |
 | `CheckControllerNodeRestore` | `GetCnStore` | after the first snapshot, before the per-pool reads |
 
 No other `service Gateway` RPC leaves etcd — the matrix is complete.
@@ -2171,8 +2343,14 @@ gateway, never through `workerctl`.
   while the migration copies, a cancel
   that sets its abort flag and, once the suite plays the sp worker's move
   to ABORTED, a second that gives the new leg's side back, and another
-  moved to WHOLE and finished, the new leg in the old leg's place and the
-  old side given back; a clone of `MaxSliceCntPerSp` source slices of the
+  moved to WHOLE, its finish refused with nothing written while the
+  primary's fake still reports the new leg filling, then finished once a
+  lever makes the new leg healthy there, the new leg in the old leg's
+  place and the old side given back; a third whose forced cancel is
+  refused with nothing written while the primary's fake reports the
+  group's mirror running, then, once a lever has the fake report no
+  mirror of the group, ends it, its reply's loss stating the risk and the
+  new side given back in one bump of its disk node; a clone of `MaxSliceCntPerSp` source slices of the
   widest source stripe unit, accepted with no node charged, and one of a
   wider unit refused with nothing written; the clone's pair-addressed
   chunks, a page placed at the position it names, sent again with no write
@@ -2203,8 +2381,10 @@ gateway, never through `workerctl`.
   gateway's own read of the pool, and cleared, at the level that builds no
   mirror too, each write bumping `SpRev`, a repeated set and a repeated
   clear writing nothing, and refused for an unknown group, an unknown pool
-  and a stale token; and the sp latch with the refusals it brings, then
-  its drain, after which every extent and capacity key is back; then the
+  and a stale token; and the sp latch over a migration left copying, with
+  the refusals the latch brings, then its drain, one step more for the
+  migration batch, after which no migration key is left and every extent
+  and capacity key is back, the migration's new side included; then the
   node deletes without `force`, each fake first given the answer of an
   agent that has applied and swept its node's emptied state, since no
   worker runs to send a fake a syncup; and no dnv key is left. Before the
@@ -2235,19 +2415,23 @@ gateway, never through `workerctl`.
 * faults (one gateway) — first, the capacity read's space answer for the
   shape of the case's pool, before the pool is made and after it
   (`architecture.md`, Clusters): the disk side's share as the limit, the
-  largest first data group, and after the create the pool's legs charged
+  largest first data group, the cluster's `max_data_groups` echoed, and a
+  read for pools of more data groups that echoes its count and offers no
+  larger first data group, and after the create the pool's legs charged
   to the disk nodes and its footprint to each cntlr's controller node; then
   the refusal batteries on a live pool: validation, not-found and
   precondition classes — among them an extent size, a store cluster, a
   mirror region and a stripe unit off a power of two or out of their
   bounds, a store cluster not below the mirror region, a stripe unit whose
   row over the pool's slices passes the bound, and lease timers that break
-  the timer rule, at a cluster's and a pool's create, the NSID that names
-  every namespace, a clone source's namespace id of zero, a node's
-  `tr_type` of "TCP" and `adr_fam` of "IPv4", each refused before any read
-  or agent call, a namespace moved to a thin device of another size, a
-  migration re-sent under a taken name, which hears `ALREADY_EXISTS` ahead
-  of its source side, and a finish of a migration that is not whole —,
+  the timer rule, at a cluster's and a pool's create, a pool's timer past
+  its own end among them, the NSID that names every namespace, a clone
+  source's namespace id of zero, a node's `tr_type` of "TCP" and `adr_fam`
+  of "IPv4", each refused before any read or agent call, a volume one
+  unit above its pool's ceiling, a namespace moved to a thin device of
+  another size, a migration re-sent under a taken name, which hears
+  `ALREADY_EXISTS` ahead of its source side, and a finish of a migration
+  that is not whole —,
   each refusal provably writing nothing; the primary threshold's floor of
   `architecture.md`, Common validation, from both sides — the validation
   battery refuses a pool whose primary threshold is one second under twice
@@ -2258,7 +2442,10 @@ gateway, never through `workerctl`.
   port refused fast, inspects of hung and stopped fakes; the proofs of
   `DeleteClone` and `FinishRepair` refusing a copy the primary's report
   does not show detached, or a replace it does not show whole, and an
-  unreachable agent, `force` skipping the clone's; the node deletes' proof,
+  unreachable agent, `force` skipping the clone's; the proof of
+  `FinishMigration`, a WHOLE migration's finish refused with nothing
+  written while the primary's report shows the new leg filling, then
+  taken once a lever makes the new leg healthy there; the node deletes' proof,
   on a disk node and a controller node made for it late in the case,
   refusing an agent that holds nothing of the node, which answers it as
   unknown, an agent behind the node, a leftover the agent names, a store
@@ -2268,7 +2455,8 @@ gateway, never through `workerctl`.
   — one row per worker role, since no worker runs, and none of the clean
   pool; a leg whose health epoch is set and whose row the primary reads
   ERROR, listed as one row; a slice store whose load fails; a slice store
-  with no free cluster, whose writes that need one fail at once; a primary
+  with no free cluster, whose writes that need one wait for a grow for the
+  pool's gate hold, then fail with Capacity Exceeded; a primary
   that hangs, listed as one UNKNOWN row within the status read's budget;
   pages of one pool, the cluster rows on the first alone; and, last, the
   pool's revision key deleted, listed as a lost record.
@@ -2291,8 +2479,8 @@ transport lists it reads back; the parallel case GW9 — candidate units
 that lose a pick and run again, invisibly — and GW12 under concurrency;
 the contention case GW6 as fence and as liveness loop, GW8 and GW12 (a
 loser burns no id); the faults case GW4, GW7 throughout, AG2's budget,
-AG3, of AG4 only that `DeleteClone`, `FinishRepair` and the node deletes
-run their agent call between the phases, GW20's rows, budget and pages,
+AG3, of AG4 only that `DeleteClone`, `FinishRepair`, `FinishMigration`
+and the node deletes run their agent call between the phases, GW20's rows, budget and pages,
 and the primary threshold's floor of `architecture.md`, Common validation,
 from both sides, with GW11's `event_threshold` stored as sent; and the
 restart case GW1, with the atomicity of one STM per RPC (GW8). The smoke

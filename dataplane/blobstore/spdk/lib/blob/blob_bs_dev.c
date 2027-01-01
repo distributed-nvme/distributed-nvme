@@ -169,6 +169,24 @@ blob_bs_dev_destroy(struct spdk_bs_dev *bs_dev)
 	spdk_blob_close(b->blob, blob_bs_dev_destroy_cpl, b);
 }
 
+/*
+ * Free a blob_bs_dev without closing the blob it reads (the clone's snapshot), for
+ * bs_dev_destroy() only: that frees the snapshot too, and the blobstore has no md channel left
+ * for a close. Returns false, and frees nothing, for any other kind of device.
+ */
+bool
+blob_bs_dev_free_unclosed(struct spdk_bs_dev *bs_dev)
+{
+	struct spdk_blob_bs_dev *b = (struct spdk_blob_bs_dev *)bs_dev;
+
+	if (bs_dev->destroy != blob_bs_dev_destroy) {
+		return false;
+	}
+
+	free(b);
+	return true;
+}
+
 static bool
 blob_bs_is_zeroes(struct spdk_bs_dev *dev, uint64_t lba, uint64_t lba_count)
 {

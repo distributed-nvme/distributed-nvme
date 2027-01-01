@@ -699,6 +699,17 @@ func SetCnErrEpoch(
 // returns at its next clean round. A cntlr whose SP's name record or SpConf
 // is missing, or names another sp_id, has no records to rewrite; no writer
 // leaves one, as the sp drain deletes every cntlr before those keys.
+//
+// A non-zero epoch older than the record's primary_epoch is set as the
+// primary_epoch: an epoch this sets never predates the record's
+// primary_epoch at the write, the last time the primary was asked to serve
+// by then (dnv-worker.md HL10). A verdict dated at the primary_epoch of a
+// plan the worker drives while a forced start or a re-promotion commits a
+// new one would otherwise let AR5 count its threshold from before the new
+// term. A stored err_epoch can be older than the record's primary_epoch all
+// the same: a re-enable or a level's return writes a new primary_epoch and
+// keeps an err_epoch of another time than the old one, and AR4 lowers an
+// err_epoch later than its clock but no primary_epoch (MD6).
 func SetCntlrErrEpoch(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -715,6 +726,9 @@ func SetCntlrErrEpoch(
 			return fail(opSetCntlrErrEpoch, "cntlr not found")
 		}
 		listed := CdcListed(cntlr)
+		if epoch != 0 && epoch < cntlr.GetPrimaryEpoch() {
+			epoch = cntlr.GetPrimaryEpoch()
+		}
 		value, changed := applyErrEpoch(cntlr.GetErrEpoch(), epoch)
 		cntlr.ErrEpoch = value
 		if settle && epoch == 0 && cntlr.GetSettling() {
@@ -1102,10 +1116,12 @@ func Failover(
 // FailoverPassingOver is Failover whose election passes over the cntlrs of
 // passed: the standbys the worker alone knows to be unfit from their replies
 // — agents that refuse their own SyncupCntlr, a latest answer "unknown
-// object", a sweep that left a stack of the cntlr — and the standbys whose
-// controller node's record carries a health epoch while a candidate on a
-// node with none stands, which the STM could read and takes on the worker's
-// word as the rest (dnv-worker.md HL9, RW5, AR5).
+// object", a sweep that left a stack of the cntlr, two reports in a row that
+// reach no leg of some group while another candidate stands, more unreached
+// legs than another candidate's (CntlrInfo.unreached_leg_id_list) — and the
+// standbys whose controller node's record carries a health epoch while a
+// candidate on a node with none stands, which the STM could read and takes on
+// the worker's word as the rest (dnv-worker.md HL9, RW5, AR5).
 func FailoverPassingOver(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -1147,7 +1163,7 @@ func FailoverPassingOver(
 			}
 		}
 		return promoteIn(s, opFailover, cid, shard, conf, oldId, old, newId,
-			skip, pb.ReleasePhase_RELEASE_PHASE_NONE)
+			skip, pb.ReleasePhase_RELEASE_PHASE_NONE, now)
 	})
 }
 
@@ -1182,9 +1198,11 @@ func unhealthyPrimaryReason(
 // writes as its demotion, so that a coordinator with no child of it still
 // runs the demotion hold (dnv-worker.md RW22), and phase as its
 // release_phase; the new primary takes that revision as its
-// primary_revision, the pool's new term, and is settling until it reports
-// its stack built and clean as primary (HL2). A standby's settling flag
-// steers nothing, so the old one's is cleared only for tidiness.
+// primary_revision, the pool's new term, and now as its primary_epoch, from
+// which a term it does not serve is bounded (dnv-worker.md HL10), and is
+// settling until it reports its stack built and clean as primary (HL2). A
+// standby's settling flag steers nothing, so the old one's is cleared only
+// for tidiness; a standby has no primary_epoch.
 func promoteIn(
 	s etcdutil.STM,
 	op string,
@@ -1196,6 +1214,7 @@ func promoteIn(
 	newId uint64,
 	skip map[uint64]bool,
 	phase pb.ReleasePhase,
+	now uint64,
 ) error {
 	spId := conf.GetSpId()
 	fresh := &pb.Cntlr{}
@@ -1224,6 +1243,7 @@ func promoteIn(
 	old.Settling = false
 	old.DemotedRevision = revision
 	old.PrimaryRevision = 0
+	old.PrimaryEpoch = 0
 	old.ReleasePhase = phase
 	// A replacement's mark (replaced_revision) belongs to a primary a
 	// replacement made: the failover clears it on the old primary, which
@@ -1237,6 +1257,7 @@ func promoteIn(
 	fresh.Settling = true
 	fresh.DemotedRevision = 0
 	fresh.PrimaryRevision = revision
+	fresh.PrimaryEpoch = now
 	// A standby elected while its own handover was under way leaves it:
 	// as the primary its gates take their bases again.
 	fresh.ReleasePhase = pb.ReleasePhase_RELEASE_PHASE_NONE
@@ -1255,15 +1276,18 @@ func promoteIn(
 // stops serving while healthy and reachable — an operator disabled it, the
 // one way the role leaves a healthy primary, whether to move it or to
 // replace the cntlr by hand — and the worker has seen its report carry
-// term_served for its term, which no STM sees. The new primary is elected
-// and promoted as Failover's is (promoteIn), and the old primary's
-// release_phase becomes RELEASE_PHASE_HOLD_SENT, so its request carries
-// release HOLD and its stack is released while its listener stays
-// optimized; SetReleasePhase moves the phase on from the reports. It takes
-// no threshold: the trigger is the caller's, read from its own pass. An old
-// primary whose record carries an err_epoch is refused: an unhealthy
-// primary is taken over (Failover), and the worker's next pass reads the
-// epoch the refusal saw.
+// term_served for its term. The new primary is elected and promoted as
+// Failover's is (promoteIn), and the old primary's release_phase becomes
+// RELEASE_PHASE_HOLD_SENT, so its request carries release HOLD and its
+// stack is released while its listener stays optimized; SetReleasePhase
+// moves the phase on from the reports. It takes no threshold, and now is the
+// caller's clock, the new primary's primary_epoch. The transaction checks
+// the trigger's disable again, as Failover checks its trigger: an old
+// primary an operator enabled again since the caller's pass is refused and
+// keeps the role. What no STM sees is the term served, which the caller
+// reads from its own pass. An old primary whose record carries an err_epoch
+// is refused too: an unhealthy primary is taken over (Failover), and the
+// worker's next pass reads the epoch the refusal saw.
 func HandOver(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -1273,6 +1297,7 @@ func HandOver(
 	spName string,
 	oldId uint64,
 	newId uint64,
+	now uint64,
 	passed []uint64,
 ) error {
 	skip := idSetOf(passed)
@@ -1291,11 +1316,14 @@ func HandOver(
 		if !old.GetPrimary() {
 			return fail(opHandOver, "old cntlr is not primary")
 		}
+		if !old.GetDisabled() {
+			return fail(opHandOver, "old cntlr is not disabled")
+		}
 		if old.GetErrEpoch() != 0 {
 			return fail(opHandOver, "old cntlr is unhealthy")
 		}
 		return promoteIn(s, opHandOver, cid, shard, conf, oldId, old, newId,
-			skip, pb.ReleasePhase_RELEASE_PHASE_HOLD_SENT)
+			skip, pb.ReleasePhase_RELEASE_PHASE_HOLD_SENT, now)
 	})
 }
 
@@ -1313,10 +1341,12 @@ func HandOver(
 // that does not meet AR5's unhealthy trigger at now (unhealthyPrimaryReason),
 // and a pool that has a failover candidate, passed over as
 // FailoverPassingOver passes over its cntlrs. The cntlr is marked settling,
-// as a new primary is (HL2), and its err_epoch is cleared: the term it takes
-// is judged afresh, so AR5 does not re-promote it on every pass while its
-// agent builds. SpRev is bumped once, and the discovery records stay as
-// they are, the cntlr staying the listed primary.
+// as a new primary is (HL2), its err_epoch is cleared and its primary_epoch
+// written with now: the term it takes is judged afresh, so AR5 does not
+// re-promote it on every pass while its agent builds, and the bound of a term
+// not served (dnv-worker.md HL10) counts from it. SpRev is bumped once, and
+// the discovery records stay as they are, the cntlr staying the listed
+// primary.
 func RepromotePrimary(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -1360,6 +1390,7 @@ func RepromotePrimary(
 			return err
 		}
 		cntlr.PrimaryRevision = revision
+		cntlr.PrimaryEpoch = now
 		cntlr.Settling = true
 		cntlr.ErrEpoch = 0
 		s.Put(key, cntlr)
@@ -1728,17 +1759,15 @@ func GrowPending(slice *pb.Slice, storeDataBytes uint64) bool {
 // With zero or one data group the sum is over an empty set and the result
 // is false — the first grow of a slice must never be held back by its own
 // (as yet unreported) group, and a slice's first data group is never
-// withdrawn.
+// withdrawn. The arithmetic is common.GrowUncounted, which the cn agent's
+// hold on no-space reads too.
 func GrowUncounted(slice *pb.Slice, storeDataBytes uint64) bool {
 	grps := slice.GetDataGrpList()
-	if len(grps) < 2 {
-		return false
+	sizes := make([]uint64, 0, len(grps))
+	for _, grp := range grps {
+		sizes = append(sizes, grp.GetDataSize())
 	}
-	total := uint64(0)
-	for _, grp := range grps[:len(grps)-1] {
-		total = addSat(total, grp.GetDataSize())
-	}
-	return storeDataBytes <= total
+	return common.GrowUncounted(sizes, storeDataBytes)
 }
 
 // GrpListFull reports whether the slice already holds maxDataGroups data
@@ -1765,8 +1794,8 @@ func GrpListFull(slice *pb.Slice, maxDataGroups uint32) bool {
 // refusal print one string.
 const (
 	// ReasonDataCovered is a slice whose data groups already hold what the
-	// pool's thin devices can use in it (DataCovered): a data grow would add
-	// room no volume can write.
+	// pool's thin devices and their snapshots' hidden copies can use in it
+	// (DataCovered): a data grow would add room no volume can write.
 	ReasonDataCovered = "data_covered"
 	// ReasonNoDataGroup is a slice with no data group to size a grow by.
 	ReasonNoDataGroup = "no_data_group"
@@ -1774,19 +1803,29 @@ const (
 
 // DataCovered is AR6's covered rule (dnv-worker.md AR6): a grow is skipped
 // once the data sizes of all the slice's data groups, the newest included,
-// reach the sum over the pool's thin devices of the bytes each can use in
-// one slice — its size divided by the slice count, rounded up to whole store
-// clusters. The gateway makes every size a whole number of the volume
-// quantum (common.VolumeQuantum), so the division is exact. A snapshot
-// counts in full: it shares clusters with its origin only until they
-// diverge, so the sum is an upper bound of the need and the rule may let a
-// pool grow further than strictly needed, never less. A thin device the
-// state lists but holds no record of makes the rule hold off, since a need
-// computed without it would undercount. Unlike the pending rule, which
-// GrowSlice applies in its STM too, this one binds only the worker's own
-// grow: an operator's GrowSlice is explicit intent (architecture.md,
-// GrowSlice), and reading every thin device inside the transaction would
-// approach EtcdMaxTxnOps at the thin-device ceiling.
+// reach the need of one slice, the sum over the pool's thin devices of
+// p(td) x (1 + s(td)): p(td) is the thin device's size divided by the slice
+// count, rounded up to whole store clusters, and s(td) is 1 for a snapshot
+// volume (a non-zero origin_td_id) and 0 otherwise. The gateway makes every
+// size a whole number of the volume quantum (common.VolumeQuantum), so the
+// division is exact. A snapshot volume counts twice: its own lvol and one
+// hidden snapshot of its tree in each slice. The lvols of one tree in a
+// slice's store share one size, each holds clusters of its own worth at
+// most p, and the collection keeps no hidden snapshot with fewer than two
+// clones but one of a listed snapshot volume, whose doubled share covers it;
+// so a tree of L thin devices holds at most (2L - 1) x p, which the sum
+// gives while the tree's first volume lives (2L x p once it is deleted): the
+// sum is an upper bound of the need, and the rule may let a pool grow
+// further than strictly needed, never less. A snapshot volume counts by its
+// own origin_td_id, never by a lookup of its origin, which may be deleted. A
+// thin device the state lists but holds no record of makes the rule hold
+// off, since a need computed without it would undercount. Unlike the
+// pending rule, which GrowSlice applies in its STM too, this one binds only
+// the worker's own grow: an operator's GrowSlice is explicit intent
+// (architecture.md, GrowSlice), and reading every thin device inside the
+// transaction would approach EtcdMaxTxnOps at the thin-device ceiling. The
+// need's arithmetic is common.SliceDataNeed, which the cn agent's hold on
+// no-space reads too.
 func DataCovered(state *SpState, slice *pb.Slice) bool {
 	clusterSize := PoolClusterSize(state.Conf.GetBdevConf())
 	if clusterSize == 0 ||
@@ -1797,12 +1836,15 @@ func DataCovered(state *SpState, slice *pb.Slice) bool {
 	if sliceCnt == 0 {
 		return false
 	}
-	need := uint64(0)
+	sizes := make([]uint64, 0, len(state.Tds))
+	var snapSizes []uint64
 	for _, td := range state.Tds {
-		perSlice := ceilDiv(td.GetSize(), sliceCnt)
-		need = addSat(need, mulSat(ceilDiv(perSlice, clusterSize),
-			clusterSize))
+		sizes = append(sizes, td.GetSize())
+		if td.GetOriginTdId() != 0 {
+			snapSizes = append(snapSizes, td.GetSize())
+		}
 	}
+	need := common.SliceDataNeed(sizes, snapSizes, sliceCnt, clusterSize)
 	held := uint64(0)
 	for _, grp := range slice.GetDataGrpList() {
 		held = addSat(held, grp.GetDataSize())
@@ -2172,8 +2214,10 @@ func ReplaceCntlrPassingOver(
 		}
 		if asPrimary {
 			// A primary replacement's term, the pool's new term: its node
-			// may still hold a stack an earlier cntlr of the pool left.
+			// may still hold a stack an earlier cntlr of the pool left. Its
+			// primary_epoch bounds a term it does not serve (HL10).
 			replacement.PrimaryRevision = revision
+			replacement.PrimaryEpoch = now
 			if old.GetPrimary() {
 				// The mark of the primary it deleted (dnv-worker.md RW22):
 				// a coordinator with no child of that primary runs the

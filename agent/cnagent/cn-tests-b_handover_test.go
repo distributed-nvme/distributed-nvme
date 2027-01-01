@@ -335,7 +335,7 @@ func TestTbTakeoverWaitsTheWholeLease(t *testing.T) {
 	n2.sync(n2.req(2, 5, false))
 
 	pr.fence(n2, 6)
-	n1.s.fenceRound(n1.ctx)
+	n1.runFenceRound()
 	if left := lcLeft(n1.harness, lcNames(n1.harness)); len(left) > 2 {
 		t.Errorf("the deposed primary keeps %v", left)
 	}

@@ -21,11 +21,14 @@ The commands are in [../README.md](../README.md), "Build" and "Tests".
   `dnv_mirror_lease_flag`. `make app WITH_MIRROR=0` links `dnv_tgt` without the module: it
   declares the public functions it calls weak, as the gate does its two (`dnv_mirror_lease_flag`,
   `dnv_mirror_lease_valid_until`).
-- `make unit-run` runs the seven CUnit programs of `mirror/test/unit/` among the folder's 19
+- `make unit-run` runs the nine CUnit programs of `mirror/test/unit/` among the folder's 21
   (`UT="..."` picks some), under ASan and UBSan in the debug variant, with no leak; `dnvtest_ut`
-  writes its journal file under `$TMPDIR`. `owner_ut`, `fill_ut` and `dnvtest_ut` name the
-  module files they build and the SPDK libraries they link in `owner_ut.mk`, `fill_ut.mk` and
-  `dnvtest_ut.mk` beside them.
+  writes its journal file under `$TMPDIR`. `owner_ut`, `fill_ut`, `dnvtest_ut`, `core_ut` and
+  `tgt_probe_ut` name the module files they build and the SPDK libraries they link in
+  `owner_ut.mk`, `fill_ut.mk`, `dnvtest_ut.mk`, `core_ut.mk` and `tgt_probe_ut.mk` beside them;
+  `core_ut` includes SPDK's `lib/bdev/bdev.c` and `dnv_mirror_core.c` and polls the module's
+  owner threads itself. `dnvtest_ut` and `tgt_probe_ut` test the app's code (`dnvtest.c`,
+  `dnv_tgt_probe.c`), which they include.
 - The declarations shared by the module's files are in `mirror/module/dnv_mirror_internal.h`,
   the public ones in `mirror/module/include/dnv_mirror.h`.
 
@@ -66,6 +69,17 @@ The commands are in [../README.md](../README.md), "Build" and "Tests".
   superblock write would overwrite the superblock being written, so nothing ever reads into it.
 - **`dnv_sbw_request`** calls its callback exactly once per request; a promotion requests its
   superblock after `promoting` is set.
+- **`dnv_sbw_planned_gen` and `dnv_sbw_next_gen`** (header; owner.c). `dnv_sbw_planned_gen` is
+  `sbw.last_gen + 1`, a lower bound of the generation of the first write that can carry a
+  change made now; its users compare with "at least" (an exclusion's `excl_gen`, the leg-set
+  word's decided generation, a parked write's wait), and every write that starts after the
+  change has that generation or a larger one. `dnv_sbw_next_gen` is the exact generation of the
+  next write: one more is skipped when `last_gen + 1` would go to the slot of `sbw.durable`
+  (after a failed attempt; DESIGN 3.2, DESIGN_ISSUES 26). Only `sbw_start` and the orderly stop
+  (the saved maps' key in core.c and the check in `dnv_sbw_write_orderly`) use the exact one; no
+  code compares a generation for equality with `last_gen + 1`. `owner_ut`'s
+  `test_retry_keeps_the_durable_slot` holds the rule, `concurrency_ut` the generations of a
+  retry.
 - **OUT/FAILING legs that never became members.** owner.c writes such a leg as out only if
   `in_sb`, else as an empty slot: a new leg is a member only from its add superblock (DESIGN
   9.4). Only never-member legs are affected, since a HEALTHY leg always has `in_sb`. After a
@@ -95,6 +109,27 @@ The commands are in [../README.md](../README.md), "Build" and "Tests".
 - **Format.** format.c's assumptions hold in core.c and owner.c: the start superblock is written
   with each leg's UUID, the source is recorded through a separate request on a resumed resync,
   removed slots are written EMPTY with a zero UUID, and the FORCED flag is carried.
+- **Probes and unread slots** (DESIGN_ISSUES 25). core.c's probe reads slot A and slot B with a
+  read each and sets `slot_rc`, `slot_unread` (exactly one read failed), `read_rc` (both failed,
+  or a read past its deadline) and `pick_rc` (`dnv_sb_pick_slots`, which zeroes an unread slot).
+  Every user of a probe tests `read_rc != 0 || slot_unread` before it reads `pick_rc` or `sb`
+  (core.c's create, fill.c's `mop_probed`), except the start, which keeps `slot_unread` in
+  `ctx->sl`. `dnv_start_decide` refuses a leg with an unread slot only when the start would keep
+  it healthy, unless a forced start keeps it alone; `dnv_start_maps_done` gives such a leg no
+  saved map (`dnv_start_given_history_unknown`), since the re-add of an attached leg probes
+  nothing again. `dnv_leg_read_sb_into` and the lease probe keep one 8 KiB read: they test
+  contact, and an IO error there fails the leg as any does.
+- **The start's answer.** A failed start answers from `dnv_core_release` with
+  `DNV_START_UNWRITTEN` before its message exactly while the context's `wrote` is false;
+  `dnv_start_write_sb` sets it right before `dnv_batch_go`, the only place a start submits a leg
+  write. `dnv_api_start`'s own early answers carry the prefix too. The RPC handler's parameter
+  refusals (-32602) carry none. The dry run shares `dnv_start_decide`, `dnv_start_layout_check`
+  and the refusal texts with the start, so the two cannot differ in a rule.
+- **The fill's last stop** (`m->fill_stop`, owner thread). fill.c sets it in
+  `fill_region_done` on `ROP_ABORT_NOSRC`, before `fill_leg_down` (which may drop a replace's
+  new leg), with the filling leg's bdev name, the lowest slot of `r->bad` that is still healthy,
+  the region, the wall time and the count; nothing clears it within the instance.
+  `dnv_mirror_status_fill` copies it; `fill_ut`'s `t_fill_stop_no_source` holds it.
 
 ## Shutdown
 

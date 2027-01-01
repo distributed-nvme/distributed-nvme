@@ -35,7 +35,7 @@ def tgt_client():
     c = mock.MagicMock()
     c.call.return_value = True
     c.dnv_tgt_get_info.side_effect = lambda: {
-        'version': 'unknown', 'api_version': 1, 'spdk_version': 'SPDK v26.09',
+        'version': 'unknown', 'api_version': 2, 'spdk_version': 'SPDK v26.09',
         'instance': str(uuid.uuid4()), 'pid': 4242, 'start_time': 1765000000}
     return c
 
@@ -265,6 +265,10 @@ class WorldLayout(unittest.TestCase):
         self.assertTrue(w.per_node_addrs())
         self.assertEqual(w.listen('cn_a'), ('127.0.0.11', 4420))
         self.assertEqual(w.listen('cn_b'), ('127.0.0.1', 4430))
+        # each CN agent's legs leave from its own address
+        for cn, addr in (('cn_a', '127.0.0.11'), ('cn_b', '127.0.0.1')):
+            cmd = w.agent_command(cn)
+            self.assertEqual(cmd[cmd.index('--leg-src-addr') + 1], addr)
 
     def test_refused(self):
         def bad(change):

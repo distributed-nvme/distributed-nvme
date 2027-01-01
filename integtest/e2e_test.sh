@@ -7,7 +7,8 @@
 # names as its ssh destination. No fakes anywhere: a real single-node etcd,
 # a real dnv-gateway, a real dnv-worker and a real dnv-cdc as the control
 # plane; three controller nodes, each its controller-node dnv_tgt and one
-# `dnv-agent cn`; two disk-node machines, each one disk-node dnv_tgt shared
+# `dnv-agent cn`; two to four disk-node machines (two in the lane's runs,
+# four in the legs3 case's), each one disk-node dnv_tgt shared
 # by DNS_PER_VM `dnv-agent dn` on image files; host0, the lane's kernel
 # NVMe/TCP host, which reaches its namespaces through the cdc; and host1, an
 # SPDK host process (a test-build dnv_tgt with the host's start-up config),
@@ -18,12 +19,12 @@
 #   bash integtest/e2e_test.sh --lane \
 #     --cp L --cn L --cn L --cn L --dn L --dn L --host L --host L
 #
-# where L is the lane's ssh destination (a host of the ssh configuration, or
-# user@host); every role flag names it. The ssh destination is never an
-# address a process binds or a record names: each role has its own loopback
-# address on the lane (cp0 127.0.0.10, cn0-cn2 .11-.13, dn0-dn1 .21-.22,
-# host0 .31, host1 .32; lanesuite.sh), its own ports, work folder and
-# process group.
+# (the legs3 case: four --dn). L is the lane's ssh destination (a host of
+# the ssh configuration, or user@host); every role flag names it. The ssh
+# destination is never an address a process binds or a record names: each
+# role has its own loopback address on the lane (cp0 127.0.0.10, cn0-cn2
+# .11-.13, dn0-dn3 .21-.24, host0 .31, host1 .32; lanesuite.sh), its own
+# ports, work folder and process group.
 #
 #   optional: [--only <case>] [--cleanup-only] [--slice-cnt N] [--legs N]
 #             [--dns-per-vm N] [--keep-logs DIR] [--pool-cnt N]
@@ -269,8 +270,8 @@ THR_QUIET_PRIMARY=1800
 THR_QUIET_CNTLR=1800
 THR_QUIET_SIDE=1800
 THR_QUIET_LEG=3600
-# THE REACTING SET — react alone: AR5, AR7 and AR8 must fire inside the
-# case's bounds.
+# THE REACTING SET — react (and the legs3 case): AR5, AR7 and AR8 must fire
+# inside the case's bounds.
 THR_REACT_PRIMARY=5
 THR_REACT_CNTLR=20
 THR_REACT_SIDE=20
@@ -333,8 +334,9 @@ BACKING_SIZE="${LS_DISK_GIB}G"
 # extent where the disk node's first side will lie. Step 11 reads both back
 # through the side lvols (dnvtest_read_raw): the head no longer holds it (the
 # mirror's superblock area is written), a data side's tail still does (no
-# side is zeroed: only the store's metadata region and the mirror's
-# superblock area are). 16 blocks, one dnvtest_read_raw.
+# side is zeroed: only the store's metadata region, the mirror's superblock
+# area and the first MiB of the mirror's data area, which the mirror's create
+# zeroes, are). 16 blocks, one dnvtest_read_raw.
 DN_PAT_LOCAL="$BIN_DIR/e2e-dn-pattern"
 DN_PAT_BYTES=65536
 DN_PAT_SHA=""
@@ -388,7 +390,7 @@ SETUP_STACK_ROUNDS=3
 CASES=(smoke ops copy react cutoff)
 
 # The opt-in cases: each runs only when --only names it.
-OPTIN_CASES=(many upgrade soak reboot)
+OPTIN_CASES=(many upgrade soak reboot legs3)
 
 # The most pools the many-pools case builds on the lane: 8 of a lane's
 # controller node, with every reactor of the lane busy-polling (more pools
@@ -519,7 +521,7 @@ FRAME=@@e2e-frame@@
 #              nodes, preflight, cleanup, the crash scan, diagnostics,
 #              setup steps 1-12 and the ending every case shares
 #   smoke.sh, ops.sh, copy.sh, react.sh, cutoff.sh, many.sh, upgrade.sh,
-#   reboot.sh, soak.sh
+#   reboot.sh, soak.sh, legs3.sh
 #              one case each: its state, its steps and the functions only
 #              that case calls
 #
@@ -548,6 +550,8 @@ FRAME=@@e2e-frame@@
 . "$REPO_ROOT/integtest/e2e/reboot.sh"
 # shellcheck source=e2e/soak.sh
 . "$REPO_ROOT/integtest/e2e/soak.sh"
+# shellcheck source=e2e/legs3.sh
+. "$REPO_ROOT/integtest/e2e/legs3.sh"
 
 # ---------------------------------------------------------------------------
 # Command line (E2E1; e2e_integtest.md, Topology and parameters)
@@ -587,7 +591,8 @@ parameters:
                       d = V - legs + 1, as every leg of a pool takes a disk
                       node of its own (E2E3). Below it warns.
   --only <case>       run one case: ${CASES[*]}; or one opt-in case,
-                      which no default run includes: ${OPTIN_CASES[*]}
+                      which no default run includes: ${OPTIN_CASES[*]};
+                      legs3 needs --legs 3, four --dn and --slice-cnt 1
   --pool-cnt N        the many case's pools, setup's included (1..$LANE_POOL_CNT_MAX
                       on the lane); that case alone takes it, at one slice
   --fsync-writer W    that step's writer, fsync or dsync; only --only react
@@ -855,19 +860,20 @@ derive_params() {
 	# The space guard's run cap. What the create's sides cost the image files
 	# however sparse they started: a metadata side as much as its extent
 	# (the controller node's store create writes zeros over its metadata
-	# region), a data side its mirror's superblock area (a MiB at most), on
-	# every leg; plus the planted pattern of every image file. RUN_SLACK_BYTES
-	# is everything else the run holds on the lane: the control plane's etcd
-	# and logs, every agent's log and local store, the disk nodes' store
-	# metadata, the programs, host0's patterns, the sides a case adds after
-	# the create and every byte written into a data region: 4 GiB, and
-	# DN_LOG_BYTES for each disk node agent's log. A disk node agent logs
-	# every listing of its machine's dnv_tgt with its answer (debug, the
-	# suite's level), which names the objects of every agent of the
-	# machine, so its log of a case grows with DNS_PER_VM: 4 MiB per agent
-	# of its machine, at least 16 MiB (about 87 MB measured in a 15-minute
-	# case at 34 a machine).
-	SP_ZERO_BYTES=$((LEGS * SLICE_CNT * (EXTENT_SIZE + (1 << 20))))
+	# region), a data side its mirror's superblock area (a MiB at most) and
+	# the first MiB of its mirror's data area, which the mirror's create
+	# zeroes: 2 MiB, on every leg; plus the planted pattern of every image
+	# file. RUN_SLACK_BYTES is everything else the run holds on the lane: the
+	# control plane's etcd and logs, every agent's log and local store, the
+	# disk nodes' store metadata, the programs, host0's patterns, the sides a
+	# case adds after the create and every byte written into a data region:
+	# 4 GiB, and DN_LOG_BYTES for each disk node agent's log. A disk node
+	# agent logs every listing of its machine's dnv_tgt with its answer
+	# (debug, the suite's level), which names the objects of every agent of
+	# the machine, so its log of a case grows with DNS_PER_VM: 4 MiB per
+	# agent of its machine, at least 16 MiB (about 87 MB measured in a
+	# 15-minute case at 34 a machine).
+	SP_ZERO_BYTES=$((LEGS * SLICE_CNT * (EXTENT_SIZE + (2 << 20))))
 	DN_LOG_BYTES=$((DNS_PER_VM * (4 << 20)))
 	[ "$DN_LOG_BYTES" -ge $((16 << 20)) ] || DN_LOG_BYTES=$((16 << 20))
 	RUN_SLACK_BYTES=$(((4 << 30) + DN_TOTAL * DN_LOG_BYTES))
@@ -876,7 +882,7 @@ derive_params() {
 		MANY_RUN_CAP_BYTES=$((MANY_POOL_CNT * (SP_ZERO_BYTES + (512 << 20)) + DN_TOTAL * 2 * DN_PAT_BYTES + RUN_SLACK_BYTES))
 	fi
 	if [ "$ONLY" = soak ]; then
-		SOAK_RUN_CAP_BYTES=$((SP_ZERO_BYTES + ${SOAK_WIDE_SLICES:-8} * (EXTENT_SIZE + (1 << 20)) + (SOAK_SECS / 3600 + 1) * (3 << 30) + DN_TOTAL * 2 * DN_PAT_BYTES + RUN_SLACK_BYTES))
+		SOAK_RUN_CAP_BYTES=$((SP_ZERO_BYTES + ${SOAK_WIDE_SLICES:-8} * (EXTENT_SIZE + (2 << 20)) + (SOAK_SECS / 3600 + 1) * (3 << 30) + DN_TOTAL * 2 * DN_PAT_BYTES + RUN_SLACK_BYTES))
 	fi
 
 	# A volume's size must be a positive multiple of slice_cnt x stripe unit;
@@ -889,7 +895,7 @@ derive_params() {
 	RUN_SP_ZERO_BYTES=$SP_ZERO_BYTES
 	RUN_SHAPE_CAP_BYTES=$RUN_CAP_BYTES
 	RUN_TD_UNIT=$TD_UNIT
-	REACT_SP_ZERO_BYTES=$((LEGS * REACT_SLICE_CNT * (EXTENT_SIZE + (1 << 20))))
+	REACT_SP_ZERO_BYTES=$((LEGS * REACT_SLICE_CNT * (EXTENT_SIZE + (2 << 20))))
 	REACT_RUN_CAP_BYTES=$((REACT_SP_ZERO_BYTES + DN_TOTAL * 2 * DN_PAT_BYTES + RUN_SLACK_BYTES))
 	REACT_TD_UNIT=$((REACT_SLICE_CNT * TD_SLICE_BYTES))
 }

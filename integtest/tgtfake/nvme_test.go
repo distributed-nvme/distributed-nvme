@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -167,6 +168,39 @@ func TestBdevNvmeAttachControllerTCP(t *testing.T) {
 		t.Fatalf("controller %+v", x)
 	}
 	tp.wantDisk(t, "c9n1", true)
+}
+
+// TestBdevNvmeAttachControllerConnectTimeout: an attach that carries a
+// Fabrics Connect bound, of any value, 0 among them, succeeds and lists as
+// an attach without it does: the fake's attach answers at once, so the bound
+// never ends a Connect.
+func TestBdevNvmeAttachControllerConnectTimeout(t *testing.T) {
+	ctx := context.Background()
+	listed := func(name string, over map[string]any) tgt.NvmeCtrlr {
+		t.Helper()
+		tp := nvmeTopology(t, false)
+		over["name"] = name
+		var names []string
+		if err := tp.cc.Call(ctx, tgt.MethodBdevNvmeAttachController,
+			nvmeLegMap(t, over), &names); err != nil ||
+			strings.Join(names, ",") != name+"n1" {
+			t.Fatalf("attach %s %v: %v %v", name, over, names, err)
+		}
+		es, err := tp.cc.BdevNvmeGetControllers(ctx, name)
+		if err != nil || len(es) != 1 || len(es[0].Ctrlrs) != 1 {
+			t.Fatalf("controllers %+v %v", es, err)
+		}
+		tp.wantDisk(t, name+"n1", true)
+		return es[0].Ctrlrs[0]
+	}
+	plain := listed("c9", map[string]any{})
+	for name, us := range map[string]uint64{"c9": 2000000, "c8": 0} {
+		got := listed(name, map[string]any{"fabrics_connect_timeout_us": us})
+		if !reflect.DeepEqual(got, plain) {
+			t.Errorf("%s with fabrics_connect_timeout_us %d lists %+v, "+
+				"without it %+v", name, us, got, plain)
+		}
+	}
 }
 
 func TestBdevNvmeAttachControllerRefusals(t *testing.T) {

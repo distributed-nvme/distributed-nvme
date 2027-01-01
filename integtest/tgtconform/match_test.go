@@ -35,6 +35,12 @@ func TestMatchLanguage(t *testing.T) {
 		{`[{"a": 1}]`, `[{"a": 1, "z": 0}]`, true},
 		{`{"$eq": {"a": 1}}`, `{"a": 1}`, true},
 		{`{"$eq": {"a": 1}}`, `{"a": 1, "b": 2}`, false},
+		{`{"$ne": "1b4e28ba-2fa1-41d2-883f-0016d3cca427"}`, `"2c5f39cb-3fb2-42e3-994f-1127e4ddb538"`, true},
+		{`{"$ne": "1b4e28ba-2fa1-41d2-883f-0016d3cca427"}`, `"1b4e28ba-2fa1-41d2-883f-0016d3cca427"`, false},
+		{`{"$ne": 1}`, `1.0`, false},
+		{`{"$ne": {"a": 1}}`, `{"a": 1, "b": 2}`, true},
+		{`{"a": {"$ne": null}}`, `{}`, false},
+		{`{"$type": "uuid", "$ne": "1b4e28ba-2fa1-41d2-883f-0016d3cca427"}`, `"x"`, false},
 		{`{"b": {"$absent": true}}`, `{"a": 1}`, true},
 		{`{"a": {"$absent": true}}`, `{"a": null}`, false},
 		{`{"a": {"$present": true}}`, `{"a": null}`, true},
@@ -91,6 +97,8 @@ func TestCheckPatternRefusesBrokenPatterns(t *testing.T) {
 	for _, p := range []string{
 		`{"$nosuch": 1}`,
 		`{"$eq": 1, "a": 2}`,
+		`{"$ne": 1, "a": 2}`,
+		`{"$nE": 1}`,
 		`{"$type": "uuid4"}`,
 		`{"$len": "2"}`,
 		`{"$ge": true}`,
@@ -105,7 +113,7 @@ func TestCheckPatternRefusesBrokenPatterns(t *testing.T) {
 			t.Errorf("pattern %s loads", p)
 		}
 	}
-	for _, p := range []string{`{"$ge": "${free}"}`, `{"$in": "${states}"}`} {
+	for _, p := range []string{`{"$ge": "${free}"}`, `{"$in": "${states}"}`, `{"$ne": "${inst0}"}`} {
 		if err := checkPattern(mustDecode(t, p)); err != nil {
 			t.Errorf("pattern %s with a variable: %v", p, err)
 		}

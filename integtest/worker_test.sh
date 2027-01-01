@@ -91,12 +91,15 @@ ETCD_MAX_REQUEST_BYTES=
 
 # The timers case H runs at, read the same way by read_constants(): the
 # check interval a cluster created without one stores, the primary threshold
-# a pool created without one reads, and the wait of the demotion hold
-# (dnv-worker.md RW22). Case H sizes from them every wait and every bound that
-# rests on a check round, a threshold or the demotion hold.
+# a pool created without one reads, and the two bounds of the demotion hold,
+# a takeover's and, for a demoted cntlr whose request carries release HOLD,
+# a planned handover's (dnv-worker.md RW22). Cases H and I size from them
+# every wait and every bound that rests on a check round, a threshold or
+# the demotion hold.
 DEFAULT_HC_INTERVAL=
 DEFAULT_PRIMARY_UNHEALTHY=
 DEMOTION_HOLD=
+HANDOVER_RELEASE=
 # The bound, in cntlr_intervals, of RW24's fence round and of a planned
 # handover's wait for the primary's term served, read the same way: the
 # waits of a promotion that follows either rest on it.
@@ -1219,11 +1222,13 @@ read_constants() {
 	DEFAULT_HC_INTERVAL=$(constant_of "$json" DefaultHealthCheckInterval)
 	DEFAULT_PRIMARY_UNHEALTHY=$(constant_of "$json" DefaultPrimaryUnhealthy)
 	DEMOTION_HOLD=$(constant_of "$json" DemotionHoldTimeout)
+	HANDOVER_RELEASE=$(constant_of "$json" HandoverReleaseTimeout)
 	FENCE_ROUND_INTERVALS=$(constant_of "$json" FenceRoundIntervals)
 	log "  case H timers: common.DefaultHealthCheckInterval" \
 		"$DEFAULT_HC_INTERVAL s, common.DefaultPrimaryUnhealthy" \
 		"$DEFAULT_PRIMARY_UNHEALTHY s, common.DemotionHoldTimeout" \
-		"$DEMOTION_HOLD s, common.FenceRoundIntervals" \
+		"$DEMOTION_HOLD s, common.HandoverReleaseTimeout" \
+		"$HANDOVER_RELEASE s, common.FenceRoundIntervals" \
 		"$FENCE_ROUND_INTERVALS intervals"
 }
 
@@ -3307,28 +3312,35 @@ EOF
 	log "  12.6: clean up"
 	clear_behavior cn1
 
-	stage 13 "settling: a clone row with the source-fault reason does not hold the settle (HL2)"
-	# A fresh SP, sp3, on sp2's thresholds, with a td and a clone of it: C1 on
-	# cn 1 (fake cn0) primary, C2 on cn 2 (fake cn1) standby, a metadata and
-	# a data group of one leg each on dn 4. The fake reports a clone's
-	# source row for every clone a primary's request carries, and none on a
-	# standby, as the cn agent does (dnv-worker.md, Integration test plan,
-	# The fake agent), and the settle reads a MISSING row with no reason as
-	# a build still to come and one with the source-fault reason as built
-	# (HL2).
+	stage 13 "settling: the rows of a wait on a clone's source, with the source-fault reason, do not hold the settle (HL2)"
+	# A fresh SP, sp3, on sp2's thresholds, with a td, a subsystem with one
+	# namespace over it and a clone of it: C1 on cn 1 (fake cn0) primary, C2
+	# on cn 2 (fake cn1) standby, a metadata and a data group of one leg each
+	# on dn 4. The fake reports a clone's source row for every clone a
+	# primary's request carries, and none on a standby, as the cn agent does
+	# (dnv-worker.md, Integration test plan, The fake agent). While a clone's
+	# source is not ready the cn agent writes the source row MISSING, the
+	# clone's lvol rows and the gate rows over its volume PENDING, each with
+	# the source-fault reason; the settle reads every such row as built, and
+	# the same status with no reason as a build still to come (HL2).
 	#
 	# put-sp writes C1 settling, and its first clean round at the driven
 	# revision would settle it before the clone exists, so cn0's levers are
 	# written first: the store row MISSING with no reason holds the creation
-	# settle while the td and the clone are put, and the clone's source row
-	# reads MISSING with no reason from the clone's first report on. A
-	# behavior file replaces every lever of its fake, and sp3's cntlrs are
-	# the only ones a lever of cn0 names in this stage.
-	local sp3_clone=$((CLONE_ID))
+	# settle while the td, the subsystem and the clone are put, and the
+	# clone's source row reads MISSING with no reason from the clone's first
+	# report on. A behavior file replaces every lever of its fake, and sp3's
+	# cntlrs are the only ones a lever of cn0 names in this stage.
+	local sp3_clone=$((CLONE_ID)) sp3_td=$((TD_ID)) sp3_ns=$((NS_ID))
 	local src_missing='(.cntlr_info.clone_id_to_source[$c].status // "") == "RES_STATUS_MISSING"'
-	local src_none='(.cntlr_info.clone_id_to_source[$c].reason // "RES_REASON_NONE") == "RES_REASON_NONE"'
 	local src_fault='(.cntlr_info.clone_id_to_source[$c].reason // "") == "RES_REASON_SOURCE_FAULT"'
 	local store_ok='(.cntlr_info.slice_id_to_store["1"].status // "") == "RES_STATUS_OK"'
+	local lvol_row=".cntlr_info.td_id_to_volume[\"$sp3_td\"].slice_id_to_lvol[\"1\"]"
+	local gate_row=".cntlr_info.ns_id_to_gate[\"$sp3_ns\"]"
+	local lvol_pending="($lvol_row.status // \"\") == \"RES_STATUS_PENDING\""
+	local lvol_none="($lvol_row.reason // \"RES_REASON_NONE\") == \"RES_REASON_NONE\""
+	local lvol_fault="($lvol_row.reason // \"\") == \"RES_REASON_SOURCE_FAULT\""
+	local gate_fault="($gate_row.status // \"\") == \"RES_STATUS_PENDING\" and ($gate_row.reason // \"\") == \"RES_REASON_SOURCE_FAULT\""
 	ctl set-free cn --id 1 --free-ext 64
 	ctl set-free cn --id 2 --free-ext 64
 	ctl set-free dn --id 4 --free-ext 8
@@ -3346,6 +3358,7 @@ EOF
 		--leg 1:1:0 --leg 2:2:0 \
 		--side 1:1:4 --side 2:2:4
 	ctl put-td --sp sp3 --name td0 --id "$TD_ID" --size 1073741824
+	ctl put-ss --sp sp3 --nqn "$NQN_PREFIX:ss3" --id "$SS_ID" --ns "$NS_ID:1:$TD_ID"
 	ctl put-clone --sp sp3 --name c0 --id "$CLONE_ID" --dst-td td0 \
 		--src-slice-cnt 1 --src-nqn "$NQN_PREFIX:src" --src-ns-idx 1
 	wait_until "$WAIT_SYNCUP" "sp3: the sides provisioned" all_provisioned sp3 1
@@ -3356,36 +3369,48 @@ EOF
 	assert_eq "$(cntlr_field sp3 1 settling)" true \
 		"sp3 C1 settling under its store row MISSING with no reason"
 
-	log "  13.2: the store built; c0's source row MISSING with no reason still holds the settle"
+	log "  13.2: the store built; the wait's rows with the lvol row's reason left out: the lvol row holds the settle"
 	set_behavior cn0 <<EOF
 {"objects": {"cntlr 4:1": {"rows": {
   "clone_id_to_source.$sp3_clone": {"status": "MISSING",
-    "details": "no namespace 1 on $NQN_PREFIX:src", "when_primary": true}}}}}
-EOF
-	wait_until "$WAIT_SHORT" "cn0: a reply of sp3 C1 with its store OK and c0's source row MISSING with no reason" \
-		count_ge 1 clone_source_reply_cnt cn0 "$sp3_clone" \
-		"$store_ok and $src_missing and $src_none"
-	assert_none_for 3 "cntlr settled for sp3 C1 over c0's source row MISSING with no reason" \
-		settled_ge 4 1 1
-	assert_eq "$(cntlr_field sp3 1 settling)" true \
-		"sp3 C1 settling over c0's source row MISSING with no reason"
-
-	log "  13.3: the same row with the source-fault reason: C1 settles, with no health epoch"
-	set_behavior cn0 <<EOF
-{"objects": {"cntlr 4:1": {"rows": {
-  "clone_id_to_source.$sp3_clone": {"status": "MISSING",
-    "details": "no namespace 1 on $NQN_PREFIX:src",
+    "details": "no source bdev yet; paths not attached",
+    "reason": "SOURCE_FAULT", "when_primary": true},
+  "td_id_to_volume.$sp3_td.slice_id_to_lvol.1": {"status": "PENDING",
+    "details": "its source is not attached", "when_primary": true},
+  "ns_id_to_gate.$sp3_ns": {"status": "PENDING",
+    "details": "volume not ready: no base",
     "reason": "SOURCE_FAULT", "when_primary": true}}}}}
 EOF
-	wait_until "$WAIT_SHORT" "cn0: a reply of sp3 C1 with c0's source row MISSING with the source-fault reason" \
+	wait_until "$WAIT_SHORT" "cn0: a reply of sp3 C1 with its store OK, c0's source and gate rows with the source-fault reason and its lvol row PENDING with no reason" \
 		count_ge 1 clone_source_reply_cnt cn0 "$sp3_clone" \
-		"$store_ok and $src_missing and $src_fault"
-	wait_until "$WAIT_SHORT" "sp3: cntlr settled for C1 over c0's source row with the source-fault reason" \
+		"$store_ok and $src_missing and $src_fault and $gate_fault and $lvol_pending and $lvol_none"
+	assert_none_for 3 "cntlr settled for sp3 C1 over c0's lvol row PENDING with no reason" \
+		settled_ge 4 1 1
+	assert_eq "$(cntlr_field sp3 1 settling)" true \
+		"sp3 C1 settling over c0's lvol row PENDING with no reason"
+
+	log "  13.3: the same rows, each with the source-fault reason: C1 settles, with no health epoch"
+	set_behavior cn0 <<EOF
+{"objects": {"cntlr 4:1": {"rows": {
+  "clone_id_to_source.$sp3_clone": {"status": "MISSING",
+    "details": "no source bdev yet; paths not attached",
+    "reason": "SOURCE_FAULT", "when_primary": true},
+  "td_id_to_volume.$sp3_td.slice_id_to_lvol.1": {"status": "PENDING",
+    "details": "its source is not attached",
+    "reason": "SOURCE_FAULT", "when_primary": true},
+  "ns_id_to_gate.$sp3_ns": {"status": "PENDING",
+    "details": "volume not ready: no base",
+    "reason": "SOURCE_FAULT", "when_primary": true}}}}}
+EOF
+	wait_until "$WAIT_SHORT" "cn0: a reply of sp3 C1 with every row of the wait carrying the source-fault reason" \
+		count_ge 1 clone_source_reply_cnt cn0 "$sp3_clone" \
+		"$store_ok and $src_missing and $src_fault and $gate_fault and $lvol_pending and $lvol_fault"
+	wait_until "$WAIT_SHORT" "sp3: cntlr settled for C1 over the rows of a wait on c0's source" \
 		settled_ge 4 1 1
 	assert_eq "$(cntlr_field sp3 1 settling)" false \
 		"sp3 C1 settling after its settle"
 	assert_eq "$(cntlr_field sp3 1 err_epoch)" 0 \
-		"sp3 C1 err_epoch under a MISSING source row (a missing row sets no health epoch)"
+		"sp3 C1 err_epoch under the rows of a wait on c0's source (a waiting row sets no health epoch)"
 
 	log "  13.4: clean up"
 	clear_behavior cn0
@@ -3453,6 +3478,15 @@ grp_mark() { # <sp> <slice> <meta|data> <grp id>
 		[ .${3}_grp_list[] | select((.grp_id | tostring) == \$g)
 		  | .forced_start // empty | \"\\(.leg_id) \\(.revision)\" ]
 		| first // \"none\""
+}
+
+# grp_forced_term prints the forced_term of one group of a slice, the term of
+# its last forced start that acted (0 for none), or "none" for a group the
+# slice does not hold (dnv-worker.md AR13).
+grp_forced_term() { # <sp> <slice> <meta|data> <grp id>
+	slice_json "$1" "$2" | "$JQ" -r --arg g "$4" "
+		[ .${3}_grp_list[] | select((.grp_id | tostring) == \$g)
+		  | .forced_term // 0 | tostring ] | first // \"none\""
 }
 
 # grp_in_charge prints the operator_in_charge flag of one group of a slice,
@@ -3624,10 +3658,13 @@ case_repair() {
 
 	stage 4 "a forced start: cleared from the primary's report, holding leg repair while it stands"
 	# A forced start makes the primary's term the mark's revision
-	# (architecture.md, Repair), and its mirror of the group runs started
-	# with force at that term: the primary's first report of an observation
-	# at the mark's revision or later that shows it clears the mark (AR13),
-	# so the primary was carried it before the clear.
+	# (architecture.md, Repair), and its node starts the group's mirror with
+	# force at that term, which its report names as the group's forced-start
+	# term (grp_id_to_forced_term; the fake cn agent reports it once its
+	# reading shows the mirror running started with force): the primary's
+	# first report of an observation at the mark's revision or later that
+	# names that term clears the mark and records the term as the group's
+	# forced_term (AR13), so the primary was carried it before the clear.
 	local marked mark_rev clear_rev
 	marked=$(ctl force-start --sp sp0 --grp 1 --leg 1)
 	mark_rev=$(jq_of "$marked" .revision)
@@ -3638,13 +3675,16 @@ case_repair() {
 		--arg m "1 $mark_rev" ||
 		die "cn0 was carried no SyncupCntlr with the mark before its clear"
 	assert_eq "$(grp_mark sp0 1 meta 1)" none "the meta group's mark after its clear"
+	assert_eq "$(grp_forced_term sp0 1 meta 1)" "$mark_rev" \
+		"the meta group's forced term after its clear"
 	# Leg 1 fails on the primary, and the primary's mirror of the group has
 	# not run since its start: the mark stands and rides to every cntlr, and
 	# once leg 1 is due leg repair holds the group on every pass and creates
 	# no repair (AR8). The hold comes before the gate on the group's mirror
 	# and the healthy-leg test, so no pass reaches their skips. The lever
-	# goes in before the mark, as the default reading, the mirror running at
-	# the mark's term, would clear the mark at once (AR13); leg 1 may get
+	# goes in before the mark, as the default reading, the mirror running
+	# started with force at the mark's term, would have the primary report
+	# that term and clear the mark at once (AR13); leg 1 may get
 	# its err_epoch before the mark, but it is due only leg_unhealthy after
 	# that, long after the mark is in.
 	local no_healthy not_running
@@ -3678,7 +3718,9 @@ case_repair() {
 		"the meta group's mark while its start is not done"
 	# The primary's mirror of the group runs on leg 2, leg 1 still out of
 	# it. While the reading says the mirror was not started with force, the
-	# mark stands (AR13); once it says so, the mark is cleared, its bump
+	# primary reports no forced-start term at the mark's revision and the
+	# mark stands (AR13); once it says so, the primary reports that term
+	# and the mark is cleared, its bump
 	# hands every cntlr the group without it, and leg repair creates its
 	# repair of leg 1. Its new leg's side on dn 3 is never ready, its fake
 	# holding every row PROVISIONING to the end of the case: the new leg
@@ -3745,7 +3787,8 @@ EOF
 		die "cn0 stored revision $held_rev, the mark's or later, while it held its syncups"
 	# The primary applies the mark's syncup and its mirror of the group has
 	# not run since: a report of the mark's revision whose mirror does not
-	# run clears nothing either.
+	# run names only the earlier forced start's term, and clears nothing
+	# either.
 	set_behavior cn0 <<EOF
 {"objects": {"cntlr 1:1": {"rows": {$(leg_down 1)},
   "mirrors": {"1": {"state": "STARTING"}}}}}
@@ -3756,8 +3799,8 @@ EOF
 		forced_rec_ge 1 "forced start cleared" 1 2 "$mark_rev"
 	assert_eq "$(grp_mark sp0 1 meta 1)" "2 $mark_rev" \
 		"the meta group's mark while its mirror does not run"
-	# The mirror runs, started with force at the mark's term: the clear
-	# runs at NO_STORE.
+	# The mirror runs, started with force at the mark's term, which the
+	# primary reports: the clear runs at NO_STORE.
 	repair_levers "$(leg_down 1)" '' ''
 	wait_until "$WAIT_SHORT" "the mark on leg 2 cleared at NO_STORE" \
 		forced_rec_ge 1 "forced start cleared" 1 2 "$mark_rev"
@@ -3961,9 +4004,11 @@ leg_in_list() { # <sp> <slice> <meta|data> <grp id> <leg id>
 # is enabled and either is the primary or has a zero err_epoch
 # (architecture.md [D18]); a fan-out that demotes a primary hands that cntlr
 # its demotion at once and holds the sides and the other cntlrs until the
-# demotion is applied or DemotionHoldTimeout passes (dnv-worker.md RW22); a
-# threshold reaction fires only on an object this coordinator itself last
-# judged unhealthy (dnv-worker.md AR10).
+# demotion is applied or the hold's bound passes: DemotionHoldTimeout for a
+# takeover, HandoverReleaseTimeout when the demoted cntlr's request carries
+# release HOLD, a planned handover's (dnv-worker.md RW22); a threshold
+# reaction fires only on an object this coordinator itself last judged
+# unhealthy (dnv-worker.md AR10).
 
 # cntlr_key and sp_rev_key spell two keys for mod_rev (architecture.md, Key
 # grammar): ids in common.IdKeyFmt, which is how $CID is already spelled, and
@@ -5021,7 +5066,7 @@ EOF
 	want_number "$rev" "the handover record's revision"
 	[ "$rev" -gt "$dis_rev" ] ||
 		die "the handover's revision $rev is not past the disable's $dis_rev"
-	wait_until $((DEMOTION_HOLD + ci + WAIT_SHORT)) \
+	wait_until $((HANDOVER_RELEASE + ci + WAIT_SHORT)) \
 		"cn1: the SyncupCntlr promoting C2 at revision $rev" \
 		req_ge 1 cn1 SyncupCntlr "$promotes" --arg r "$rev"
 	dem=$(req_first cn0 SyncupCntlr \
@@ -5165,6 +5210,23 @@ clone_gone() {
 	[ "$cnt" = 0 ]
 }
 
+# clone_waits_records counts the `clone drain waits` records (dnv-worker.md
+# CLD14) of one clone and reason over every worker log of the case.
+clone_waits_records() { # <clone name> <reason>
+	wcount 'select(.msg == "clone drain waits")
+		| select(.clone_name == $c and .reason == $r)' --arg c "$1" --arg r "$2"
+}
+
+# clone_drain_moved is assert_none_for's predicate of a clone drain that
+# waits with one clone key left: a `clone drain step` record past <steps>,
+# or no clone key left. A failed read dies, as count_gt's does.
+clone_drain_moved() { # <steps>
+	local cnt
+	count_gt "$1" clone_drain_step_records && return 0
+	cnt=$(key_cnt clone) || die "clone_drain_moved: the clone keys cannot be counted"
+	[ "$cnt" != 1 ]
+}
+
 # dn_cap_free reads the free extent count a DN's capacity KEY embeds
 # (architecture.md, Capacity index keys), in decimal: the copy of the
 # record's count that a capacity scan reads. A failed read DIES, and so does
@@ -5260,20 +5322,23 @@ drain_put_sp() { # <name> <sp id>
 # drain_assert_restored is the leak check: every extent the SP charged is back,
 # every pointer list is empty, every node carries exactly one capacity key at
 # its full free count, and the cluster's SpGlobal bucket is empty again while
-# next_id never rewinds (GW12).
-drain_assert_restored() { # <free-per-dn> <free-per-cn> <next-id>
-	local free_dn=$1 free_cn=$2 next=$3 i
-	for i in 1 2; do
+# next_id never rewinds (GW12). <disk nodes> is how many DNs the case has
+# planted, ids 1 up, 2 when it is absent; the CNs are always two.
+drain_assert_restored() { # <free-per-dn> <free-per-cn> <next-id> [<disk nodes>]
+	local free_dn=$1 free_cn=$2 next=$3 dns=${4:-2} i
+	for i in $(seq 1 "$dns"); do
 		assert_eq "$(dn_free "$i")" "$free_dn" "dn $i free_ext_cnt restored"
 		assert_eq "$(ctl get-dn --id "$i" | "$JQ" -r \
 			'(.side_ptr_list // []) | length')" "0" \
 			"dn $i side_ptr_list emptied"
+	done
+	for i in 1 2; do
 		assert_eq "$(cn_free "$i")" "$free_cn" "cn $i free_ext_cnt restored"
 		assert_eq "$(ctl get-cn --id "$i" | "$JQ" -r \
 			'(.cntlr_ptr_list // []) | length')" "0" \
 			"cn $i cntlr_ptr_list emptied"
 	done
-	assert_eq "$(key_cnt dn_capacity)" "2" "one dn_capacity key per DN"
+	assert_eq "$(key_cnt dn_capacity)" "$dns" "one dn_capacity key per DN"
 	assert_eq "$(key_cnt cn_capacity)" "2" "one cn_capacity key per CN"
 	local global
 	# $CID is already the %016x form put-cluster emitted (idHex), not a
@@ -5403,6 +5468,55 @@ case_drain() {
 	assert_eq "$(drain_failed_records)" "0" "no drain step failed"
 	drain_assert_restored 64 64 4
 
+	stage 4b "a pool that holds a migration drains it with the pool (SPD16)"
+	# A latched pool's migration, in any state, is deleted by the drain's
+	# migration batch, between the repairs and the slices, and its new leg's
+	# side goes back to its disk node in the same transaction. The migration
+	# moves sp4's data leg 3 (side 3, on dn 1) to a third DN, its new side
+	# planted provisioned so that no flip races the latch; the fakes model a
+	# joining leg as filling, so it stays COPYING, the state a mirror that
+	# cannot run would keep for ever. sp4 takes id 5, past sp3's 4, which
+	# stages 5 and 6 plant by that id; the planter never lowers next_id, so
+	# the SpGlobal's next_id is 6 after it.
+	put_dn 3 64
+	drain_put_sp sp4 5
+	assert_eq "$(dn_free 3)" "64" "dn 3 free before the migration"
+	ctl put-migr --sp sp4 --migr m0:9:3:10:11 --dst-dn 3 --provisioned \
+		>/dev/null
+	# The premise: the migration is listed and charges dn 3 the data group's
+	# two extents with one side pointer, the new leg's.
+	assert_eq "$(key_cnt migration)" "1" "migration keys before the latch"
+	assert_eq "$(ctl get-sp --sp sp4 | "$JQ" -r \
+		'(.sp_conf.migr_name_list // []) | join(",")')" "m0" \
+		"sp4 lists the migration"
+	assert_eq "$(dn_free 3)" "62" "dn 3 charged the data group's extents"
+	assert_eq "$(dn_cap_free "$(dn_addr 3)")" "62" \
+		"dn 3's dn_capacity key moved with its charge"
+	assert_eq "$(ctl get-dn --id 3 | "$JQ" -r \
+		'[(.side_ptr_list // [])[] | (.side_id | tostring)] | join(",")')" \
+		"11" "dn 3 points at the new leg's side alone"
+	local migr_before drained_before
+	migr_before=$(drain_step_records migrations)
+	drained_before=$(drained_records)
+	ctl set-deleting --sp sp4 >/dev/null
+	wait_until "$WAIT_SYNCUP" "sp4 to drain away" drain_finished
+	assert_eq "$(( $(drain_step_records migrations) - migr_before ))" "1" \
+		"one migration batch"
+	assert_eq "$(wcount 'select(.msg == "sp drain step")
+		| select(.phase == "migrations") | select(.migr_cnt == 1)
+		| select((.migr_names // []) == ["m0"])')" "1" \
+		"the batch deleted m0, the one migration listed"
+	assert_eq "$(key_cnt migration)" "0" "migration keys after the drain"
+	assert_eq "$(dn_free 3)" "64" "dn 3 back at its free count"
+	assert_eq "$(dn_cap_free "$(dn_addr 3)")" "64" \
+		"dn 3's dn_capacity key back at its free count"
+	assert_eq "$(ctl get-dn --id 3 | "$JQ" -r \
+		'(.side_ptr_list // []) | length')" "0" "dn 3 side_ptr_list emptied"
+	assert_eq "$(( $(drained_records) - drained_before ))" "1" \
+		"sp4 committed its own final STM"
+	assert_eq "$(drain_failed_records)" "0" "no drain step failed"
+	drain_assert_restored 64 64 6 3
+
 	stage 5 "the CLONE drain: a clone the primary reports detached is latched, leaves the plan and its keys go"
 	# The clone drain (CLD1 to CLD12) alongside the sp drain, in the same case
 	# because they share the coordinator and the fixture machinery. 65 chunks
@@ -5412,7 +5526,8 @@ case_drain() {
 	# around it is CLD12's revision contract: one bump for the latch, one for
 	# the final STM, none for a batch (CLD8). The latch here is the worker's
 	# own: the primary reports the clone detached from its source, the copy
-	# whole, and the pass latches it (CLD13).
+	# whole, and the pass latches it (CLD13); the same report makes the drain
+	# due at once (CLD14), so the lever stays set until the clone is gone.
 	drain_put_sp sp3 4
 	ctl put-td --sp sp3 --name td0 --id "$TD_ID" --size 10737418240 >/dev/null
 	# sp3 leaves each DN `held` extents and four side pointers (stage 1).
@@ -5489,11 +5604,11 @@ EOF
 	# The drain's last step gives no node anything back: the clone held
 	# nothing on dn 1 and dn 2, whose revisions did not move.
 	drain_assert_dns "$held" 4 "$dn1_rev" "$dn2_rev" "after c0 drained"
-	# CLD5, observed from the agent's side: the latched clone left every
-	# cntlr's plan. That exclusion IS the cn agent's teardown — its sweep
-	# drops the clone's objects and its local chunk files precisely when the
-	# id stops appearing — so the SP must keep syncing while carrying no
-	# clone at all.
+	# CLD5, observed from the agent's side: the latched clone stayed in every
+	# cntlr's plan, flagged, until the final STM removed its record, and left
+	# the plan with it. The cn agent's sweep drops the clone's local chunk
+	# files once the id stops appearing, so the SP must keep syncing while
+	# carrying no clone at all.
 	wait_until "$WAIT_SYNCUP" "cn0: a NEW SyncupCntlr with the clone excluded" \
 		reqs_gt "$excluded_before" cn0 SyncupCntlr \
 		'((.clone_list // []) | length) == 0'
@@ -5501,13 +5616,16 @@ EOF
 	# slices' four sides and their extents, and the SP outlives the clone.
 	assert_eq "$(key_cnt slice)" "2" "sp3's slices are untouched"
 
-	stage 6 "a PARTIALLY drained clone resumes after a worker restart"
+	stage 6 "a PARTIALLY drained clone waits for the primary's detach, then resumes after a worker restart"
 	# CLD7's "crash, restart and ownership handoff all resume through this same
 	# derivation", built rather than raced for stage 3's reason: the window a
 	# real restart would have to hit is sub-second. With the fleet stopped, c1
 	# is latched as DeleteClone latches it (CLD4) and advanced by exactly ONE
-	# batch; what the restarted fleet finds is a clone with some chunks gone
-	# and some left, and nothing but the surviving keys tells it where it is.
+	# batch through the model's op, which takes no report; what the restarted
+	# fleet finds is a clone with some chunks gone and some left, and nothing
+	# but the surviving keys tells it where it is. Its volume td0 stands, so
+	# the restarted fleet takes no step until the primary reports c1 detached
+	# (CLD14): cn0's lever names no clone until the wait is seen.
 	local w
 	dn1_rev=$(dn_rev 1)
 	dn2_rev=$(dn_rev 2)
@@ -5548,7 +5666,27 @@ EOF
 		"SpRev after one batch with the fleet stopped"
 	clone_steps_before=$(clone_drain_step_records)
 	drain_resume_start
-	wait_until "$WAIT_SYNCUP" "c1 to finish draining after the restart" \
+	# CLD5: the latched clone stays in the primary's request, flagged, while
+	# its volume stands. CLD14: cn0 reports c1 but not detached, so the drain
+	# waits, logs that once for the reason and keeps the record, its last
+	# chunk key and the pool's revision.
+	wait_until "$WAIT_SYNCUP" "cn0: SyncupCntlr carrying c1 deleting" \
+		req_ge 1 cn0 SyncupCntlr \
+		'[(.clone_list // [])[] | select(.deleting == true) | (.clone_id | tostring)] | index($c)' \
+		--arg c "$((CLONE_ID + 1))"
+	wait_until "$WAIT_SYNCUP" "a \`clone drain waits\` record of c1 (not_detached)" \
+		count_ge 1 clone_waits_records c1 not_detached
+	assert_none_for 5 "a step of c1's drain while cn0 reports no detach" \
+		clone_drain_moved "$clone_steps_before"
+	assert_eq "$(key_cnt clone)" "1" "the clone key stays while its drain waits"
+	assert_eq "$(key_cnt clone_bitmap)" "1" "the chunk key left stays while the drain waits"
+	assert_eq "$(sp_rev_num 4)" "$rev_latch" "SpRev while the drain waits"
+	assert_eq "$(clone_waits_records c1 not_detached)" "1" \
+		"one \`clone drain waits\` record of c1 for its reason"
+	set_behavior cn0 <<EOF
+{"objects": {"cntlr 4:1": {"clones": {"$((CLONE_ID + 1))": {"detached": true}}}}}
+EOF
+	wait_until "$WAIT_SYNCUP" "c1 to finish draining once cn0 reports it detached" \
 		clone_gone
 	assert_eq "$(key_cnt clone_bitmap)" "0" "chunk keys after the resumed drain"
 	# The restarted fleet took exactly ONE more batch — the single surviving
@@ -5562,6 +5700,7 @@ EOF
 		"c1 committed its own final STM"
 	assert_eq "$(wcount 'select(.msg == "clone drain failed")')" "0" \
 		"no clone drain step failed"
+	clear_behavior cn0
 	drain_fleet_rejoin
 	drain_assert_dns "$held" 4 "$dn1_rev" "$dn2_rev" "after c1's resumed drain"
 }

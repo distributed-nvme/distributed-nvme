@@ -365,7 +365,8 @@ func (m *madeFile) ForcedTried(grpId, term uint64) bool {
 }
 
 // AddForcedAttempt records a forced start of the group's mirror under term
-// before the call is made: never a second attempt for the same pair.
+// before the call is made: never a second attempt for the same pair once a
+// call may have written (DropForcedAttempt).
 func (m *madeFile) AddForcedAttempt(ctx context.Context, grpId,
 	term uint64) error {
 	m.mu.Lock()
@@ -379,6 +380,77 @@ func (m *madeFile) AddForcedAttempt(ctx context.Context, grpId,
 	next.ForcedAttemptList = append(next.ForcedAttemptList,
 		&pb.MadeObjects_ForcedAttempt{GrpId: grpId, Term: term})
 	return m.save(ctx, next)
+}
+
+// DropForcedAttempt forgets the forced start of the group's mirror under
+// term: the mirror refused it with nothing written, so the next converge at
+// that term tries again. Nothing to do when the pair is not recorded.
+func (m *madeFile) DropForcedAttempt(ctx context.Context, grpId,
+	term uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := proto.Clone(m.rec).(*pb.MadeObjects)
+	next.ForcedAttemptList = slices.DeleteFunc(next.ForcedAttemptList,
+		func(a *pb.MadeObjects_ForcedAttempt) bool {
+			return a.GetGrpId() == grpId && a.GetTerm() == term
+		})
+	if len(next.ForcedAttemptList) == len(m.rec.GetForcedAttemptList()) {
+		return nil
+	}
+	return m.save(ctx, next)
+}
+
+// MarkForcedActed records that the forced start of the group's mirror under
+// term succeeded (the pair added when absent), saved before it returns: the
+// primary reports it (CntlrInfo.grp_id_to_forced_term), and an ordinary
+// start of the group takes its term as a floor.
+func (m *madeFile) MarkForcedActed(ctx context.Context, grpId,
+	term uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := proto.Clone(m.rec).(*pb.MadeObjects)
+	found := false
+	for _, a := range next.ForcedAttemptList {
+		if a.GetGrpId() == grpId && a.GetTerm() == term {
+			if a.GetActed() {
+				return nil
+			}
+			a.Acted, found = true, true
+		}
+	}
+	if !found {
+		next.ForcedAttemptList = append(next.ForcedAttemptList,
+			&pb.MadeObjects_ForcedAttempt{GrpId: grpId, Term: term,
+				Acted: true})
+	}
+	return m.save(ctx, next)
+}
+
+// ForcedActed reports whether the forced start of the group's mirror under
+// term is recorded as succeeded.
+func (m *madeFile) ForcedActed(grpId, term uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, a := range m.rec.GetForcedAttemptList() {
+		if a.GetGrpId() == grpId && a.GetTerm() == term {
+			return a.GetActed()
+		}
+	}
+	return false
+}
+
+// ForcedActedTerm is the largest term at which the node's forced start of
+// the group's mirror succeeded, 0 for none.
+func (m *madeFile) ForcedActedTerm(grpId uint64) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var term uint64
+	for _, a := range m.rec.GetForcedAttemptList() {
+		if a.GetGrpId() == grpId && a.GetActed() {
+			term = max(term, a.GetTerm())
+		}
+	}
+	return term
 }
 
 // Record is a copy of the file's record.

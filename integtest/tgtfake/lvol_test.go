@@ -3,6 +3,7 @@ package tgtfake
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"syscall"
@@ -1378,15 +1379,16 @@ func TestLvolHydrateAndDetach(t *testing.T) {
 		{"nothing to read", mh, h("s/e2", 3, 1), 0, ""},
 		{"silent source", mh, h("s/e2", 0, 1), lvErrnoCode(syscall.EIO), ""},
 	})
-	// A failing base: a hydrate with nothing to copy writes nothing; the
-	// detach answers -EIO and changes nothing; its retry detaches.
+	// A failing base: a hydrate with nothing to copy writes nothing; a
+	// detach whose sync's write fails answers -EIO, and the close's write
+	// lands the detach; a call again answers true.
 	inject("EE_dk", "write")
 	lvRun(t, c, []lvCase{
 		{"nothing to write", mh, h("s/base", 0, 4), 0, ""},
 		{"failing write", md, map[string]any{"name": "s/e2"}, lvErrnoCode(syscall.EIO), ""},
 	})
-	if !lvLvols(t, c, "s")["e2"].IsEsnapClone {
-		t.Fatal("detached after a failed write")
+	if lvLvols(t, c, "s")["e2"].IsEsnapClone {
+		t.Fatal("not detached after the close's write")
 	}
 	if err := c.BdevLvolDetachParentBdev(ctx, tgt.BdevLvolDetachParentBdevParams{Name: "s/e2"}); err != nil {
 		t.Fatal(err)
@@ -1417,6 +1419,140 @@ func TestLvolHydrateAndDetach(t *testing.T) {
 		{"hydrate degraded", mh, h("s/e3", 0, 1), lvErrnoCode(syscall.ENODEV), ""},
 		{"detach degraded", md, map[string]any{"name": "s/e3"}, lvErrnoCode(syscall.ENODEV), ""},
 	})
+}
+
+// A detach whose metadata writes fail: the fork detaches in memory first,
+// then makes the sync's write and, when it fails, the close's. With both
+// failed (FailStoreWrites 2) the call answers -EIO, the lvol lists no
+// external snapshot and lets go of it, while the blob keeps it: an
+// abandoned unload loses the detach, and the next load opens an esnap
+// clone. A detach called again writes it (true), and so does a clean
+// unload. A call again whose sync's write fails (FailStoreWrites 1) answers
+// -EIO, and the close's write, which writes the dirty blob again, writes
+// the detach: an abandoned unload keeps it. A snapshot of an lvol detached
+// in memory alone takes it detached and writes the lvol's metadata: an
+// abandoned unload keeps the lvol a clone of the snapshot, and neither is an
+// esnap clone. A detach of a clean, detached lvol writes nothing.
+func TestLvolDetachWhoseWritesFail(t *testing.T) {
+	f, c := lvFake(t, 64*lvMiB)
+	ctx := context.Background()
+	lvAio(t, f, c, "src", 8*lvMiB, 4096)
+	lvMkStore(t, c, "dk", "s", tgt.BdevLvolCreateLvstoreParams{})
+	for _, n := range []string{"a", "b", "c", "d"} {
+		if _, err := c.BdevLvolCloneBdev(ctx, tgt.BdevLvolCloneBdevParams{Bdev: "src", LvsName: "s",
+			CloneName: n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	md := tgt.MethodBdevLvolDetachParentBdev
+	dirty := func(name string) {
+		t.Helper()
+		if err := f.FailStoreWrites("s", 2); err != nil {
+			t.Fatal(err)
+		}
+		lvRun(t, c, []lvCase{{"both writes fail", md, map[string]any{"name": name},
+			lvErrnoCode(syscall.EIO), ""}})
+		if lv := lvLvols(t, c, "s")[strings.TrimPrefix(name, "s/")]; lv.IsEsnapClone {
+			t.Fatalf("%s lists an external snapshot: %+v", name, lv)
+		}
+		if a := lvAllocated(t, c, name); a.ExternalSnapshot != nil {
+			t.Fatalf("%s: %+v", name, a)
+		}
+	}
+	reload := func(clean bool) map[string]tgt.Lvol {
+		t.Helper()
+		if err := c.BdevLvolUnloadLvstore(ctx, tgt.BdevLvolUnloadLvstoreParams{LvsName: "s",
+			Abandon: !clean}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.BdevLvolLoadLvstore(ctx, tgt.BdevLvolLoadLvstoreParams{BdevName: "dk"}, 0); err != nil {
+			t.Fatal(err)
+		}
+		return lvLvols(t, c, "s")
+	}
+	if err := f.FailStoreWrites("none", 1); tgt.ErrnoOf(err) != syscall.ENODEV {
+		t.Fatalf("a store not loaded: %v", err)
+	}
+	dirty("s/a")
+	// a's hold on the source is gone, b's and c's stay.
+	if b := getBdev(t, c, "src"); !b.Claimed {
+		t.Fatal("b's claim dropped")
+	}
+	lvRun(t, c, []lvCase{{"a call again writes it", md, map[string]any{"name": "s/a"}, 0, ""}})
+	dirty("s/c")
+	if err := f.FailStoreWrites("s", 1); err != nil {
+		t.Fatal(err)
+	}
+	lvRun(t, c, []lvCase{{"a call again whose close's write writes it", md,
+		map[string]any{"name": "s/c"}, lvErrnoCode(syscall.EIO), ""}})
+	dirty("s/b")
+	dirty("s/d")
+	if _, err := c.BdevLvolSnapshot(ctx, "s/d", "sd"); err != nil {
+		t.Fatal(err)
+	}
+	if lv := reload(false); lv["a"].IsEsnapClone || lv["c"].IsEsnapClone ||
+		!lv["b"].IsEsnapClone || lv["b"].IsDegraded || !lv["d"].IsClone ||
+		lv["d"].IsEsnapClone || !lv["sd"].IsSnapshot || lv["sd"].IsEsnapClone {
+		t.Fatalf("after an abandoned unload: %+v", lv)
+	}
+	dirty("s/b")
+	if lv := reload(true); lv["b"].IsEsnapClone {
+		t.Fatalf("after a clean unload: %+v", lv)
+	}
+	// Detached and clean: a call writes nothing, so a failing write is no
+	// answer of it.
+	if err := f.FailStoreWrites("s", 1); err != nil {
+		t.Fatal(err)
+	}
+	lvRun(t, c, []lvCase{{"clean", md, map[string]any{"name": "s/b"}, 0, ""}})
+	if err := f.WriteClusters("s/b", 3); tgt.ErrnoOf(err) != syscall.EIO {
+		t.Fatalf("the armed write: %v", err)
+	}
+}
+
+// ClusterReads: a cluster the lvol maps reads its own data, one its external
+// snapshot covers or an ancestor snapshot maps reads the parent's, any other
+// zeros; after the detach a cluster the lvol does not map reads zeros.
+func TestLvolClusterReads(t *testing.T) {
+	f, c := lvFake(t, 64*lvMiB)
+	ctx := context.Background()
+	lvAio(t, f, c, "src", 8*lvMiB, 4096)
+	lvMkStore(t, c, "dk", "s", tgt.BdevLvolCreateLvstoreParams{})
+	if _, err := c.BdevLvolCloneBdev(ctx, tgt.BdevLvolCloneBdevParams{Bdev: "src", LvsName: "s",
+		CloneName: "e"}); err != nil {
+		t.Fatal(err)
+	}
+	lvMk(t, c, "s", "base", 4, true)
+	if err := f.WriteClusters("s/base", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.BdevLvolSnapshot(ctx, "s/base", "snap"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteClusters("s/e", 0); err != nil {
+		t.Fatal(err)
+	}
+	reads := func(name string, want ...string) {
+		t.Helper()
+		for k, w := range want {
+			got, err := f.ClusterReads(name, uint64(k))
+			if err != nil || got != w {
+				t.Errorf("%s cluster %d: %q %v, want %q", name, k, got, err, w)
+			}
+		}
+	}
+	reads("s/e", ClusterOwn, ClusterParent, ClusterParent)
+	reads("s/base", ClusterZeros, ClusterParent, ClusterZeros)
+	if err := c.BdevLvolDetachParentBdev(ctx, tgt.BdevLvolDetachParentBdevParams{Name: "s/e"}); err != nil {
+		t.Fatal(err)
+	}
+	reads("s/e", ClusterOwn, ClusterZeros, ClusterZeros)
+	if _, err := f.ClusterReads("s/e", 8); tgt.ErrnoOf(err) != syscall.EINVAL {
+		t.Errorf("past the end: %v", err)
+	}
+	if _, err := f.ClusterReads("s/x", 0); tgt.ErrnoOf(err) != syscall.ENODEV {
+		t.Errorf("no such lvol: %v", err)
+	}
 }
 
 // TestLvolEsnapSourceRemovalWaitsForItsClone removes an external snapshot's
@@ -1746,6 +1882,58 @@ func TestLvolDeletedLvolLeavesItsContent(t *testing.T) {
 	}
 }
 
+// TestLvolStoreCreateCutShort plants what a store's create cut short before
+// its last write leaves (no super blob uuid, no name) on a disk, across a
+// restart: every load answers EILSEQ, lists no store and leaves the disk
+// unclaimed and the image as it was; a create over it succeeds, and that
+// store loads again after an unload. The lever on a bdev that is not there
+// answers ENODEV.
+func TestLvolStoreCreateCutShort(t *testing.T) {
+	f, c := startFake(t, Options{Role: RoleDN})
+	ctx := context.Background()
+	disk := f.Media().AddFile("/dk", 64*lvMiB, 4096)
+	aio := func() {
+		t.Helper()
+		if _, err := c.BdevAioCreate(ctx, tgt.BdevAioCreateParams{Name: "dk", Filename: "/dk"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aio()
+	if err := f.PlantCutShortStore("nosuch"); !tgt.IsErrno(err, syscall.ENODEV) {
+		t.Fatalf("the lever on no bdev: %v", err)
+	}
+	if err := f.PlantCutShortStore("dk"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	aio()
+	m := tgt.MethodBdevLvolLoadLvstore
+	lvRun(t, c, []lvCase{
+		{"cut short", m, map[string]any{"bdev_name": "dk"}, lvErrnoCode(syscall.EILSEQ), ""},
+		{"cut short again", m, map[string]any{"bdev_name": "dk"}, lvErrnoCode(syscall.EILSEQ), ""},
+	})
+	if all, err := c.BdevLvolGetLvstores(ctx, tgt.LvstoreRef{}); err != nil || len(all) != 0 {
+		t.Fatalf("stores after a refused load: %+v %v", all, err)
+	}
+	if b := getBdev(t, c, "dk"); b == nil || b.Claimed {
+		t.Fatalf("the disk after a refused load: %+v", b)
+	}
+	if st, ok := f.StoreOn(disk.Medium()); !ok || st.Name != "" || st.UUID != "" || st.Clean {
+		t.Fatalf("the image after a refused load: %+v %v", st, ok)
+	}
+	u := lvMkStore(t, c, "dk", "s", tgt.BdevLvolCreateLvstoreParams{ClearMethod: tgt.ClearMethodNone})
+	lvMk(t, c, "s", "thin", 4, true)
+	if err := c.BdevLvolUnloadLvstore(ctx, tgt.BdevLvolUnloadLvstoreParams{LvsName: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.BdevLvolLoadLvstore(ctx, tgt.BdevLvolLoadLvstoreParams{BdevName: "dk"}, 0)
+	if err != nil || r.UUID != u || r.Name != "s" || r.LvolsFound != 1 {
+		t.Fatalf("the store made over it: %+v %v", r, err)
+	}
+}
+
 // TestLvolStorePersistsThroughItsStack makes a DN's store on an adapter
 // over a disk and a store on an lvol of it, as a CN's store on its legs:
 // both outlive a crash, and load again over the same stack.
@@ -1950,5 +2138,571 @@ func TestLvBitsRanges(t *testing.T) {
 	b.resize(300)
 	if b.get(199) || b.count() != 5 {
 		t.Fatal("bits kept past a shrink")
+	}
+}
+
+// lvHydrateAsync sends a hydrate of [start, start+n) of lvol name on a
+// client of its own and answers the channel its answer comes on.
+func lvHydrateAsync(t *testing.T, f *Fake, name string, start, n uint64) <-chan error {
+	t.Helper()
+	c := tgt.New(f.Socket(), tgt.Options{Timeout: 10 * time.Second})
+	t.Cleanup(func() { c.Close() })
+	out := make(chan error, 1)
+	go func() {
+		h, err := c.BdevLvolHydrate(context.Background(), tgt.BdevLvolHydrateParams{Name: name,
+			StartCluster: start, NumClusters: n}, 0)
+		if err == nil && h.UnallocatedClusters != 0 {
+			err = fmt.Errorf("unallocated clusters %d", h.UnallocatedClusters)
+		}
+		out <- err
+	}()
+	return out
+}
+
+// lvBusyNow fails the test unless lvol name of store lvs is busy: the reading
+// of its allocated clusters and its store's unload answer EBUSY, its delete
+// EBUSY as -32603 text.
+func lvBusyNow(t *testing.T, c *tgt.Client, lvs, name string) {
+	t.Helper()
+	lvRun(t, c, []lvCase{
+		{"allocated clusters", tgt.MethodBdevLvolGetAllocatedClusters, map[string]any{"name": name},
+			lvErrnoCode(syscall.EBUSY), ""},
+		{"delete", tgt.MethodBdevLvolDelete, map[string]any{"name": name}, codeInternalError,
+			strerror(syscall.EBUSY)},
+		{"unload", tgt.MethodBdevLvolUnloadLvstore, map[string]any{"lvs_name": lvs},
+			lvErrnoCode(syscall.EBUSY), ""},
+	})
+}
+
+// A hydrate that a fault holds or delays runs in dnv_tgt from its receipt:
+// its lvol is busy (lvBusyNow) until the call is applied, and free once it
+// was. The busy mark of SetLvolBusy is its own: a held call that ends
+// leaves it.
+func TestLvolHydrateInFlightIsBusy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ft    Fault
+		lever bool
+	}{
+		{"held", Fault{Hold: NewHold()}, false},
+		{"delayed", Fault{Delay: time.Second}, false},
+		{"held beside the lever", Fault{Hold: NewHold()}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c := lvFake(t, 64*lvMiB)
+			ctx := context.Background()
+			lvAio(t, f, c, "src", 8*lvMiB, 4096)
+			lvMkStore(t, c, "dk", "s", tgt.BdevLvolCreateLvstoreParams{})
+			if _, err := c.BdevLvolCloneBdev(ctx, tgt.BdevLvolCloneBdevParams{Bdev: "src",
+				LvsName: "s", CloneName: "e"}); err != nil {
+				t.Fatal(err)
+			}
+			ft := tc.ft
+			ft.Method, ft.Times = tgt.MethodBdevLvolHydrate, 1
+			f.AddFault(ft)
+			if ft.Hold != nil {
+				t.Cleanup(ft.Hold.Release)
+			}
+			done := lvHydrateAsync(t, f, "s/e", 0, 2)
+			if ft.Hold != nil {
+				<-ft.Hold.Reached()
+			} else {
+				for len(lvCallsOf(f, tgt.MethodBdevLvolHydrate)) == 0 {
+					time.Sleep(time.Millisecond)
+				}
+			}
+			if tc.lever {
+				if err := f.SetLvolBusy("s/e", true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lvBusyNow(t, c, "s", "s/e")
+			if ft.Hold != nil {
+				ft.Hold.Release()
+			}
+			if tc.lever {
+				// The lever's mark refuses the held call once it applies.
+				if err := <-done; tgt.ErrnoOf(err) != syscall.EBUSY {
+					t.Fatalf("hydrate under the lever: %v", err)
+				}
+				lvBusyNow(t, c, "s", "s/e")
+				if err := f.SetLvolBusy("s/e", false); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if a := lvAllocated(t, c, "s/e"); a.AllocatedClusters != 2 {
+				t.Fatalf("%+v", a)
+			}
+		})
+	}
+}
+
+// lvEventually waits, for at most bound, until cond holds.
+func lvEventually(t *testing.T, what string, bound time.Duration, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(bound); !cond(); time.Sleep(time.Millisecond) {
+		if !time.Now().Before(end) {
+			t.Fatalf("%s: not within %v", what, bound)
+		}
+	}
+}
+
+// lvWaitBusy waits, for at most bound, until a call runs on lvol name: the
+// lvol is busy, as a call that the fake received may not be yet.
+func lvWaitBusy(t *testing.T, f *Fake, name string, bound time.Duration) {
+	t.Helper()
+	lvEventually(t, name+" busy", bound, func() bool {
+		f.w.mu.Lock()
+		defer f.w.mu.Unlock()
+		l := f.lvolByName(name)
+		return l != nil && l.busy()
+	})
+}
+
+// lvSlowClone is a fake of 64 MiB with a store s on dk and an esnap clone
+// s/e over src-slow (lvSlowCloneOn).
+func lvSlowClone(t *testing.T, lat time.Duration) (*Fake, *tgt.Client) {
+	t.Helper()
+	f, c := lvFake(t, 64*lvMiB)
+	lvSlowCloneOn(t, f, c, lat, "dk", tgt.BdevLvolCreateLvstoreParams{})
+	return f, c
+}
+
+// lvSlowCloneOn makes src-slow, a delay bdev whose reads of the 8 MiB aio
+// bdev src take lat, a store s on bdev base with p's settings, and an esnap
+// clone s/e over src-slow.
+func lvSlowCloneOn(t *testing.T, f *Fake, c *tgt.Client, lat time.Duration, base string,
+	p tgt.BdevLvolCreateLvstoreParams) {
+	t.Helper()
+	ctx := context.Background()
+	lvAio(t, f, c, "src", 8*lvMiB, 4096)
+	if _, err := c.BdevDelayCreate(ctx, tgt.BdevDelayCreateParams{Name: "src-slow",
+		BaseBdevName: "src", AvgReadLatency: uint64(lat / time.Microsecond),
+		P99ReadLatency: uint64(lat / time.Microsecond)}); err != nil {
+		t.Fatal(err)
+	}
+	lvMkStore(t, c, base, "s", p)
+	if _, err := c.BdevLvolCloneBdev(ctx, tgt.BdevLvolCloneBdevParams{Bdev: "src-slow",
+		LvsName: "s", CloneName: "e"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// lvCopyState reads, in one hold of the fake's lock, whether lvol name is
+// busy, and its store's free clusters and metadata pages in use.
+func lvCopyState(t *testing.T, f *Fake, name string) (busy bool, free, mdUsed uint64) {
+	t.Helper()
+	f.w.mu.Lock()
+	defer f.w.mu.Unlock()
+	l := f.lvolByName(name)
+	if l == nil {
+		t.Fatalf("no lvol %s", name)
+	}
+	return l.busy(), l.s.img.freeClusters(), l.s.img.usedMdPages()
+}
+
+// lvSourceReads is the number of reads bdev completed.
+func lvSourceReads(t *testing.T, c *tgt.Client, bdev string) uint64 {
+	t.Helper()
+	st, err := c.BdevGetIostat(context.Background(), bdev)
+	if err != nil || len(st.Bdevs) != 1 {
+		t.Fatalf("%+v %v", st, err)
+	}
+	return st.Bdevs[0].NumReadOps
+}
+
+// lvCallsOf are the calls of method the fake received.
+func lvCallsOf(f *Fake, method string) []Call {
+	var out []Call
+	for _, cl := range f.Calls() {
+		if cl.Method == method {
+			out = append(out, cl)
+		}
+	}
+	return out
+}
+
+// A hydrate whose external snapshot reads at once counts one read on the
+// snapshot's bdev per cluster it copies from it: none for a range with
+// nothing to copy, and none for a cluster an ancestor snapshot of the store
+// maps, although the chain ends in the external snapshot.
+func TestLvolHydrateCountsTheSourcesReads(t *testing.T) {
+	f, c := lvFake(t, 64*lvMiB)
+	ctx := context.Background()
+	lvAio(t, f, c, "src", 8*lvMiB, 4096)
+	lvMkStore(t, c, "dk", "s", tgt.BdevLvolCreateLvstoreParams{})
+	for _, n := range []string{"e", "e2"} {
+		if _, err := c.BdevLvolCloneBdev(ctx, tgt.BdevLvolCloneBdevParams{Bdev: "src",
+			LvsName: "s", CloneName: n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// e2 becomes a clone of snap, which maps cluster 0 and holds the
+	// external snapshot.
+	if err := f.WriteClusters("s/e2", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.BdevLvolSnapshot(ctx, "s/e2", "snap"); err != nil {
+		t.Fatal(err)
+	}
+	hydrate := func(name string, n uint64) {
+		t.Helper()
+		if _, err := c.BdevLvolHydrate(ctx, tgt.BdevLvolHydrateParams{Name: name,
+			NumClusters: n}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, st := range []struct {
+		name  string
+		lvol  string
+		n     uint64
+		reads uint64
+	}{
+		{"before any hydrate", "", 0, 0},
+		{"two clusters copied", "s/e", 2, 2},
+		{"nothing to copy", "s/e", 2, 2},
+		{"one cluster from the ancestor snapshot", "s/e2", 3, 4},
+	} {
+		if st.lvol != "" {
+			hydrate(st.lvol, st.n)
+		}
+		if n := lvSourceReads(t, c, "src"); n != st.reads {
+			t.Fatalf("%s: %d reads of src, want %d", st.name, n, st.reads)
+		}
+	}
+	if a := lvAllocated(t, c, "s/e2"); a.AllocatedClusters != 3 {
+		t.Fatalf("%+v", a)
+	}
+}
+
+// A hydrate whose external snapshot reads through a delay bdev lasts the
+// delay's read latency per cluster it copies, its lvol busy meanwhile; each
+// cluster copied counts one read on every bdev of the snapshot's stack, and
+// a range with nothing to copy answers at once, reading nothing.
+func TestLvolHydrateOverASlowSource(t *testing.T) {
+	const lat = 100 * time.Millisecond
+	f, c := lvSlowClone(t, lat)
+	start := time.Now()
+	done := lvHydrateAsync(t, f, "s/e", 0, 4)
+	lvWaitBusy(t, f, "s/e", 2*lat)
+	lvBusyNow(t, c, "s", "s/e")
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took < 4*lat {
+		t.Fatalf("the hydrate of 4 clusters took %v, want at least %v", took, 4*lat)
+	}
+	if a := lvAllocated(t, c, "s/e"); a.AllocatedClusters != 4 {
+		t.Fatalf("%+v", a)
+	}
+	for _, b := range []string{"src-slow", "src"} {
+		if n := lvSourceReads(t, c, b); n != 4 {
+			t.Errorf("%s: %d reads, want 4", b, n)
+		}
+	}
+	start = time.Now()
+	if err := <-lvHydrateAsync(t, f, "s/e", 0, 4); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took >= lat {
+		t.Errorf("a hydrate with nothing to copy took %v", took)
+	}
+	if n := lvSourceReads(t, c, "src-slow"); n != 4 {
+		t.Errorf("%d reads after a hydrate with nothing to copy, want 4", n)
+	}
+}
+
+// A write that maps a cluster while a slow hydrate runs keeps its mapping,
+// and the store's clusters in use stay the lvol's mapped ones, as the
+// fork's walk and its conditional insert keep them. A cluster that the
+// write maps before the walk reaches it gets no copy: no read and no
+// latency. One that it maps while that cluster's copy runs still costs the
+// copy's read, and the copy maps nothing.
+func TestLvolHydrateOverASlowSourceBesideAWrite(t *testing.T) {
+	const lat = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name string
+		// n is the range's length from cluster 0; clusters are the ones
+		// written while the copy of cluster 1 runs.
+		n        uint64
+		clusters []uint64
+		// reads are the source's reads the hydrate counts; least is the
+		// least it lasts, most (when not 0) a bound well above the most.
+		reads       uint64
+		least, most time.Duration
+	}{
+		{"before the walk reaches the cluster", 4, []uint64{2}, 3, 3 * lat, 0},
+		{"while the cluster's copy runs", 4, []uint64{1}, 4, 4 * lat, 0},
+		// Clusters 0, 1 and 7 are copied, 2 to 6 passed at once: about
+		// 3 latencies, where a wait per cluster would take 8.
+		{"before the walk reaches five clusters", 8, []uint64{2, 3, 4, 5, 6}, 3, 3 * lat, 5 * lat},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c := lvSlowClone(t, lat)
+			free := lvStore(t, c, "s").FreeClusters
+			start := time.Now()
+			done := lvHydrateAsync(t, f, "s/e", 0, tc.n)
+			// The walk reaches cluster 1 as the copy of cluster 0 ends,
+			// which counts the first read.
+			lvEventually(t, "the copy of cluster 0", 4*lat, func() bool {
+				return lvSourceReads(t, c, "src-slow") > 0
+			})
+			if err := f.WriteClusters("s/e", tc.clusters...); err != nil {
+				t.Fatal(err)
+			}
+			if n := lvSourceReads(t, c, "src-slow"); n != 1 {
+				t.Fatalf("%d reads once the write landed: it came after the copy of cluster 1", n)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			took := time.Since(start)
+			if took < tc.least {
+				t.Errorf("the hydrate took %v, want at least %v", took, tc.least)
+			}
+			if tc.most != 0 && took >= tc.most {
+				t.Errorf("the hydrate took %v, want less than %v: a cluster written "+
+					"before the walk reached it waited", took, tc.most)
+			}
+			a := lvAllocated(t, c, "s/e")
+			if a.AllocatedClusters != tc.n {
+				t.Fatalf("%+v", a)
+			}
+			if used := free - lvStore(t, c, "s").FreeClusters; used != a.AllocatedClusters {
+				t.Errorf("the store uses %d clusters, the lvol maps %d", used, a.AllocatedClusters)
+			}
+			for _, b := range []string{"src-slow", "src"} {
+				if n := lvSourceReads(t, c, b); n != tc.reads {
+					t.Errorf("%s: %d reads, want %d", b, n, tc.reads)
+				}
+			}
+		})
+	}
+}
+
+// A slow hydrate of a clone whose chain ends in the external snapshot
+// copies a cluster that an ancestor snapshot maps as soon as its walk
+// reaches it, as the fork reads that cluster from the store's own base,
+// past the delay bdev: only the copies from the external snapshot last its
+// latency and count its reads.
+func TestLvolHydrateOverASlowSourceThroughASnapshot(t *testing.T) {
+	const lat = 200 * time.Millisecond
+	f, c := lvSlowClone(t, lat)
+	// s/e becomes a clone of snap, which maps clusters 1 to 6 and holds
+	// the external snapshot.
+	if err := f.WriteClusters("s/e", 1, 2, 3, 4, 5, 6); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.BdevLvolSnapshot(context.Background(), "s/e", "snap"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range uint64(8) {
+		if got, err := f.ClusterReads("s/e", i); err != nil || got != ClusterParent {
+			t.Fatalf("cluster %d reads %q (%v) before the hydrate", i, got, err)
+		}
+	}
+	if n := lvSourceReads(t, c, "src-slow"); n != 0 {
+		t.Fatalf("%d reads before the hydrate", n)
+	}
+	start := time.Now()
+	done := lvHydrateAsync(t, f, "s/e", 0, 8)
+	lvEventually(t, "the copy of cluster 0", 4*lat, func() bool {
+		got, err := f.ClusterReads("s/e", 0)
+		return err == nil && got == ClusterOwn
+	})
+	for i := uint64(1); i <= 6; i++ {
+		if got, err := f.ClusterReads("s/e", i); err != nil || got != ClusterOwn {
+			t.Fatalf("cluster %d reads %q (%v) once cluster 0 is copied: its copy waited", i, got, err)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// Clusters 0 and 7 are copied from the external snapshot: about 2
+	// latencies, where a wait per cluster would take 8.
+	took := time.Since(start)
+	if took < 2*lat {
+		t.Errorf("the hydrate took %v, want at least %v", took, 2*lat)
+	}
+	if took >= 5*lat {
+		t.Errorf("the hydrate took %v, want less than %v: a copy from the snapshot waited", took, 5*lat)
+	}
+	if a := lvAllocated(t, c, "s/e"); a.AllocatedClusters != 8 {
+		t.Fatalf("%+v", a)
+	}
+	for _, b := range []string{"src-slow", "src"} {
+		if n := lvSourceReads(t, c, b); n != 2 {
+			t.Errorf("%s: %d reads, want 2", b, n)
+		}
+	}
+}
+
+// A slow hydrate's copy takes its store cluster, and the metadata page of
+// its extent page, before it reads, as the fork's does: both are in use
+// while the copy runs. A copy that finds no free cluster fails the call
+// with ENOSPC there, with no read, and the clusters copied before stay; a
+// copy whose read fails gives its cluster and its page back.
+func TestLvolHydrateOverASlowSourceTakesItsClusterFirst(t *testing.T) {
+	const lat = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name string
+		// full leaves the store one free cluster; failRead fails the
+		// external snapshot's first read.
+		full, failRead bool
+		errno          syscall.Errno
+		// reads are the source's reads the hydrate counts, mapped the
+		// clusters it maps, mdPages the metadata pages they take.
+		reads, mapped, mdPages uint64
+	}{
+		{"into a store with one free cluster", true, false, syscall.ENOSPC, 1, 1, 1},
+		{"with a read that fails", false, true, syscall.EIO, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c := lvSlowClone(t, lat)
+			if tc.full {
+				if _, err := c.BdevLvolCreate(context.Background(), tgt.BdevLvolCreateParams{
+					LvolName: "fill", SizeInMib: lvStore(t, c, "s").FreeClusters - 1,
+					LvsName: "s"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.failRead {
+				if err := f.FailBdevReads("src-slow", 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st := lvStore(t, c, "s")
+			free, md := st.FreeClusters, st.UsedMdPages
+			if tc.full && free != 1 {
+				t.Fatalf("%d free clusters, want 1", free)
+			}
+			done := lvHydrateAsync(t, f, "s/e", 0, 4)
+			lvWaitBusy(t, f, "s/e", 2*lat)
+			// The call ends in the hold of the lock in which the copy of
+			// cluster 0 ends, whether its read fails or the next copy finds
+			// no free cluster: the lvol still busy, that copy still runs.
+			busy, freeNow, mdNow := lvCopyState(t, f, "s/e")
+			if !busy {
+				t.Fatal("the copy of cluster 0 had ended when the store was read")
+			}
+			if inUse := free - freeNow; inUse != 1 {
+				t.Errorf("%d clusters in use while the copy of cluster 0 runs, want 1", inUse)
+			}
+			if held := int64(mdNow) - int64(md); held != 1 {
+				t.Errorf("%d metadata pages in use while the copy of cluster 0 runs, want 1", held)
+			}
+			if err := <-done; tgt.ErrnoOf(err) != tc.errno {
+				t.Fatalf("hydrate: %v, want %v", err, tc.errno)
+			}
+			if a := lvAllocated(t, c, "s/e"); a.AllocatedClusters != tc.mapped {
+				t.Fatalf("%+v", a)
+			}
+			st = lvStore(t, c, "s")
+			if used := free - st.FreeClusters; used != tc.mapped {
+				t.Errorf("the store uses %d clusters, the lvol maps %d", used, tc.mapped)
+			}
+			if used := int64(st.UsedMdPages) - int64(md); used != int64(tc.mdPages) {
+				t.Errorf("the store uses %d metadata pages more, want %d", used, tc.mdPages)
+			}
+			for _, b := range []string{"src-slow", "src"} {
+				if n := lvSourceReads(t, c, b); n != tc.reads {
+					t.Errorf("%s: %d reads, want %d", b, n, tc.reads)
+				}
+			}
+		})
+	}
+}
+
+// A write that needs the store's last metadata page while a slow hydrate's
+// copy runs fails with ENOSPC: the copy took that page with its store
+// cluster, as the fork's bs_allocate_cluster claims it, and the hydrate
+// maps every cluster of its range.
+func TestLvolHydrateOverASlowSourceTakesItsMetadataPageFirst(t *testing.T) {
+	const lat = 200 * time.Millisecond
+	f, c := lvFake(t, 64*lvMiB)
+	// 4 metadata pages: the super blob's, s/e's, t's and one left.
+	lvSlowCloneOn(t, f, c, lat, "dk", tgt.BdevLvolCreateLvstoreParams{NumMdPagesPerClusterRatio: 7})
+	lvMk(t, c, "s", "t", 4, true)
+	st := lvStore(t, c, "s")
+	if left := st.TotalMdPages - st.UsedMdPages; left != 1 {
+		t.Fatalf("%d metadata pages left, want 1", left)
+	}
+	done := lvHydrateAsync(t, f, "s/e", 0, 4)
+	lvWaitBusy(t, f, "s/e", 2*lat)
+	werr := f.WriteClusters("s/t", 0)
+	// A copy's read counts as the copy ends: no read yet, the write came
+	// while the copy of cluster 0 ran.
+	if n := lvSourceReads(t, c, "src-slow"); n != 0 {
+		t.Fatalf("%d reads once the write landed: it came after the copy of cluster 0", n)
+	}
+	if tgt.ErrnoOf(werr) != syscall.ENOSPC {
+		t.Errorf("the write: %v, want ENOSPC", werr)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("hydrate: %v", err)
+	}
+	if a := lvAllocated(t, c, "s/e"); a.AllocatedClusters != 4 {
+		t.Errorf("s/e: %+v", a)
+	}
+	if a := lvAllocated(t, c, "s/t"); a.AllocatedClusters != 0 {
+		t.Errorf("s/t: %+v", a)
+	}
+	got := lvStore(t, c, "s")
+	if used := st.FreeClusters - got.FreeClusters; used != 4 || got.UsedMdPages != got.TotalMdPages {
+		t.Errorf("the store uses %d clusters more (want 4) and %d of %d metadata pages", used,
+			got.UsedMdPages, got.TotalMdPages)
+	}
+	for _, b := range []string{"src-slow", "src"} {
+		if n := lvSourceReads(t, c, b); n != 4 {
+			t.Errorf("%s: %d reads, want 4", b, n)
+		}
+	}
+}
+
+// A slow hydrate whose store goes while a copy runs (its base removed)
+// fails with EIO and leaves the store's content to its next load: the
+// store loaded again counts the clusters and the metadata pages its blobs
+// map, also once a write took the cluster that the copy held.
+func TestLvolHydrateOverASlowSourceWhoseStoreGoes(t *testing.T) {
+	// The copy would end long after the store is loaded again.
+	const lat = time.Second
+	f, c := lvFake(t, 64*lvMiB)
+	ctx := context.Background()
+	if err := c.Call(ctx, tgt.MethodBdevErrorCreate, map[string]any{"base_name": "dk"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	lvSlowCloneOn(t, f, c, lat, "EE_dk", tgt.BdevLvolCreateLvstoreParams{})
+	st := lvStore(t, c, "s")
+	done := lvHydrateAsync(t, f, "s/e", 0, 4)
+	lvWaitBusy(t, f, "s/e", 2*lat)
+	if err := c.BdevErrorDelete(ctx, "EE_dk"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.BdevLvolLoadLvstore(ctx, tgt.BdevLvolLoadLvstoreParams{BdevName: "dk"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	// The lowest free cluster: the one the copy held.
+	if err := f.WriteClusters("s/e", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; tgt.ErrnoOf(err) != syscall.EIO {
+		t.Fatalf("hydrate: %v, want EIO", err)
+	}
+	got := lvStore(t, c, "s")
+	if used := int64(st.FreeClusters) - int64(got.FreeClusters); used != 1 {
+		t.Errorf("the store uses %d clusters more, want 1", used)
+	}
+	if used := int64(got.UsedMdPages) - int64(st.UsedMdPages); used != 1 {
+		t.Errorf("the store uses %d metadata pages more, want 1", used)
+	}
+	if a := lvAllocated(t, c, "s/e"); a.AllocatedClusters != 1 {
+		t.Errorf("%+v", a)
+	}
+	if n := lvSourceReads(t, c, "src-slow"); n != 0 {
+		t.Errorf("%d reads of src-slow, want 0", n)
 	}
 }

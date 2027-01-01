@@ -42,17 +42,21 @@ class Roles(unittest.TestCase):
         y = self.r.add_leg(self.p, self.d0, 'dn4', replaces=self.d0.legs[2], hold=True)
         self.r.report(self.p, 'leg', lg.id, uuid='u-1', state='out')
         self.r.confirm_forced_start(self.p, self.md, [self.md.legs[1]])
+        self.assertEqual(self.md.forced_term, 0)
+        self.r.report(self.p, 'forced_term', self.md.id, term=self.p.term)
         r2 = model.Record.load(self.path)
         self.assertEqual(r2.to_dict(), self.r.to_dict())
         y2 = r2.leg(r2.pool('p1'), y.id)
         self.assertEqual((y2.role, y2.replaces, y2.hold), ('joining', self.d0.legs[2].id, True))
         self.assertEqual(r2.group(r2.pool('p1'), self.md.id).force['legs'], [self.md.legs[1].id])
+        self.assertEqual(r2.group(r2.pool('p1'), self.md.id).forced_term, self.p.term)
 
     def test_old_record_without_the_fields_loads(self):
         d = self.r.to_dict()
         for g in d['pools'][0]['slices'][0]['data_groups'] + [d['pools'][0]['slices'][0]
                                                               ['md_group']]:
             g.pop('force', None)
+            g.pop('forced_term', None)
             for lg in g['legs']:
                 for k in ('role', 'replaces', 'hold', 'uuid'):
                     lg.pop(k, None)
@@ -60,6 +64,7 @@ class Roles(unittest.TestCase):
         self.assertEqual({lg.role for _s, g in [(None, p.slices[0].md_group)]
                           for lg in g.legs}, {'member'})
         self.assertIsNone(p.slices[0].md_group.force)
+        self.assertEqual(p.slices[0].md_group.forced_term, 0)
 
     def test_add_leg_joining(self):
         r, p = self.r, self.p
@@ -151,6 +156,19 @@ class Roles(unittest.TestCase):
         self.assertIsNotNone(self.d0.force)
         r.report(p.id, 'forced', self.d0.id, term=p.term)
         self.assertIsNone(self.d0.force)
+        self.assertEqual(self.d0.forced_term, 0)    # the mark's drop raises no term
+
+    def test_forced_term(self):
+        """The group's forced term: raised by the report 'forced_term', never lowered, one
+        revision per raise."""
+        r, p = self.r, self.p
+        rev = p.revision
+        r.report(p.id, 'forced_term', self.d0.id, term=5)
+        self.assertEqual((self.d0.forced_term, p.revision), (5, rev + 1))
+        r.report(p.id, 'forced_term', self.d0.id, term=5)
+        r.report(p.id, 'forced_term', self.d0.id, term=3)
+        self.assertEqual((self.d0.forced_term, p.revision), (5, rev + 1))
+        self.assertEqual(self.md.forced_term, 0)
 
     def test_confirm_lineage_wipe(self):
         """A lineage confirmation names each leg with the forced-start record the person saw; it

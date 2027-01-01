@@ -1338,9 +1338,11 @@ func TestNodeSizeBoundaries(t *testing.T) {
 // architecture.md, Storage pools, on a cluster with no node at all, so both
 // are judged before the scans: an init_ext_cnt whose bytes at the cluster's
 // extent size pass uint64 is INVALID_ARGUMENT, and so is one whose bytes fit
-// but whose slice geometry (the metadata of max_data_groups such groups)
-// does not; the largest init_ext_cnt whose geometry model.SliceGeometryOf
-// computes goes on to the scan, which finds no node (RESOURCE_EXHAUSTED).
+// but whose slice geometry does not: max_data_groups such groups are more
+// clusters than a store counts (common.CheckStoreClusters), which is judged
+// before any sum of them; the largest init_ext_cnt whose geometry
+// model.SliceGeometryOf computes goes on to the scan, which finds no node
+// (RESOURCE_EXHAUSTED).
 func TestCreateStoragePoolOverflowBeforeTheScan(t *testing.T) {
 	env := sptNewEnv(t, 0, 0, 0)
 	most := uint64(math.MaxUint64) / sptExtSize
@@ -1350,7 +1352,7 @@ func TestCreateStoragePoolOverflowBeforeTheScan(t *testing.T) {
 	bndWantMsg(t, err, codes.InvalidArgument, "overflows", "one past uint64")
 	req.InitExtCnt = most
 	_, err = env.srv.CreateStoragePool(env.ctx, req)
-	bndWantMsg(t, err, codes.InvalidArgument, "overflow",
+	bndWantMsg(t, err, codes.InvalidArgument, "above the store's limit",
 		"bytes that fit, a geometry that does not")
 	// The largest count the geometry takes, by bisection: lo fits, hi not.
 	bdev := env.cc.GetBdevConf()
@@ -1366,9 +1368,10 @@ func TestCreateStoragePoolOverflowBeforeTheScan(t *testing.T) {
 	req.InitExtCnt = lo
 	_, err = env.srv.CreateStoragePool(env.ctx, req)
 	wantCode(t, err, codes.ResourceExhausted, "the largest that fits")
-	if strings.Contains(status.Convert(err).Message(), "overflow") {
-		t.Errorf("the largest init_ext_cnt that fits was refused as an " +
-			"overflow")
+	if msg := status.Convert(err).Message(); strings.Contains(msg,
+		"overflow") || strings.Contains(msg, "store's limit") {
+		t.Errorf("the largest init_ext_cnt that fits was refused as an "+
+			"overflow: %s", msg)
 	}
 }
 

@@ -511,12 +511,17 @@ func SetGrpOperatorInCharge(
 //
 // It takes a pool at any level that is not being deleted
 // (loadSpConfAnyLevel), and a repair whose group its slice still holds and
-// names it. The repair must have exactly one bad leg, in the group's
-// leg_list with one side, and one new leg. Any stage but STARTED is refused
-// with the stage. The caller has read the replace whole from the primary's
-// latest report (CntlrInfo.RepairInfo.whole: the new leg healthy and the bad
-// leg gone from the mirror), which no transaction sees: the gateway and the
-// sp worker finish only then.
+// names it. The stored repair's rep_id must be repId, the one its caller
+// read, or the finish is refused with "repair id changed", ahead of the
+// stage: the caller's proof is of that record, and a repair cancelled and
+// made again under the name since is another. The repair must have exactly
+// one bad leg, in the group's leg_list with one side, and one new leg. Any
+// stage but STARTED is refused with the stage. The caller has read the
+// replace whole from the primary's latest report
+// (CntlrInfo.RepairInfo.whole: the new leg healthy and the bad leg gone
+// from the mirror), keyed by repId, in a report at or past the pool's
+// revision, which no transaction sees: the gateway and the sp worker finish
+// only then.
 //
 // The new leg takes the bad leg's position in leg_list and its leg_idx, and
 // keeps its leg id, its side, its uuid and its err_epoch. The bad leg's side
@@ -539,11 +544,12 @@ func FinishRepair(
 	spName string,
 	expectRev uint64,
 	repName string,
+	repId uint64,
 	cc *pb.ClusterConf,
 ) (uint64, error) {
-	repId := uint64(0)
+	done := uint64(0)
 	err := cli.RunSTM(ctx, func(s etcdutil.STM) error {
-		repId = 0
+		done = 0
 		if err := ValidateClusterConf(cc); err != nil {
 			return fail(opFinishRepair, err.Error())
 		}
@@ -559,6 +565,9 @@ func FinishRepair(
 		rep, err := loadRepair(s, opFinishRepair, cid, conf, repName)
 		if err != nil {
 			return err
+		}
+		if rep.GetRepId() != repId {
+			return fail(opFinishRepair, "repair id changed")
 		}
 		if rep.GetRepStage() != pb.RepStage_REP_STAGE_STARTED {
 			return fail(opFinishRepair, stageReason(rep))
@@ -587,13 +596,13 @@ func FinishRepair(
 		s.Del(RepairKey(cid, spId, repName))
 		conf.RepairNameList = removeName(conf.GetRepairNameList(), repName)
 		s.Put(SpConfKey(cid, spName), conf)
-		repId = rep.GetRepId()
+		done = rep.GetRepId()
 		return BumpSpRev(s, opFinishRepair, shard, cid, spId)
 	})
 	if err != nil {
 		return 0, err
 	}
-	return repId, nil
+	return done, nil
 }
 
 // replaceLegIn is the finish of a repair or a migration of grp, in the
@@ -879,9 +888,11 @@ func RepairWaitReason(info *pb.CntlrInfo, rep *pb.Repair) string {
 // verdict says the new leg holds a slot of the mirror; CREATED or STARTED
 // moves to ABORTED once a report answering a request that carries the abort
 // flag shows the running mirror holding the new leg in no slot, which needs
-// the stored flag set (SetRepairAbort): the primary drops the new leg only
-// for a repair whose flag its request carried, and the flag is never
-// cleared. repId is the rep_id the verdict named, and a repair that carries
+// the stored flag set (SetRepairAbort): a verdict of no slot alone cannot
+// tell a new leg the primary has not added yet, or adds again, from one
+// taken out for good, while the primary takes out the new leg of a request
+// that carries the flag and adds it no more, and the flag is never cleared.
+// repId is the rep_id the verdict named, and a repair that carries
 // another one — finished or cancelled since, and created again under the
 // name — is refused, as is any other move, so a verdict moves only the
 // repair it answers and only once.

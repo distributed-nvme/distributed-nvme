@@ -1,6 +1,9 @@
 package main
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
@@ -26,12 +29,16 @@ func newCnCmd() *cobra.Command {
 	return cmd
 }
 
-// addCnFlags adds the cn role's own flags (cnagent.md CN-CM1): --capacity, the
-// socket of the node's CN-role dnv_tgt and, in the dnvtest build, its test
-// hooks' flag (cnTestFlags), so that the agent's own config serves its node
-// check in either build.
+// addCnFlags adds the cn role's own flags (cnagent.md CN-CM1): --capacity,
+// --leg-src-addr, the socket of the node's CN-role dnv_tgt and, in the
+// dnvtest build, its test hooks' flag (cnTestFlags), so that the agent's own
+// config serves its node check in either build.
 func addCnFlags(cmd *cobra.Command) {
 	addCapacityFlag(cmd)
+	cmd.Flags().String("leg-src-addr", "",
+		"the source address of this node's connections to the legs' disk "+
+			"nodes and to clone sources: an IPv4 or IPv6 address of this "+
+			"node; empty lets the routing table pick it")
 	cmd.Flags().String("tgt-socket", cnagent.DefaultTgtSocket,
 		"the RPC socket of this node's CN-role dnv_tgt")
 	if cnTestFlags != nil {
@@ -49,8 +56,11 @@ var (
 
 // cnOptionsFromViper resolves the cn role's options (cnagent.md CN-CM2) from
 // the bound flags, with the process's OsClient and a client of the node's
-// dnv_tgt, and refuses options no controller node runs with
-// (cnagent.ValidateOptions).
+// dnv_tgt of cnagent.TgtConns connections, half of them the converges'
+// (cnagent.md CN64), and refuses options no controller node runs with
+// (cnagent.ValidateOptions). The process's own OsClient gets the leg source
+// address as its dial source, so that the agent's dials leave from it too;
+// another OsClient, a test's, is left alone.
 func cnOptionsFromViper(oc common.OsClient) (cnagent.Options, error) {
 	capacity, err := capacityFromViper()
 	if err != nil {
@@ -61,7 +71,9 @@ func cnOptionsFromViper(oc common.OsClient) (cnagent.Options, error) {
 		LocalStore: viper.GetString("local-store"),
 		Capacity:   capacity,
 		TrConf:     trConfFromViper(),
-		Tgt:        tgt.New(viper.GetString("tgt-socket"), tgt.Options{}),
+		Tgt: tgt.New(viper.GetString("tgt-socket"),
+			tgt.Options{Conns: cnagent.TgtConns}),
+		LegSrcAddr: strings.TrimSpace(viper.GetString("leg-src-addr")),
 	}
 	if cnTestHooks != nil {
 		opts.Hooks = cnTestHooks()
@@ -69,6 +81,12 @@ func cnOptionsFromViper(oc common.OsClient) (cnagent.Options, error) {
 	if err := cnagent.ValidateOptions(opts); err != nil {
 		opts.Tgt.Close()
 		return cnagent.Options{}, err
+	}
+	if loc, ok := oc.(*common.LimitedOsClient); ok {
+		if err := loc.SetDialSource(opts.LegSrcAddr); err != nil {
+			opts.Tgt.Close()
+			return cnagent.Options{}, fmt.Errorf("--leg-src-addr: %w", err)
+		}
 	}
 	return opts, nil
 }
@@ -108,6 +126,7 @@ func runCn(cmd *cobra.Command, _ []string) error {
 		viper.GetString("grpc-network"), viper.GetString("grpc-address"),
 		srv.Prepare, srv.Reconcile, srv.Register,
 		// The join of the agent's background work: its reads, its
-		// waiters, responders and hydrators, and its loops.
+		// waiters, responders and hydrators, the fence watch's teardown
+		// tasks, and its loops.
 		srv.WaitBackground)
 }

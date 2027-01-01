@@ -67,6 +67,16 @@ assert_parses() { # <json> <label>
 		die "$2: stdout is not one parseable JSON document: '$1'"
 }
 
+# LOG_EPOCH_JQ defines epoch in jq, the copy, many-pools and soak cases'
+# reading of a log record's `time`: the RFC 3339 time with a fraction (its
+# trailing zeros dropped) and a zone that log/slog's JSON handler writes for
+# every dnv program, as epoch seconds with the fraction, so that the records
+# of the lane's processes, which share its clock, are put in order.
+LOG_EPOCH_JQ='def epoch: capture("^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?<f>\\.[0-9]+)?(?<z>Z|[+-][0-9]{2}:[0-9]{2})$")
+	| ((.d + "Z") | fromdateiso8601) + ((.f // ".0") | ("0" + .) | tonumber)
+	- (if .z == "Z" then 0 else ((.z[1:3] | tonumber) * 3600
+	   + (.z[4:6] | tonumber) * 60) * (if .z[0:1] == "-" then -1 else 1 end) end);'
+
 # e2e_on_exit is the run's exit handler, installed after ls_init. On a
 # failure it takes the diagnostics of e2e_integtest.md, Diagnostics on
 # failure, while every process still runs; then, pass or fail, it hands
@@ -399,6 +409,30 @@ ctl_fail_grep() { # <UPPER_SNAKE code> <substring> <args…>
 ctl_try() { # <args…>
 	ctl_exec "$@"
 	[ "$CTL_RC" = 0 ]
+}
+
+# ctl_migr_finish is `migr finish --name <name>` asked again every second, for
+# at most WAIT_HOST seconds, while the gateway answers "ask again": a finish
+# over a running mirror reads the primary's report (gateway.md, Migrations),
+# and right after the migration became whole the primary may not have applied
+# the revision that wrote it yet. It returns the last call's status and
+# leaves the CTL_* globals to the caller, as ctl_try does; a success is held
+# to what ctl_ok holds it to.
+ctl_migr_finish() { # <name>
+	local deadline=$((SECONDS + WAIT_HOST))
+	while :; do
+		if ctl_try migr finish --name "$1"; then
+			assert_eq "$CTL_ERR" "" "stderr of: dnvctl migr finish --name $1 must be empty"
+			assert_parses "$CTL_OUT" "dnvctl migr finish --name $1"
+			return 0
+		fi
+		case "$CTL_ERR" in
+		*"ask again"*) ;;
+		*) return 1 ;;
+		esac
+		[ "$SECONDS" -lt "$deadline" ] || return 1
+		sleep 1
+	done
 }
 
 # ---------------------------------------------------------------------------
@@ -1752,12 +1786,14 @@ host1_clean() {
 # Every call an agent makes to its dnv_tgt is one JSON record of its log,
 # msg "tgt rpc", with the method and its params (agent/tgt, log.md R6, R9);
 # a call that changes nothing is a read (agent/tgt's IsRead: a method with
-# a "get" word, or dnv_mirror_read_superblock or dnvtest_read_raw). These
-# two read the rest, the mutating calls, out of a log on the lane.
+# a "get" word, or dnv_tgt_probe_bdev, dnv_mirror_read_superblock or
+# dnvtest_read_raw). These two read the rest, the mutating calls, out of a
+# log on the lane.
 
 AGENT_RPC_MUTATIONS='fromjson? | select(.msg == "tgt rpc")
 	| select(((.method // "") | split("_") | index("get")) == null)
-	| select(.method != "dnv_mirror_read_superblock" and .method != "dnvtest_read_raw")'
+	| select(.method != "dnv_tgt_probe_bdev" and .method != "dnv_mirror_read_superblock"
+		and .method != "dnvtest_read_raw")'
 
 # agent_log_lines LOG: the line count of a log on the lane, the mark a
 # later agent_rpcs counts from.
@@ -2526,148 +2562,9 @@ ops_set_level() { # <level, without the SP_LEVEL_ prefix>
 }
 
 # ---------------------------------------------------------------------------
-# dm-clone status, the one number both hydration proofs rest on
-# ---------------------------------------------------------------------------
-#
-# `dmsetup status <dm-clone>` prints
-#
-#   <start> <len> clone <meta block size> <used>/<total> <region size>
-#   <hydrated>/<total> <hydrating> <#feature args> …
-#
-# and the agents put that line into a ResInfo's details, on a line of its own
-# after any text of the row's (architecture.md, Live-state reporting) — the CN
-# for a clone (cloneDmRow and probeCloneDm), the DN
-# for a migration's destination side (migrDstSeen).
-# The gateway and the worker read field 7 of it, counting from <start> as
-# field 1, in HydrationComplete: the gateway refuses
-# both `clone delete` and `migr finish` unless it parses and says done >=
-# total, and the worker latches a clone once it does (dnv-worker.md CLD13).
-# These two helpers read the same field, so a wait that succeeds here is a
-# wait after which those two RPCs cannot answer FAILED_PRECONDITION for the
-# reason this case cares about.
-#
-# awk and not `set --`: the details can be several lines, a row's own text
-# ahead of the status line. The gateway reads them with
-# common.ParseCloneStatus, which skips every line that is no dm line (fewer
-# than three fields, or a first or second field that is not a number) and
-# parses only details holding exactly one dm line, a dm-clone's with at least
-# six arguments, so nine fields; the awk counts and reads the lines by that
-# same rule.
-
-hyd_fraction() { # <raw dmsetup status details> → "<hydrated>/<total>" | none
-	local out
-	out=$(printf '%s\n' "$1" |
-		awk 'NF >= 3 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
-			dm++
-			if ($3 == "clone" && NF >= 9) f = $7
-		}
-		END { if (dm == 1 && f != "") print f }')
-	printf '%s' "${out:-none}"
-}
-
-# hyd_complete is HydrationComplete's own rule, including its two refusals: a
-# value that does not parse and a total of zero are both "not complete",
-# because neither is PROOF that the copy finished.
-hyd_complete() { # <"<hydrated>/<total>">
-	local hyd tot
-	case "$1" in
-	*/*) ;;
-	*) return 1 ;;
-	esac
-	hyd=${1%%/*}
-	tot=${1##*/}
-	case "$hyd$tot" in
-	'' | *[!0-9]*) return 1 ;;
-	esac
-	[ "$tot" -gt 0 ] || return 1
-	[ "$hyd" -ge "$tot" ]
-}
-
-# ---------------------------------------------------------------------------
 # Predicates
 # (the rest of this section is in integtest/e2e/copy.sh)
 # ---------------------------------------------------------------------------
-
-# side_hydrated is the migration's twin of the above, one layer down: the
-# destination SIDE's dm-clone lives on its DN, so the row is InspectSide's
-# migr_dst_info.dm_clone_info (SideInfo.MigrDstInfo) and
-# not a CntlrInfo map. It is exactly what FinishMigration (gateway/migration.go)
-# reads as its own proof — a GetSideInfo of the DESTINATION side, then
-# HydrationComplete on migr_dst_info.dm_clone_info.details — so a
-# `migr finish` issued after this wait cannot be refused for lack of proof.
-#
-# Until the destination has built its dm-clone, which it does only once the
-# cutover has started, the row reports a status other than OK or nothing;
-# every one of them keeps the poll going.
-side_hydrated() { # <side id>
-	local st det frac sig
-	if ! ctl_try sp inspect-side --id "$1"; then
-		return 1
-	fi
-	st=$(jq_of "$CTL_OUT" \
-		'.side_info.migr_dst_info.dm_clone_info.status // "absent"')
-	det=$(jq_of "$CTL_OUT" \
-		'.side_info.migr_dst_info.dm_clone_info.details // ""')
-	frac=$(hyd_fraction "$det")
-	sig="dm_clone=$st hydrated=$frac"
-	if [ "$sig" != "$MIGR_HYD_LAST" ]; then
-		MIGR_HYD_LAST=$sig
-		log "  migration destination side $1: $sig"
-	fi
-	[ "$st" = RES_STATUS_OK ] || return 1
-	hyd_complete "$frac"
-}
-
-# migr_dst_serving is "the migration's destination serves through its
-# dm-clone": the dm-clone is up, which InspectSide reports in the same row
-# side_hydrated reads, migr_dst_info.dm_clone_info — RES_STATUS_OK once every
-# step of the destination holds over a source that serves and the device's
-# status line shows the hydration its conf asks for, RES_STATUS_PROVISIONING
-# while the dn role's gate is closed on the side, its node's metadata area has no
-# room for it or it waits for the cutover, another status otherwise,
-# by one rule on a converge and on the read a Check
-# round answers from alike. After the cutover wait it is the first of the two
-# waits in front of the copy case's leg bitmap read; the second is the
-# primary's own path to
-# the destination reading optimized (architecture.md, Migration;
-# copy_migration says why).
-migr_dst_serving() { # <side id>
-	local st sig
-	if ! ctl_try sp inspect-side --id "$1"; then
-		return 1
-	fi
-	st=$(jq_of "$CTL_OUT" \
-		'.side_info.migr_dst_info.dm_clone_info.status // "absent"')
-	sig="dm_clone=$st"
-	if [ "$sig" != "$MIGR_HYD_LAST" ]; then
-		MIGR_HYD_LAST=$sig
-		log "  migration destination side $1: $sig"
-	fi
-	[ "$st" = RES_STATUS_OK ]
-}
-
-# migr_cutover_started is "the worker has started the migration's cutover"
-# as the gateway's record says it: `migr get` reads cutover_pending false.
-# CreateMigration writes the flag set, and only the worker's cutover clears
-# it (architecture.md, Migrations; dnv-worker.md, RW18). A failed read keeps
-# the poll going and is logged when its message changes, so a NOT_FOUND
-# from a migration that went away shows in the transcript before the wait
-# times out.
-migr_cutover_started() { # <migr name>
-	local pending sig
-	pending=""
-	if ctl_try migr get --name "$1"; then
-		pending=$(jq_of "$CTL_OUT" '.migr.cutover_pending')
-		sig="cutover_pending=$pending"
-	else
-		sig=${CTL_ERR:-"dnvctl exit code $CTL_RC"}
-	fi
-	if [ "$sig" != "$MIGR_HYD_LAST" ]; then
-		MIGR_HYD_LAST=$sig
-		log "  migration $1: $sig"
-	fi
-	[ "$pending" = false ]
-}
 
 # copy_bm_records sets COPY_BM_RECS to the worker's `migration bitmap read`
 # records of migration <migr id>, one compact JSON object per line: the
@@ -3200,9 +3097,10 @@ worker_msg_cnt() { # <msg>
 
 # worker_demotion_unsynced_cnt counts the worker's `sp demotion unsynced`
 # records whose cntlr_ids name <cntlr id>: a fan-out that demoted that cntlr
-# held its sides for the demotion's whole wait, common.DemotionHoldTimeout,
-# because the cntlr never reported it applied (dnv-worker.md RW22). Fatal on
-# a log it cannot read, as worker_failover_cnt is.
+# held its sides for the demotion's whole wait, common.DemotionHoldTimeout
+# in a takeover and common.HandoverReleaseTimeout when its request carried
+# release HOLD, because the cntlr never reported it applied (dnv-worker.md
+# RW22). Fatal on a log it cannot read, as worker_failover_cnt is.
 worker_demotion_unsynced_cnt() { # <cntlr id>
 	local lines n
 	lines=$(ssh_cp "grep -F '\"msg\":\"sp demotion unsynced\"' \
@@ -3362,6 +3260,57 @@ react_leg_alone() { # <i>
 	saddr=$(sp_field "$COPY_GRP0.leg_list[$1].side_list[0].addr_port")
 	hits=$(sp_field "[$SP_SIDE_PATH | select(.addr_port == \"$saddr\")] | length")
 	[ "$hits" = 1 ]
+}
+
+# rep_report_current <cntlr id> is true once the cntlr's latest report is of
+# an observation made at the pool's revision or later: InspectCntlr's
+# applied_revision at or past the pool's SpRev, which `sp get` reads again at
+# every call, so a change of the pool between two polls is seen. The inspect
+# reply is left in CTL_OUT, and the two revisions in REP_REPORT_LAST. Copy
+# step 5 and react step 9 read a repair's verdict through it, and finish the
+# repair with rep_finish_try.
+#
+# WHY THE REVISION. The gateway's FinishRepair refuses a report of a revision
+# below the pool's, naming both (architecture.md, Repair), before it reads the
+# verdict. The stage move to STARTED bumps SpRev, and the primary's agent
+# reports the new revision only once its converge of it ends, so right after
+# the repair reads STARTED its report can still be of the revision before: a
+# finish then meets the revision's refusal, not the verdict's, whether that
+# older report shows the replace whole or not.
+REP_REPORT_LAST=""
+rep_report_current() { # <cntlr id>
+	local pool rev
+	ctl_try sp get || return 1
+	pool=$(jq_of "$CTL_OUT" '.sp_rev.revision')
+	ctl_try cntlr inspect --id "$1" || return 1
+	rev=$(jq_of "$CTL_OUT" '.applied_revision // "0"')
+	REP_REPORT_LAST="applied_revision $rev, the pool's revision $pool"
+	case "$pool" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	case "$rev" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	[ "$rev" -ge "$pool" ]
+}
+
+# rep_finish_try <rep name> is one operator's finish of the repair, for a
+# wait: true once the gateway takes it; false, to be tried again, while the
+# gateway refuses it on the revision of the primary's report, as when the
+# pool moved on between the caller's read of a current report and the call
+# (rep_report_current); fatal on any other answer.
+rep_finish_try() { # <rep name>
+	if ctl_try repair finish --name "$1"; then
+		assert_eq "$CTL_ERR" "" "stderr of: dnvctl repair finish --name $1 must be empty"
+		assert_parses "$CTL_OUT" "dnvctl repair finish --name $1"
+		return 0
+	fi
+	case "$CTL_ERR" in
+	"dnvctl: FAILED_PRECONDITION: "*"the primary's report is of revision"*"below the pool's"*)
+		return 1
+		;;
+	esac
+	die "repair finish --name $1: ${CTL_ERR:-dnvctl exit code $CTL_RC}"
 }
 
 # react_kill_dn takes one dn instance down on both planes, which is what a

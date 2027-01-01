@@ -76,6 +76,34 @@ func TestMadeFile(t *testing.T) {
 		m2.HasLvol(testSlice, testTd) {
 		t.Errorf("drop: %v", err)
 	}
+	// A forced start the mirror refused with nothing written is forgotten,
+	// one that acted is recorded as acted; both survive a restart, and the
+	// largest acted term is the group's.
+	for _, err := range []error{
+		m2.DropForcedAttempt(h2.ctx, testDataGrp, 8),
+		m2.DropForcedAttempt(h2.ctx, testDataGrp, 8),
+		m2.AddForcedAttempt(h2.ctx, testMdGrp, 9),
+		m2.MarkForcedActed(h2.ctx, testMdGrp, 9),
+		m2.MarkForcedActed(h2.ctx, testMdGrp, 12),
+		m2.AddForcedAttempt(h2.ctx, testMdGrp, 14),
+		m2.MarkForcedActed(h2.ctx, testDataGrp, 10),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	h2 = h2.restart()
+	m3 := h2.s.madeOf(req)
+	if m3.ForcedTried(testDataGrp, 8) || !m3.ForcedTried(testDataGrp, 10) ||
+		!m3.ForcedTried(testMdGrp, 9) || !m3.ForcedActed(testMdGrp, 12) ||
+		m3.ForcedActed(testMdGrp, 14) || m3.ForcedActedTerm(testMdGrp) != 12 ||
+		m3.ForcedActedTerm(testDataGrp) != 10 || m3.ForcedActedTerm(testMdGrp+99) != 0 {
+		t.Fatalf("forced attempts %v", m3.Record().GetForcedAttemptList())
+	}
+	if n := len(m3.Record().GetForcedAttemptList()); n != 4 {
+		t.Errorf("%d forced attempts recorded", n)
+	}
+	m2 = m3
 	if os.Geteuid() != 0 {
 		if err := os.Chmod(h2.dir, 0o500); err != nil {
 			t.Fatal(err)

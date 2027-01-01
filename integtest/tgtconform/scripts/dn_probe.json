@@ -1,0 +1,111 @@
+{
+  "name": "dn_probe",
+  "doc": "The probe of a bdev (dnv_tgt_probe_bdev) over the test build's wrappers: a read that an error bdev fails answers EIO and names the block, and the next probe reads; a read through a delay bdev that outlasts timeout_ms answers ETIMEDOUT and stays in flight, so that a probe of the same bdev answers at once with no read, ETIMEDOUT when that read is at least its own timeout_ms old and EBUSY when it is younger; once the read ended a probe reads again. Its first step holds the test build to the build dnv_tgt_get_info answers.",
+  "role": "dn",
+  "build": "test",
+  "setup": {"files": [{"name": "disk", "size_mib": 16}]},
+  "steps": [
+    {
+      "note": "the test build says it is the test build",
+      "method": "dnv_tgt_get_info",
+      "expect": {"result": {"api_version": 2, "instance": {"$type": "uuid"}, "build": "test"}}
+    },
+    {
+      "method": "bdev_aio_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dk",
+        "filename": "${file.disk}",
+        "block_size": 4096
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dk"}
+    },
+    {
+      "method": "bdev_error_create",
+      "params": {"base_name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_error_inject_error",
+      "params": {
+        "name": "EE_dnv-0000000000000001-00000000000000d1-dk",
+        "io_type": "read",
+        "error_type": "failure",
+        "num": 1
+      },
+      "expect": {"result": true}
+    },
+    {
+      "note": "the injected failure fails the probe's read",
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "EE_dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"error": {"errno": "EIO", "contains": "the read of block 0"}}
+    },
+    {
+      "note": "one failure was armed: the next probe reads",
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "EE_dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": {"ok": true, "write_cache": true}}
+    },
+    {
+      "note": "the error bdev claims the aio bdev, which the delay bdev claims next",
+      "method": "bdev_error_delete",
+      "params": {"name": "EE_dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_delay_create",
+      "params": {
+        "name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006",
+        "base_bdev_name": "dnv-0000000000000001-00000000000000d1-dk",
+        "avg_read_latency": 2000000,
+        "p99_read_latency": 2000000,
+        "avg_write_latency": 0,
+        "p99_write_latency": 0
+      },
+      "expect": {"result": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006"}
+    },
+    {
+      "note": "a read of 2 s outlasts the timeout",
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006", "timeout_ms": 200},
+      "expect": {"error": {"errno": "ETIMEDOUT", "contains": "did not end within 200 ms"}}
+    },
+    {
+      "note": "that read is in flight and older than this call's timeout: no second read",
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006", "timeout_ms": 100},
+      "expect": {"error": {"errno": "ETIMEDOUT", "contains": "has not ended"}}
+    },
+    {
+      "note": "that read is in flight and younger than this call's timeout: no second read",
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006", "timeout_ms": 10000},
+      "expect": {"error": {"errno": "EBUSY", "contains": "is in flight"}}
+    },
+    {"sleep_ms": 2500},
+    {
+      "note": "the first read ended: a new read, of 2 s, within the timeout",
+      "method": "dnv_tgt_probe_bdev",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006", "timeout_ms": 10000},
+      "expect": {"result": {"ok": true, "write_cache": true}}
+    },
+    {
+      "method": "bdev_delay_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006"},
+      "expect": {"result": true}
+    },
+    {
+      "method": "bdev_aio_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"},
+      "expect": {"result": true}
+    }
+  ],
+  "cleanup": [
+    {"method": "bdev_error_delete", "params": {"name": "EE_dnv-0000000000000001-00000000000000d1-dk"}},
+    {
+      "method": "bdev_delay_delete",
+      "params": {"name": "dnv-0000000000000001-00000000000000d1-dl-0000000000000005-0000000000000006"}
+    },
+    {"method": "bdev_aio_delete", "params": {"name": "dnv-0000000000000001-00000000000000d1-dk"}}
+  ]
+}

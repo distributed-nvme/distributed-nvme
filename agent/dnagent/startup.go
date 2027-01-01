@@ -63,6 +63,7 @@ func (s *DnAgentServer) Reconcile(ctx context.Context) error {
 	if !s.rootSet {
 		s.rootCtx = ctx
 	}
+	s.readWriteCache(ctx)
 	instance, ok := s.waitDataPlane(ctx)
 	if !ok {
 		return nil
@@ -94,6 +95,31 @@ func (s *DnAgentServer) Reconcile(ctx context.Context) error {
 	s.startup.End()
 	s.startLoops()
 	return nil
+}
+
+// readWriteCache (DN51) reads, for an aio disk that is a block device, what
+// the kernel reports of its volatile write cache, and logs it once when it
+// reports one, or that the read failed. A file, and a path that is not
+// there, log nothing; a pcie drive's cache is read at its first successful
+// probe (probeDisk). Nothing is refused and no row changes.
+func (s *DnAgentServer) readWriteCache(ctx context.Context) {
+	if s.diskKind != DiskKindAio {
+		return
+	}
+	cctx, cancel := agent.CmdCtx(ctx)
+	_, err := s.oc.ReadDevNo(cctx, s.disk)
+	cancel()
+	if err != nil {
+		return
+	}
+	wc, err := s.cmd.WriteCache(ctx, s.disk)
+	switch {
+	case err != nil:
+		slog.WarnContext(ctx, msgDiskWriteCacheNotRead,
+			slog.String("disk", s.disk), slog.String("error", err.Error()))
+	case wc == agent.WriteCacheBack:
+		s.logWriteCacheOnce(ctx)
+	}
 }
 
 // waitDataPlane (DN23, DN24) waits until the node's dnv_tgt is one the agent

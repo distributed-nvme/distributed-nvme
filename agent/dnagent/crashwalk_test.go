@@ -5,24 +5,53 @@ import (
 	"fmt"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/distributed-nvme/distributed-nvme/integtest/tgtfake"
 	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
 // bringUp is the worker's bring-up of one side: the disk node's request
-// listing it, the side's request before its provisioning, then the
-// provisioned request with the pool's fence of term 1. It answers the last
-// reply; codes are not judged.
+// listing it, then the side's provisioning (provision) with the pool's fence
+// of term 1. It answers the last reply; codes are not judged.
 func (h *harness) bringUp() *pb.SyncupSideReply {
 	if len(h.sides) == 0 {
 		h.addSides(1)
 	}
 	h.dnReq = h.dnRequest(false)
 	h.srv.SyncupDn(h.ctxBackground(), h.dnReq)
-	h.srv.SyncupSide(h.ctxBackground(), h.sideReq(1, false, 0, 0))
-	reply, _ := h.srv.SyncupSide(h.ctxBackground(), h.sideReq(1, true, 0, 1))
+	return h.provision(1, 1)
+}
+
+// provision is the worker's provisioning of side n, as its record holds it:
+// before the flip, the side's request before its provisioning, and the flip
+// once that reply says ready (beforeFlip); after the flip, the provisioned
+// request with the pool's fence of term. It answers the last reply; codes
+// are not judged.
+func (h *harness) provision(n int, term uint64) *pb.SyncupSideReply {
+	if reply := h.beforeFlip(n); reply != nil {
+		return reply
+	}
+	reply, _ := h.srv.SyncupSide(h.ctxBackground(), h.sideReq(n, true, 0, term))
 	return reply
+}
+
+// beforeFlip sends side n's request before its provisioning unless the
+// worker's record holds the flip, and records the flip once the reply says
+// ready. It answers the reply while the side is not flipped, nil once it is.
+func (h *harness) beforeFlip(n int) *pb.SyncupSideReply {
+	if h.flipped[n] {
+		return nil
+	}
+	reply, _ := h.srv.SyncupSide(h.ctxBackground(), h.sideReq(n, false, 0, 0))
+	if !reply.GetSideInfo().GetReady() {
+		return reply
+	}
+	if h.flipped == nil {
+		h.flipped = map[int]bool{}
+	}
+	h.flipped[n] = true
+	return nil
 }
 
 // creations counts, by method, the calls of methods that make an object
@@ -41,7 +70,8 @@ func (h *harness) creations() map[string]int {
 // of a bring-up (the call held, the agent's context cancelled, then the call
 // refused unapplied, or applied and left unanswered), and a new agent over
 // the same local store and the same dnv_tgt gets the disk node's request
-// and the side's provisioned request again. Every
+// and the side's requests again, from where the worker's record of the flip
+// is. Every
 // walk converges to the exported side with its confirmed fence, and no walk
 // makes an object twice: no create over something that exists.
 func TestCrashWalk(t *testing.T) {
@@ -92,13 +122,16 @@ func TestCrashWalk(t *testing.T) {
 				<-done
 				h.srv.WaitBackground()
 				h.stop = nil
+				// The held call, and any call the process sent with it,
+				// goes on in dnv_tgt after the process ended: the next
+				// process starts once dnv_tgt is done with them.
+				fakeIdle(t, h.fake)
 				h.start()
-				// The worker's record holds the side provisioned once
-				// its request was sent so: it sends that one again.
+				// The worker's record holds the side provisioned once a
+				// reply said ready: it goes on from where its record is.
 				h.dnReq = h.dnRequest(false)
 				h.srv.SyncupDn(h.ctxBackground(), h.dnReq)
-				reply, _ := h.srv.SyncupSide(h.ctxBackground(),
-					h.sideReq(1, true, 0, 1))
+				reply := h.provision(1, 1)
 				info := reply.GetSideInfo()
 				if rowStatus(info.GetExportInfo()) !=
 					pb.ResStatus_RES_STATUS_OK ||
@@ -119,5 +152,18 @@ func TestCrashWalk(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// fakeIdle waits until the fake has no client and is done with every call
+// it received (tgtfake.Fake.Idle).
+func fakeIdle(t *testing.T, f *tgtfake.Fake) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for !f.Idle() {
+		if time.Now().After(deadline) {
+			t.Fatal("dnv_tgt never ended the calls of the ended process")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

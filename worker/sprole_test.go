@@ -566,42 +566,78 @@ func TestSpCntlrRequestRelease(t *testing.T) {
 // TestSpCntlrRequestDerivedLinks pins RW16's derived maps: a transfer's
 // clone-source hosts and a clone's source paths come from the other pools'
 // records (spLinks), and a clone of a source outside the cluster keeps its
-// own addresses.
+// own addresses. A deleting clone whose volume the pool holds keeps its
+// paths (cloneInRequests), deleting or not; one whose volume is gone has
+// none.
 func TestSpCntlrRequestDerivedLinks(t *testing.T) {
-	captureLogs(t)
-	state := spFixture()
-	srcSp := uint64(0x5200)
-	state.Clones[spCloneNm].SrcNqn = names.XferNqn(testCid, srcSp, 9)
-	other := &pb.Clone{
-		CloneId: 401,
-		SrcNqn:  "nqn.2024-01.io.other:src",
-		SrcTrConfList: []*pb.NvmeTrConf{{
-			TrType: "tcp", TrAddr: "10.9.9.9", TrSvcId: "4420",
-		}},
-	}
-	state.Clones["clone1"] = other
-	state.Conf.CloneNameList = append(state.Conf.CloneNameList, "clone1")
-	path := &pb.NvmeTrConf{TrType: "tcp", TrAddr: "10.1.1.1", TrSvcId: "4420"}
-	host := names.CloneSrcHostNqn(testCid, 0x5300, 4)
-	links := &spLinks{
-		srcCntlrs: map[uint64][]*pb.NvmeTrConf{srcSp: {path}},
-		xferHosts: map[uint64][]string{700: {host}},
-	}
-	plan := spTestWorker(nil).buildPlan(context.Background(), state, links)
-	for cntlrId, p := range plan.cntlrs {
-		paths := p.req.GetCloneIdToSrcPaths()
-		if !proto.Equal(paths[spCloneId],
-			&pb.NvmeTrConfList{NvmeTrConfList: []*pb.NvmeTrConf{path}}) ||
-			!proto.Equal(paths[401], &pb.NvmeTrConfList{
-				NvmeTrConfList: other.GetSrcTrConfList(),
-			}) {
-			t.Fatalf("cntlr %d paths = %v", cntlrId, paths)
-		}
-		hosts := p.req.GetXferIdToCloneHosts()
-		if len(hosts) != 1 ||
-			!slices.Equal(hosts[700].GetHostNqnList(), []string{host}) {
-			t.Fatalf("cntlr %d hosts = %v", cntlrId, hosts)
-		}
+	for _, tc := range []struct {
+		name     string
+		deleting bool
+		tdGone   bool
+	}{
+		{"live clones", false, false},
+		{"deleting clones", true, false},
+		{"deleting clones of no volume", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			captureLogs(t)
+			state := spFixture()
+			srcSp := uint64(0x5200)
+			state.Clones[spCloneNm].SrcNqn = names.XferNqn(testCid, srcSp, 9)
+			state.Clones[spCloneNm].DstTdId = spTdDone
+			other := &pb.Clone{
+				CloneId: 401,
+				DstTdId: spTdDone,
+				SrcNqn:  "nqn.2024-01.io.other:src",
+				SrcTrConfList: []*pb.NvmeTrConf{{
+					TrType: "tcp", TrAddr: "10.9.9.9", TrSvcId: "4420",
+				}},
+			}
+			state.Clones["clone1"] = other
+			state.Conf.CloneNameList = append(state.Conf.CloneNameList,
+				"clone1")
+			if tc.deleting {
+				state.Clones[spCloneNm].Deleting = true
+				other.Deleting = true
+			}
+			if tc.tdGone {
+				state.Conf.TdNameList = []string{"td0"}
+				state.Tds, state.TdNames = state.Tds[:1], state.TdNames[:1]
+			}
+			path := &pb.NvmeTrConf{
+				TrType: "tcp", TrAddr: "10.1.1.1", TrSvcId: "4420",
+			}
+			host := names.CloneSrcHostNqn(testCid, 0x5300, 4)
+			links := &spLinks{
+				srcCntlrs: map[uint64][]*pb.NvmeTrConf{srcSp: {path}},
+				xferHosts: map[uint64][]string{700: {host}},
+			}
+			plan := spTestWorker(nil).buildPlan(context.Background(), state,
+				links)
+			if len(plan.cntlrs) == 0 {
+				t.Fatalf("no cntlr plan")
+			}
+			for cntlrId, p := range plan.cntlrs {
+				paths := p.req.GetCloneIdToSrcPaths()
+				if tc.tdGone {
+					if len(paths) != 0 {
+						t.Fatalf("cntlr %d paths = %v, want none", cntlrId,
+							paths)
+					}
+				} else if !proto.Equal(paths[spCloneId],
+					&pb.NvmeTrConfList{NvmeTrConfList: []*pb.NvmeTrConf{path}}) ||
+					!proto.Equal(paths[401], &pb.NvmeTrConfList{
+						NvmeTrConfList: other.GetSrcTrConfList(),
+					}) {
+					t.Fatalf("cntlr %d paths = %v", cntlrId, paths)
+				}
+				hosts := p.req.GetXferIdToCloneHosts()
+				if len(hosts) != 1 ||
+					!slices.Equal(hosts[700].GetHostNqnList(), []string{host}) {
+					t.Fatalf("cntlr %d hosts = %v", cntlrId, hosts)
+				}
+			}
+		})
 	}
 }
 
@@ -7567,11 +7603,12 @@ func TestLeftoverCodeIsAccepted(t *testing.T) {
 			}},
 			{"leg ok row", func(code uint32) (healthObs, string) {
 				return legObservation(code, legs(resOk("leg")), spLegMeta,
-					100, true)
+					100, true, false)
 			}},
 			{"leg error row", func(code uint32) (healthObs, string) {
 				return legObservation(code,
-					legs(resErr("leg", "probe io error")), spLegMeta, 100, true)
+					legs(resErr("leg", "probe io error")), spLegMeta, 100, true,
+					false)
 			}},
 		}
 		for _, tc := range cases {

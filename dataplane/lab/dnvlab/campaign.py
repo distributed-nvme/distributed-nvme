@@ -43,8 +43,9 @@ from the request, as close as the agent shows it: at the hold of the event right
 listing (a delete unregisters the bdev first, then deletes the blob), over legs whose writes a
 delay bdev slows (wrap='delay'); the kill (of dnv_tgt first, then the agents) landed inside when
 the agent's log holds no answered record of the call (a plain delete writes only Write Zeroes and
-Unmaps, which a delay bdev passes: its kill is drawn within the time a calibration delete took
-from its bdev leaving the listing to its answer). Every fault is asserted to have happened (a
+Unmaps, which a delay bdev passes, and can be answered in the RPC server round that first shows
+its bdev gone: every DN's dnv_tgt is stopped from the CN agent's hold at gates_attached, right
+before the delete's pass reaches it, until the kill). Every fault is asserted to have happened (a
 planned kill of a process that is not running fails the case: spdk_proc). The scenarios, most
 important first:
 
@@ -74,7 +75,7 @@ important first:
                       the lease (the primary is the only node connected to them): every mirror
                       of the cut primary loses its lease
   10 delete_kill      the delete of a large volume; kill -9 of the CN primary inside the delete
-                      (drawn within the time a delete of the same shape took)
+                      (every DN stopped from just before the call until the kill)
   11 replace_kill     a leg replace; kill -9 of the CN primary while the copy runs
   12 growth_kill      a growth; kill -9 of the CN primary in its converge (once its log shows the
                       first growth call answered); the store grown (its size and its concat's
@@ -110,15 +111,18 @@ LOAD_SECONDS = 4.0          # the load's time before the fault
 ALLOC_MAX = 48              # the allocation writer's budget (clusters of the second half)
 DELAY_US = 400000           # every leg's write latency while an RPC is to be cut (wrap='delay')
 # the kill's time after the request, as fractions of DELAY_US (drawn per run, recorded): any of
-# the first few metadata writes of a snapshot or a merge (they write md pages); a plain delete
-# writes only Write Zeroes and Unmaps, which a delay bdev does not slow, so its kill is drawn
-# as a fraction of the time a delete of the same shape took (delete_kill's calibration)
-# 'delete' is in units of the calibration delete's time from the watch's first answer that its
-# bdev no longer opens (the point delete_kill's kill is timed from: the request's handler
-# unregisters the bdev, which the watch learns one RPC server round later, wait_gone) to its
-# answer: a delete varies by about half of it, so its kill is drawn in the first part of that
-# time to land inside the RPC
-KILL_AFTER = {'bdev_lvol_snapshot': (0.2, 2.5), 'merge': (0.2, 2.5), 'delete': (0.05, 0.45)}
+# the first few metadata writes of a snapshot or a merge (they write md pages). A plain delete
+# writes only Write Zeroes and Unmaps, which a delay bdev does not slow, and the work it does
+# after it unregisters the bdev can end before the RPC server's next round, which sends the
+# watch's first "gone" (wait_gone) and the delete's answer together: no kill timed from the
+# watch lands. So delete_kill stops the dnv_tgt of every DN from the CN agent's hold right
+# before the call until the kill (InFlightKill's stall): the delete waits on its first
+# metadata writes, and 'delete' is in units of STALL_KILL_S
+KILL_AFTER = {'bdev_lvol_snapshot': (0.2, 2.5), 'merge': (0.2, 2.5), 'delete': (0.0, 1.0)}
+STALL_KILL_S = 0.01         # delete_kill: its kill drawn within this long after the bdev went
+# delete_kill's hold: a timeline event of a primary's pass that serves a gate, after which the
+# pass makes no dnv_tgt call before its sweep's bdev_lvol_delete (agent/cnagent converge.go)
+STALL_EVENT = 'gates_attached'
 RECOVERY_WRITE_S = 60.0     # a successful write after the recovery within this long
 HOLD_POLL_S = 0.05          # the CN agent's poll of a hold file (agent/cnagent testhooks)
 TAIL_POLL_S = 0.005         # AgentTail's poll
@@ -417,14 +421,18 @@ class InFlightKill:
     match(params) accepts), timed from the request as close as the agent shows it (the module's
     docstring): hold, a timeline event of pool sp right before the call (the kill counted from
     the hold's release, plus the agent's poll of the hold file); or gone, a bdev on the CN whose
-    leaving the listing starts the call (a delete). landed() then reads the agent's log: no
-    answered record of the call (its record is written at the answer) means the kill was inside
-    the RPC."""
+    leaving the listing starts the call (a delete). With gone, stall (event, nodes) also stops
+    (SIGSTOP) the dnv_tgt of each of nodes at the CN agent's hold of event (of pool sp) before the
+    call, then lets the hold go: the call's IO to those nodes waits, and they continue (SIGCONT)
+    right after the kill, or at close(). landed() then reads the agent's log: no answered record
+    of the call (its record is written at the answer) means the kill was inside the RPC."""
 
     def __init__(self, w, name, method, after_s, match=None, kind='kill', hold=None, sp=None,
-                 gone=None):
+                 gone=None, stall=None):
         if (hold is None) == (gone is None):
             raise ValueError('InFlightKill: a hold event or a bdev to watch, not both')
+        if stall is not None and gone is None:
+            raise ValueError('InFlightKill: a stall goes with a bdev to watch')
         self.w = w
         self.name = name
         self.method = method
@@ -434,13 +442,21 @@ class InFlightKill:
         self.hold = hold
         self.sp = sp
         self.gone = gone
+        self.stall = stall
+        self.stalled = []               # the nodes stopped, in order, while the stall lasts
+        self.stall_s = None             # the stall's seconds, from the first stop to the last go
         self.mark = w.agent_mark(name)
         self.t_req = None
         self.fault = None
         self.error = None
         self._halt = threading.Event()
+        self._stall_lock = threading.Lock()
+        self._t_stall = None
         if hold is not None:
             w.hold(name, hold)
+        if stall is not None:
+            w.hold(name, stall[0])
+            w.on_close(self._go_on, 'SIGCONT of the stalled %s' % ', '.join(stall[1]))
         self._t = threading.Thread(target=self._run, name='inflight-kill', daemon=True)
         self._t.start()
 
@@ -451,6 +467,11 @@ class InFlightKill:
                 self.w.unhold(self.name, self.hold)
                 t = time.monotonic() + HOLD_POLL_S
             else:
+                if self.stall is not None:
+                    self.w.wait_reached(self.name, self.stall[0], sp=self.sp, timeout=100.0)
+                    if not self._stop():
+                        return
+                    self.w.unhold(self.name, self.stall[0])
                 t = wait_gone(self.w, self.name, self.gone, self._halt)
                 if t is None:
                     return
@@ -458,8 +479,39 @@ class InFlightKill:
             time.sleep(max(0.0, t + self.after_s - time.monotonic()))
             # dnv_tgt first: the agents' kill and reap would take milliseconds of the RPC
             self.fault = faults.kill(self.w, self.name, kind=self.kind, tgt_first=True)
+            self._go_on()
         except BaseException as e:  # noqa: BLE001 - raised again by wait()
             self.error = e
+
+    def _stop(self):
+        """SIGSTOP of the stall's nodes' dnv_tgt (a timeline event "stall", not a fault: a
+        takeover's pause is timed from the kill's); False, stopping none, once close() ran."""
+        with self._stall_lock:
+            if self._halt.is_set():
+                return False
+            self._t_stall = time.monotonic()
+            for n in self.stall[1]:
+                self.w.pause(n)
+                self.stalled.append(n)
+        faults.event(self.w, 'stall', mono=self._t_stall, nodes=list(self.stalled))
+        return True
+
+    def _go_on(self):
+        """SIGCONT of every node the stall stopped (once; nothing when none is stopped)."""
+        with self._stall_lock:
+            nodes, self.stalled = self.stalled, []
+            for n in nodes:
+                try:
+                    self.w.resume(n)
+                except OSError as e:        # it ended since: nothing to let go
+                    log('%s: SIGCONT of %s: %s', self.kind, n, e)
+            if nodes:
+                self.stall_s = round(time.monotonic() - self._t_stall, 3)
+        if nodes:
+            faults.event(self.w, 'stall_end', nodes=nodes)
+            log('%s: %s stopped for %.3f s around the kill', self.kind, ', '.join(nodes),
+                self.stall_s)
+        return []
 
     @property
     def sent(self):
@@ -487,6 +539,9 @@ class InFlightKill:
                'by': 'hold %s' % self.hold if self.hold else 'bdev %s gone' % self.gone,
                'records': len(recs),
                'error': (recs[-1].get('error') or {}).get('message') if recs else None}
+        if self.stall is not None:
+            out['stall'] = {'at': self.stall[0], 'nodes': list(self.stall[1]),
+                            'seconds': self.stall_s}
         if answered:
             raise TestFail('%s: %s was answered (in %s ms) before the kill %.3f s after its '
                            'request: the kill did not land inside it'
@@ -496,9 +551,13 @@ class InFlightKill:
         return out
 
     def close(self):
-        self._halt.set()
+        with self._stall_lock:
+            self._halt.set()
         if self.hold is not None:
             self.w.unhold(self.name, self.hold)
+        if self.stall is not None:
+            self.w.unhold(self.name, self.stall[0])
+            self._go_on()
 
 
 def wait_gone(w, name, bdev, halt=None):
@@ -782,65 +841,25 @@ def _big_volume(c, name):
     return v
 
 
-def _delete_seconds(c):
-    """The calibration of delete_kill: a volume of big's shape made, filled and deleted by the
-    primary's converge, its lvol's bdev watched as delete_kill's kill watches it (wait_gone).
-    (The seconds from the watch's first answer that the bdev no longer opens to the answer of
-    its bdev_lvol_delete, the call's whole time): the answer's time is the agent's record of
-    the call, written at the answer (a wall time of the one machine, as the watch's.)"""
-    w, r = c.w, c.r
-    p = r.pool(POOL)
-    pc = c.prim
-    v = _big_volume(c, 'cal')
-    lvol = names.volume_lvol(v.id)
-    gone, halt = {}, threading.Event()
-
-    def watch():
-        t = wait_gone(w, pc, names.volume_alias(r.cluster, p.id, p.slices[0].id, v.id), halt)
-        if t is not None:
-            gone['wall'] = t + (time.time() - time.monotonic())
-    th = threading.Thread(target=watch, name='delete-calibration', daemon=True)
-    th.start()
-    mark = w.agent_mark(pc)
-    r.remove_volume(p, v.id)
-
-    def done():
-        return [x for x in faults.agent_rpcs(w, pc, mark, ['bdev_lvol_delete'])
-                if str((x.get('params') or {}).get('name', '')).endswith(lvol)
-                and not x.get('error')]
-    try:
-        common.wait_until(lambda: (goagents.sync_cn(w, pc) and False) or done(),
-                          w.args.grace_s + 60.0, 2.0, 'delete_kill: the calibration volume '
-                          'deleted')
-    finally:
-        halt.set()
-        th.join(10.0)
-    rec = done()[-1]
-    check('wall' in gone and rec.get('t') is not None, 'delete_kill: the calibration volume\'s '
-          'bdev was not seen leaving the listing before the answer (%s, %s)' % (gone, rec))
-    return max(0.001, rec['t'] - gone['wall']), (rec.get('ms') or 0) / 1000.0
-
-
 def delete_kill(w):
     """10: the delete of a large volume (one block in each of its clusters); kill -9 of the CN
     primary inside its bdev_lvol_delete (the sweep's: the record dropped it), timed from the
-    request: a delete writes only Write Zeroes and Unmaps, so the kill is drawn within the time
-    a delete of the same shape just took (_delete_seconds)."""
+    bdev leaving the listing: a delete writes only Write Zeroes and Unmaps, which a delay bdev
+    passes, so every DN's dnv_tgt is stopped from the CN agent's hold at STALL_EVENT until the
+    kill (InFlightKill's stall), and the delete waits on its first metadata writes."""
     c = setup(w)
     r = c.r
     p = r.pool(POOL)
     pc = c.prim
-    cal_s, cal_call_s = _delete_seconds(c)
     big = _big_volume(c, 'big')
     lvol = names.volume_lvol(big.id)
-    kill = InFlightKill(w, pc, 'bdev_lvol_delete', kill_after('delete', unit_s=cal_s, w=w),
+    kill = InFlightKill(w, pc, 'bdev_lvol_delete', kill_after('delete', unit_s=STALL_KILL_S, w=w),
                         match=lambda prm: str(prm.get('name', '')).endswith(lvol),
-                        kind='delete_kill',
-                        gone=names.volume_alias(r.cluster, p.id, p.slices[0].id, big.id))
+                        kind='delete_kill', sp=p.id,
+                        gone=names.volume_alias(r.cluster, p.id, p.slices[0].id, big.id),
+                        stall=(STALL_EVENT, list(w.dn_names())))
     r.remove_volume(p, big.id)
     c.out['kill'] = converge_cut(c, pc, kill, 'delete_kill', slow=False)
-    c.out['kill']['calibration_s'] = round(cal_s, 4)
-    c.out['kill']['calibration_call_s'] = cal_call_s
     to = fo.takeover(w, POOL, kill=False, what='delete_kill', allow=pending_only)
     fo.come_back(w, pc)
     c.out['takeover'] = {'old': pc, 'new': to.new, 'term': to.term, 'total_s': to.total_s}
@@ -1315,13 +1334,14 @@ def dn_cut(w):
     """9: steady writes; every packet of the pool's DN listeners dropped for longer than the
     lease, which cuts the CN primary from every DN: it is the only node connected to them (the
     standby holds nothing, checked before the cut; the host connects to the CNs; the agents
-    talk to their dnv_tgt by its socket). A drop of the packets between the primary's address
-    and the DNs would match nothing: the CN agent attaches its legs with no source address, so
-    every CN process of the lane connects from the loopback's own. Every mirror of the pool on
-    the primary loses its lease or freezes: seen in samples of its mirrors through the cut, or
-    frozen by its agent's fence watch (which tears the stack down once a lease is lost: its
-    record, and the timeline event frozen of the pool). Then a takeover by the standby; counts
-    of the lease losses and the leg exclusions seen on the cut primary."""
+    talk to their dnv_tgt by its socket). The scenario cuts the DNs' listeners, not the
+    primary's address, because it wants every CN cut: no standby can take over while the cut
+    primary's lease loss is read. The cut of one CN alone, a standby still reaching the DNs, is
+    lab.takeover (d) (flows_m5._takeover_d). Every mirror of the pool on the primary loses its
+    lease or freezes: seen in samples of its mirrors through the cut, or frozen by its agent's
+    fence watch (which tears the stack down once a lease is lost: its record, and the timeline
+    event frozen of the pool). Then a takeover by the standby; counts of the lease losses and
+    the leg exclusions seen on the cut primary."""
     c = setup(w)
     r = c.r
     p = r.pool(POOL)

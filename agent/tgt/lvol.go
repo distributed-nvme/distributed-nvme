@@ -66,7 +66,8 @@ type LvstoreLoad struct {
 
 // BdevLvolLoadLvstore loads the store on a bdev, under timeout:
 // LoadTimeout of the store's metadata pages (0: LoadTimeout(0)). -EILSEQ
-// says the bdev holds no valid store.
+// says the bdev holds no valid store, or a store whose create never
+// completed.
 func (c *Client) BdevLvolLoadLvstore(ctx context.Context, p BdevLvolLoadLvstoreParams,
 	timeout time.Duration) (*LvstoreLoad, error) {
 	if timeout <= 0 {
@@ -344,7 +345,7 @@ type Hydrate struct {
 
 // BdevLvolHydrate copies the parent's data into the clusters of a range the
 // lvol does not map, under timeout (0: the client's): a call that does not
-// answer within it reads as a silent source.
+// answer within it may still run in dnv_tgt (cnagent.md CN53).
 func (c *Client) BdevLvolHydrate(ctx context.Context, p BdevLvolHydrateParams,
 	timeout time.Duration) (*Hydrate, error) {
 	var out Hydrate

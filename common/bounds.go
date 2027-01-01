@@ -27,24 +27,34 @@ const (
 // milliseconds: the lease L, the legs' deadline D, the new primary's margin
 // M and the gates' hold H, as stored (a zero is no default here). It returns
 // one text for each part of the rule the values break, none when they keep
-// it:
+// it. Each timer has ends of its own, and the relations bind them together:
 //
-//   - 0 < D < L, and D + LegDeadlinePollMs < 11 L / 16, so that one hung
-//     probe of an idle leg ends inside the lease: a mirror given a zero takes
-//     a deadline or a lease of its own, which this rule never saw;
+//   - MinLeaseMs <= L <= MaxLeaseMs (the constants give the reasons);
+//   - MinDeadlineMs <= D < L, and D + LegDeadlinePollMs < 11 L / 16, so
+//     that one hung probe of an idle leg ends inside the lease: the deadline
+//     has no ceiling of its own beside these;
 //   - M >= D, and M >= L / LeasePollsPerLease + MinLeaseMarginMs, so that
 //     the margin covers the deposed primary's last lease poll on top of a
-//     floor for clock rate and delay;
-//   - 0 < H <= MaxGateHoldMs, and L + H < HostIoTimeoutMs, so that a host's
-//     IO a gate holds through a lease ends before the host gives up on it.
+//     floor for clock rate and delay, and M <= MaxMarginMs;
+//   - MinGateHoldMs <= H <= MaxGateHoldMs, and L + H < HostIoTimeoutMs, so
+//     that a host's IO a gate holds through a lease ends before the host
+//     gives up on it.
 //
 // The gates' age cap, GateAgeCapMs, is below HostIoTimeoutMs by its value.
+// The rule is judged on create requests only (architecture.md, Common
+// validation): a stored pool keeps the timers it was created with.
 func TimerProblems(leaseMs, deadlineMs, marginMs, holdMs uint32) []string {
 	l, d, m, h := uint64(leaseMs), uint64(deadlineMs), uint64(marginMs),
 		uint64(holdMs)
 	var out []string
-	if d == 0 {
-		out = append(out, "the leg deadline is 0 ms")
+	if !(l >= MinLeaseMs && l <= MaxLeaseMs) {
+		out = append(out, fmt.Sprintf(
+			"the lease %d ms is outside %d to %d ms", l, MinLeaseMs,
+			MaxLeaseMs))
+	}
+	if d < MinDeadlineMs {
+		out = append(out, fmt.Sprintf(
+			"the leg deadline %d ms is below %d ms", d, MinDeadlineMs))
 	}
 	if !(d < l) {
 		out = append(out, fmt.Sprintf(
@@ -67,9 +77,14 @@ func TimerProblems(leaseMs, deadlineMs, marginMs, holdMs uint32) []string {
 			"the margin %d ms is below a lease poll (the lease %d ms / %d) "+
 				"+ %d ms", m, l, LeasePollsPerLease, MinLeaseMarginMs))
 	}
-	if !(h > 0 && h <= MaxGateHoldMs) {
+	if m > MaxMarginMs {
 		out = append(out, fmt.Sprintf(
-			"the gate hold %d ms is outside 1 to %d ms", h, MaxGateHoldMs))
+			"the margin %d ms is above %d ms", m, MaxMarginMs))
+	}
+	if !(h >= MinGateHoldMs && h <= MaxGateHoldMs) {
+		out = append(out, fmt.Sprintf(
+			"the gate hold %d ms is outside %d to %d ms", h, MinGateHoldMs,
+			MaxGateHoldMs))
 	}
 	if !(l+h < HostIoTimeoutMs) {
 		out = append(out, fmt.Sprintf(

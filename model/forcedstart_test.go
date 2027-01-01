@@ -1,6 +1,7 @@
 package model
 
 import (
+	"slices"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -30,9 +31,10 @@ func (e *opsEnv) forceStartLegs(
 	overrides []pb.ForcedStartOverride,
 ) (uint64, error) {
 	e.t.Helper()
-	return ForceStartGroup(e.ctx, e.cli, e.cid, opsShard, opsSpId,
-		opsSpName, noExpectRev, opsSliceId, grpId, legId, extra, cancel,
-		overrides)
+	revision, _, err := ForceStartGroup(e.ctx, e.cli, e.cid, opsShard,
+		opsSpId, opsSpName, noExpectRev, opsSliceId, grpId, legId, extra,
+		cancel, overrides, opsPrimaryEpoch)
+	return revision, err
 }
 
 // mustForceStart is a start of grpId from legId alone, failing the test on
@@ -116,13 +118,13 @@ func TestForceStartGroupTakesTheToken(t *testing.T) {
 	env := newOpsEnv(t)
 	token := env.spRev()
 	before := env.storeRev()
-	_, err := ForceStartGroup(env.ctx, env.cli, env.cid, opsShard, opsSpId,
-		opsSpName, token+1, opsSliceId, opsDataGrpId, opsDataLegA, nil,
-		false, nil)
+	_, _, err := ForceStartGroup(env.ctx, env.cli, env.cid, opsShard,
+		opsSpId, opsSpName, token+1, opsSliceId, opsDataGrpId, opsDataLegA,
+		nil, false, nil, opsPrimaryEpoch)
 	env.wantNoWrite(err, opForceStartGroup, ReasonStaleRevision, before)
-	if _, err := ForceStartGroup(env.ctx, env.cli, env.cid, opsShard,
+	if _, _, err := ForceStartGroup(env.ctx, env.cli, env.cid, opsShard,
 		opsSpId, opsSpName, token, opsSliceId, opsDataGrpId, opsDataLegA,
-		nil, false, nil); err != nil {
+		nil, false, nil, opsPrimaryEpoch); err != nil {
 		t.Errorf("the write with the token: %v", err)
 	}
 }
@@ -270,6 +272,31 @@ func TestForceStartGroupPreconditions(t *testing.T) {
 			mustPut(env.t, env.cli, SpConfKey(env.cid, opsSpName), conf)
 			c.legId = 9001
 		}, "migration record missing"},
+		// A leg of leg_list the finish of the group's repair or migration
+		// frees: the bad leg of a STARTED repair and the leg a WHOLE
+		// migration moved, named or further.
+		{"the bad leg of a started repair", func(env *opsEnv, c *call) {
+			repId, _ := env.createRepair()
+			env.toStage(opsRepName, repId, pb.RepStage_REP_STAGE_STARTED)
+			c.legId = opsDataLegB
+		}, ReasonLegNotNamable},
+		{"the bad leg of a started repair as a further leg",
+			func(env *opsEnv, c *call) {
+				repId, _ := env.createRepair()
+				env.toStage(opsRepName, repId, pb.RepStage_REP_STAGE_STARTED)
+				c.extra = []uint64{opsDataLegB}
+			}, ReasonLegNotNamable},
+		{"the leg a whole migration moved", func(env *opsEnv, c *call) {
+			migrId, _ := env.createMigration()
+			env.setMigrState(migrId, pb.MigrState_MIGR_STATE_WHOLE)
+			c.legId = opsDataLegB
+		}, ReasonLegNotNamable},
+		{"the leg a whole migration moved as a further leg",
+			func(env *opsEnv, c *call) {
+				migrId, _ := env.createMigration()
+				env.setMigrState(migrId, pb.MigrState_MIGR_STATE_WHOLE)
+				c.extra = []uint64{opsDataLegB}
+			}, ReasonLegNotNamable},
 		{"a level that builds no mirror", func(env *opsEnv, _ *call) {
 			env.setLevel(pb.SpLevel_SP_LEVEL_NO_MIRROR)
 		}, reasonRepairLevelNoMirror},
@@ -294,9 +321,9 @@ func TestForceStartGroupPreconditions(t *testing.T) {
 				legId: opsDataLegA}
 			tc.setup(env, c)
 			before := env.storeRev()
-			_, err := ForceStartGroup(env.ctx, env.cli, env.cid, opsShard,
+			_, _, err := ForceStartGroup(env.ctx, env.cli, env.cid, opsShard,
 				opsSpId, opsSpName, noExpectRev, c.sliceId, c.grpId, c.legId,
-				c.extra, false, nil)
+				c.extra, false, nil, opsPrimaryEpoch)
 			env.wantNoWrite(err, opForceStartGroup, tc.reason, before)
 		})
 	}
@@ -361,24 +388,29 @@ func TestForceStartGroupCancelPreconditions(t *testing.T) {
 				grpId = tc.grpId
 			}
 			before := env.storeRev()
-			_, err := ForceStartGroup(env.ctx, env.cli, env.cid, opsShard,
+			_, _, err := ForceStartGroup(env.ctx, env.cli, env.cid, opsShard,
 				opsSpId, opsSpName, tc.expectRev, sliceId, grpId, 0, nil,
-				true, nil)
+				true, nil, opsPrimaryEpoch)
 			env.wantNoWrite(err, opForceStartGroup, tc.reason, before)
 		})
 	}
 }
 
 // TestClearForcedStart: the sp worker's clear withdraws the mark its ref
-// names with one SpRev bump and reports the revision; a stale ref — a mark
-// replaced or withdrawn since, a group or a slice that is gone — is skipped
-// with nothing written.
+// names, once the ref's acted term, the term the primary reports it
+// force-started the group at, is the mark's revision, with one SpRev bump,
+// and reports the revision; a stale ref — a mark replaced or withdrawn since,
+// a group or a slice that is gone — is skipped with nothing written, and so
+// is a ref whose acted term is not the mark's revision and not above the
+// group's forced term.
 func TestClearForcedStart(t *testing.T) {
 	env := newOpsEnv(t)
 	revision := env.mustForceStart(opsDataGrpId, opsDataLegA)
 	ref := ForcedStartRef{SliceId: opsSliceId, GrpId: opsDataGrpId,
-		LegId: opsDataLegA, Revision: revision}
+		LegId: opsDataLegA, Revision: revision, ActedTerm: revision}
 	for _, stale := range []ForcedStartRef{
+		{SliceId: opsSliceId, GrpId: opsDataGrpId, LegId: opsDataLegA,
+			Revision: revision},
 		{SliceId: opsSliceId, GrpId: opsDataGrpId, LegId: opsDataLegB,
 			Revision: revision},
 		{SliceId: opsSliceId, GrpId: opsDataGrpId, LegId: opsDataLegA,
@@ -465,7 +497,7 @@ func TestTheMarkLeavesWithItsLeg(t *testing.T) {
 			mustPut(t, env.cli, SliceKey(env.cid, opsSpId, opsSliceId),
 				slice)
 			if _, err := FinishRepair(env.ctx, env.cli, env.cid, opsShard,
-				opsSpId, opsSpName, noExpectRev, opsRepName,
+				opsSpId, opsSpName, noExpectRev, opsRepName, repId,
 				env.cc); err != nil {
 				t.Fatalf("FinishRepair: %v", err)
 			}
@@ -475,4 +507,240 @@ func TestTheMarkLeavesWithItsLeg(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestForceStartGroupNamesALegItsFinishKeeps: the bad leg of a repair may be
+// named while the repair is CREATED, before its replace runs, and once it is
+// ABORTED, its replace undone; the leg a migration moves may be named while
+// it copies. Only the STARTED repair's and the WHOLE migration's leg, which
+// their finish frees, are refused (TestForceStartGroupPreconditions).
+func TestForceStartGroupNamesALegItsFinishKeeps(t *testing.T) {
+	env := newOpsEnv(t)
+	repId, _ := env.createRepair()
+	if _, err := env.forceStartLegs(opsDataGrpId, opsDataLegB, nil, false,
+		nil); err != nil {
+		t.Errorf("the bad leg of a CREATED repair: %v", err)
+	}
+	env.toStage(opsRepName, repId, pb.RepStage_REP_STAGE_ABORTED)
+	if _, err := env.forceStartLegs(opsDataGrpId, opsDataLegA,
+		[]uint64{opsDataLegB}, false, nil); err != nil {
+		t.Errorf("the bad leg of an ABORTED repair: %v", err)
+	}
+
+	env = newOpsEnv(t)
+	env.createMigration()
+	if _, err := env.forceStartLegs(opsDataGrpId, opsDataLegB, nil, false,
+		nil); err != nil {
+		t.Errorf("the leg a COPYING migration moves: %v", err)
+	}
+}
+
+// TestClearForcedStartRecordsTheForcedTerm: the clear raises the group's
+// forced_term to the acted term the report names, with or without a mark,
+// and never lowers it; a raise with no mark to clear writes the group and
+// bumps SpRev all the same, and reports no clear.
+func TestClearForcedStartRecordsTheForcedTerm(t *testing.T) {
+	env := newOpsEnv(t)
+	forcedTerm := func() uint64 {
+		return findGroup(env.slice(), opsDataGrpId).GetForcedTerm()
+	}
+	revision := env.mustForceStart(opsDataGrpId, opsDataLegA)
+	before := env.spRev()
+	cleared, rev, err := ClearForcedStart(env.ctx, env.cli, env.cid,
+		opsShard, opsSpId, opsSpName, ForcedStartRef{
+			SliceId: opsSliceId, GrpId: opsDataGrpId, LegId: opsDataLegA,
+			Revision: revision, ActedTerm: revision,
+		})
+	if err != nil || !cleared || rev != before+1 || forcedTerm() != revision {
+		t.Fatalf("the clear: %v, %d, %v, forced_term %d, want %d", cleared,
+			rev, err, forcedTerm(), revision)
+	}
+
+	// No mark, a larger acted term: the term alone, one bump.
+	before = env.spRev()
+	cleared, rev, err = ClearForcedStart(env.ctx, env.cli, env.cid,
+		opsShard, opsSpId, opsSpName, ForcedStartRef{
+			SliceId: opsSliceId, GrpId: opsDataGrpId, ActedTerm: revision + 5,
+		})
+	if err != nil || cleared || rev != before+1 ||
+		forcedTerm() != revision+5 {
+		t.Fatalf("the raise alone: %v, %d, %v, forced_term %d", cleared, rev,
+			err, forcedTerm())
+	}
+
+	// A smaller acted term, and the same: nothing written.
+	for _, acted := range []uint64{revision, revision + 5} {
+		store := env.storeRev()
+		cleared, rev, err = ClearForcedStart(env.ctx, env.cli, env.cid,
+			opsShard, opsSpId, opsSpName, ForcedStartRef{
+				SliceId: opsSliceId, GrpId: opsDataGrpId, ActedTerm: acted,
+			})
+		if err != nil || cleared || rev != 0 || env.storeRev() != store ||
+			forcedTerm() != revision+5 {
+			t.Errorf("acted term %d: %v, %d, %v, forced_term %d", acted,
+				cleared, rev, err, forcedTerm())
+		}
+	}
+
+	// A mark the report did not act on at its revision, on a group of
+	// forced term zero: the term is raised, the mark stays.
+	env = newOpsEnv(t)
+	mark := env.mustForceStart(opsDataGrpId, opsDataLegB)
+	cleared, _, err = ClearForcedStart(env.ctx, env.cli, env.cid,
+		opsShard, opsSpId, opsSpName, ForcedStartRef{
+			SliceId: opsSliceId, GrpId: opsDataGrpId, LegId: opsDataLegB,
+			Revision: mark, ActedTerm: mark - 1,
+		})
+	if err != nil || cleared || env.mark(opsDataGrpId) == nil ||
+		forcedTerm() != mark-1 {
+		t.Errorf("a mark not acted on: %v, %v, mark %v, forced_term %d",
+			cleared, err, env.mark(opsDataGrpId), forcedTerm())
+	}
+}
+
+// opsSliceB and its data group's ids: a second slice of the fixture pool,
+// for the marks a forced start carries.
+const (
+	opsSliceB      = uint64(302)
+	opsSliceBGrp   = uint64(403)
+	opsSliceBLegA  = uint64(423)
+	opsSliceBLegB  = uint64(424)
+	opsSliceBSideA = uint64(443)
+	opsSliceBSideB = uint64(444)
+)
+
+// putSliceB adds a second slice to the fixture pool: one data group of two
+// legs on dn-a and dn-b, listed after the fixture's slice.
+func (e *opsEnv) putSliceB() {
+	e.t.Helper()
+	mustPut(e.t, e.cli, SliceKey(e.cid, opsSpId, opsSliceB), &pb.Slice{
+		SliceIdx: 1,
+		DataGrpList: []*pb.Group{{
+			GrpId:    opsSliceBGrp,
+			ExtCnt:   opsDataExtCnt,
+			DataSize: opsDataSize,
+			Created:  true,
+			LegList: []*pb.Leg{
+				{LegId: opsSliceBLegA, LegIdx: 0, SideList: []*pb.Side{
+					opsSide(opsSliceBSideA, opsDnA, true)}},
+				{LegId: opsSliceBLegB, LegIdx: 1, SideList: []*pb.Side{
+					opsSide(opsSliceBSideB, opsDnB, true)}},
+			},
+		}},
+	})
+	conf := e.spConf()
+	conf.SliceIdList = append(conf.SliceIdList, opsSliceB)
+	mustPut(e.t, e.cli, SpConfKey(e.cid, opsSpName), conf)
+}
+
+// putMarkIn plants a mark on a group of a slice, as a write of one leaves
+// it, and returns it.
+func (e *opsEnv) putMarkIn(
+	sliceId, grpId uint64, mark *pb.ForcedStart,
+) *pb.ForcedStart {
+	e.t.Helper()
+	slice := &pb.Slice{}
+	e.get(SliceKey(e.cid, opsSpId, sliceId), slice)
+	findGroup(slice, grpId).ForcedStart = mark
+	mustPut(e.t, e.cli, SliceKey(e.cid, opsSpId, sliceId), slice)
+	return mark
+}
+
+// markIn is the mark of a group of a slice, nil when none stands.
+func (e *opsEnv) markIn(sliceId, grpId uint64) *pb.ForcedStart {
+	e.t.Helper()
+	slice := &pb.Slice{}
+	e.get(SliceKey(e.cid, opsSpId, sliceId), slice)
+	return findGroup(slice, grpId).GetForcedStart()
+}
+
+// TestForceStartGroupCarriesStandingMarks: a write carries every other
+// standing mark of the pool, in every slice, to its own revision, with one
+// bump of the pool and nothing else of the marks changed, and returns the
+// carried groups; a carried mark that names a leg it may no longer name
+// refuses the whole call with ReasonCarriedMark, with nothing written; a
+// cancel carries nothing.
+func TestForceStartGroupCarriesStandingMarks(t *testing.T) {
+	setup := func(t *testing.T) (*opsEnv, *pb.ForcedStart, *pb.ForcedStart) {
+		env := newOpsEnv(t)
+		env.putSliceB()
+		old := env.spRev()
+		meta := env.putMarkIn(opsSliceId, opsMetaGrpId, &pb.ForcedStart{
+			LegId: opsMetaLegA, Revision: old,
+			ExtraLegIdList: []uint64{opsMetaLegB},
+			OverrideList: []pb.ForcedStartOverride{
+				pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG},
+		})
+		other := env.putMarkIn(opsSliceB, opsSliceBGrp, &pb.ForcedStart{
+			LegId: opsSliceBLegB, Revision: old - 1,
+		})
+		return env, meta, other
+	}
+
+	t.Run("carried", func(t *testing.T) {
+		env, meta, other := setup(t)
+		before := env.spRev()
+		revision, carried, err := ForceStartGroup(env.ctx, env.cli, env.cid,
+			opsShard, opsSpId, opsSpName, noExpectRev, opsSliceId,
+			opsDataGrpId, opsDataLegA, nil, false, nil, opsPrimaryEpoch)
+		if err != nil {
+			t.Fatalf("ForceStartGroup: %v", err)
+		}
+		if revision != before+1 || env.spRev() != revision {
+			t.Fatalf("revision %d, SpRev %d, want both %d", revision,
+				env.spRev(), before+1)
+		}
+		if want := []uint64{opsMetaGrpId, opsSliceBGrp}; !slices.Equal(
+			carried, want) {
+			t.Errorf("carried %v, want %v", carried, want)
+		}
+		meta.Revision, other.Revision = revision, revision
+		if got := env.markIn(opsSliceId, opsMetaGrpId); !proto.Equal(got,
+			meta) {
+			t.Errorf("the meta group's mark %v, want %v", got, meta)
+		}
+		if got := env.markIn(opsSliceB, opsSliceBGrp); !proto.Equal(got,
+			other) {
+			t.Errorf("the other slice's mark %v, want %v", got, other)
+		}
+		if got := env.mark(opsDataGrpId); got.GetRevision() != revision {
+			t.Errorf("the call's own mark %v", got)
+		}
+	})
+
+	t.Run("a mark that may not be carried", func(t *testing.T) {
+		env, _, _ := setup(t)
+		env.putMarkIn(opsSliceB, opsSliceBGrp, &pb.ForcedStart{
+			LegId: opsMetaLegA, Revision: env.spRev(),
+		})
+		before := env.storeRev()
+		_, carried, err := ForceStartGroup(env.ctx, env.cli, env.cid,
+			opsShard, opsSpId, opsSpName, noExpectRev, opsSliceId,
+			opsDataGrpId, opsDataLegA, nil, false, nil, opsPrimaryEpoch)
+		env.wantNoWrite(err, opForceStartGroup, ReasonCarriedMark, before)
+		if carried != nil {
+			t.Errorf("a refusal returned carried %v", carried)
+		}
+	})
+
+	t.Run("a cancel carries nothing", func(t *testing.T) {
+		env, meta, other := setup(t)
+		env.putMarkIn(opsSliceId, opsDataGrpId, &pb.ForcedStart{
+			LegId: opsDataLegA, Revision: env.spRev(),
+		})
+		_, carried, err := ForceStartGroup(env.ctx, env.cli, env.cid,
+			opsShard, opsSpId, opsSpName, noExpectRev, opsSliceId,
+			opsDataGrpId, 0, nil, true, nil, opsPrimaryEpoch)
+		if err != nil || carried != nil {
+			t.Fatalf("the cancel: %v, carried %v", err, carried)
+		}
+		if got := env.markIn(opsSliceId, opsMetaGrpId); !proto.Equal(got,
+			meta) {
+			t.Errorf("the cancel moved the meta group's mark: %v", got)
+		}
+		if got := env.markIn(opsSliceB, opsSliceBGrp); !proto.Equal(got,
+			other) {
+			t.Errorf("the cancel moved the other slice's mark: %v", got)
+		}
+	})
 }

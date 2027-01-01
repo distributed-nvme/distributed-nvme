@@ -16,9 +16,12 @@
 # control plane stopped and etcd restored, the id step, the restore check of
 # every controller node (CheckControllerNodeRestore, over what each agent
 # holds), each agent's local store set aside and emptied, the control plane
-# back, and what the restore did to each pool. Every pool is one slice, two
-# cntlrs and the run's legs; its thresholds are the case's set
-# (sp_thresholds), so that no worker reaction comes between the steps.
+# back, each restored pool's primary taken down at the worker's first
+# request, as its agent holds no term file for it, the role moved to the
+# standby by a disable, and what the restore did to each pool. Every pool
+# is one slice, two cntlrs and the run's legs; its thresholds are the
+# case's set (sp_thresholds), so that no worker reaction comes between the
+# steps but the takeovers the disables ask for.
 #
 # The pools: UP_SP_A is made before the backup and nothing touches it after;
 # UP_SP_C is made before the backup and grows after it; UP_SP_B is made after
@@ -182,7 +185,11 @@ up_h1_optimized() { # <nqn> <uuid> <traddr>
 # up_pool_export <sp> <td> <uuid> <h> makes a thin device of UP_TD_MIB MiB in
 # <sp>, the pool up_pool_build just made, and exports it to host <h> alone:
 # host0 connects through the cdc, host1 through its discovery service at
-# the cdc, or by hand through each cntlr's listener.
+# the cdc, or by hand through each cntlr's listener. The namespace's NGUID
+# is its uuid's 16 bytes: an SPDK host gives a namespace's bdev the NGUID
+# as its uuid where it has one (nvme_disk_create, SPDK's
+# module/bdev/nvme/bdev_nvme.c), and the gateway would mint a random one,
+# so host1 finds its bdev by the uuid only so.
 up_pool_export() { # <sp> <td> <uuid> <h>
 	local sp=$1 nqn="$NQN_IT:$1" ss ns
 	up_in "$sp" ctl_ok td create --name "$2" --size "$((UP_TD_MIB << 20))"
@@ -190,7 +197,8 @@ up_pool_export() { # <sp> <td> <uuid> <h>
 	up_in "$sp" ctl_ok ss create --nqn "$nqn" --hosts "${HOST_NQN[$4]}"
 	ss=$(jq_of "$CTL_OUT" '.ss_id')
 	up_dec "$ss" "ss create $nqn's ss_id"
-	up_in "$sp" ctl_ok ns create --nqn "$nqn" --idx 1 --td "$2" --uuid "$3"
+	up_in "$sp" ctl_ok ns create --nqn "$nqn" --idx 1 --td "$2" --uuid "$3" \
+		--nguid "${3//-/}"
 	ns=$(jq_of "$CTL_OUT" '.ns_id')
 	up_dec "$ns" "ns create $nqn's ns_id"
 	up_in "$sp" sp_refresh
@@ -368,24 +376,162 @@ up_dn_counts() { # <v> <k>
 			"$(jq_of "$rec" '.dn_conf.free_ext_cnt')" ]
 }
 
-# up_c_broken: the primary of UP_SP_C refuses its slice's concat: the
-# mirrors it runs are not a prefix of the restored groups' (it holds the
-# grown group's mirror as a member, which the restored layout lacks).
+# up_c_broken: the new primary of UP_SP_C, which took the role after the
+# takedown (stage 09b), finds no valid store on its slice's concat: it makes
+# the concat over the <n> groups of the restored record, and the store the
+# grow after the backup grew over the grown group's mirror is larger than
+# that concat, so its load is refused (cnagent.md CN13): the concat row
+# reads OK with <n> members, and the store row RES_STATUS_ERROR with
+# RES_REASON_STORE_LOAD_FAILED.
 UP_C_LAST=""
-up_c_broken() { # <cntlr id>
+up_c_broken() { # <cntlr id> <n>
 	local rows
 	up_in "$UP_SP_C" ctl_try cntlr inspect --id "$1" || return 1
 	rows=$(jq_of "$CTL_OUT" '[(.cntlr_info.slice_id_to_concat // {})[],
 		(.cntlr_info.slice_id_to_store // {})[]]
-		| map("\(.status) \(.details // "")") | join(" | ")')
+		| map("\(.status) \(.reason // "") \(.details // "")") | join(" | ")')
 	if [ "$rows" != "$UP_C_LAST" ]; then
 		UP_C_LAST=$rows
 		log "  $UP_SP_C's concat and store rows: $rows"
 	fi
-	case "$rows" in
-	*"RES_STATUS_ERROR "*"are not a prefix of"*) return 0 ;;
+	# shellcheck disable=SC2016 # jq's own variables
+	printf '%s' "$CTL_OUT" | "$JQ" -e --arg n "$2" '
+		[(.cntlr_info.slice_id_to_concat // {})[]] as $c
+		| [(.cntlr_info.slice_id_to_store // {})[]] as $s
+		| ($c | length) == 1 and $c[0].status == "RES_STATUS_OK"
+		  and (($c[0].details // "") | endswith(", \($n) members"))
+		  and ($s | length) == 1 and $s[0].status == "RES_STATUS_ERROR"
+		  and $s[0].reason == "RES_REASON_STORE_LOAD_FAILED"
+		  and (($s[0].details // "") | startswith("no valid store"))' >/dev/null
+}
+
+# --- the restored primaries ----------------------------------------------------
+#
+# An agent started on an emptied local store holds no term file. At the
+# worker's first request it takes the stack of each primary on its node as
+# built under another term and tears it down by the deposed teardown, which
+# loses the lease of the pool's term on that node (cnagent.md CN35, CN57,
+# Known limits): every restored pool loses its primary, which then reports
+# each group's mirror with the lease lost and builds nothing. Under the
+# case's quiet primary threshold the worker moves the role only after the
+# case's waits, so the case disables the primary of each pool it reads
+# again, and the worker hands the role to the standby under a new term
+# (dnv-worker.md AR5).
+
+# UP_WORKER_T is when the worker started (stage 09), in seconds since the
+# epoch; UP_NEWP is up_new_primary's reading of a pool's new primary:
+# "<cntlr id> <term> <addr_port>".
+UP_WORKER_T=""
+UP_NEWP=""
+
+# up_deposed is the predicate of the wait on the takedown of pool SP's
+# primary <cntlr id> at the term <term>: each group of the pool's record has
+# a mirror row on it that reads RES_STATUS_ERROR with RES_REASON_LEASE_LOST
+# and names that term deposed (cnagent.md CN34), and the cntlr names no
+# other group so.
+UP_DEP_LAST=""
+up_deposed() { # <cntlr id> <term>
+	local want got
+	ctl_try sp get || return 1
+	want=$(jq_of "$CTL_OUT" '[.slice_list[] | (.meta_grp_list + .data_grp_list)[]
+		| .grp_id] | sort | join(",")')
+	ctl_try cntlr inspect --id "$1" || return 1
+	# shellcheck disable=SC2016 # jq's own variable
+	got=$(printf '%s' "$CTL_OUT" | "$JQ" -r --arg t "$2" '
+		(.cntlr_info.grp_id_to_mirror // {}) | to_entries
+		| map(select(.value.status == "RES_STATUS_ERROR"
+			and .value.reason == "RES_REASON_LEASE_LOST"
+			and ((.value.details // "")
+			     | startswith("deposed: the lease of term \($t) is lost")))
+		| .key) | sort | join(",")') || return 1
+	if [ "$got" != "$UP_DEP_LAST" ]; then
+		UP_DEP_LAST=$got
+		log "  $SP's primary $1: the groups whose mirror row reads the lease" \
+			"of term $2 lost: ${got:-none} (want $want)"
+	fi
+	[ -n "$want" ] && [ "$got" = "$want" ]
+}
+
+# up_old_stack_cnt <v> <sp id> <cntlr id> prints how many records the agent
+# of cn<v> logged, after the mark stage 08 took, of the deposed teardown of
+# the cntlr's stack for its missing term file (cnagent.md CN35).
+up_old_stack_cnt() { # <v> <sp id> <cntlr id>
+	local sp cntlr recs
+	sp=$(hex16 "$2") || die "sp id '$2' is not a decimal id"
+	cntlr=$(hex16 "$3") || die "cntlr id '$3' is not a decimal id"
+	recs=$(cases_c_log_after "$(ls_log "cn$1" agent)" "${UP_MARK[cn$1/agent]}" \
+		'"msg":"cn old stack: deposed teardown"') ||
+		die "cannot read the log of cn$1's agent on the lane"
+	# shellcheck disable=SC2016 # jq's own variable
+	printf '%s\n' "$recs" | "$JQ" -R -r --arg k "-$sp-$cntlr" 'fromjson? // empty
+		| select(((.cntlr // "") | endswith($k))
+			and ((.why // "") | contains("no term file")))
+		| .why' | grep -c . || true
+}
+
+# up_new_primary is the predicate of the wait on the move of pool SP's role
+# off <old>: another cntlr is the primary, at a term above <term>, and with
+# <served> "served" it serves that term (term_served); the reading stays in
+# UP_NEWP.
+up_new_primary() { # <old> <term> <served|any>
+	local p id term
+	ctl_try sp get || return 1
+	# shellcheck disable=SC2016 # jq's own variable
+	p=$(jq_of "$CTL_OUT" '[range(0; .cntlr_list | length) as $i | select(.cntlr_list[$i].primary)
+		| "\(.sp_conf.cntlr_id_list[$i]) \(.cntlr_list[$i].primary_revision) \(.cntlr_list[$i].addr_port)"]
+		| .[0] // "none"')
+	read -r id term _ <<<"$p"
+	case "$term" in
+	'' | *[!0-9]*) return 1 ;;
 	esac
-	return 1
+	[ "$id" != none ] && [ "$id" != "$1" ] && dec_gt "$term" "$2" || return 1
+	if [ "$3" = served ]; then
+		ctl_try cntlr inspect --id "$id" || return 1
+		[ "$(jq_of "$CTL_OUT" '.cntlr_info.term_served // "0"')" = "$term" ] || return 1
+	fi
+	UP_NEWP=$p
+}
+
+# up_takedown: stage 09b. The primary of setup's pool, UP_SP_A and UP_SP_C
+# is taken down, for its missing term file; then the primaries of UP_SP_A
+# and UP_SP_C, which the case reads again, are disabled, and each pool's
+# role moves to its standby under a new term: UP_SP_A's new primary serves
+# it, UP_SP_C's cannot (stage 11).
+up_takedown() {
+	local sp id term v served what t
+	local -A old=() oldterm=()
+	stage 09b "each restored pool's primary, its term file gone with its agent's local files, is taken down at the worker's first request; disabled, it hands the role to its standby under a new term"
+	for sp in "$SP" "$UP_SP_A" "$UP_SP_C"; do
+		up_in "$sp" sp_refresh
+		up_in "$sp" sp_read_roles
+		id=$PRIMARY_CNTLR_ID
+		v=$PRIMARY_CN
+		term=$(sp_field ".cntlr_list[$PRIMARY_POS].primary_revision")
+		up_dec "$term" "$sp's primary $id's primary_revision"
+		old[$sp]=$id
+		oldterm[$sp]=$term
+		UP_DEP_LAST=""
+		up_in "$sp" wait_until "$WAIT_PROVISION" \
+			"$sp's primary $id on cn$v to report every group's mirror with the lease of term $term lost" \
+			up_deposed "$id" "$term"
+		assert_ge "$(up_old_stack_cnt "$v" "$(sp_field '.sp_conf.sp_id')" "$id")" 1 \
+			"cn$v's agent's records of the deposed teardown of cntlr $id's stack for its missing term file"
+		log "  $sp: its primary $id on cn$v took its stack down at term $term," \
+			"seen $(($(date +%s) - UP_WORKER_T))s after the worker started"
+	done
+	for sp in "$UP_SP_A" "$UP_SP_C"; do
+		up_in "$sp" ctl_ok cntlr set-enabled --id "${old[$sp]}" --enabled=false
+		served=served what=" and serve it"
+		[ "$sp" != "$UP_SP_C" ] || served=any what=""
+		UP_NEWP=""
+		up_in "$sp" wait_until "$WAIT_PROVISION" \
+			"another cntlr of $sp to take the role at a term above ${oldterm[$sp]}$what" \
+			up_new_primary "${old[$sp]}" "${oldterm[$sp]}" "$served"
+		t=$(($(date +%s) - UP_WORKER_T))
+		log "  $sp: the role moved to cntlr ${UP_NEWP%% *} (term, addr: ${UP_NEWP#* })," \
+			"${t}s after the worker started; without the disable it waits for" \
+			"the pool's primary threshold, ${THR_PRIMARY}s"
+	done
 }
 
 # --- before the backup ---------------------------------------------------------
@@ -569,7 +715,10 @@ up_restore() {
 	start_cdc
 	wait_until "$WAIT_SHORT" "the cdc to listen on $CDC_PORT" cp_port_up "$CDC_PORT"
 	start_worker
+	UP_WORKER_T=$(date +%s)
 	up_snapshot_save "$UP_BACKUP_DIR/etcd-after-restore.db"
+
+	up_takedown
 
 	stage 10 "a new pool's id lies above the pool made after the backup, a new thin device's above every id of the grow after it"
 	up_pool_build "$UP_SP_D"
@@ -588,13 +737,16 @@ up_restore() {
 	log "  $UP_SP_C's new td_id $id is above every id of its grow:" \
 		"${UP_C_GROW_IDS[*]}"
 
-	stage 11 "$UP_SP_C breaks: its primary refuses the concat its restored groups want"
+	stage 11 "$UP_SP_C breaks: its new primary finds no valid store on the concat of its restored groups"
 	up_in "$UP_SP_C" sp_refresh
 	up_in "$UP_SP_C" sp_read_roles
+	k=$(sp_field '[.slice_list[0] | (.meta_grp_list + .data_grp_list)[]] | length')
+	assert_eq "$k" 2 \
+		"the groups of $UP_SP_C's restored record, its metadata group and its first data group, not the grown one"
 	UP_C_LAST=""
 	wait_until "$WAIT_PROVISION" \
-		"$UP_SP_C's primary $PRIMARY_CNTLR_ID to refuse its concat" \
-		up_c_broken "$PRIMARY_CNTLR_ID"
+		"$UP_SP_C's new primary $PRIMARY_CNTLR_ID to make its concat over $k groups and refuse the store on it" \
+		up_c_broken "$PRIMARY_CNTLR_ID" "$k"
 
 	stage 12 "the disk nodes free the sides made after the backup; their counts agree with their records"
 	for line in "${UP_POST_SIDES[@]}"; do
@@ -611,7 +763,14 @@ up_restore() {
 	done
 	log "  ${#UP_POST_SIDES[@]} sides made after the backup are gone"
 
-	stage 13 "$UP_SP_A holds its data"
+	stage 13 "$UP_SP_A holds its data, read through its new primary"
+	up_in "$UP_SP_A" sp_refresh
+	up_in "$UP_SP_A" sp_read_roles
+	out="$NQN_IT:$UP_SP_A"
+	wait_until "$WAIT_HOST" "the cdc to serve $out to host0 through the new primary" \
+		up_host_disc_has 0 "$out|$PRIMARY_TRADDR|$PRIMARY_TRSVCID"
+	host_ctrl_is_present 0 "$out" "$PRIMARY_TRADDR" || host_connect_all 0 "$out"
+	host_wait_ana 0 "$out" "$PRIMARY_TRADDR" "$UP_UUID_A" optimized
 	up_h0_check_a "after the restore"
 }
 

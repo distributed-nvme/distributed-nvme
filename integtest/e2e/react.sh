@@ -3,7 +3,8 @@
 # react.sh — the end-to-end suite's react case, of the automatic reactions
 # (e2e_integtest.md): its state, its steps and the functions only this case
 # calls, and the lane forms of the faults and readings it shares with the
-# cutoff case (the rc_ functions). Sourced, never run, by
+# cutoff case (the rc_ functions); the cutoff case also runs the fsync writer
+# of step 13 (the react_fsync_ functions). Sourced, never run, by
 # integtest/e2e_test.sh, after lib.sh, setup.sh, smoke.sh, ops.sh and
 # copy.sh; the rules of the suite, its constants and its state are in that
 # driver's header, which also lists the parts and what each holds.
@@ -68,7 +69,7 @@ rc_tgt_rpcs() { # <role> <name> <mark> [method…]
 }
 
 # rc_sp_hex and rc_c_hex are the pool's and the cluster's ids as SPDK object
-# names carry them (%016x, plan 3.2).
+# names carry them (%016x, dataplane.md DP21).
 rc_sp_hex() { hex16 "$SP_ID"; }
 rc_c_hex() { hex16 "$CLUSTER_ID"; }
 
@@ -89,7 +90,7 @@ rc_volumes_ready() { # <cntlr id> <n>
 
 # rc_term_served is true once cntlr <id> reports term_served <term>: its
 # term file names the term served (after the lease wait or its skip) and its
-# listener is optimized for every attached namespace (plan 3.4, step 13).
+# listener is optimized for every attached namespace (cnagent.md CN50).
 rc_term_served() { # <cntlr id> <term>
 	local got
 	ctl_try cntlr inspect --id "$1" || return 1
@@ -103,7 +104,7 @@ rc_term_served() { # <cntlr id> <term>
 
 # rc_pool_mirrors prints, as one JSON array, the pool's mirrors on the
 # dnv_tgt of role <role> (dnv_mirror_get; a mirror's name carries
-# `-ca-<sp>-`, plan 3.2).
+# `-ca-<sp>-`, dataplane.md DP21).
 rc_pool_mirrors() { # <role>
 	local out
 	out=$(ls_rpc "$1" dnv_mirror_get 2>/dev/null) || return 1
@@ -140,9 +141,9 @@ rc_cn_pool_stack_gone() { # <role>
 # rc_fence_admits is true once every leg subsystem of the pool on every disk
 # node machine's dnv_tgt (nqn.…:5:<c>:<sp>:<leg>) admits exactly one host,
 # the host NQN of cntlr <cntlr id> at <term> (nqn.…:6:<c>:<sp>:<cntlr>:<term>,
-# plan 3.2): the DN fence of that term confirmed on every side the machines
-# export (plan 3.3), read from the DNs' own nvmf_get_subsystems. It logs the
-# reading when it changes, in RC_FENCE_LAST.
+# dataplane.md DP21): the DN fence of that term confirmed on every side the
+# machines export (architecture.md, Failover, sides), read from the DNs' own
+# nvmf_get_subsystems. It logs the reading when it changes, in RC_FENCE_LAST.
 RC_FENCE_LAST=""
 rc_fence_admits() { # <term> <cntlr id>
 	local want leg v out lines="" sig bad total
@@ -168,7 +169,7 @@ rc_fence_admits() { # <term> <cntlr id>
 
 # rx_side_tr prints the NVMe/TCP address and port, "<tr_addr> <tr_svc_id>",
 # of the disk node agent <addr_port>, from its record (the listener its leg
-# subsystems are exported on, its own port: plan 3.1).
+# subsystems are exported on, its own port: dnagent.md DN31).
 rx_side_tr() { # <dn addr_port>
 	local tr
 	ctl_ok dn get --addr "$1"
@@ -345,7 +346,7 @@ rx_store_parse() { # <cntlr id> <slice id>
 
 # rx_rpcs_name_leg is true when the records <recs> (rc_tgt_rpcs) hold a
 # mirror call that puts leg <leg id>'s controller bdev into a mirror: an add
-# or a replace with wipe (plan 3.4 step 7b), naming the bdev
+# or a replace with wipe (the leg step, cnagent.md CN43), naming the bdev
 # dnv-<c>-<cn>-c9-<sp>-<leg>n1.
 rx_rpcs_name_leg() { # <recs> <leg id>
 	local b n
@@ -429,7 +430,8 @@ host_disc_is_listed() { # <h> <subsystem nqn>
 
 # ---------------------------------------------------------------------------
 # Case: react — the four automatic reactions, AR5 to AR8, a forced start
-# (AR13), an operator's take-over of a group's repair from the worker
+# (AR13), a group whose last healthy leg dies in the middle of a repair's
+# copy, an operator's take-over of a group's repair from the worker
 # (architecture.md, Repairs), a leg replace whose copy loses a disk node
 # (AR8), the loss of the primary's machine, twice, under host writes, and
 # measured cuts of a whole group (e2e_integtest.md, The cases, react)
@@ -453,7 +455,9 @@ host_disc_is_listed() { # <h> <subsystem nqn>
 #  to max_data_groups, unless the slice's data groups already hold what the
 #  pool's volumes can use in it (the covered rule; dnv-worker.md AR6). So the
 #  case computes how many 1 MiB chunks it has to write from the store's own
-#  used and total counts.
+#  used and total counts: enough to run 4 clusters past the store's end, so
+#  that the writer outruns the grow, and the writes past the end wait in the
+#  namespace's gate (its hold on no-space) until the grow lands.
 #
 #  AR5 (primary failover). tryFailover fires once the primary's err_epoch is
 #  primary_unhealthy seconds old, and only once this worker has itself judged
@@ -463,7 +467,7 @@ host_disc_is_listed() { # <h> <subsystem nqn>
 #  fence the failover sends the disk nodes (every leg subsystem then admits
 #  the new primary's host of the new term alone) and the mirror's lease,
 #  which runs out within a lease of the last leg contact and freezes every
-#  mirror of the pool there (plan 3.3, 3.4).
+#  mirror of the pool there (architecture.md, Failover; dataplane.md DP23).
 #
 #  AR7 (cntlr replacement). replaceTarget takes a cntlr unhealthy for
 #  cntlr_unhealthy that is not the primary, or is the primary of an SP with no
@@ -585,6 +589,10 @@ FSYNC_STALL_MS=2000
 FSYNC_WRITER=fsync
 FSYNC_STRIDE=0
 FSYNC_OUT=""
+# The judge's verdict line (react_fsync_judge: its writes, classes and
+# longest wait), which the cutoff case's cut from the disk nodes, a run of
+# this writer at a rate of its own, reads further.
+FSYNC_JUDGE=""
 # The lane-clock span of the kill (react_fsync_start, react_power_loss).
 FSYNC_SPAN_LO=""
 FSYNC_SPAN_HI=""
@@ -632,7 +640,7 @@ REACT_FS_CN_MARK=0
 # The react case's pool's fill rate (sp create --fill-rate-mib-s: setup.sh's
 # sp_shape), the cap of every fill of its mirrors, which the controller node
 # holds across every converge: a few regions a second, so that a copy of a
-# group's data lasts long enough for a fault to meet it in flight (react 07
+# group's data lasts long enough for a fault to meet it in flight (react 07b
 # and 10, rx_fill_in_flight).
 REACT_FILL_RATE=2
 
@@ -660,13 +668,20 @@ REACT_MC_NEW=""
 REACT_MC_SILENT=""
 
 # Step 14's cuts: the scratch thin device and namespace its loop writes, the
-# loop's range, and the durations; 1 s is asserted (a cut shorter than the
-# leg deadline fails no leg), the others are measured.
+# loop's range, and the durations; 1 s and 3 s are asserted (a cut shorter
+# than the leg deadline fails no leg; a cut shorter than the lease fails the
+# pool over at most once, as TCP's retransmission backoff can carry it past
+# the lease), the others are measured. Each cut's writer to new blocks, a
+# suite choice: one job of GCUT_WRITES writes at GCUT_IOPS a second, every
+# write in a store cluster no write mapped before, behind the loop's range in
+# a region of the cut's own, with no fsync.
 TD_GCUT=g0
 GCUT_TD_ID=""
 GCUT_NS_ID=""
 GCUT_RANGE_MIB=1
 GCUT_SECS="1 3 8 20 60"
+GCUT_WRITES=8
+GCUT_IOPS=1
 GCUT_PAT=""
 GCUT_PAT_SHA=""
 
@@ -1155,12 +1170,12 @@ react_snapshot() {
 
 # --- step 1 -----------------------------------------------------------------
 #
-# Setup, plus `td create --name a0 --size $((64*TD_UNIT))` and `ns create …
+# Setup, plus `td create --name a0 --size $((96*TD_UNIT))` and `ns create …
 # --idx 2 --td a0 --uuid $UUID2` on host0, plus the geometry facts the next
 # step's arithmetic rests on — every one of them read back from the sp and
 # asserted, not assumed.
 react_target() {
-	REACT_TD_SIZE=$((64 * TD_UNIT))
+	REACT_TD_SIZE=$((96 * TD_UNIT))
 	stage 01 "td create $TD_REACT ($((REACT_TD_SIZE / 1048576)) MiB, the AR6 target) and ns idx 2 for host0"
 	local unit cluster slicemib msg need held
 
@@ -1223,6 +1238,8 @@ react_target() {
 	esac
 	assert_ge "$need" "$((held + 1))" \
 		"the bytes $TD_REACT and t0 need in slice 0 must exceed the $held its data groups hold, or AR6's covered rule stops the grow step 02 waits for"
+	assert_le "$need" "$((2 * held))" \
+		"one more data group covers what $TD_REACT and t0 need in slice 0, so AR6 grows slice 0 once"
 
 	ctl_ok td create --name "$TD_REACT" --size "$REACT_TD_SIZE"
 	REACT_TD_ID=$(jq_of "$CTL_OUT" '.td_id')
@@ -1259,14 +1276,16 @@ react_target() {
 # --- step 2 -----------------------------------------------------------------
 #
 # AR6. host0 writes 1 MiB chunks strided so that every one lands in slice 0,
-# each a new cluster of slice 0's store on the primary, until the store's
-# clusters in use reach the low water mark; the worker appends one data group
-# to slice 0 (dnv-worker.md AR6), its sides are provisioned, the primary
-# appends the new mirror to slice 0's concat and grows the store over it,
-# which its agent's own calls show, and the store reads under the mark again.
+# each a new cluster of slice 0's store on the primary, past the low water
+# mark and 4 clusters past the store's end: the writer outruns the grow, and
+# its writes past the end wait in the namespace's gate (the hold on no-space)
+# while the worker appends one data group to slice 0 (dnv-worker.md AR6), its
+# sides are provisioned, and the primary appends the new mirror to slice 0's
+# concat and grows the store over it, which its agent's own calls show; the
+# gate then resumes them, and no write fails.
 react_grow() {
 	stage 02 "AR6: fill slice 0's store past low_water_mark_pct = $REACT_LWM"
-	local dev before_grps before_data total0 need msg ext0 slicemib role mark recs
+	local dev before_grps before_data total0 msg ext0 slicemib role mark recs gate gst
 
 	dev=$(host_dev "$UUID2")
 	slicemib=$((REACT_TD_SIZE / SLICE_CNT / 1048576))
@@ -1286,18 +1305,16 @@ react_grow() {
 	assert_eq "$RX_STORE_STATUS" RES_STATUS_OK \
 		"slice 0's store on the primary: AR6 reads only an OK store row (dnv-worker.md AR6)"
 	total0=$RX_STORE_TOTAL
-	need=$(((REACT_LWM * total0 + 99) / 100))
-	REACT_CHUNKS=$((need - RX_STORE_USED + 4))
+	REACT_CHUNKS=$((total0 - RX_STORE_USED + 4))
 	[ "$REACT_CHUNKS" -ge 1 ] || REACT_CHUNKS=1
 	assert_le "$REACT_CHUNKS" "$slicemib" \
-		"the $REACT_CHUNKS chunk(s) that cross the low water mark must fit in $TD_REACT's $slicemib MiB slice-0 lvol"
-	assert_le "$((RX_STORE_USED + REACT_CHUNKS))" "$((total0 - 1))" \
-		"the write must stay INSIDE the store: a full store fails writes with Capacity Exceeded at once instead of tripping AR6"
+		"the $REACT_CHUNKS chunk(s) that run past the store's end must fit in $TD_REACT's $slicemib MiB slice-0 lvol"
 	assert_le "$REACT_CHUNKS" "$REACT_MAX_CHUNKS" \
-		"crossing the low water mark would take $REACT_CHUNKS strided 1 MiB writes; REACT_MAX_CHUNKS bounds the write"
+		"running past the store's end would take $REACT_CHUNKS strided 1 MiB writes; REACT_MAX_CHUNKS bounds the write"
 	log "  slice 0's store holds $RX_STORE_USED of $total0 data clusters;" \
-		"$REACT_CHUNKS x 1 MiB at every ${REACT_STRIDE_MIB} MiB of $dev takes" \
-		"it to ${REACT_LWM}% (AR6 needs used x 100 >= $REACT_LWM x total)"
+		"$REACT_CHUNKS x 1 MiB at every ${REACT_STRIDE_MIB} MiB of $dev crosses" \
+		"${REACT_LWM}% (AR6 needs used x 100 >= $REACT_LWM x total) and runs 4" \
+		"clusters past the store's end, where the writes wait in the gate for the grow"
 
 	REACT_PAT="$WORK/pattern-react"
 	host_make_pattern 0 "$REACT_PAT" 1
@@ -1351,8 +1368,22 @@ react_grow() {
 		react_grow_polls \
 		rx_store_grew "$PRIMARY_CNTLR_ID" "$REACT_SLICE0_ID" "$total0"
 	rx_store_read "$PRIMARY_CNTLR_ID" "$REACT_SLICE0_ID"
-	assert_le "$((RX_STORE_USED * 100))" "$((REACT_LWM * RX_STORE_TOTAL))" \
-		"the grown store is back at or under ${REACT_LWM}% of its new total"
+	assert_ge "$RX_STORE_USED" "$((total0 + 1))" \
+		"the grown store holds more clusters in use than the old store had: the writes past its end landed"
+	# The writes past the store's end waited in the namespace's gate: a hold
+	# on no-space, which the agent resumed once the store had room.
+	gate=$(ca_gate_name "$(ca_cn_id "$PRIMARY_ADDR")" "$REACT_NS2_ID")
+	gst=$(ca_rpc "$role" dnv_gate_get "{\"name\":\"$gate\"}")
+	assert_ge "$(jq_of "$gst" '.[0].counters.holds_no_space')" 1 \
+		"the gate of $TD_REACT's namespace held a write that met the store's end (counters.holds_no_space)"
+	assert_field "$gst" '.[0].state' active "the gate of $TD_REACT's namespace is active again"
+	assert_field "$gst" '.[0].mode.mode' pass "and passes IO"
+	assert_eq "$(rc_tgt_rpcs "$role" agent "$mark" dnv_gate_resume | "$JQ" -s -r --arg g "$gate" \
+		'[.[] | select(.params.name == $g)] | length > 0')" true \
+		"the primary's agent resumed the gate (its dnv_gate_resume)"
+	log "  the gate of $TD_REACT's namespace: holds_no_space" \
+		"$(jq_of "$gst" '.[0].counters.holds_no_space'), failed_deadline" \
+		"$(jq_of "$gst" '.[0].counters.failed_deadline') (a measure)"
 	# What the primary's agent did for it: the new mirror appended to slice
 	# 0's concat, and the store grown over it.
 	recs=$(rc_tgt_rpcs "$role" agent "$mark" dnv_concat_append bdev_lvol_grow_lvstore)
@@ -1686,8 +1717,8 @@ rx_standby_ready() { # <cntlr id>
 # replacement is a standby (no leg, no mirror, gates with no base).
 # host0 connects to it through the cdc. Then the dead
 # agent's CN gets its agent back: the agent finds a stack of a term it no
-# longer holds in its dnv_tgt, and its sweep removes all of it (plan 3.2,
-# Attribution), which the CN's dnv_tgt listing shows.
+# longer holds in its dnv_tgt, and its sweep removes all of it (dataplane.md
+# DP22, attribution), which the CN's dnv_tgt listing shows.
 react_replace() {
 	stage 04 "AR7: the dead cntlr is replaced on the CN that carried none; the dead agent's CN comes back empty"
 	local i cnt=0 idx=-1 hits role
@@ -2059,11 +2090,12 @@ react_dead_watch() {
 # AR8 on a group with no live leg. Both disk nodes of slice 0's first data
 # group die, back to back (rx_dn_down: each agent killed, each listener
 # cut). The primary's mirror of the group loses its last leg, and with it
-# the pool's lease, which freezes every mirror of the pool there (plan 3.4,
-# the lease); the primary is deposed and the worker may fail the pool over,
-# which this step counts and logs and does not forbid. What it asserts is
-# AR8's rule: no repair of the group is created while no leg of it is
-# reachable, for REACT_DEAD_PASSES passes past the side and leg thresholds.
+# the pool's lease, which freezes every mirror of the pool there
+# (dataplane.md DP23, the lease); the primary is deposed and the worker may
+# fail the pool over, which this step counts and logs and does not forbid.
+# What it asserts is AR8's rule: no repair of the group is created while no
+# leg of it is reachable, for REACT_DEAD_PASSES passes past the side and leg
+# thresholds.
 # Then the disk node that died last comes back; the pool's primary starts
 # the group's mirror from its leg, and the worker repairs the other leg with
 # a fresh leg, steered off the group's machines' sides, which the primary's
@@ -2149,9 +2181,9 @@ react_dead_grp() {
 # the pool's own rate, REACT_FILL_RATE MiB/s (the react case's pool is
 # created with it: setup.sh's sp_shape), so that the stage's fault meets the
 # copy in flight. A fill that ended first would make the stage another one
-# (react 07: a forced start beside a whole new leg; react 10: a replace that
-# never met the fault), so it fails here, naming the fill, rather than in a
-# later wait. It logs the fill's progress.
+# (react 07b: a group whose last leg dies beside a whole new leg; react 10:
+# a replace that never met the fault), so it fails here, naming the fill,
+# rather than in a later wait. It logs the fill's progress.
 rx_fill_in_flight() { # <role> <grp id> <what>
 	local m g rate prog
 	m=$(rc_pool_mirrors "$1") || die "$1: dnv_mirror_get failed $3"
@@ -2191,7 +2223,7 @@ rx_mark_gone() {
 # primary's held_leg_list) gets the operator's confirmation of its wipe on
 # the way (ConfirmLegWipe, with the forced start's term and generation the
 # report gives), after which the agent removes the leg and adds it with
-# wipe (plan 3.4 step 7b).
+# wipe (the leg step, cnagent.md CN43).
 REACT_FS_CONFIRMED=""
 rx_fs_settled() { # <grp id>
 	local held leg term gen
@@ -2259,7 +2291,11 @@ rx_mirror_down() { # <role> <grp id>
 # and gives the primary a new term with the forced start's mark; the
 # primary's agent records the attempt and starts the mirror from A with
 # force, which its own call shows (dnv_mirror_start with force), and the
-# mirror reports forced at that term. The worker clears the mark (AR13). B's
+# mirror reports forced at that term. The primary reports the forced start
+# at the mark's revision (grp_id_to_forced_term); from that report the
+# worker clears the mark and keeps the term as the group's forced_term, the
+# floor of its later ordinary starts, which the failovers of steps 12 and 13
+# start under (AR13). B's
 # disk node comes back; B, written by another lineage now, is removed and
 # added with wipe, after the operator confirms its wipe if the lineage rule
 # holds it (ConfirmLegWipe), and filled from A. The level goes back to
@@ -2342,6 +2378,13 @@ react_fs_data_leg() {
 	wait_until "$WAIT_PROVISION" \
 		"the worker to clear the forced start's mark (dnv-worker.md AR13)" \
 		rx_mark_gone
+	ctl_ok cntlr inspect --id "$PRIMARY_CNTLR_ID"
+	assert_field "$CTL_OUT" ".cntlr_info.grp_id_to_forced_term[\"$REACT_GRP_ID\"]" \
+		"$REACT_FS_MARK_REV" \
+		"the primary reports its forced start of group $REACT_GRP_ID at the mark's revision"
+	sp_refresh
+	assert_field "$SP_JSON" "$COPY_GRP0.forced_term" "$REACT_FS_MARK_REV" \
+		"group $REACT_GRP_ID keeps the forced start's term, the floor of its later starts"
 
 	rx_dn_up "$REACT_FS_BAD_ADDR"
 	REACT_FS_CONFIRMED=""
@@ -2366,12 +2409,14 @@ react_fs_data_leg() {
 
 # rx_forced_logged is true once the agent of role <role> logged, after line
 # <mark>, a dnv_mirror_start with force of group <grp id>'s mirror that
-# succeeded.
+# succeeded; a forced start's dry run (dry_run, which the gateway's planning
+# read asks of the primary) is no start.
 rx_forced_logged() { # <role> <mark> <grp id>
 	local recs
 	recs=$(rc_tgt_rpcs "$1" agent "$2" dnv_mirror_start)
 	[ "$(printf '%s\n' "$recs" | "$JQ" -s -r --arg g "-ca-$(rc_sp_hex)-$(hex16 "$3")" \
 		'[.[] | select((.params.name // "" | endswith($g)) and .params.force == true
+		              and (.params.dry_run // false) == false
 		              and .error == null)] | length > 0')" = true ]
 }
 
@@ -2382,6 +2427,273 @@ rx_mirror_forced() { # <cntlr id> <grp id> <term>
 	m=$(rx_grp_mirror "$1" "$2") || return 1
 	[ "$(printf '%s' "$m" | "$JQ" -r --arg t "$3" \
 		'.state == "MIRROR_STATE_RUNNING" and .forced == true and (.term // "") == $t')" = true ]
+}
+
+# rx_df_failed_over is true once group <grp id>'s mirror on role <role>'s
+# dnv_tgt, the old primary's, does not run (rx_mirror_down) and the pool's
+# term, its primary's primary_revision, is past <term>. It reads the roles
+# anew (sp_read_roles_quiet), logs the primary and its term as they change,
+# and leaves the pool's revision of that read in RX_DF_REV.
+RX_DF_REV=""
+RX_DF_LAST=""
+rx_df_failed_over() { # <role> <grp id> <term>
+	local t sig
+	rx_mirror_down "$1" "$2" || return 1
+	sp_read_roles_quiet || return 1
+	t=$(cntlr_field_of "$SP_JSON" "$PRIMARY_CNTLR_ID" primary_revision)
+	case "$t" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	sig="the pool's primary is cntlr $PRIMARY_CNTLR_ID on cn$PRIMARY_CN at term $t"
+	if [ "$sig" != "$RX_DF_LAST" ]; then
+		RX_DF_LAST=$sig
+		log "  $sig"
+	fi
+	[ "$t" -gt "$3" ] || return 1
+	RX_DF_REV=$(sp_field '.sp_rev.revision')
+}
+
+# rx_df_refused is rx_start_refused on the pool's primary as `sp get` names
+# it at each poll: the role can move while the group cannot start.
+rx_df_refused() { # <grp id> <min applied revision>
+	sp_read_roles_quiet || return 1
+	rx_start_refused "$PRIMARY_CNTLR_ID" "$1" "$2"
+}
+
+# rx_df_started is true once the pool's primary, as `sp get` names it at each
+# poll, runs group <grp id>'s mirror from an ordinary start: running, not
+# forced (its typed status). It logs the mirror as it changes.
+rx_df_started() { # <grp id>
+	local m sig
+	sp_read_roles_quiet || return 1
+	m=$(rx_grp_mirror "$PRIMARY_CNTLR_ID" "$1") || return 1
+	sig="group $1 on cntlr $PRIMARY_CNTLR_ID: $(printf '%s' "$m" | "$JQ" -r \
+		'"\(.state // "MIRROR_STATE_NONE"), forced \(.forced // false), term \(.term // "none")"')"
+	if [ "$sig" != "$RX_DF_LAST" ]; then
+		RX_DF_LAST=$sig
+		log "  $sig"
+	fi
+	[ "$(printf '%s' "$m" | "$JQ" -r \
+		'.state == "MIRROR_STATE_RUNNING" and (.forced // false) == false')" = true ]
+}
+
+# rx_df_served is true once the pool's primary, as `sp get` names it at each
+# poll, serves its term (rc_term_served).
+rx_df_served() {
+	local t
+	sp_read_roles_quiet || return 1
+	t=$(cntlr_field_of "$SP_JSON" "$PRIMARY_CNTLR_ID" primary_revision)
+	rc_term_served "$PRIMARY_CNTLR_ID" "$t"
+}
+
+# --- step 7b ----------------------------------------------------------------
+#
+# THE DOUBLE FAULT UNDER THE WORKER AND THE GATEWAY (architecture.md, Repair;
+# e2e_integtest.md, The cases), on slice 0's first data group at the
+# read-write level, where every reaction runs: the leg that keeps the group's
+# data dies in the middle of a repair's copy. The leg that dies first (B)
+# and the leg that keeps the data (A) are picked as step 7 picks its two
+# (rx_pick_alone). The witness is the first MiB of ns 2 ($TD_REACT): that
+# stripe lies in this group, it holds REACT_PAT since step 2, and no snapshot
+# shares it, so a write over it stays there.
+#
+# THE FAULTS. B's disk node dies (rx_dn_down), and host0 writes a pattern of
+# the step's own, P2, over the witness and reads it back, so that A alone
+# holds it; no write loop runs in the step. The worker repairs B with a
+# fresh leg (C), steered onto a disk node that carries no side as step 5
+# steers its repair; once the primary's mirror fills C and the repair reads
+# STARTED, A's disk node dies with the fill in flight. The group's last
+# healthy leg is gone, and with it the pool's lease: the group's mirror goes
+# down on the old primary and the pool fails over. The primary of the new
+# term attaches C alone, which holds no record of the group, and the start of
+# the group's mirror is refused. A primary that does not serve its term
+# within the react set's cntlr threshold is judged unhealthy and the role can
+# move again (dnv-worker.md HL10), so every wait from the failover on reads
+# the primary anew. The failovers are logged and not counted against the
+# step.
+#
+# THE GUARD. With no mark written, the gateway refuses a forced start from
+# A, whose superblock the primary cannot read, and one from B by name, the
+# bad leg of a STARTED repair (architecture.md, Repairs, ForceStartGroup);
+# the dry run of a start from C (`group inspect --leg`) is logged, not
+# judged.
+#
+# THE RETURN. A's disk node comes back: the group's mirror starts from A by
+# itself, from an ordinary start, not forced, the primary serves, host0
+# reads P2, which A alone held, and the group still carries no mark. B's
+# disk node comes back, the repair ends with C in B's place, the group is
+# whole, B's subsystem is removed, and REACT_PAT goes back over the witness,
+# which step 10 reads.
+#
+# A forced start with an override where A never comes back is the lab's
+# (lab.data_forced_start, part b): it loses writes by the operator's choice,
+# and its end state, a returned leg the mirror compares over or holds, is
+# the lineage rule's.
+react_fs_double_fault() {
+	if [ "$LEGS" -lt 2 ]; then
+		log ""
+		log "=== react step 07b (the double fault under the worker) SKIPPED:" \
+			"--legs $LEGS: a group of one leg has no other leg to die first"
+		return 0
+	fi
+	if [ "$LEGS" -gt 2 ]; then
+		log ""
+		log "=== react step 07b (the double fault under the worker) SKIPPED:" \
+			"--legs $LEGS: the group's other legs stay healthy when the leg" \
+			"that keeps the data dies, so the group never waits"
+		return 0
+	fi
+	stage 07b "the double fault under the worker: one leg's disk node dies, the worker repairs its leg, the leg that keeps the data dies in the copy, the pool fails over and the group waits, the gateway refuses the forced starts, and the group starts from the data leg by itself once it is back"
+	local a a_addr b b_addr b_pos c role0 term0 fos dev st p2 p2sha before_vms tag
+
+	react_wait_no_repair
+	sp_refresh
+	sp_read_roles
+	fos=$(worker_failover_cnt)
+	assert_eq "$(sp_field "$COPY_GRP0.grp_id")" "$REACT_GRP_ID" \
+		"slice 0's first data group is still the one step 01 recorded"
+	assert_field "$SP_JSON" "$COPY_GRP0.forced_start" null \
+		"group $REACT_GRP_ID carries no forced-start mark before the step"
+	rx_pick_alone
+	b=$REACT_LEG_ID
+	b_addr=$REACT_SIDE_ADDR
+	b_pos=$REACT_LEG_POS
+	rx_pick_alone "$b"
+	a=$REACT_LEG_ID
+	a_addr=$REACT_SIDE_ADDR
+	log "  group $REACT_GRP_ID: leg $a ($a_addr) keeps the data; leg $b" \
+		"($b_addr, position $b_pos) dies first"
+	dev=$(host_dev "$UUID2")
+	st=$(react_chunk_sha 0 "$REACT_PAT" 1 0 0) ||
+		die "host0: digesting one chunk of the strided reference failed"
+	react_wait_chunks 0 "$dev" 1 1 0 "$st" "$WAIT_HOST" \
+		"host0 to read the first MiB of ns 2, the step's witness, as REACT_PAT"
+	tag="dnv-e2e-react-dfault-mark-$(hex16 "$CLUSTER_ID")"
+	host_kmsg_mark 0 "$tag"
+
+	# B dies, and P2 lands on A alone.
+	before_vms=$(sp_field \
+		"$COPY_GRP0 | [.leg_list[] | .side_list[] | $SP_SIDE_VM] | unique | join(\",\")")
+	react_steer "$before_vms"
+	rx_dn_down "$b_addr"
+	wait_until "$WAIT_HOST" \
+		"the primary's mirror of group $REACT_GRP_ID to hold leg $b out" \
+		rx_leg_out "$REACT_GRP_ID" "$b"
+	p2="$WORK/pattern-dfault"
+	host_make_pattern 0 "$p2" 1
+	p2sha=$(host_sha_range 0 "$p2" 1) ||
+		die "host0: digesting the step's pattern P2 failed"
+	host_write_range 0 "$p2" "$dev" 1 0
+	host_wait_sha 0 "$dev" 1 "$p2sha" "$WAIT_HOST" \
+		"host0 to read P2 back over the witness, from leg $a alone"
+
+	# The worker's repair of B, and its copy onto the fresh leg C.
+	REACT_REP_NAME=""
+	REACT_REP_LAST=""
+	wait_until "$WAIT_REACT" \
+		"AR8 to create a repair of group $REACT_GRP_ID for leg $b (side_unhealthy ${THR_SIDE}s or leg_unhealthy ${THR_LEG}s from the leg's health epoch)" \
+		rx_rep_open "$b_pos" "$b"
+	react_unsteer
+	[ -n "$REACT_REP_NAME" ] ||
+		die "leg $b left group $REACT_GRP_ID before its repair could be" \
+			"read: the copy the step's second fault must meet is over"
+	react_rep_name_ok "$REACT_REP_NAME"
+	rx_rep_read "$b"
+	c=$REACT_NEW_LEG
+	[ -n "$c" ] ||
+		die "repair $REACT_REP_NAME was finished before it could be read:" \
+			"the copy the step's second fault must meet is over"
+	RX_GRP_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"the primary's mirror to fill leg $c, the new leg of repair $REACT_REP_NAME" \
+		rx_slot_is "$PRIMARY_CNTLR_ID" "$REACT_GRP_ID" "$c" \
+		MIRROR_SLOT_STATE_FILLING
+	wait_until "$WAIT_PROVISION" \
+		"the worker to move repair $REACT_REP_NAME to STARTED, the stage at which the gateway refuses a forced start from its bad leg" \
+		rx_rep_stage_is "$REACT_REP_NAME" REP_STAGE_STARTED
+	sp_refresh
+	sp_read_roles
+	role0=$(rc_cn_role "$PRIMARY_CN")
+	term0=$(cntlr_field_of "$SP_JSON" "$PRIMARY_CNTLR_ID" primary_revision)
+	case "$term0" in
+	'' | *[!0-9]* | 0) die "the primary cntlr $PRIMARY_CNTLR_ID reads primary_revision '$term0'" ;;
+	esac
+
+	# A dies in the copy: the group's last healthy leg.
+	rx_fill_in_flight "$role0" "$REACT_GRP_ID" "before leg $a's disk node dies"
+	rx_dn_down "$a_addr"
+	log "  the primary cntlr $PRIMARY_CNTLR_ID on cn$PRIMARY_CN served term" \
+		"$term0 when leg $a's disk node died"
+	RX_DF_LAST=""
+	wait_until "$WAIT_REACT" \
+		"group $REACT_GRP_ID's mirror to go down on $role0, the old primary, and the pool to fail over past term $term0" \
+		rx_df_failed_over "$role0" "$REACT_GRP_ID" "$term0"
+	log "  the worker applied $(($(worker_failover_cnt) - fos)) failover(s)" \
+		"since the step began"
+	RX_START_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"the primary of the new term to be refused group $REACT_GRP_ID's start: the one leg it attaches, leg $c, holds no record of the group" \
+		rx_df_refused "$REACT_GRP_ID" "$RX_DF_REV"
+	log "  group $REACT_GRP_ID on cntlr $PRIMARY_CNTLR_ID: $RX_START_LAST"
+
+	# The gateway's guard, with no mark written.
+	ctl_fail FAILED_PRECONDITION group force-start \
+		--grp "$REACT_GRP_ID" --leg "$a"
+	log "  the forced start from leg $a, whose disk node is down, was refused: $CTL_ERR"
+	ctl_fail_grep FAILED_PRECONDITION "leg $b is the bad leg of the repair" \
+		group force-start --grp "$REACT_GRP_ID" --leg "$b"
+	log "  the forced start from leg $b, the bad leg of a STARTED repair, was refused: $CTL_ERR"
+	sp_refresh
+	assert_eq "$(rx_mark_of "$SP_JSON")" none \
+		"the refused forced starts left group $REACT_GRP_ID no mark"
+	if ctl_try group inspect --grp "$REACT_GRP_ID" --leg "$c"; then
+		log "  the dry run of a forced start from leg $c (not judged):" \
+			"$(jq_of "$CTL_OUT" 'tojson')"
+	else
+		log "  the dry run of a forced start from leg $c (not judged) was" \
+			"refused: ${CTL_ERR:-dnvctl exit code $CTL_RC}"
+	fi
+
+	# A comes back, and the group starts from it by itself.
+	rx_dn_up "$a_addr"
+	RX_DF_LAST=""
+	wait_until "$WAIT_BUILD" \
+		"group $REACT_GRP_ID's mirror to run on the pool's primary from an ordinary start, not forced, once leg $a is back" \
+		rx_df_started "$REACT_GRP_ID"
+	CNTLR_FIELD_LAST=""
+	wait_until "$WAIT_PROVISION" "the pool's primary to serve its term" \
+		rx_df_served
+	host_wait_ana 0 "$SS0" "$PRIMARY_TRADDR" "$UUID2" optimized
+	host_wait_sha 0 "$dev" 1 "$p2sha" "$WAIT_HOST" \
+		"host0 to read P2, which leg $a alone held, back over the witness"
+	sp_refresh
+	assert_eq "$(rx_mark_of "$SP_JSON")" none \
+		"group $REACT_GRP_ID carries no forced-start mark: its mirror started by itself"
+
+	# B comes back, the repair ends, and the witness gets REACT_PAT again.
+	rx_dn_up "$b_addr"
+	react_wait_no_repair
+	sp_refresh
+	sp_read_roles
+	assert_jq "$SP_JSON" \
+		"[$COPY_GRP0.leg_list[].leg_id | select(. == \"$b\")] | length == 0" \
+		"leg $b, the repair's bad leg, left group $REACT_GRP_ID"
+	assert_field "$SP_JSON" "$COPY_GRP0.leg_list[$b_pos].leg_id" "$c" \
+		"leg $c, the repair's new leg, took leg $b's place"
+	RX_GRP_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"group $REACT_GRP_ID's mirror on the primary to hold its $LEGS legs healthy" \
+		rx_grp_whole "$PRIMARY_CNTLR_ID" "$REACT_GRP_ID" "$LEGS"
+	wait_until "$WAIT_PROVISION" \
+		"the returned disk node of leg $b to remove its leg subsystem" \
+		rx_leg_subsys_gone "$b"
+	check_sha0 "after the double fault"
+	host_write_range 0 "$REACT_PAT" "$dev" 1 0
+	react_wait_chunks 0 "$dev" 1 1 0 "$st" "$WAIT_HOST" \
+		"host0 to read REACT_PAT back over the witness, which step 10 reads"
+	host_kmsg_clean 0 "$tag" "across the double fault"
+	log "  the worker applied $(($(worker_failover_cnt) - fos)) failover(s)" \
+		"across the step"
 }
 
 # rx_oic_held is true once the worker's repair of slice 0's first data group
@@ -2442,9 +2754,10 @@ rx_oic_watch() {
 }
 
 # rx_rep_whole is true once the primary's verdict on repair <rep id> reads
-# whole (CntlrInfo.rep_id_to_repair_info).
+# whole (CntlrInfo.rep_id_to_repair_info) in a report of the pool's revision
+# or later (rep_report_current), the one the gateway's finish takes.
 rx_rep_whole() { # <rep id>
-	ctl_try cntlr inspect --id "$PRIMARY_CNTLR_ID" || return 1
+	rep_report_current "$PRIMARY_CNTLR_ID" || return 1
 	[ "$(jq_of "$CTL_OUT" ".cntlr_info.rep_id_to_repair_info[\"$1\"].whole // false")" = true ]
 }
 
@@ -2472,8 +2785,10 @@ rx_rep_whole() { # <rep id>
 #
 # THE OPERATOR'S REPAIR of the bad leg takes a fresh leg, starts once the
 # primary reports the new leg holding a slot, is finished once the primary
-# reports it whole, the bad leg's side freed; the flag is cleared. host0
-# reads its data under the flag and after. No failover across the step.
+# reports it whole in a report of the pool's revision, which the gateway's
+# finish needs (rep_report_current), the bad leg's side freed; the flag is
+# cleared. host0 reads its data under the flag and after. No failover across
+# the step.
 react_take_over() {
 	if [ "$LEGS" -lt 2 ]; then
 		log ""
@@ -2563,9 +2878,10 @@ react_take_over() {
 		rx_rep_stage_is "$REACT_OIC_REP" REP_STAGE_STARTED
 	repid=$(jq_of "$CTL_OUT" '.repair.rep_id')
 	wait_until "$WAIT_BUILD" \
-		"the primary to report the operator's repair $REACT_OIC_REP whole" \
+		"the primary to report the operator's repair $REACT_OIC_REP whole at the pool's revision" \
 		rx_rep_whole "$repid"
-	ctl_ok repair finish --name "$REACT_OIC_REP"
+	wait_until "$WAIT_PROVISION" "the gateway to take the finish of $REACT_OIC_REP" \
+		rep_finish_try "$REACT_OIC_REP"
 	wait_until "$WAIT_PROVISION" "repair $REACT_OIC_REP to be gone" \
 		rx_rep_stage_is "$REACT_OIC_REP" GONE
 	ctl_ok group set-operator-in-charge --grp "$REACT_GRP_ID" --operator-in-charge=false
@@ -2635,9 +2951,10 @@ rx_migr_is() { # <name> <state|state…>
 # cut, its agent answering). The primary's mirror fails M (no IO within the
 # leg deadline, or no contact within a lease) while host0's writes go on, the
 # fill goes on from L, the replace ends with the new leg healthy and L out of
-# the mirror (the migration WHOLE), the migration is finished, and the
-# worker repairs M with a fresh leg. host0's loop records no failed write,
-# and reads its range back. No failover across the step.
+# the mirror (the migration WHOLE), the migration is finished, by the
+# operator or by the worker first, and the worker repairs M with a fresh
+# leg. host0's loop records no failed write, and reads its range back. No
+# failover across the step.
 react_migr_cut() {
 	if [ "$LEGS" -lt 2 ]; then
 		log ""
@@ -2712,9 +3029,20 @@ react_migr_cut() {
 		rx_migr_is "$REACT_MC_MIGR" "MIGR_STATE_WHOLE|GONE"
 	st=$(rx_migr_state "$REACT_MC_MIGR")
 	if [ "$st" = MIGR_STATE_WHOLE ]; then
-		if ! ctl_try migr finish --name "$REACT_MC_MIGR"; then
+		# The worker finishes a WHOLE migration of a group with a bad leg
+		# itself (AR8), from the primary's report alone; the gateway's
+		# finish refuses once the primary's agent answers a code other than
+		# 0, as it does after the silent leg's attach failed. Either one
+		# may come first: the wait below for the migration to be gone
+		# covers the worker's finish.
+		if ! ctl_migr_finish "$REACT_MC_MIGR"; then
 			case "$CTL_ERR" in
 			*NOT_FOUND*) log "  the worker finished migration $REACT_MC_MIGR first" ;;
+			*"the finish is not proven safe"*"answers code"*)
+				log "  the gateway refuses the finish while the primary's agent" \
+					"answers a code other than 0; the worker finishes migration" \
+					"$REACT_MC_MIGR"
+				;;
 			*) die "migr finish --name $REACT_MC_MIGR failed: ${CTL_ERR:-dnvctl exit code $CTL_RC}" ;;
 			esac
 		fi
@@ -2778,7 +3106,8 @@ react_drop_target() {
 
 # react_fsync_volume makes step 13's writer's volume: every write of the
 # writer in a store cluster of its own, the stride the store's cluster, which
-# step 1 asserted is the stripe unit.
+# step 1 (and the cutoff case's stage 11, before it calls this) asserted is
+# the stripe unit.
 react_fsync_volume() {
 	local cluster bytes
 	cluster=$(sp_field '.sp_conf.bdev_conf.store_conf.cluster_size')
@@ -2865,6 +3194,7 @@ react_fsync_judge() {
 		die "host0: the fsync_judge verb failed: $out"
 	printf '%s\n' "$out" | sed 's/^/  fsync: /'
 	first=$(printf '%s\n' "$out" | head -n 1)
+	FSYNC_JUDGE=$first
 	case "$first" in
 	fsync=judged*rule=span*) ;;
 	*) die "host0: the fsync writer's judge printed '$first'" ;;
@@ -3220,26 +3550,153 @@ rx_gcut_timed() {
 	lane_root_script "$RX_GCUT_SCRIPT" "$LS_TABLE" "$tag" "$d" "$@"
 }
 
+# rx_gcut_room is true once slice 0's store on the primary reports at least
+# <clusters> free data clusters (rx_store_parse), the room the step's writes
+# take in slice 0; it logs the store's counts as they change.
+RX_GCUT_ROOM_LAST=""
+rx_gcut_room() { # <clusters>
+	local sig
+	ctl_try cntlr inspect --id "$PRIMARY_CNTLR_ID" || return 1
+	rx_store_parse "$PRIMARY_CNTLR_ID" "$REACT_SLICE0_ID" || return 1
+	sig="slice $REACT_SLICE0_ID's store on cntlr $PRIMARY_CNTLR_ID: $RX_STORE_STATUS, $((RX_STORE_TOTAL - RX_STORE_USED)) of $RX_STORE_TOTAL data clusters free"
+	if [ "$sig" != "$RX_GCUT_ROOM_LAST" ]; then
+		RX_GCUT_ROOM_LAST=$sig
+		log "  $sig"
+	fi
+	[ "$((RX_STORE_TOTAL - RX_STORE_USED))" -ge "$1" ]
+}
+
+# rx_gcut_writer_start starts host0's writer to new blocks for the <secs> s
+# cut, over ns 2: one job of GCUT_WRITES writes at GCUT_IOPS a second,
+# <stride> bytes apart from byte <offset> on, with no fsync (fsync_start
+# with <fsync> 0), and waits until it has FSYNC_PRE writes done, so that the
+# cut meets it with writes on both sides (react_fsync_done).
+rx_gcut_writer_start() { # <secs> <offset> <stride>
+	local out
+	out=$(helper_host 0 fsync_start "$UUID2" 1 "$GCUT_WRITES" "$3" \
+		"$GCUT_IOPS" 0 "$2") ||
+		die "host0: the writer to new blocks did not start for the ${1}s cut: $out"
+	log "  host0's writer to new blocks runs through the ${1}s cut: $out," \
+		"$GCUT_WRITES writes at $GCUT_IOPS a second, $3 bytes apart from" \
+		"byte $2, no fsync"
+	wait_until "$WAIT_HOST" \
+		"host0's writer to new blocks to complete $FSYNC_PRE writes before the ${1}s cut" \
+		react_fsync_done
+}
+
+# rx_gcut_writer_judge waits until the writer of the <secs> s cut has ended,
+# reads every block it logged back (fsync_judge, with no span: the job's
+# first wait over FSYNC_STALL_MS is the cut's stall) and asserts that no
+# write failed, that every block it was told done reads back held, before
+# the stall, at it and after it (a cut that stalled no write leaves every
+# write before), and that no block reads other bytes; each assertion names
+# the cut's measured length <cut_s>. It leaves the jobs that met the cut in
+# RX_GCUT_STALLED, and ends the writer (fsync_kill).
+RX_GCUT_STALLED=""
+rx_gcut_writer_judge() { # <secs> <cut_s>
+	local out first rc f n h
+	FSYNC_OUT=""
+	wait_until "$WAIT_PROVISION" \
+		"host0's writer to new blocks to end its writes after the ${1}s cut" \
+		react_fsync_ended
+	rc=$(swrite_stat_field "$FSYNC_OUT" rc)
+	out=$(ssh_host_watched 0 \
+		"bash $HELPER fsync_judge $UUID2 $FSYNC_STALL_MS" "$WAIT_STAMP") ||
+		host_watch_verdict $? 0 \
+			"the read-back of the writer's blocks of the ${1}s cut" \
+			"$WAIT_STAMP" ||
+		die "host0: the fsync_judge verb failed after the ${1}s cut: $out"
+	printf '%s\n' "$out" | sed 's/^/  the writer to new blocks: /' >&2
+	first=$(printf '%s\n' "$out" | head -n 1)
+	case "$first" in
+	fsync=judged*rule=stall*) ;;
+	*) die "host0: the judge of the writer of the ${1}s cut printed '$first'" ;;
+	esac
+	assert_eq "$rc" 0 \
+		"the exit status of host0's writer to new blocks through the ${1}s cut (cut_s=$2): no write failed"
+	assert_eq "$(swrite_stat_field "$first" writes)" "$GCUT_WRITES" \
+		"writes the writer of the ${1}s cut logged (cut_s=$2)"
+	n=$(swrite_stat_field "$first" failed)
+	assert_eq "${n%/*}" 0 \
+		"failed writes of the writer of the ${1}s cut (cut_s=$2)"
+	assert_eq "$(swrite_stat_field "$first" other)" 0 \
+		"blocks of the writer of the ${1}s cut (cut_s=$2) that read neither held nor zeros"
+	for f in before inflight_write after; do
+		n=$(swrite_stat_field "$first" "$f")
+		h=${n#*/}
+		n=${n%/*}
+		assert_eq "$h" "$n" \
+			"the writer's $f writes of the ${1}s cut (cut_s=$2) that read back held: every block it was told done reads back"
+	done
+	RX_GCUT_STALLED=$(swrite_stat_field "$first" stalled_jobs)
+	helper_host 0 fsync_kill >/dev/null || die "host0: the fsync_kill verb failed"
+}
+
+# rx_gcut_gate reads the scratch namespace's gate <gate> on role <role>'s
+# dnv_tgt into RX_GCUT_GATE (dnv_gate_get) and dies unless it is that gate
+# with a failed_deadline counter.
+RX_GCUT_GATE=""
+rx_gcut_gate() { # <role> <gate>
+	local n
+	RX_GCUT_GATE=$(ca_rpc "$1" dnv_gate_get "{\"name\":\"$2\"}")
+	assert_field "$RX_GCUT_GATE" '.[0].name' "$2" \
+		"$1's dnv_gate_get answers the scratch namespace's gate"
+	n=$(jq_of "$RX_GCUT_GATE" '.[0].counters.failed_deadline')
+	case "$n" in
+	'' | *[!0-9]*) die "the gate $2 on $1 reads counters.failed_deadline '$n'" ;;
+	esac
+	log "  the gate $2 on $1: state $(jq_of "$RX_GCUT_GATE" '.[0].state')," \
+		"mode $(jq_of "$RX_GCUT_GATE" '.[0].mode.mode') by" \
+		"$(jq_of "$RX_GCUT_GATE" '.[0].mode.by'), holds" \
+		"$(jq_of "$RX_GCUT_GATE" '.[0].counters.holds'), failed_deadline $n"
+}
+
 # --- step 14 ----------------------------------------------------------------
 #
 # CUTS OF A WHOLE GROUP (e2e_integtest.md, The cases, react). Every leg of
 # slice 0's data groups is cut from the primary — the listener of every disk
 # node that holds one, in the suite's nft table — under host0's write loop
 # over a scratch volume, for 1, 3, 8, 20 and 60 seconds in turn, the pool
-# whole again before each. A 1 s cut is shorter than the leg deadline and a
-# lease: it fails no leg, moves no role and makes no repair, and no write
-# fails, which the step asserts. The longer cuts are measured: what the
-# primary's mirrors, the worker and host0 do is logged (legs failed and
-# re-added, the lease lost and a failover, repairs, the pause host0 saw),
-# and the step asserts only that no write of host0's fails and that the pool
-# ends whole each time.
+# whole again before each. The loop goes over a pre-written MiB, the step's
+# measure of host0's longest write. Through each cut host0 also runs its
+# writer to new blocks with no fsync, in a region of the cut's own behind
+# the loop's range, every write in a store cluster no write mapped before,
+# so that the cut meets the store's allocations and the metadata writes
+# that commit them; the cut starts once the writer has FSYNC_PRE writes
+# done. After each cut no write of the writer has failed, and every block
+# it was told done reads back (fsync_judge by the stall the cut made). A 1 s
+# cut is shorter than the leg deadline and a lease: it fails no leg, moves
+# no role and makes no repair, which the step asserts. A 3 s cut is shorter
+# than a lease, but TCP's retransmission backoff can carry the first leg IO
+# after it past the lease (dataplane.md, Known limits), so the step asserts
+# at most one failover and no repair; where no failover came, that the
+# scratch namespace's gate on the primary is active in mode pass with no IO
+# failed at a hold's deadline since before the cut (the agent's gate watch
+# ended a hold on error before its deadline, cnagent.md CN65); and at one
+# slice, where every write of the writer lands in slice 0, that the writer's
+# job met the cut, as a cut that missed the legs' packets stalls nothing.
+# The longer cuts are measured: what the primary's mirrors, the worker and
+# host0 do is logged (legs failed and re-added, the lease lost and a
+# failover, repairs, the pause host0 saw). After every cut no write of
+# host0's loop fails and the pool ends whole.
 react_group_cut() {
 	stage 14 "every leg of slice 0's data groups cut from the primary under host0's writes, ${GCUT_SECS// /, } seconds in turn: what host0, the mirrors, the pool and the worker do"
 	local dev trs d fo0 rp0 wmark l_cut l_whole ok out
+	local cluster cuts bytes i cut_s fos role gate fd0
 
 	sp_refresh
 	sp_read_roles
-	ctl_ok td create --name "$TD_GCUT" --size "$((4 * TD_UNIT))"
+	cluster=$(sp_field '.sp_conf.bdev_conf.store_conf.cluster_size')
+	case "$cluster" in
+	'' | *[!0-9]* | 0) die "sp get reports the store cluster '$cluster'" ;;
+	esac
+	cuts=0
+	for d in $GCUT_SECS; do
+		cuts=$((cuts + 1))
+	done
+	bytes=$((GCUT_RANGE_MIB * 1048576 + cuts * GCUT_WRITES * cluster))
+	bytes=$(((bytes + TD_UNIT - 1) / TD_UNIT * TD_UNIT))
+	ctl_ok td create --name "$TD_GCUT" --size "$bytes"
 	GCUT_TD_ID=$(jq_of "$CTL_OUT" '.td_id')
 	case "$GCUT_TD_ID" in
 	'' | *[!0-9]* | 0) die "td create returned td_id '$GCUT_TD_ID'" ;;
@@ -3248,6 +3705,10 @@ react_group_cut() {
 	wait_until "$WAIT_PROVISION" \
 		"the primary to build the volumes of $TD0 and $TD_GCUT" \
 		rc_volumes_ready "$PRIMARY_CNTLR_ID" 2
+	RX_GCUT_ROOM_LAST=""
+	wait_until "$WAIT_PROVISION" \
+		"slice 0's store on the primary to have room for $TD_GCUT's share of slice 0, $(((bytes / SLICE_CNT + cluster - 1) / cluster)) cluster(s): the loop's range and $cuts cuts of $GCUT_WRITES new clusters, over $SLICE_CNT slice(s)" \
+		rx_gcut_room "$(((bytes / SLICE_CNT + cluster - 1) / cluster))"
 	ctl_ok ns create --nqn "$SS0" --idx 2 --td "$TD_GCUT" --uuid "$UUID2"
 	GCUT_NS_ID=$(jq_of "$CTL_OUT" '.ns_id')
 	case "$GCUT_NS_ID" in
@@ -3272,6 +3733,7 @@ react_group_cut() {
 	wait_until "$WAIT_HOST" "host0's write loop to finish $CUT_WARMUP writes" \
 		cut_loop_ok_reaches "$CUT_WARMUP" "while warming up"
 
+	i=0
 	for d in $GCUT_SECS; do
 		RX_GRP_LAST=""
 		wait_until "$WAIT_BUILD" \
@@ -3281,14 +3743,25 @@ react_group_cut() {
 		fo0=$(worker_failover_cnt)
 		wmark=$(worker_log_mark)
 		rp0=$(worker_msg_cnt_after "$wmark" "repair stage moved")
+		if [ "$d" = 3 ]; then
+			role=$(rc_cn_role "$PRIMARY_CN")
+			gate=$(ca_gate_name "$(ca_cn_id "$PRIMARY_ADDR")" "$GCUT_NS_ID")
+			rx_gcut_gate "$role" "$gate"
+			fd0=$(jq_of "$RX_GCUT_GATE" '.[0].counters.failed_deadline')
+		fi
+		rx_gcut_writer_start "$d" \
+			"$((GCUT_RANGE_MIB * 1048576 + i * GCUT_WRITES * cluster))" "$cluster"
+		# The loop's count, read after the writer has started and as close
+		# to the cut as that allows: the wait after the cut asks for
+		# CUT_WARMUP writes more than this count.
 		cut_loop_check "before the ${d}s cut"
 		ok=$CUT_OK
-		tags=""
 		l_cut=$(ls_now) || die "the lane's clock could not be read"
 		# shellcheck disable=SC2086 # the listeners, one word each
 		out=$(rx_gcut_timed "$d" rx-gcut $trs) ||
 			die "the ${d}s cut of the listeners ${trs//$'\n'/ } failed: $out"
 		log "  every leg of slice 0's data groups was cut for ${d}s (${trs//$'\n'/ }): $out"
+		cut_s=$(swrite_stat_field "$out" cut_s)
 		if [ "$d" = 1 ]; then
 			sp_read_roles_quiet || die "the pool could not be read after the 1 s cut"
 			rx_gcut_no_failure "$PRIMARY_CNTLR_ID" ||
@@ -3313,6 +3786,31 @@ react_group_cut() {
 			assert_eq "$(worker_msg_cnt_after "$wmark" "repair stage moved")" "$rp0" \
 				"repairs across the 1 s cut"
 		fi
+		rx_gcut_writer_judge "$d" "$cut_s"
+		if [ "$d" = 3 ]; then
+			fos=$(($(worker_failover_cnt) - fo0))
+			assert_between "$fos" 0 1 \
+				"failovers across the 3 s cut (cut_s=$cut_s): TCP's retransmission backoff may carry it past the lease once"
+			assert_eq "$(worker_msg_cnt_after "$wmark" "repair stage moved")" "$rp0" \
+				"repairs across the 3 s cut (cut_s=$cut_s), far below side_unhealthy ${THR_SIDE}s and leg_unhealthy ${THR_LEG}s"
+			if [ "$fos" = 0 ]; then
+				rx_gcut_gate "$role" "$gate"
+				assert_field "$RX_GCUT_GATE" '.[0].state' active \
+					"the scratch namespace's gate on the primary after the 3 s cut (cut_s=$cut_s), with no failover"
+				assert_field "$RX_GCUT_GATE" '.[0].mode.mode' pass \
+					"and it passes IO after the 3 s cut (cut_s=$cut_s), a hold on error ended by the agent's gate watch"
+				assert_field "$RX_GCUT_GATE" '.[0].counters.failed_deadline' "$fd0" \
+					"IO the gate failed at a hold's deadline across the 3 s cut (cut_s=$cut_s): none"
+			else
+				log "  the 3 s cut (cut_s=$cut_s) failed the pool over once:" \
+					"the old primary's gate is not read"
+			fi
+			if [ "$SLICE_CNT" = 1 ]; then
+				assert_eq "$RX_GCUT_STALLED" 1 \
+					"jobs of the writer to new blocks that met the 3 s cut (cut_s=$cut_s), every write of it in slice 0: a cut that missed the legs' packets stalls nothing"
+			fi
+		fi
+		i=$((i + 1))
 	done
 
 	out=$(helper_host 0 wloop_stop) || die "host0: the wloop_stop verb failed"
@@ -3344,6 +3842,7 @@ case_react() {
 	react_leg_repair
 	react_dead_grp
 	react_fs_data_leg
+	react_fs_double_fault
 	react_take_over
 	react_migr_cut
 	react_drop_target

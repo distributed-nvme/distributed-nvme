@@ -5294,12 +5294,29 @@ ut_dev_read_in_buffer(struct spdk_bs_dev *dev, struct spdk_io_channel *channel, 
 }
 
 /*
+ * Fake a room of `room` md pages for the used-cluster mask in a super block, in a layout the
+ * super block checks accept: the used-blobid mask and the md pages move behind the room, and the
+ * store's size becomes what the md pages then need (the device is larger wherever the faked super
+ * block is read). Nothing is read from the moved regions.
+ */
+static void
+ut_super_fake_mask_room(struct spdk_bs_super_block *super, uint64_t room, uint64_t page_size,
+			uint64_t cluster_sz)
+{
+	super->used_blobid_mask_start = super->used_cluster_mask_start + room;
+	super->md_start = super->used_blobid_mask_start + super->used_blobid_mask_len;
+	super->size = spdk_divide_round_up((uint64_t)super->md_start + super->md_len,
+					   cluster_sz / page_size) * cluster_sz;
+	super->crc = blob_md_page_calc_crc(super);
+}
+
+/*
  * The used-cluster bit pool and the mask's length on disk count clusters in 32 bits. A room for
  * the used-cluster mask that can track more than UINT32_MAX clusters (from a gigantic md_len,
  * cluster count or reserve at creation: G(UINT32_MAX) pages track a little more) must not be
  * reported beyond UINT32_MAX clusters, and must not let a grow past them through: the live grow
  * fails with -ENOSPC, and the offline grow does not grow. The room is faked in the super block on
- * disk (used_blobid_mask_start), and nothing is written past the fake device's buffer.
+ * disk (ut_super_fake_mask_room()), and nothing is written past the fake device's buffer.
  */
 static void
 bs_grow_limit_32bit(void)
@@ -5308,7 +5325,7 @@ bs_grow_limit_32bit(void)
 	struct spdk_bs_dev *dev;
 	struct spdk_bs_super_block *super, saved;
 	struct spdk_bs_opts opts;
-	uint64_t page_size, cluster_sz, blocks_per_cluster, blockcnt, clusters, room;
+	uint64_t page_size, cluster_sz, blocks_per_cluster, blockcnt, clusters, room, faked_size;
 	uint32_t mask_len;
 
 	dev = init_dev();
@@ -5340,11 +5357,11 @@ bs_grow_limit_32bit(void)
 	/* A live grow to UINT32_MAX + 1 clusters fails before it writes anything */
 	super = (struct spdk_bs_super_block *)g_dev_buffer;
 	memcpy(&saved, super, sizeof(saved));
-	super->used_blobid_mask_start = super->used_cluster_mask_start + room;
-	super->crc = blob_md_page_calc_crc(super);
+	ut_super_fake_mask_room(super, room, page_size, cluster_sz);
+	faked_size = super->size;
 	CU_ASSERT(ut_bs_grow_live_to(bs, (uint64_t)UINT32_MAX + 1) == -ENOSPC);
 	CU_ASSERT(bs->total_clusters == clusters);
-	CU_ASSERT(super->size == saved.size);
+	CU_ASSERT(super->size == faked_size);
 	CU_ASSERT(super->used_cluster_mask_len == saved.used_cluster_mask_len);
 	/* The real layout and device size back for the unload */
 	memcpy(super, &saved, sizeof(saved));
@@ -5357,9 +5374,9 @@ bs_grow_limit_32bit(void)
 	/* An offline grow to UINT32_MAX + 1 clusters does not grow. The store is marked unclean
 	 * so that bs_load_grow_continue() refuses it (-EIO) before it reads the faked layout. */
 	memcpy(&saved, super, sizeof(saved));
-	super->used_blobid_mask_start = super->used_cluster_mask_start + room;
 	super->clean = 0;
-	super->crc = blob_md_page_calc_crc(super);
+	ut_super_fake_mask_room(super, room, page_size, cluster_sz);
+	CU_ASSERT(super->size == faked_size);
 	dev = init_dev();
 	dev->blockcnt = ((uint64_t)UINT32_MAX + 1) * blocks_per_cluster;
 	/* A grow would first read the whole faked mask region, past the buffer. */
@@ -5373,7 +5390,7 @@ bs_grow_limit_32bit(void)
 	CU_ASSERT(g_bserrno == -EIO);
 	CU_ASSERT(g_bs == NULL);
 	CU_ASSERT(!g_ut_read_past_buffer);
-	CU_ASSERT(super->size == saved.size);
+	CU_ASSERT(super->size == faked_size);
 	CU_ASSERT(super->used_cluster_mask_len == saved.used_cluster_mask_len);
 	g_bs = NULL;
 	memset(g_dev_buffer, 0, DEV_BUFFER_SIZE);
@@ -7320,6 +7337,548 @@ static void
 blob_dirty_recovery_pool_nomem(void)
 {
 	bs_load_pool_nomem_common(true);
+}
+
+static int g_ut_dev_destroy_count;
+
+static void
+ut_dev_destroy_counted(struct spdk_bs_dev *dev)
+{
+	g_ut_dev_destroy_count++;
+	dev_destroy(dev);
+}
+
+/* A store of the default options made in g_dev_buffer and unloaded; returns its super block. */
+static struct spdk_bs_super_block *
+ut_bs_make_unloaded(void)
+{
+	struct spdk_bs_dev *dev;
+
+	dev = init_dev();
+	g_bs = NULL;
+	g_bserrno = -1;
+	spdk_bs_init(dev, NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	spdk_bs_unload(g_bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+
+	return (struct spdk_bs_super_block *)g_dev_buffer;
+}
+
+/*
+ * Load the store in g_dev_buffer, with the super block's CRC set again, from a device of
+ * `blockcnt` blocks (0: the buffer's own); returns the load's status. The device is destroyed
+ * once, whatever the answer; a load that fails writes nothing, and a store that loads is
+ * unloaded again.
+ */
+static int
+ut_bs_load_crafted(struct spdk_bs_opts *opts, uint64_t blockcnt)
+{
+	struct spdk_bs_super_block *super = (struct spdk_bs_super_block *)g_dev_buffer;
+	struct spdk_bs_dev *dev;
+	uint64_t write_bytes;
+	int rc;
+
+	super->crc = blob_md_page_calc_crc(super);
+	dev = init_dev();
+	if (blockcnt != 0) {
+		dev->blockcnt = blockcnt;
+	}
+	dev->destroy = ut_dev_destroy_counted;
+	g_ut_dev_destroy_count = 0;
+	write_bytes = g_dev_write_bytes;
+	g_bs = NULL;
+	g_bserrno = -1;
+	spdk_bs_load(dev, opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	rc = g_bserrno;
+	if (rc == 0) {
+		SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+		spdk_bs_unload(g_bs, bs_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+	} else {
+		CU_ASSERT(g_bs == NULL);
+		CU_ASSERT(g_dev_write_bytes == write_bytes);
+	}
+	CU_ASSERT(g_ut_dev_destroy_count == 1);
+	g_bs = NULL;
+
+	return rc;
+}
+
+/* The load of the super block as changed answers -EILSEQ; then the saved one is put back. */
+#define UT_SUPER_REFUSED(saved, blockcnt) \
+	do { \
+		CU_ASSERT(ut_bs_load_crafted(NULL, (blockcnt)) == -EILSEQ); \
+		memcpy(g_dev_buffer, (saved), sizeof(*(saved))); \
+	} while (0)
+
+/*
+ * A super block whose CRC, signature and version are right but whose layout cannot be used: a
+ * load answers -EILSEQ before it divides by, multiplies with or allocates from the field, writes
+ * nothing and destroys the device; a super block of another bstype still answers -ENXIO; the
+ * store loads again once the field is back. One case per rule of bs_super_check_layout().
+ */
+static void
+bs_load_super_layout(void)
+{
+	struct spdk_bs_super_block *super, saved;
+	struct spdk_bs_opts opts;
+	struct spdk_bs_dev *dev;
+	uint64_t clusters, pages_per_cluster, md_bits, blockcnt;
+	uint32_t page_size;
+
+	super = ut_bs_make_unloaded();
+	memcpy(&saved, super, sizeof(saved));
+	page_size = saved.md_page_size;
+	clusters = saved.size / saved.cluster_size;
+	pages_per_cluster = saved.cluster_size / page_size;
+	/* The layout spdk_bs_init() wrote for 64 md pages: each mask one page, no room between */
+	CU_ASSERT(saved.used_page_mask_start == 1 && saved.used_page_mask_len == 1);
+	CU_ASSERT(saved.used_cluster_mask_start == 2 && saved.used_cluster_mask_len == 1);
+	CU_ASSERT(saved.used_blobid_mask_start == 3 && saved.used_blobid_mask_len == 1);
+	CU_ASSERT(saved.md_start == 4);
+
+	/* cluster_size */
+	super->cluster_size = 0;
+	UT_SUPER_REFUSED(&saved, 0);
+	super->cluster_size = SPDK_BS_PAGE_SIZE + 1;
+	UT_SUPER_REFUSED(&saved, 0);
+
+	/* md_page_size */
+	super->md_page_size = SPDK_BS_PAGE_SIZE / 2;
+	UT_SUPER_REFUSED(&saved, 0);
+	super->md_page_size = saved.cluster_size * 2;
+	UT_SUPER_REFUSED(&saved, 0);
+
+	/* io_unit_size */
+	super->io_unit_size = saved.cluster_size * 2;
+	UT_SUPER_REFUSED(&saved, 0);
+
+	/* size: less than a cluster */
+	super->size = saved.cluster_size / 2;
+	UT_SUPER_REFUSED(&saved, 0);
+
+	/* md_len */
+	super->md_len = 0;
+	UT_SUPER_REFUSED(&saved, 0);
+
+	/* The used-page mask: over the super block, empty, too long for its region (the 32-bit
+	 * product of length and page size would make a 4 KiB buffer for a read of 4 GiB) */
+	super->used_page_mask_start = 0;
+	UT_SUPER_REFUSED(&saved, 0);
+	super->used_page_mask_len = 0;
+	UT_SUPER_REFUSED(&saved, 0);
+	super->used_page_mask_len = 0x100001;
+	UT_SUPER_REFUSED(&saved, 0);
+
+	/* The used-cluster mask: over the used-page mask, empty, past the used-blobid mask */
+	super->used_cluster_mask_start = saved.used_page_mask_start;
+	UT_SUPER_REFUSED(&saved, 0);
+	super->used_cluster_mask_len = 0;
+	UT_SUPER_REFUSED(&saved, 0);
+	super->used_cluster_mask_len = saved.used_blobid_mask_start - saved.used_cluster_mask_start + 1;
+	UT_SUPER_REFUSED(&saved, 0);
+
+	/* The used-blobid mask past md_start */
+	super->used_blobid_mask_len = saved.md_start - saved.used_blobid_mask_start + 1;
+	UT_SUPER_REFUSED(&saved, 0);
+
+	/*
+	 * The used-blobid mask one page short. md pages that need a two-page mask do not fit on
+	 * the 64 MiB buffer, so the layout is faked for a larger device, of which nothing past the
+	 * super block is read: two-page masks for md_bits md pages, the used-cluster mask on one
+	 * page, and a store as large as its md pages need. The same layout with a two-page
+	 * used-blobid mask passes the checks.
+	 */
+	md_bits = (uint64_t)(page_size - sizeof(struct spdk_bs_md_mask)) * 8 + 1;
+	CU_ASSERT(bs_md_mask_pages(md_bits, page_size) == 2);
+	super->md_len = md_bits;
+	super->used_page_mask_start = 1;
+	super->used_page_mask_len = 2;
+	super->used_cluster_mask_start = 3;
+	super->used_cluster_mask_len = 1;
+	super->used_blobid_mask_start = 4;
+	super->used_blobid_mask_len = 2;
+	super->md_start = 6;
+	super->size = spdk_divide_round_up(super->md_start + md_bits, pages_per_cluster) *
+		      saved.cluster_size;
+	blockcnt = super->size / DEV_BUFFER_BLOCKLEN;
+	dev = init_dev();
+	dev->blockcnt = blockcnt;
+	CU_ASSERT(bs_super_check_layout(super, dev) == 0);
+	super->used_blobid_mask_len = 1;
+	CU_ASSERT(bs_super_check_layout(super, dev) == -EILSEQ);
+	dev_destroy(dev);
+	UT_SUPER_REFUSED(&saved, blockcnt);
+
+	/* The md pages: past the store's clusters, and past 32-bit page numbers */
+	super->md_start = clusters * pages_per_cluster - saved.md_len + 1;
+	UT_SUPER_REFUSED(&saved, 0);
+	super->md_start = 0xfffffff0;
+	super->md_len = 0x20;
+	UT_SUPER_REFUSED(&saved, 0);
+
+	/* Another bstype answers -ENXIO, whatever the layout */
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	snprintf(opts.bstype.bstype, sizeof(opts.bstype.bstype), "OTHERTYPE");
+	super->cluster_size = 0;
+	CU_ASSERT(ut_bs_load_crafted(&opts, 0) == -ENXIO);
+	memcpy(super, &saved, sizeof(saved));
+
+	/* The store as spdk_bs_init() wrote it loads */
+	CU_ASSERT(ut_bs_load_crafted(NULL, 0) == 0);
+}
+
+/* The load of the store, with a mask's header as given, answers rc; then the header is back. */
+static void
+ut_mask_header_load(struct spdk_bs_md_mask *mask, uint8_t type, uint32_t length, int rc)
+{
+	struct spdk_bs_md_mask saved;
+
+	memcpy(&saved, mask, sizeof(saved));
+	mask->type = type;
+	mask->length = length;
+	CU_ASSERT(ut_bs_load_crafted(NULL, 0) == rc);
+	memcpy(mask, &saved, sizeof(saved));
+}
+
+/*
+ * A clean load reads the three masks: a mask whose type is not its own, or whose length does
+ * not fit the super block, answers -EILSEQ; a used-cluster mask longer than the store (a grow
+ * that failed before it wrote the super block) is clipped and loads.
+ */
+static void
+bs_load_mask_header(void)
+{
+	struct spdk_bs_super_block *super;
+	struct spdk_bs_md_mask *page_mask, *cluster_mask, *blobid_mask;
+	uint64_t page_size, clusters;
+
+	super = ut_bs_make_unloaded();
+	CU_ASSERT(super->clean == 1);
+	page_size = super->md_page_size;
+	clusters = super->size / super->cluster_size;
+	page_mask = (struct spdk_bs_md_mask *)(g_dev_buffer + super->used_page_mask_start *
+					       page_size);
+	cluster_mask = (struct spdk_bs_md_mask *)(g_dev_buffer + super->used_cluster_mask_start *
+			page_size);
+	blobid_mask = (struct spdk_bs_md_mask *)(g_dev_buffer + super->used_blobid_mask_start *
+			page_size);
+	CU_ASSERT(page_mask->type == SPDK_MD_MASK_TYPE_USED_PAGES);
+	CU_ASSERT(page_mask->length == super->md_len);
+	CU_ASSERT(cluster_mask->type == SPDK_MD_MASK_TYPE_USED_CLUSTERS);
+	CU_ASSERT(cluster_mask->length == clusters);
+	CU_ASSERT(blobid_mask->type == SPDK_MD_MASK_TYPE_USED_BLOBIDS);
+	CU_ASSERT(blobid_mask->length == super->md_len);
+
+	ut_mask_header_load(page_mask, SPDK_MD_MASK_TYPE_USED_CLUSTERS, super->md_len, -EILSEQ);
+	ut_mask_header_load(page_mask, SPDK_MD_MASK_TYPE_USED_PAGES, super->md_len + 1, -EILSEQ);
+	ut_mask_header_load(cluster_mask, SPDK_MD_MASK_TYPE_USED_BLOBIDS, clusters, -EILSEQ);
+	ut_mask_header_load(cluster_mask, SPDK_MD_MASK_TYPE_USED_CLUSTERS, clusters - 1, -EILSEQ);
+	ut_mask_header_load(blobid_mask, SPDK_MD_MASK_TYPE_USED_PAGES, super->md_len, -EILSEQ);
+	ut_mask_header_load(blobid_mask, SPDK_MD_MASK_TYPE_USED_BLOBIDS, super->md_len - 1, -EILSEQ);
+
+	ut_mask_header_load(cluster_mask, SPDK_MD_MASK_TYPE_USED_CLUSTERS, clusters + 1, 0);
+	CU_ASSERT(ut_bs_load_crafted(NULL, 0) == 0);
+}
+
+static void
+ut_dump_print_xattr(FILE *fp, const char *bstype, const char *name, const void *value,
+		    size_t value_length)
+{
+}
+
+/* spdk_bs_dump() of a super block with cluster_size 0 answers -EILSEQ, before it parses it. */
+static void
+bs_dump_super_layout(void)
+{
+	struct spdk_bs_super_block *super, saved;
+	struct spdk_bs_dev *dev;
+	FILE *fp;
+
+	super = ut_bs_make_unloaded();
+	memcpy(&saved, super, sizeof(saved));
+	fp = fopen("/dev/null", "w");
+	SPDK_CU_ASSERT_FATAL(fp != NULL);
+
+	super->cluster_size = 0;
+	super->crc = blob_md_page_calc_crc(super);
+	dev = init_dev();
+	dev->destroy = ut_dev_destroy_counted;
+	g_ut_dev_destroy_count = 0;
+	g_bserrno = -1;
+	spdk_bs_dump(dev, fp, ut_dump_print_xattr, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EILSEQ);
+	CU_ASSERT(g_ut_dev_destroy_count == 1);
+
+	memcpy(super, &saved, sizeof(saved));
+	g_bserrno = -1;
+	spdk_bs_dump(init_dev(), fp, ut_dump_print_xattr, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+
+	fclose(fp);
+}
+
+/*
+ * A grow of a super block with cluster_size 0 answers -EILSEQ before it computes the new size:
+ * the offline grow writes nothing and destroys the device; the live grow leaves the loaded store
+ * as it is.
+ */
+static void
+bs_grow_super_layout(void)
+{
+	struct spdk_bs_super_block *super, saved;
+	struct spdk_bs_opts opts;
+	struct spdk_bs_dev *dev;
+	uint64_t write_bytes, total_clusters;
+
+	super = ut_bs_make_unloaded();
+	memcpy(&saved, super, sizeof(saved));
+	super->cluster_size = 0;
+	super->crc = blob_md_page_calc_crc(super);
+
+	/* Offline, to twice the size: only the super block is read */
+	dev = init_dev();
+	dev->blockcnt = DEV_BUFFER_BLOCKCNT * 2;
+	dev->destroy = ut_dev_destroy_counted;
+	g_ut_dev_destroy_count = 0;
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	opts.clear_method = BS_CLEAR_WITH_NONE;
+	write_bytes = g_dev_write_bytes;
+	g_bs = NULL;
+	g_bserrno = -1;
+	spdk_bs_grow(dev, &opts, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EILSEQ);
+	CU_ASSERT(g_bs == NULL);
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(g_ut_dev_destroy_count == 1);
+	memcpy(super, &saved, sizeof(saved));
+
+	/* Live: the store loaded, then its super block on disk damaged */
+	g_bs = NULL;
+	spdk_bs_load(init_dev(), NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	total_clusters = g_bs->total_clusters;
+	super->cluster_size = 0;
+	super->crc = blob_md_page_calc_crc(super);
+	g_bs->dev->blockcnt = DEV_BUFFER_BLOCKCNT * 2;
+	write_bytes = g_dev_write_bytes;
+	g_bserrno = -1;
+	spdk_bs_grow_live(g_bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == -EILSEQ);
+	CU_ASSERT(g_dev_write_bytes == write_bytes);
+	CU_ASSERT(g_bs->total_clusters == total_clusters);
+	memcpy(super, &saved, sizeof(saved));
+	g_bs->dev->blockcnt = DEV_BUFFER_BLOCKCNT;
+	spdk_bs_unload(g_bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+}
+
+static int g_ut_iter_nomem_blobs;
+static spdk_blob_id g_ut_iter_nomem_id;
+
+static void
+ut_iter_nomem(void *arg, struct spdk_blob *blob, int bserrno)
+{
+	/* The load's spdk_bs_iter_next() after this blob allocates its context: fail it, at the
+	 * blob g_ut_iter_nomem_id (SPDK_BLOBID_INVALID: the first) */
+	g_ut_iter_nomem_blobs++;
+	if (g_ut_iter_nomem_id == SPDK_BLOBID_INVALID ||
+	    spdk_blob_get_id(blob) == g_ut_iter_nomem_id) {
+		MOCK_SET(calloc, NULL);
+	}
+}
+
+/* Load the store in g_dev_buffer with the iteration failing after the blob `id`; the load must
+ * answer -ENOMEM, give no handle and destroy its device once. */
+static void
+ut_bs_load_iter_nomem(spdk_blob_id id)
+{
+	struct spdk_bs_dev *dev;
+	struct spdk_bs_opts opts;
+
+	dev = init_dev();
+	dev->destroy = ut_dev_destroy_counted;
+	g_ut_dev_destroy_count = 0;
+	g_ut_iter_nomem_blobs = 0;
+	g_ut_iter_nomem_id = id;
+	spdk_bs_opts_init(&opts, sizeof(opts));
+	opts.iter_cb_fn = ut_iter_nomem;
+	g_bs = NULL;
+	g_bserrno = -1;
+	/* The completion clears the calloc mock before the store is freed */
+	spdk_bs_load(dev, &opts, bs_load_pool_nomem_complete, NULL);
+	poll_threads();
+	MOCK_CLEAR(calloc);
+	CU_ASSERT(g_bserrno == -ENOMEM);
+	CU_ASSERT(g_bs == NULL);
+	CU_ASSERT(g_ut_iter_nomem_blobs >= 1);
+	CU_ASSERT(g_ut_dev_destroy_count == 1);
+}
+
+/* Mark the snapshot `snapshotid` as a delete interrupted while its clone `cloneid` still points to
+ * it (as bs_load_pending_removal makes it): a load keeps the snapshot and hands it to the iteration
+ * callback before it iterates on. */
+static void
+ut_snapshot_mark_pending_removal(struct spdk_blob_store *bs, spdk_blob_id snapshotid,
+				 spdk_blob_id cloneid)
+{
+	struct spdk_blob *snapshot;
+	int rc;
+
+	spdk_bs_open_blob(bs, snapshotid, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
+	snapshot = g_blob;
+	snapshot->md_ro = false;
+	rc = blob_set_xattr(snapshot, SNAPSHOT_PENDING_REMOVAL, &cloneid, sizeof(spdk_blob_id), true);
+	CU_ASSERT(rc == 0);
+	snapshot->md_ro = true;
+	spdk_blob_close(snapshot, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_blob = NULL;
+}
+
+/*
+ * A load whose blob iteration fails answers the error and frees the store: the device is
+ * destroyed once, with the blobs the iteration still held open, and a new load of the same image
+ * works. The held blob is a plain one; a thin clone, which holds its snapshot open through its
+ * back device; the snapshot whose interrupted delete the load repairs (bs_update_corrupted_blob());
+ * and such a snapshot that is itself a clone, which holds an older snapshot (a lower id) open.
+ * Each open blob is freed once, and no back device closes its snapshot on the freed store (the
+ * sanitizers of the unit build see a use after free otherwise).
+ */
+static void
+bs_load_iter_error_frees_bs(void)
+{
+	struct spdk_blob_store *bs;
+	struct spdk_blob *blob;
+	struct spdk_blob_opts blob_opts;
+	struct spdk_bs_dev *dev;
+	spdk_blob_id blobid, snapshotid, snapshot2id;
+	int i;
+
+	dev = init_dev();
+	g_bs = NULL;
+	spdk_bs_init(dev, NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	for (i = 0; i < 2; i++) {
+		blob = ut_blob_create_and_open(bs, NULL);
+		spdk_blob_close(blob, blob_op_complete, NULL);
+		poll_threads();
+		CU_ASSERT(g_bserrno == 0);
+	}
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+
+	ut_bs_load_iter_nomem(SPDK_BLOBID_INVALID);
+	CU_ASSERT(g_ut_iter_nomem_blobs == 1);
+	CU_ASSERT(ut_bs_load_crafted(NULL, 0) == 0);
+
+	/* A blob and its snapshot, marked as an interrupted delete: the blob is a thin clone of the
+	 * snapshot now */
+	spdk_bs_load(init_dev(), NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	ut_spdk_blob_opts_init(&blob_opts);
+	blob_opts.num_clusters = 4;
+	blob = ut_blob_create_and_open(bs, &blob_opts);
+	blobid = spdk_blob_get_id(blob);
+	spdk_bs_create_snapshot(bs, blobid, NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	snapshotid = g_blobid;
+	ut_snapshot_mark_pending_removal(bs, snapshotid, blobid);
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+
+	/* At the clone, with its snapshot open through the clone's back device; then at the snapshot,
+	 * held for its repair */
+	ut_bs_load_iter_nomem(blobid);
+	CU_ASSERT(g_ut_iter_nomem_blobs == 3);
+	ut_bs_load_iter_nomem(snapshotid);
+
+	/* The image is as it was: the next load repairs the snapshot and keeps it */
+	spdk_bs_load(init_dev(), NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	CU_ASSERT(spdk_blob_get_parent_snapshot(bs, blobid) == snapshotid);
+	spdk_bs_open_blob(bs, snapshotid, blob_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_blob != NULL);
+	spdk_blob_close(g_blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_blob = NULL;
+
+	/* A blob snapshotted twice: the newer snapshot, a clone of the older, is marked as an
+	 * interrupted delete, and the iteration fails while it holds the newer one for its repair and
+	 * the older one through the newer one's back device. The tree frees the older one first. */
+	blob = ut_blob_create_and_open(bs, &blob_opts);
+	blobid = spdk_blob_get_id(blob);
+	spdk_bs_create_snapshot(bs, blobid, NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	snapshotid = g_blobid;
+	spdk_bs_create_snapshot(bs, blobid, NULL, blob_op_with_id_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	snapshot2id = g_blobid;
+	CU_ASSERT(spdk_blob_get_parent_snapshot(bs, snapshot2id) == snapshotid);
+	CU_ASSERT(snapshotid < snapshot2id);
+	ut_snapshot_mark_pending_removal(bs, snapshot2id, blobid);
+	spdk_blob_close(blob, blob_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
+
+	ut_bs_load_iter_nomem(snapshot2id);
+
+	spdk_bs_load(init_dev(), NULL, bs_op_with_handle_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	SPDK_CU_ASSERT_FATAL(g_bs != NULL);
+	bs = g_bs;
+	CU_ASSERT(spdk_blob_get_parent_snapshot(bs, blobid) == snapshot2id);
+	CU_ASSERT(spdk_blob_get_parent_snapshot(bs, snapshot2id) == snapshotid);
+	spdk_bs_unload(bs, bs_op_complete, NULL);
+	poll_threads();
+	CU_ASSERT(g_bserrno == 0);
+	g_bs = NULL;
 }
 
 static void
@@ -22575,6 +23134,11 @@ main(int argc, char **argv)
 		CU_ADD_TEST(suite_bs, bs_load_blobid_mask_read_failure);
 		CU_ADD_TEST(suite_bs, bs_load_pool_nomem);
 		CU_ADD_TEST(suite_bs, blob_dirty_recovery_pool_nomem);
+		CU_ADD_TEST(suite, bs_load_super_layout);
+		CU_ADD_TEST(suite, bs_load_mask_header);
+		CU_ADD_TEST(suite, bs_dump_super_layout);
+		CU_ADD_TEST(suite, bs_grow_super_layout);
+		CU_ADD_TEST(suite, bs_load_iter_error_frees_bs);
 		CU_ADD_TEST(suite_bs, bs_unload);
 		CU_ADD_TEST(suite, bs_unload_hotremove);
 		CU_ADD_TEST(suite, bs_abandon_no_writes);

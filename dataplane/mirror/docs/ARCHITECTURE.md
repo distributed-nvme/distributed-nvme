@@ -88,11 +88,15 @@ single place that refuses writes of a frozen, deleting or stopped mirror
   the owner only (`dnv_owner_publish_legset`, RELEASE); read once per piece
   (ACQUIRE).
 - Decided generation: when the healthy mask shrinks, it becomes
-  `dnv_sbw_planned_gen()` = `sbw.last_gen + 1`: the generation of the next
-  superblock write, which is the first one that can carry the change
+  `dnv_sbw_planned_gen()` = `sbw.last_gen + 1`, a lower bound of the
+  generation of the first superblock write that can carry the change
   (requests merge into the next write; a write in flight carries
-  `last_gen`). Retries only raise generations, so "durable ≥ decided" stays
-  the right test.
+  `last_gen`). The next write's own generation is `dnv_sbw_next_gen()`,
+  which is `last_gen + 1`, or `last_gen + 2` when that would go to the slot
+  of the durable superblock (after a failed attempt, DESIGN 3.2). Every
+  write that starts after the change has a generation at or above the
+  planned one and retries only raise generations, so "durable ≥ decided"
+  stays the right test.
 - Epoch (rule 2): a write reads `epoch`, increments `epoch_count[e & 1]`,
   re-reads `epoch` (undo and retry if it moved), and only then counts in its
   bucket and reads the leg-set word. `dnv_epoch_flip_and_drain` stores the
@@ -192,7 +196,8 @@ starts, so requests merge:
   REMOVED) in a separate one-shot write whose failure is ignored, then it is
   detached and closed (DESIGN_ISSUES 11).
 - resync source = `m->resync_source` while a resync is active, else 255.
-- term/instance of this start, generation `++last_gen`, slot `gen % 2`,
+- term/instance of this start, generation `dnv_sbw_next_gen()` (then
+  `last_gen` = it), slot `gen % 2`, never the slot of `sbw.durable`,
   written through `m->owner_ch` with the deadline.
 
 Result with F = failed targets in N:
@@ -246,13 +251,19 @@ with its own buffers (`spdk_dma_malloc`, per leg, 128 KiB pieces):
 
 ## Membership (DESIGN 9)
 
-`dnv_leg_probe` opens + claims a bdev and reads its superblock area through
-a temporary channel with the deadline. Re-add: the probed superblock's leg
-UUID must name an OUT slot of this array (or the slot's attached bdev is
-reused), and its key must be below the durable superblock's (else -ESTALE,
-DESIGN_ISSUES 15); a saved missed map is kept only when that key is also
-below the leg's `map_bound`, else the leg gets a compare (DESIGN_ISSUES
-16); add: no valid superblock unless `wipe`; then `dnv_leg_install`,
+`dnv_leg_probe` opens + claims a bdev and reads its two superblock slots
+through a temporary channel, slot A then slot B, each read with the
+deadline; a slot whose read failed is unread (`slot_unread`, and
+`dnv_sb_pick_slots` decides from the other slot), and create, add, re-add
+and replace refuse such a leg with -EIO (DESIGN_ISSUES 25). Re-add: the
+probed superblock's leg UUID must name an OUT slot of this array (or the
+slot's attached bdev is reused), and its key must be below the durable
+superblock's (else -ESTALE, DESIGN_ISSUES 15); a saved missed map is kept
+only when that key is also below the leg's `map_bound`, else the leg gets a
+compare (DESIGN_ISSUES 16). A re-add of a given out leg reuses its attached bdev unprobed, so the
+start gives such a leg no saved map when its own key is not below the
+orderly stop's or one of its slots was unread (DESIGN 3.4, DESIGN_ISSUES
+25). Add: no valid superblock unless `wipe`; then `dnv_leg_install`,
 `dnv_ch_attach_leg`, todo allocated (copy of the missed map for catch-up,
 empty otherwise) and published, filling bit published, epoch drain, data
 bitmap requested if needed (token, status `data_bitmap.wanted`), loop,
@@ -272,16 +283,39 @@ ORed into the todo of every fill waiting for it.
 ## Create / start / stop / freeze / delete (DESIGN 7, 10, 11)
 
 Create and start probe every leg first, decide (create: geometry with
-`dnv_layout_compute`; start: `dnv_start_decide`), install the legs in their
+`dnv_layout_compute`; start: `dnv_start_decide`, then
+`dnv_start_layout_check`), install the legs in their
 slots, register the io_device, take the owner channel, write the first
 superblock through it (all targets must succeed, else everything is closed
 and nothing is registered), `dnv_sbw_init`, then on the app thread
-`spdk_bdev_register`. Create zeroes slot A of every leg before writing
-generation 1 to slot B, so an old superblock left by `wipe` cannot win.
+`spdk_bdev_register`. Create's first write is a Write Zeroes of the start
+of every leg's data area (`dnv_create_zero_data`, `dnv_create_zero_blocks`
+blocks from the data offset; DESIGN_ISSUES 27); then it zeroes slot A of
+every leg before writing generation 1 to slot B, so an old superblock left
+by `wipe` cannot win.
+
+A start's context has `wrote`, set right before the start superblock's
+batch is submitted and nowhere else; every failed start answers from
+`dnv_core_release` (or, before anything was opened, from `dnv_api_start`),
+and its message begins with `DNV_START_UNWRITTEN` exactly while `wrote` is
+false (DESIGN 7.2, 13). The refusal texts of the start rule come from one
+function, shared with the dry run. The dry run (`dnv_api_start_dry_run`,
+app thread) makes `dnv_api_start`'s parameter checks and `dnv_cs_begin`'s
+name checks, then reads every leg at once through the read of
+`dnv_api_read_superblock` (read-only, no claim, one read per slot, never
+reset; a descriptor closes when its read ends, after the answer if it
+passed its deadline), with the probe's checks added, and runs
+`dnv_start_decide` and `dnv_start_layout_check` with a zero instance. It
+makes no mirror object and no lease object.
+
+A fill that stops for want of a readable source (`ROP_ABORT_NOSRC`) records
+`m->fill_stop` on the owner before the leg goes down; the status copies it
+(DESIGN 9.3, 13).
 
 Stop: STOPPING (new IO fails), wait for `pieces_inflight == 0`, stop loops,
 wait for the writer to be idle; if `no_orderly` close without writing;
-else write the saved maps (key = planned generation) to every healthy leg,
+else write the saved maps (key = the next generation, `dnv_sbw_next_gen()`,
+which the orderly write checks again) to every healthy leg,
 then `dnv_sbw_write_orderly`; on -EIO/-EAGAIN repeat on the remaining
 legs; then STOPPED, a write-forbidden state set before the writer is
 cancelled (DESIGN_ISSUES 18); then unregister, detach, close.

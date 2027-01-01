@@ -12,7 +12,7 @@ AR10) with the stage moves of repairs and migrations (AR11), the
 forced-start and lineage-confirmation clears (AR13), the marks a primary's
 report proves (AR15), the scrub schedule (AR16), the record of a repair that
 waits (AR17) and the record of the legs the lineage rule holds (AR18); the
-sp drain (SPD1 to SPD15) and the clone drain (CLD1 to CLD13); the worker's
+sp drain (SPD1 to SPD16) and the clone drain (CLD1 to CLD15); the worker's
 log records; and the intent of the worker integration suite. It leans on
 `architecture.md` for the object model, the etcd data model, allocation,
 common validation, the agent contracts, the cross-component procedures
@@ -86,7 +86,10 @@ membership (VW5); `DefaultWorkerSyncupTimeout` and `DefaultWorkerPushTimeout`,
 the per-call deadlines of the worker's agent RPCs (RW5, BM3);
 `DemotionHoldTimeout`, the bound of the demotion hold, in which a fan-out
 that demotes a primary holds its sides and its other cntlrs for the demoted
-cntlr to report its demotion applied (RW22); `FenceRoundIntervals`, in
+cntlr to report its demotion applied (RW22); `HandoverReleaseTimeout`, the
+bound of a demotion hold in which a demoted cntlr's plan carries a release
+in HOLD, the old primary of a planned handover reporting its release ended
+(RW22); `FenceRoundIntervals`, in
 `cntlr_interval`s, the bound of the fence round that hands every side of a
 pool the fence of its new term (RW24), and of the wait for a primary to
 report its term served before a planned handover moves its role (AR5);
@@ -108,11 +111,16 @@ a constant the block holds for the gateway
 (`gateway.md`, Constants this document owns) because the transaction it
 is sized by is `CreateStoragePool` at its widest shape, while the sp drain's
 group batch (SPD13) and repair batch (SPD15), the created flip's
-transaction (RW19), the cntlr replacement's (MD6, AR7) and the
+transaction (RW19), the cntlr replacement's (MD6, AR7) — bounded save
+for the pools that clone from the pool's transfers, four compares each,
+which nothing caps, so that past about 410 such pools etcd refuses it
+(`architecture.md`, Known limits) — and the
 transactions of the lowering of future health epochs and of the slots' leg
 uuids, `LowerRecordsPerTxn` records each (MD6), are other bounded
 transactions of this document's past etcd's default cap that it has to
-cover, and the clone drain's batch and final transaction (CLD11) are
+cover, and the sp drain's migration batch (SPD16), whose count is the
+cardinality limit `MaxMigrCntPerSp` (`architecture.md`, Cardinality
+limits), and the clone drain's batch and final transaction (CLD11) are
 checked against it but fit etcd's default cap;
 `EtcdMaxRequestBytes`, the `--max-request-bytes` requirement on every etcd
 serving dnv and the etcd client's send limit (EU1), sized by the write of
@@ -156,7 +164,7 @@ uses what is stored or refuses it (RW9, RW14, AR1).
 
 ### Schema this document owns
 
-Four members of the schema are this document's. `WorkerReg`, the value of a
+Five members of the schema are this document's. `WorkerReg`, the value of a
 registration key (`architecture.md`, Key table), holds the writer's unix
 seconds at the put in `epoch`; the field is informational, because liveness
 is judged by the observer's own clock since the put it last saw (VW3, VW4),
@@ -168,6 +176,10 @@ serving its term (HL2), or a failover demotes it; AR5 holds a settling
 primary to `cntlr_unhealthy` instead of `primary_unhealthy` when that is
 the longer. A record that lacks the field decodes false, settled, and is
 judged by `primary_unhealthy` as any settled primary is.
+`Cntlr.primary_epoch` is when the cntlr was last asked to start serving as
+the primary, which HL10 bounds a term not served by; the worker's alone,
+which the cntlr's request leaves out; a record that lacks it decodes zero,
+no bound.
 `Cntlr.release_phase` is the stage of a planned handover on the cntlr that
 hands its primary role over, the worker's alone, which the cntlr's request
 leaves out: `HandOver` (MD6) writes the first phase, RW22 moves it on from
@@ -186,12 +198,13 @@ scheduled, one that lacks `done_epoch` as a group with no scrub ended so,
 and one that lacks `bound_epoch` as a group whose last request did not end
 at the bound (AR16). Nothing else in the schema is this document's: the
 fields the worker writes from the agents' reports — `DnConf.formatted`,
-`Side.provisioned`, `Group.created`, `Slice.store_created`, `Leg.uuid`,
-`ThinDevice.created`, `Repair.rep_stage` and `Migration.state` — and
+`Side.provisioned`, `Group.created`, `Group.forced_term`,
+`Slice.store_created`, `Leg.uuid`, `ThinDevice.created`,
+`Repair.rep_stage` and `Migration.state` — and
 `Cntlr.demoted_revision`, `replaced_revision` and `replaced_cntlr_id`,
 which RW22's demotion hold reads and RW22 and RW24 clear, are
 `architecture.md`'s (Terminology and object model); this document owns the
-rules of the writes (RW13, RW18, RW19, AR11, AR15, RW22).
+rules of the writes (RW13, RW18, RW19, AR11, AR13, AR15, RW22).
 The generated code is
 regenerated and committed with the schema (`layout.md`, Protobuf
 generation).
@@ -630,12 +643,13 @@ migration (AR8); and `LatchClone`, the latch `DeleteClone` stages, which
 this worker's `LatchCopiedClone` stages in a transaction of its own
 (CLD13) — a body staged into its caller's transaction, not an op, so it
 takes no expected revision, the gateway checking the token itself
-(`gateway.md` GW6); save `ForceStartGroup`, `ConfirmLegWipe` and
-`SetGrpOperatorInCharge`, the bodies of the gateway's `ForceStartGroup`,
-`ConfirmLegWipe` and `UpdateGroupOperatorInCharge`, which this worker never
-runs: its pass clears the mark and the confirmations the first two write
-(`ClearForcedStart`, `ClearLineageOks`, AR13) and reads the flag the third
-writes (AR8). The ops a gateway call runs take an expected revision: when
+(`gateway.md` GW6); save `ForceStartGroup`, `ConfirmLegWipe`,
+`SetGrpOperatorInCharge` and `ForceCancelMigration`, the bodies of the
+gateway's `ForceStartGroup`, `ConfirmLegWipe`, `UpdateGroupOperatorInCharge`
+and forced `CancelMigration`, which this worker never runs: its pass clears
+the mark and the confirmations the first two write (`ClearForcedStart`,
+`ClearLineageOks`, AR13), reads the flag the third writes (AR8), and never
+forces a cancel (AR8). The ops a gateway call runs take an expected revision: when
 non-zero the STM re-checks `SpRev.revision` against it first
 (`ErrPrecondition` with `ReasonStaleRevision` on mismatch); zero skips the
 check — the caller's opt-out, which `gateway.md` GW6 defines for the public
@@ -672,7 +686,8 @@ cancel, force-start and confirm at the levels where reactions stop, and the
 pass's steps that only follow the primary's report run there: the repair,
 migration, forced-start, lineage, scrub, mark and release-phase ops make
 them, `CreateRepair` and `CreateMigration` adding a level gate of their
-own; the sp drain deletes a deleting pool's repairs itself (SPD15). The
+own; the sp drain deletes a deleting pool's repairs (SPD15) and migrations
+(SPD16) itself. The
 epoch writes of a new leg and its side take an SP that exists with its id,
 at any level and while it is deleting, as the other epoch writes read their
 record whatever its pool's state. A repair or a migration the pool lists
@@ -691,7 +706,14 @@ the flips, which read the record's key alone, skip it as gone.
   **No rev bump** (`architecture.md`, Revision keys and the sync fan-out). No
   write when unchanged.
 * `SetCntlrErrEpoch` requires the record to exist and applies the same
-  set-or-clear rule on the `Cntlr`; when its settle argument is set and the
+  set-or-clear rule on the `Cntlr`; a non-zero epoch older than the
+  record's `primary_epoch` is set as the `primary_epoch`, so an epoch it
+  sets never predates the record's `primary_epoch` at that write (HL10). A
+  stored one can be older than the record's `primary_epoch` all the same:
+  a re-enable or a level's return writes a new `primary_epoch` and keeps
+  an `err_epoch` of another time than the old one (HL10), and AR4 lowers
+  an `err_epoch` later than its clock but no `primary_epoch`. When its
+  settle argument is set and the
   epoch is zero, it also clears `settling` in the same STM (HL2) — a settle
   with a non-zero epoch clears nothing; no bump; no write when unchanged. A
   write that moves the cntlr into or out of the discovery listing
@@ -805,14 +827,17 @@ the flips, which read the record's key alone, skip it as gone.
   over (`FailoverPassingOver`; `Failover` passes over none): the worker
   hands it the standbys whose agents refuse their own `SyncupCntlr` (AR5,
   HL9), those whose latest answer is unknown object (AR5, RW5), those whose
-  report says their sweep left a stack of the cntlr (AR5) and those on a
-  controller node whose record carries a health epoch while a candidate on
-  a node with none stands (AR5); no STM sees why any of those is passed
-  over, but for the node's health epoch, which the STM could read and takes
-  on the worker's word as the rest. It flips both `primary` booleans; the
-  revision its own bump writes becomes the new cntlr's `primary_revision`,
-  the pool's new term, and the old cntlr's `demoted_revision`, whose
-  `primary_revision` goes to zero (RW22); it sets the new cntlr's
+  report says their sweep left a stack of the cntlr (AR5), those that reach
+  no leg of some group while another candidate stands and those that reach
+  fewer legs than the candidate (AR5), and those on a controller node whose
+  record carries a health epoch while a candidate on a node with none
+  stands (AR5); no STM sees why any of those is passed over, but for the
+  node's health epoch, which the STM could read and takes on the worker's
+  word as the rest. It flips both `primary` booleans; the revision its own
+  bump writes becomes the new cntlr's `primary_revision`, the pool's new
+  term, and the old cntlr's `demoted_revision`, whose `primary_revision`
+  goes to zero (RW22); it writes its `now` as the new cntlr's
+  `primary_epoch` and clears the old one's (HL10); it sets the new cntlr's
   `settling` and clears the old one's (HL2), clears both cntlrs'
   `replaced_revision` and `replaced_cntlr_id` (RW22), and sets both cntlrs'
   `release_phase` NONE — a takeover sends the old primary no release, and a
@@ -823,17 +848,19 @@ the flips, which read the record's key alone, skip it as gone.
   standby (HL2), while a disabled one left them with its disable — and
   bumps `SpRev` (`architecture.md`, Automatic reactions). The own verdict
   AR10 asks for is not re-checked: no STM sees it (AR5).
-* `HandOver` takes the old primary, the new cntlr and the standbys passed
-  over, and is `Failover`'s transaction without its threshold: the reaction
-  checks, the two cntlrs differing, the old cntlr `primary` with a zero
-  `err_epoch` ("old cntlr is unhealthy": an unhealthy primary is taken
+* `HandOver` takes the old primary, the new cntlr, `now` and the standbys
+  passed over, and is `Failover`'s transaction without its threshold: the reaction
+  checks, the two cntlrs differing, the old cntlr `primary`, `disabled`
+  ("old cntlr is not disabled": the trigger's disable is checked again in
+  the transaction, as `Failover` checks its trigger, so a primary an
+  operator enabled again since the caller's pass keeps the role) and with a
+  zero `err_epoch` ("old cntlr is unhealthy": an unhealthy primary is taken
   over, never handed over), the new one elected and promoted as `Failover`
   elects and promotes it; the old cntlr's `release_phase` becomes
   `RELEASE_PHASE_HOLD_SENT`, so its request carries release HOLD and it
-  releases its stack while its listener stays optimized (RW22). The
-  trigger — a healthy primary an operator disabled, whose report carries
-  its term served — is the caller's, read from its own pass, which no STM
-  sees (AR5).
+  releases its stack while its listener stays optimized (RW22). The rest of
+  the trigger, the old primary's report carrying its term served, is the
+  caller's, read from its own pass, which no STM sees (AR5).
 * `RepromotePrimary` takes the primary, `now` and the standbys passed over
   (AR5's, and under AR5's second refusal the candidate it holds the role
   from), and requires the reaction checks; the cntlr to exist, be `primary` and
@@ -842,8 +869,9 @@ the flips, which read the record's key alone, skip it as gone.
   handed as `FailoverPassingOver` does ("failover candidate exists"). The
   revision its own bump writes becomes the cntlr's `primary_revision`, a new
   term under which its agent builds afresh, since an agent never serves an
-  old term again; the cntlr is marked `settling` and its `err_epoch` is
-  cleared, so that the new term is judged afresh and AR5 does not
+  old term again, and `now` its `primary_epoch` (HL10); the cntlr is marked
+  `settling` and its `err_epoch` is cleared, so that the new term is judged
+  afresh and AR5 does not
   re-promote it on every pass while its agent builds; `SpRev` is bumped
   once, and the discovery records stay as they are, the cntlr staying the
   listed primary. It returns the new term (AR5).
@@ -938,7 +966,8 @@ the flips, which read the record's key alone, skip it as gone.
   capacity, `CnRev`); creates the new `Cntlr` with the old one's
   `cntlid_slot`, `primary` as requested, `disabled` false, `settling` equal
   to `primary` (HL2) and, when primary, its own bump's revision as its
-  `primary_revision`, the pool's new term, and, when the old cntlr is the
+  `primary_revision`, the pool's new term, `now` as its `primary_epoch`
+  (HL10), and, when the old cntlr is the
   primary, that revision as its `replaced_revision` and the old cntlr's id
   as its `replaced_cntlr_id` (RW22), its `cntlr_id` the next id (new CN:
   pointer in, footprint out, capacity, `CnRev`); rewrites the SP's
@@ -983,16 +1012,20 @@ the flips, which read the record's key alone, skip it as gone.
   `REP_STAGE_CREATED` with its flag clear; the slice with the group's
   `rep_name`; the `SpConf` with the name listed; a `SpRev` bump; and returns
   the `rep_id` and the new leg's id. No CN.
-* `FinishRepair` takes the name and the cluster conf, and requires the
-  cluster conf valid (`architecture.md`, Common validation, checked first,
-  so a refusal writes nothing); the expected revision; the any-level
-  checks; the repair listed and its key present; `REP_STAGE_STARTED`, any
-  other stage refused with its name; its slice holding its group, the group
-  naming the repair; one bad leg, in `leg_list` with one side, and one new
-  leg. The caller has read the replace whole in the primary's latest report
-  (`RepairInfo.whole`: the new leg healthy and the bad leg gone from the
-  mirror), which no STM sees: the gateway and the worker finish only then
-  (AR8). The new leg takes the bad leg's position in `leg_list` and its
+* `FinishRepair` takes the name, the `rep_id` its caller read and the
+  cluster conf, and requires the cluster conf valid (`architecture.md`,
+  Common validation, checked first, so a refusal writes nothing); the
+  expected revision; the any-level checks; the repair listed and its key
+  present; the stored `rep_id` the one given, `repair id changed`
+  otherwise, ahead of the stage, since the caller's proof is of that record
+  and a repair cancelled and made again under the name is another;
+  `REP_STAGE_STARTED`, any other stage refused with its name; its slice
+  holding its group, the group naming the repair; one bad leg, in
+  `leg_list` with one side, and one new leg. The caller has read the
+  replace whole in the primary's latest report, at or past the pool's
+  revision (`RepairInfo.whole`: the new leg healthy and the bad leg gone
+  from the mirror), which no STM sees: the gateway and the worker finish
+  only then (AR8). The new leg takes the bad leg's position in `leg_list` and its
   `leg_idx`, and keeps its own leg id, side, uuid and `err_epoch`. The bad
   leg's side goes back to its DN through the DN ledger (the group's
   `ext_cnt`, pointer out, capacity, `DnRev`), and the bad leg's marks leave
@@ -1085,6 +1118,18 @@ the flips, which read the record's key alone, skip it as gone.
   fails the new leg while it fills; a flag already set is answered with no
   write, and a flag not yet set is refused while the group's forced-start
   mark names the new leg, as `SetRepairAbort` refuses it (AR8).
+* `ForceCancelMigration` takes the name, the `migr_id` the caller read and
+  the cluster conf, and requires the cluster conf valid, checked first; the
+  expected revision, which the gateway sets to its planning read's
+  whatever the token; the any-level checks; the migration listed, its key
+  present and carrying that id. A WHOLE migration is refused
+  (`ReasonMigrationWhole`), and a COPYING one while the group's
+  forced-start mark names the new leg, with the unforced cancel's reason.
+  It ends a COPYING migration, its flag set or not, and an ABORTED one, as
+  `CancelMigration` ends an ABORTED one, with no word from the mirror:
+  the operator's forced cancel of a migration whose group's mirror does
+  not run, which the gateway proves from the primary's report
+  (`gateway.md`, Migrations). This worker never runs it (AR8).
 * `SetMigrationState` takes the name, the `migr_id` the worker read and the
   state, and no expected revision. It requires the any-level checks; the
   migration listed, its key present and carrying that id; `MIGR_STATE_COPYING`,
@@ -1094,9 +1139,9 @@ the flips, which read the record's key alone, skip it as gone.
   move". It writes the `Migration` and bumps `SpRev`, every cntlr's request
   carrying the record (AR11).
 * `ForceStartGroup`, the body of the gateway's call of that name, takes the
-  group's slice and id, the named leg, the further legs, the cancel flag and
-  the kinds of refusal the start passes (`ForcedStartOverride`), and
-  requires the expected revision; the any-level checks; the slice holding
+  group's slice and id, the named leg, the further legs, the cancel flag,
+  the kinds of refusal the start passes (`ForcedStartOverride`) and the
+  caller's clock, and requires the expected revision; the any-level checks; the slice holding
   the group. A write further requires an `sp_level` below
   `SP_LEVEL_NO_MIRROR` ("sp level builds no mirror"); the pool's primary
   (`ReasonNoPrimary`), not `disabled` (`ReasonPrimaryDisabled`: AR5 moves
@@ -1106,35 +1151,49 @@ the flips, which read the record's key alone, skip it as gone.
   each a leg of the group's `leg_list`, the new leg of the group's repair
   while it is CREATED or STARTED, whatever its abort flag says, or the new
   leg of its migration while it is not ABORTED, each once, at most
-  `MaxLegCntPerGrp` in all; a new leg among them needs the override
-  `FORCED_START_OVERRIDE_COPY_TARGET` (`ReasonCopyTarget`). The checks that
-  read the agents' reports — the legs' superblocks and every running mirror
-  of the group — are the gateway's planning read's, which no STM sees. A
-  write sets the group's `forced_start` to the named leg, the further legs,
-  the kinds as given in its `override_list`, and the revision its own
-  `SpRev` bump writes, replacing a mark that stands, and in the same
-  transaction promotes the primary again under that revision: its
-  `primary_revision` becomes it, the pool's new term, it is marked
-  `settling` and its `err_epoch` is cleared, as `RepromotePrimary` clears
-  it, so that an epoch the broken group stamped before the start does not
-  let AR5 fail the primary over before its agent acts on the mark; it
-  returns that revision. A cancel clears the mark, bumps `SpRev` and
-  returns zero, promotes nothing, and runs at every level; a group with no
-  mark is answered with no write and no bump.
+  `MaxLegCntPerGrp` in all, and never the bad leg of the group's STARTED
+  repair nor the leg its WHOLE migration moved, which the finish frees; a
+  new leg among them needs the override `FORCED_START_OVERRIDE_COPY_TARGET`
+  (`ReasonCopyTarget`). The checks that read the agents' reports — the
+  legs' superblocks and every running mirror of the group — are the
+  gateway's planning read's, which no STM sees. A write sets the group's
+  `forced_start` to the named leg, the further legs, the kinds as given in
+  its `override_list`, and the revision its own `SpRev` bump writes,
+  replacing a mark that stands, and in the same transaction promotes the
+  primary again under that revision: its `primary_revision` becomes it, the
+  pool's new term, its `primary_epoch` the caller's clock (HL10), it is
+  marked `settling` and its `err_epoch` is cleared, as `RepromotePrimary`
+  clears it, so that an epoch the broken group stamped before the start
+  does not let AR5 fail the primary over before its agent acts on the mark.
+  It also carries every other standing mark of the pool, in every slice, to
+  that revision, nothing else of a carried mark changing, since the primary
+  acts on a mark only at the term it names; a carried mark whose legs no
+  longer pass the checks above refuses the whole call
+  (`ReasonCarriedMark`). It returns the revision and the carried groups. A
+  cancel clears the mark, bumps `SpRev` and returns zero, promotes nothing,
+  carries nothing, and runs at every level; a group with no mark is
+  answered with no write and no bump.
 * `ClearForcedStart` takes a `ForcedStartRef` — the group's slice and id,
-  and the leg and the revision of the mark the caller judged — and no
-  expected revision: the worker converges on what the store holds. It
-  makes the any-level checks. It skips, and fails nothing, a slice or a
-  group that is gone, and a mark that is gone or names another leg or
-  revision, replaced or withdrawn since; otherwise it clears the mark, bumps
-  `SpRev` once, so the fan-out hands every cntlr the group without it, and
-  returns that it cleared and the revision its bump wrote (AR13).
+  the leg and the revision of the mark the caller judged, zero for none, and
+  the term at which the primary reports it force-started the group
+  (`ActedTerm`) — and no expected revision: the worker converges on what
+  the store holds. It makes the any-level checks. It skips, and fails
+  nothing, a slice or a group that is gone. It clears the mark when it is
+  the one the ref names, its leg and revision, and its revision is the
+  acted term; a mark that is gone or names another leg or revision,
+  replaced or withdrawn since, is skipped. It raises the group's
+  `forced_term` to the acted term when that is larger, and never lowers it.
+  A write bumps `SpRev` once, so the fan-out hands every cntlr the group as
+  written, and it returns that it cleared and the revision its bump wrote,
+  zero for no write (AR13).
 * `ConfirmLegWipe`, the body of the gateway's call of that name, takes the
   group's slice and id, the leg and the forced record its superblock
   carries (the forced term and generation), and requires the expected
   revision; the any-level checks; the slice holding the group; a forced
-  record ("no forced record": its term not zero); and a leg a forced start
-  may be given ("leg not in the group"), by `ForceStartGroup`'s rule. It
+  record ("no forced record": its term not zero); and a leg of the group
+  ("leg not in the group"): a leg of its `leg_list` or the new leg of its
+  open repair or migration, the legs `ForceStartGroup` takes but for the two
+  a finish frees. It
   puts the confirmation — the leg, the forced term and generation, and the
   revision its own `SpRev` bump writes — on the group's `lineage_ok_list`,
   where a group carries one confirmation per leg: one of another forced
@@ -1172,6 +1231,14 @@ the flips, which read the record's key alone, skip it as gone.
   `deleting` true, one `SpRev` bump, a revision key that is gone refused
   ("sp rev not found") — and returns that it latched and the revision its
   bump wrote (CLD13).
+* `SetCloneParented` takes the clone's name and `clone_id` and no expected
+  revision, for `LatchCopiedClone`'s reason: the caller's proof, the
+  primary's report reading the clone `parented`, is about that id. It
+  refuses as `LatchCopiedClone` refuses; it writes and bumps nothing for a
+  `Clone` already `parented` or `deleting`; otherwise it puts the `Clone`
+  with `parented` true and bumps `SpRev` once, a revision key that is gone
+  refused ("sp rev not found"), and returns that it wrote and the revision
+  its bump wrote (CLD15).
 * `DrainSpCntlrs` requires the drain checks of SPD2 (`SpConf` exists, `sp_id`
   unchanged, `deleting` true — `sp_level` is deliberately not consulted),
   every listed `Slice` key to exist, since it sums the footprint from the
@@ -1195,13 +1262,24 @@ the flips, which read the record's key alone, skip it as gone.
   the batch from a snapshot: the repairs, in `repair_name_list` order, of
   the slice of the first listed one, at most `MaxDelRepPerTxn`; a first
   listed one the snapshot does not hold is a batch of its own, which the op
-  refuses (SPD15). A deletable pool holds no migration, so none is drained.
+  refuses (SPD15).
+* `DrainSpMigrations` takes the cluster conf and requires the cluster conf
+  valid, checked first; the drain checks; `cntlr_id_list` empty ("cntlrs
+  not drained"). It takes the first `MaxMigrCntPerSp` names of
+  `migr_name_list`, in list order, in any state, and requires every one's
+  key present ("migration record missing") and its moved side in a group
+  of the pool ("migration's old leg is in no group"), which it finds by a
+  walk of the slices. It gives every new leg's side back by its group's
+  `ext_cnt` through the DN ledger, deletes each `Migration` key with its
+  `migr_name_list` entry, writes no slice, bumps `SpRev`, and returns the
+  count removed; an empty list writes and bumps nothing (SPD16).
 * `DrainSpSlice` takes the slice and the cluster conf and requires the drain
   checks; the cluster conf valid (`architecture.md`, Common validation, for
-  `MaintainDnCapacity`'s ladder); `cntlr_id_list` and `repair_name_list`
-  empty ("cntlrs not drained", "repairs not drained") — a repair's side goes
-  back by its group's `ext_cnt`, which the pop takes away (SPD15); the slice
-  key to exist. It pops up to `MaxDelGrpPerTxn` groups from the TAIL of
+  `MaintainDnCapacity`'s ladder); `cntlr_id_list`, `repair_name_list` and
+  `migr_name_list` empty ("cntlrs not drained", "repairs not drained",
+  "migrations not drained") — a repair's or a migration's new side goes
+  back by its group's `ext_cnt`, which the pop takes away (SPD15, SPD16);
+  the slice key to exist. It pops up to `MaxDelGrpPerTxn` groups from the TAIL of
   `data_grp_list`, then of `meta_grp_list`; per DISTINCT DN every popped
   side's group `ext_cnt` back, pointer out, capacity, one `DnRev` bump (a DN
   whose record is gone is skipped); if both lists are empty after the pop it
@@ -1210,8 +1288,9 @@ the flips, which read the record's key alone, skip it as gone.
   removed and whether the slice is done. A slice id the pool does not list is
   a no-op.
 * `FinishSpDelete` requires the drain checks; `cntlr_id_list`,
-  `repair_name_list` and `slice_id_list` all empty ("cntlrs remain",
-  "repairs remain", "slices remain"); `SpRev` and `SpGlobal` to exist. It
+  `repair_name_list`, `migr_name_list` and `slice_id_list` all empty
+  ("cntlrs remain", "repairs remain", "migrations remain", "slices
+  remain"); `SpRev` and `SpGlobal` to exist. It
   deletes `SpConf`, `SpName` and `SpRev` and decrements the shard's entry of
   `SpGlobal.shard_bucket`. It is the one write of the storage pool drain
   that does not bump `SpRev` — it deletes the key, which is the shard
@@ -1858,7 +1937,9 @@ RW4. **Round**, every interval (RW9):
    the desired state does not want, a round whose observation names it
    issues the `Syncup*` that sweeps again, and a round answering from a
    clean observation at the desired revision issues none — no backoff
-   (RW12), no flag, the code is the state. A converge's observation carries
+   (RW12), no flag, the code is the state; a cn agent's read names what a
+   converge sent now advances and never a wait that is still blocked
+   (`cnagent.md` CN63). A converge's observation carries
    the code of the converge's own reply, so a condition only a read's
    verdict names is paused by a converge's clean observation rather than
    ended: the round after it issues nothing and starts a read, whose
@@ -2501,8 +2582,22 @@ primary the conf still lists but the fan-out leaves idle (RW14), and one
 the sp drain deletes (SPD8), are no demotion. Such a fan-out runs a
 demotion hold ahead of everything else: the demoted cntlr is handed its
 plan at once (RW6), and the side half and every other cntlr's request are
-held until each demoted cntlr has applied its demotion, or until
-`DemotionHoldTimeout` has passed, whichever comes first. A cntlr child
+held until each demoted cntlr has applied its demotion, or until the
+hold's bound has passed, whichever comes first. The bound is
+`HandoverReleaseTimeout` when a cntlr the hold waits for is handed a
+standby's plan that carries `release: HOLD`, the old primary of a planned
+handover, and `DemotionHoldTimeout` otherwise, a takeover's. Reason: the old
+primary of a planned handover runs its whole release inside the
+`SyncupCntlr` of its HOLD — its gates suspended, its stores unloaded clean,
+its mirrors stopped in order, its legs detached — while its gates hold the
+hosts' IO for `MaxGateSuspendMs` from the HOLD; a bound cut at the
+takeover's would start the fence round partway through a release that
+takes longer, and the new primary would start unclean, with a lease wait
+and a compare of every region that holds data. `HandoverReleaseTimeout`
+stays below the gates' deadline and not below `DemotionHoldTimeout`, and
+the rest of the gates' deadline is for the fence round and the promotion.
+A release that outlasts it meets the fence round, and the new primary
+starts unclean. A cntlr child
 reports as a side child does (RW14): each accepted reply (RW5), a
 `CheckCntlr` one as much as a `SyncupCntlr` one, whose revision is newer
 than the last one it reported; and, from a reply at the revision of the
@@ -2551,8 +2646,16 @@ volume's namespace (`csi.md` CSI15), which the wait does not bound.
 
 A fan-out during the demotion hold replaces what is held and keeps the
 deadline, and a demoted cntlr is handed its newest plan at once. A further
-demotion joins the demotion hold and re-arms its timer, so that every
-demoted agent has the whole wait. A demoted cntlr that a newer plan makes
+demotion joins the demotion hold and re-arms its timer, with the bound the
+joined hold reads — `HandoverReleaseTimeout` while a cntlr it waits for,
+or the new one, is handed a plan in HOLD — so that every demoted agent has
+the whole wait. A demotion that joins a planned handover's hold, as a
+takeover of its new primary does, so re-arms the whole
+`HandoverReleaseTimeout` from the join, and that hold, and the fence round
+after it, can outlast the old primary's gates' `MaxGateSuspendMs` from the
+HOLD when a cntlr it waits for does not report; those gates then fail
+their queued IO with a path status, which the hosts retry on the new
+primary (RW24). A demoted cntlr that a newer plan makes
 the primary again leaves the demotion hold and is held like any other
 cntlr, and a demotion hold left with no cntlr to wait for ends. One the
 newer plan does not name — a cntlr replacement deleted it, or the fan-out
@@ -2611,7 +2714,9 @@ sides go whether the old primary reported or not.
 Failover) moves the old primary's `release_phase` on from the reports,
 on the record of the plan the coordinator last decided for it, through
 `model.SetReleasePhase`, a compare and set from the phase the record holds,
-or from the one this coordinator last wrote until a plan shows it:
+or from the one this coordinator last wrote until a plan shows it, or shows
+the cntlr with no handover (no plan, the primary's, or phase NONE; a plan of
+another phase is one loaded before the write, and keeps it):
 `RELEASE_PHASE_HOLD_SENT`, which `model.HandOver` writes with the
 demotion, to `RELEASE_PHASE_RELEASED` once the old cntlr reports its
 release ended at its request's term (above); `RELEASE_PHASE_RELEASED` to
@@ -2729,7 +2834,14 @@ their confirmations, so that the promotion's request carries as many as
 the answering sides give: a leg whose side confirms after the round's end
 waits for the relay of that later report. The round costs a failover
 the syncup round trip of the slowest side it waits for,
-`FenceRoundIntervals` `cntlr_interval`s at most.
+`FenceRoundIntervals` `cntlr_interval`s at most. In a planned handover the
+round begins when the old primary reports its release ended, or
+`HandoverReleaseTimeout` after the HOLD, or after the last demotion that
+joins its hold, at most (RW22), and the old
+primary's gates hold the hosts' IO up to `MaxGateSuspendMs` from the HOLD:
+a round that then runs to its bound can outlast what is left of that
+deadline, and the gates then fail their queued IO with a path status, which
+the hosts retry on the new primary — a takeover's pause, with no loss.
 
 **The relay.** The coordinator keeps the latest fence each side reported
 for its pool, across a restart of the side's child; it drops a side's
@@ -2795,20 +2907,28 @@ pool has no primary), sent to every cntlr, standbys included, since an
 agent refuses a request whose term is below its own (RW5), and `release`,
 from the record's `release_phase` (RW22). The primary's request also
 carries `leg_id_to_fence`, the confirmations RW24 relays. Every cntlr of
-the SP receives the full state (`architecture.md`, sp role) — less any
-clone whose `deleting` is set, which is absent from every cntlr's
-`clone_list` and from the primary's chunk pushes (CLD5), and less a repair
-or a migration whose group the load does not find, which no group of the
-request names.
+the SP receives the full state (`architecture.md`, sp role) — a clone
+whose `deleting` is set included, flagged, while the SP holds its
+destination thin device or the load lacks a thin device `td_name_list`
+names, and in no chunk push of the primary (CLD5); less a deleting clone
+whose destination the SP does not hold, and less a repair or a
+migration whose group the load does not find, which no group of the
+request names. The clones the request carries are a function of the
+pool's records at the load's revision alone, never of a report, so the
+requests of one revision are equal and a fan-out at an equal revision
+restarts no child for them (RW14).
 
 Two more maps come from other pools' records, read at each fan-out after
 the load and outside its revision (RW14): `xfer_id_to_clone_hosts`, for
 each transfer of the SP, the clone-source host NQN (`architecture.md`,
 Naming) of every cntlr of each pool of the cluster that clones from it,
-which the transfer's subsystem admits beside its `allowed_hosts`; and
-`clone_id_to_src_paths`, for each live clone whose source is a transfer of
-a pool of this cluster, the listeners of that pool's current cntlrs, and
-for any other source the clone's own `src_tr_conf_list`. Nothing of them
+which the transfer's subsystem admits beside its `allowed_hosts`, every
+clone record counted, deleting or not; and `clone_id_to_src_paths`, for
+each clone the request carries whose source is a transfer of a pool of
+this cluster, the listeners of that pool's current cntlrs, and for any
+other source the clone's own `src_tr_conf_list`: a deleting clone keeps
+its hosts and its paths for as long as its record stands, so its primary
+can detach its volume from the source (CLD14). Nothing of them
 is frozen when a clone or a transfer is made: a cntlr created or deleted
 in either pool reaches the other pool's requests. Every transaction that
 changes them bumps this pool's revision too, but the read is not the load,
@@ -2990,8 +3110,8 @@ have replaced in between. It is not the only worker STM write that takes a
 `ClusterConf` — the dn role's `SetDnFormatted` (RW13), the sp role's
 `GrowSlice` and `WithdrawGrow` (AR6), leg repair's `CreateRepair`,
 `FinishRepair` and `CancelRepair` (AR8), a migration's `FinishMigration`
-and `CancelMigration`, and the sp drain's `DrainSpRepairs` and
-`DrainSpSlice` take one too (MD6, HL6) — but each of those checks the
+and `CancelMigration`, and the sp drain's `DrainSpRepairs`,
+`DrainSpMigrations` and `DrainSpSlice` take one too (MD6, HL6) — but each of those checks the
 cluster's conf at the top of its own STM, and the sp role's sit behind
 AR1's cluster-conf gate besides. Guessing a ladder here would
 leave the real capacity key undeleted, and the bin scan of
@@ -3051,25 +3171,36 @@ starts a fresh one. The rules are the same for every kind of record:
   takeover demotes it, AR5), and the reply's `revision` equals the plan's,
   and the reply shows the stack built (`primaryShapeBuilt`): its
   `term_served` is the request's term, and no row of the maps this row is
-  judged by, the mirror rows aside, reads `PROVISIONING` or `PENDING`, or
-  `MISSING` with neither `RES_REASON_SP_LEVEL` nor
-  `RES_REASON_SOURCE_FAULT` as its reason — the settle reads the reason,
-  never the details; with the `err_epoch` clear in one write, or in a
-  write of its own when `err_epoch` is already zero.
+  judged by, the mirror rows aside, reads `PROVISIONING` or `PENDING` with
+  any reason but `RES_REASON_SOURCE_FAULT`, or `MISSING` with neither
+  `RES_REASON_SP_LEVEL` nor `RES_REASON_SOURCE_FAULT` as its reason — a row
+  with `RES_REASON_SOURCE_FAULT` reads built whatever its status; the
+  settle reads the reason, never the details; with the `err_epoch` clear in
+  one write, or in a write of its own when `err_epoch` is already zero.
 * `Leg.err_epoch` is set to now (if zero) when the **primary** cntlr's
   report of the leg reads it failed: its `leg_id_to_leg` row, the leg's
   controller to its side's leg subsystem, `RES_STATUS_ERROR`; or, while
   the group's mirror runs (`grp_id_to_mirror_info`, state
   `MIRROR_STATE_RUNNING`), the leg's slot `MIRROR_SLOT_STATE_OUT`, `FAILING`
-  or `REMOVED`, or a member of the group's `leg_list` the running mirror
-  holds in no slot. It is cleared when the running mirror holds the leg in
-  a `MIRROR_SLOT_STATE_HEALTHY` slot, and nothing else moves it: a slot
-  that fills, a mirror that does not run or is not reported, and a
-  repair's or a migration's new leg in no slot yet neither set nor clear
-  it, and a leg row that reads `PROVISIONING` or `PENDING` — a leg the
-  request does not confirm yet, a leg the lineage rule holds
-  (`RES_REASON_LINEAGE_HELD`) — sets nothing by itself: its slot judges
-  it while the mirror runs. A
+  or `REMOVED`, a member of the group's `leg_list` the running mirror
+  holds in no slot, or the new leg of a STARTED repair the running mirror
+  holds in no slot: such a leg has held a slot, so a slot gone is the
+  mirror dropping it, as when its disk node dies during the copy, and the
+  epoch lets `leg_unhealthy` bound the repair's wait while the leg's side
+  stays healthy (AR8, The drive step). A member in no slot includes the
+  leg a WHOLE migration moved, which the replace took out of the mirror:
+  its epoch makes it a repair candidate after `leg_unhealthy`, whose repair
+  finishes the migration first (AR8, A group with a migration), and the
+  status read says why it is set. It is cleared when the running
+  mirror holds the leg in a `MIRROR_SLOT_STATE_HEALTHY` slot, and nothing
+  else moves it: a slot that fills, a mirror that does not run or is not
+  reported, and any other repair's or a migration's new leg in no slot yet
+  neither set nor clear it, and a leg row that reads `PROVISIONING` or
+  `PENDING` — a leg the request does not confirm yet, a leg the lineage
+  rule holds (`RES_REASON_LINEAGE_HELD`) — sets nothing by itself: its
+  slot judges it while the mirror runs. So a leg the mirror adds back keeps
+  the epoch of its failure through its catch-up or compare, and AR8 holds
+  its create while the slot fills (AR8, The create). A
   just-promoted primary reports its legs in no running mirror while its
   mirrors start: clearing on that would wipe a dead leg's `err_epoch` at
   every promotion and restart AR8's `leg_unhealthy` clock. The rows count
@@ -3102,7 +3233,8 @@ starts a fresh one. The rules are the same for every kind of record:
 The typed fields a `CntlrInfo` carries beside its rows — the mirrors'
 readings, the stores' fields, the gates' and the clones' states, the
 verdicts on repairs (`rep_id_to_repair_info`), the held legs,
-`term_served`, `released` and a standby's `stack_left` — are no rows: they
+`term_served`, `released`, a standby's `stack_left` and unreached legs, and
+the groups' forced-start terms (`grp_id_to_forced_term`) — are no rows: they
 set and clear none of the three, save the mirror slots the leg row reads
 above; the marking of a dead stream's info drops the readings, the terms
 and the held legs, so one the node did not give again decides nothing;
@@ -3138,18 +3270,29 @@ a `Leg.err_epoch`.
 **Row classes.** The `ERROR` rows a cntlr is judged by — every map of rows
 but `leg_id_to_leg` — are of two classes, which read the rows' reasons,
 never their details: a control-plane decision does not parse a sentence
-meant for people. A **shared-state** row is of two kinds. It belongs to
+meant for people. A **shared-state** row is of three kinds. It belongs to
 the stack of a td whose volume lvol, in some slice, reads `ERROR` with the
 reason `RES_REASON_VOLUME_LOST` while the td's record says it is created
 (the slice's store does not list a created volume's lvol: its data is gone
 from that slice), or with `RES_REASON_VOLUME_NOT_ADOPTED`, created or not
 (the lvol's name holds something that is not an empty plain lvol, which
-the agent does not adopt). Or it is the store row of a slice that reads
-`ERROR` with `RES_REASON_STORE_LOAD_FAILED` — the store of a slice the
-record says is created does not load, and the agent never creates a store
-over it —, a volume lvol row of that slice, or a row of the stack of a td
-whose lvol row in that slice does not read `OK`. A td's stack is its own
-rows — its lvol rows and its stripe — and every row of an object that
+the agent does not adopt), or with `RES_REASON_VOLUME_DEGRADED` (the lvol
+is an esnap clone that opened without its source while no clone of the
+request names the volume, `cnagent.md` CN14). Or it is a clone's source
+row that reads `ERROR` with `RES_REASON_CLONE_REFUSED`: the primary starts
+no copy into a destination that holds data, or from a source whose size is
+not the volume's (`cnagent.md` CN14, CN18), which every primary reads
+alike from the same stores and the same source. Or it is the store row of
+a slice that reads
+`ERROR` with `RES_REASON_STORE_LOAD_FAILED` — a store that is not valid:
+the base of a slice the record says is created holds no valid store, or a
+store of another name, and the agent never creates a store over it —, a
+volume lvol row of that slice, or a row of the stack of a td whose lvol row
+in that slice does not read `OK`. A load refused for another cause, or one
+that did not answer, is a store row `ERROR` with no reason, which the
+agent's verdict names: the cntlr's own error, which a re-sent request tries
+again and AR5 may move the role for (`cnagent.md` CN13). A td's stack is
+its own rows — its lvol rows and its stripe — and every row of an object that
 exists for it alone: the gate and the namespace of each of its namespaces,
 the three rows of a transfer out of one of them, the source row of a clone
 onto it. The stores live on the SP's legs, so whichever cntlr holds the
@@ -3193,9 +3336,10 @@ the primary shape, a disabled primary's included. Nor does a reply whose
 stack is not built yet settle (`primaryShapeBuilt`): a term not yet served
 — the cntlr reports `term_served` for the request's term only once its
 lease wait is over or skipped and its listener is optimized for its
-attached namespaces — or a `PROVISIONING` or `PENDING` row, or a `MISSING`
-one with neither the level's reason nor the source-fault reason, in a map
-the settle reads, is clean and no proof of the build that follows, and
+attached namespaces — or a `PROVISIONING` or `PENDING` row with no
+source-fault reason, or a `MISSING` one with neither the level's reason nor
+the source-fault reason, in a map the settle reads, is clean and no proof
+of the build that follows, and
 settling on it would leave that build to `primary_unhealthy`. Two kinds of
 row are left out of that test, each for one reason. Mirror rows: a grow's
 new group reads `PROVISIONING` there while its sides are made, beside a
@@ -3203,14 +3347,21 @@ serving store, and a group a start could not run leaves the store over it
 short of what it needs, which the store's row shows. Rows that wait on
 nothing in progress: a row the `sp_level` suppresses reads `MISSING` with
 the level's reason and holds nothing, so a primary does not wait for a
-layer its level suppresses; and a clone's rows the cn agent keeps missing
-while it does not read the clone's source as ready read `MISSING` with the
-source-fault reason, since what they lack waits on that source, which is
-not a build in progress, so a primary whose stack is otherwise built
-settles, and is judged by `primary_unhealthy`, however long the wait
-lasts. A primary of an SP still in its first build therefore stays
+layer its level suppresses; and every row the cn agent writes because a
+clone's source is not ready carries the source-fault reason, whatever its
+status (`cnagent.md` CN18): the clone's source row (`MISSING`), the
+clone's lvol rows (`PENDING`), its volume's stripe row (`MISSING`), the
+gate rows of the namespaces and of the transfers over that volume
+(`PENDING`), and the lvol, stripe and gate rows (`PENDING`) of a snapshot
+volume whose take waits for that clone's detach. What they lack waits on
+that source, which is not a build in progress, so a primary whose stack is
+otherwise built settles, and is judged by `primary_unhealthy`, however
+long the wait lasts; the reason names nothing in a verdict and sets no
+epoch. A row that waits for anything else carries no such reason and
+holds the settle. A primary of an SP still in its first build therefore stays
 settling, judged by the longer threshold, until the build reports its
-stack built and clean. That settle is final — `UpdateStoragePoolLevel`
+stack built and clean; one that has not served its term for
+`cntlr_unhealthy` since its `primary_epoch` is judged unhealthy (HL10). That settle is final — `UpdateStoragePoolLevel`
 re-arms nothing — so the build that follows a lowered level is judged by
 `primary_unhealthy`, as any settled primary's is. The child keeps a memo of
 the flag, seeded from the record in every plan it takes (RW14's plan copies
@@ -3233,7 +3384,8 @@ revision (`architecture.md`, Revision keys and the sync fan-out). What a
 health verdict is compared with is a cache of the record, not only a memory
 of the monitor's own writes, and these loads re-seed it: the sp
 coordinator's reaction pass, every `cntlr_interval` (AR1), hands each side
-and cntlr child its record's `err_epoch`, which the child folds in before
+and cntlr child its record's `err_epoch`, a cntlr child its record's
+`primary_epoch` in the same offer (HL10), which the child folds in before
 it judges its next reply or missed round, and re-seeds the leg monitors it
 keeps itself — the legs and sides of the SP's slices, and the new legs of
 its repairs and of its migrations with their sides, alike; the dn and cn
@@ -3334,8 +3486,8 @@ CN, and `WithdrawGrow` credits them back (AR6); leg repair's
 side back and its `FinishRepair` the bad leg's (AR8); a migration's
 `FinishMigration` gives the old leg's side back and its `CancelMigration`
 the new leg's; `ReplaceCntlr` rewrites two `CnConf`s — and so does the sp
-drain, whose D1 credits every cntlr CN and whose repair and D2 batches
-credit every DN they touch (`model/drain.go`) — but that is allocation
+drain, whose D1 credits every cntlr CN and whose repair, migration and D2
+batches credit every DN they touch (`model/drain.go`) — but that is allocation
 bookkeeping, not health; and the dn role's formatted flag (RW13) is no
 health write either.) An unreachable DN is therefore marked on `DnConf` by
 its dn-role owner and on the `Side` records of its sides by each sp-role
@@ -3502,8 +3654,10 @@ down, so the hold that keeps a restarted agent's serving stack in place
 has nothing to keep while the hosts' IO waits: a primary on such a
 controller node fails over at the usual time, or, when its pool has no
 other candidate, takes a new term on the same cntlr (AR5), since an agent
-never serves an old term again; a disk node needs nothing of the worker,
-as the primaries attach its legs again once its exports and fences stand.
+never serves an old term again; a disk node needs no start hold and no new
+term: once its exports and fences stand, the primaries attach its legs
+again when its listener answers their agents' dial (`cnagent.md` CN10), by
+the worker's re-sent request of the same revision (RW12).
 
 HL9. **A primary that refuses its syncups.** When the agent refuses a
 `SyncupCntlr` with `ReplyCodeInvalidConf` or `ReplyCodeSaveFailed` — the
@@ -3537,6 +3691,71 @@ failover onto it would leave the pool's changes waiting on the new
 primary, and a refusal every cntlr shares, such as a conf every agent
 finds invalid, would move the role from one refuser to the next every
 threshold.
+
+HL10. **A primary that does not serve its term** (`termNotServed`).
+`Cntlr.primary_epoch` holds, in Unix seconds, when the cntlr was last asked
+to start serving as the primary: written with the transaction's clock by
+the pool's create for its first primary, a failover's and a planned
+handover's promotion, a new term of the same primary, a forced start, a
+replacement created as the primary (MD6), the re-enable of a primary that
+sets it settling, and a level's return from `SP_LEVEL_NO_STORE` or above to
+a level below it, which writes the primary's record in its own
+transaction; a cntlr that leaves the role keeps none, and zero means no
+bound. The request leaves it out. A reply qualifies when it is accepted,
+carries a report, and answers the revision of a plan that makes the cntlr
+the primary; the cntlr is settling (HL2's memo); the record carries a
+`primary_epoch`, the request a term and a level below `SP_LEVEL_NO_STORE`;
+the report's `term_served` is not the term; and the `primary_epoch` is at
+least `cntlr_unhealthy` old by the child's clock. A qualifying `Syncup*`
+reply, or a round that answers from an observation new to the loop (RW23),
+adds one to the child's run; an accepted reply at the plan's revision that
+does not qualify ends it; any other reply leaves it. Two in a row judge the
+cntlr unhealthy with `res_name` `term not served`, whatever its rows say,
+and the epoch written is the `primary_epoch`, not the time of the
+observation. A report that carries the term served clears the verdict and,
+with no `ERROR` row, the epoch. No verdict comes while the agent answers
+that it is starting (HL8, a starting reply being no accepted one), at a
+level of `SP_LEVEL_NO_STORE` or above, for a primary that is not settling,
+for a record whose `primary_epoch` is zero, or from a reply not accepted
+or not at the plan's revision. The bound is counted from the record, so a
+worker restart or a shard handoff keeps it; the run of two is the child's
+and starts again with it. It reads the clock of the gateway or the worker
+whose transaction wrote the `primary_epoch` against the child's, and
+nothing lowers a `primary_epoch` later than the child's clock as AR4
+lowers a health epoch, so the bound assumes the clocks agree (Known
+limits). The run is the bound of one `primary_epoch`: a
+plan that carries another starts it again, and while the record the
+latest reaction pass offered the child (HL3) holds another `primary_epoch`
+than the plan, no reply qualifies and no verdict dated at the plan's is
+written. A forced start, a new term of the same primary, a re-enable or a
+level's return writes a new one while the child still drives the old plan,
+behind the new term's fence round (RW24) or the sides' barrier (RW14), or
+before the agent answers the new plan's `Syncup*`; the forced start and the
+new term clear the `err_epoch`, and the re-enable and the level's return
+clear an `err_epoch` equal to the `primary_epoch` they replace, the verdict
+of that one's term not served, which stands with the role while nothing
+moves it (a disabled primary, a primary with no candidate): a verdict dated
+at the old plan's epoch would let AR5 move the role, or AR7 replace the
+cntlr, at the next pass, before the agent acts on the new term. An
+`err_epoch` of another time is a verdict the child keeps or clears by its
+own replies. `SetCntlrErrEpoch` sets no epoch older than
+the record's `primary_epoch` for the same reason (MD6), which covers a
+transaction that lands after the pass's load. Three reasons shape the
+rule. The epoch's value:
+AR5 holds a settling primary for `cntlr_unhealthy` counted from its
+`err_epoch`, so an epoch of the observation would move the role at twice
+the threshold, where the documents promise once; a primary with no
+candidate meets AR7 at the same bound, and the readers of `err_epoch` take
+an old one as they take any. The run: the verdict stands for AR5's run of
+counted rounds (AR10), as a primary that waits on a failing attach is
+re-sent its request every round and none of its rounds counts. The memo's
+row: the same-error rule compares `ERROR` rows and presumes nothing from a
+report with none, which a primary that waits is, so the verdict is one row
+of the rows it compares (AR5), labelled `term_served`, and a fault every
+cntlr shares stays within that rule's bound instead of moving the role
+every `cntlr_unhealthy`. A pool whose `cntlr_unhealthy` is set below the
+time a start needs — the lease wait of an unclean start, a long store load
+— can lose a primary that is only slow (Known limits).
 
 ## Bitmap pushes — `worker/bmpush.go`
 
@@ -3735,10 +3954,10 @@ scan, no reaction `model` op, no `reaction applied` and no `reaction
 skipped`. Neither drain sits behind every gate: the clone drain's steps
 (CLD7) run first of all, ahead of the cluster-conf lookup and of every
 validation, and a latched SP's drain step (SPD6) runs behind the
-cluster-conf gate — its repair and D2 batches maintain DN capacity keys off
-the ladder — but ahead of the SP's own two: the drain judges the records it
-needs itself (SPD12), and a refusal of the SP's geometry still lets that SP
-drain. The ticker keeps running — the pass cadence falls back to
+cluster-conf gate — its repair, migration and D2 batches maintain DN
+capacity keys off the ladder — but ahead of the SP's own two: the drain
+judges the records it needs itself (SPD12), and a refusal of the SP's
+geometry still lets that SP drain. The ticker keeps running — the pass cadence falls back to
 `DefaultHealthCheckInterval` on an unusable conf and logs nothing of its
 own, because a coordinator that stopped ticking would stop retrying the
 fan-out and the pass forever, and those two are where the refusal is
@@ -3748,12 +3967,14 @@ way, silently — after the clone drain's steps, which read no cluster conf
 its children log `cluster conf missing` for the idle period (RW9).
 
 The steps of a live SP's pass run in this order: the re-seed of the health
-memos (HL3), the clone drain's steps (CLD7), the three gates, AR11's stage
+memos (HL3), the clone drain's steps of the clones due (CLD7, CLD14), the
+three gates, AR11's stage
 moves of repairs and then of migrations, AR18's record of the legs the
 lineage rule holds, AR17's record of repairs that wait, AR6's timing of a
 grow and its record of a store whose metadata pages run low, AR15's marks,
 the created flags and then the leg UUIDs, AR13's forced-start clear and
-lineage clear and CLD13's latch of a detached clone at every `sp_level`,
+lineage clear, CLD15's record of a clone's start and CLD13's latch of a
+detached clone at every `sp_level`,
 AR3's suppression, AR4's write of the clocks, RW22's end of a handover
 whose old primary does not answer, AR16's scrub schedule, and the
 reactions in AR2's priority. A latched SP runs its drain step behind
@@ -3781,13 +4002,15 @@ one action in one transaction, which logs `reaction applied` twice, for
 the cancel and for the create. The invariant is **at most one applied
 action per SP per pass**; the clone drain's steps, AR11's stage moves,
 AR13's clears, AR15's marks, AR16's schedule, AR17's and AR18's records,
-AR6's timing and its record of metadata pages, CLD13's latch of a
-detached clone and RW22's end of a handover whose old primary does not
-answer are not actions in this sense and commit alongside one — a pass
+AR6's timing and its record of metadata pages, CLD15's record of a
+clone's start, CLD13's latch of a detached clone and RW22's end of a
+handover whose old primary does not answer are not actions in this sense
+and commit alongside one — a pass
 over a live SP can bump `SpRev` once per deleting clone whose final STM it
 commits (CLD9, CLD12), a batch bumping nothing (CLD8), once per stage
 move, once for each of AR15's writes, once per forced-start clear, once for
-the lineage clear, once per clone it latches, once per handover it ends,
+the lineage clear, once per clone whose start it records, once per clone
+it latches, once per handover it ends,
 once for the schedule's write, and once more for its reaction, twice for
 the cancel joined to the next create (MD6). A `reaction skipped` that
 means "not applicable here, keep looking" does not end the pass. The pass continues
@@ -3814,19 +4037,24 @@ same; AR8's refusal of the end of a group's migration by its op, which
 holds that group alone and moves the scan on; and AR8's
 `grp_operator_in_charge`, whether the pass's own check or the create's op
 finds it, `grp_forced_start`, `lineage_held`, `migration_moves_leg`,
-`migration_aborting`, its gate on the group's mirror (`mirror_error`,
+`migration_aborting`, the waits of a WHOLE migration's finish
+(`migration_report_stale`, `migration_mirror_not_running`,
+`migration_not_whole_now`), its gate on the group's mirror (`mirror_error`,
 `mirror_missing`, `mirror_unknown`, `mirror_provisioning`,
 `mirror_pending`, `mirror_absent`, `mirror_not_running` and
-`mirror_stale`), `no_healthy_leg`, `grp_has_repair` and a create's scan
-that finds no DN, which move the scan to the next candidate leg — a group
-whose `operator_in_charge` flag is set waits until the operator clears it;
+`mirror_stale`), `leg_filling`, `no_healthy_leg`, `grp_has_repair` and a
+create's scan that finds no DN, which move the scan to the next candidate
+leg — a group whose `operator_in_charge` flag is set waits until the
+operator clears it;
 a group with a forced-start mark waits until the mark goes in one of the
 ways AR8 names; a leg the lineage rule holds waits for a person's
 confirmation of its wipe; a group whose migration moves the bad leg itself
-waits for that migration, and one whose migration is aborting for the
-abort; a group whose mirror does not run, or runs in a report older than
+waits for that migration, one whose migration is aborting for the abort,
+and one whose WHOLE migration the primary's report does not prove whole
+for a report that does; a group whose mirror does not run, or runs in a report older than
 the snapshot, waits until the primary's report of the snapshot's revision
-reads it running; a group whose other legs of its `leg_list` are unhealthy
+reads it running; a leg the mirror fills waits for its fill to end; a
+group whose other legs of its `leg_list` are unhealthy
 or not healthy in its mirror waits until one of them reads healthy again;
 a group with a repair waits until its finish or its cancel, an operator's
 repair until the operator acts; and a group whose create finds no DN with
@@ -3936,7 +4164,10 @@ began is not set back, and logs it at Warn. The epochs are a cntlr's, the
 legs' and sides' of the slices' groups, and the new legs' and their sides'
 of the repairs and the migrations; a node record's epoch is left, since
 every reader reads it as set or not. Reason: an epoch is the clock of the
-worker that wrote it, and one a worker with a faster clock wrote, or one
+machine whose transaction set it, the worker's, or for HL10's verdict and
+for the floor MD6 puts under a cntlr's epoch that of the gateway or the
+worker that wrote the `primary_epoch` (Known limits), and one a machine with
+a faster clock wrote, or one
 written before this worker's clock stepped back, would hold every threshold
 that counts from it until this clock caught up, so a pool could stay on a
 primary that does not serve for as long as the clocks differ. Counted from
@@ -3985,7 +4216,12 @@ missed round is a counted round, and a refused reply gives no verdict
 also needs `failoverRun` passes after its first, so that a pool whose
 `cntlr_unhealthy` is short still takes as many looks as the run; a start
 of the agent (HL8) ends it, as the verdicts before it are the old
-process's. A primary whose converge keeps failing one part of its stack is
+process's. The trigger has a third way, HL10's verdict of a term not
+served, which needs two qualifying reports past its bound and so stands
+for the run itself: a primary whose attach of a leg keeps failing is sent
+its request every round, so none of its rounds counts, and the stretch
+would add a second `cntlr_unhealthy` to the bound HL10 promises. No other
+verdict reads this way. A primary whose converge keeps failing one part of its stack is
 such a primary: each round answers from the observation of the converge
 the previous round's re-sent `Syncup*` ran, which its loop has seen
 (RW23), so no round counts, while the `Syncup*` replies keep its latest
@@ -4007,10 +4243,26 @@ the cntlrs and the sides HL8 holds, the cntlrs whose agent refuses a
 (RW5, AR5), and the standbys whose latest report, of a round or of a
 `Syncup*`, says that their sweep left a stack (`CntlrInfo.stack_left`,
 AR5), which each report of the cntlr's child sets or clears and a report
-while the plan is a primary's clears, and the cntlrs whose latest round
-got no answer, a starting answer past the start hold or after a data plane
-restart among them (HL8), which any answer of a round or of a `Syncup*`, a
-starting one within the hold included, clears (RW22). A verdict counts
+while the plan is a primary's clears; the enabled standbys whose last two
+reports at their plan's revision both list every leg of the same group
+unreached (`CntlrInfo.unreached_leg_id_list`, AR5), which a report clears
+when the legs it and the one before it both list cover no group, and the
+count of those legs, a child's first report leaving the mark and the count
+as they were unless it lists no group at all, which clears the mark, both
+dropped by any reply while the plan is a primary's or a disabled cntlr's;
+the primaries HL10 judges for a term not served; and the cntlrs whose
+latest round got no answer, a starting answer past the start hold or after
+a data plane restart among them (HL8), which any answer of a round or of a
+`Syncup*`, a starting one within the hold included, clears (RW22). A
+standby's report for that mark and that count is a round's answer from an
+observation new to the loop of the cntlr's child (RW23), a read of the
+agent's, which dials each address again rather than reuse a result the
+cntlr's last pass got (`cnagent.md` CN60); a `Syncup*` reply, whose converge
+reuses the agent's last dial result, a round that answers from an
+observation already seen, which repeats one, a reply that is not accepted
+and one that answers another revision change neither, so that a dial that
+met a listener's restart is not counted twice through them, and two
+reports that each miss another group mark nothing. A verdict counts
 whether or not its monitor writes, so one that finds the record set
 already — re-seeded from another observer's epoch, say (HL3) — counts
 though it is no transition. The memo lives with the coordinator from its
@@ -4052,35 +4304,61 @@ AR5. When the primary cntlr is `disabled`, or has `err_epoch` set, `now`
 minus it at least `primary_unhealthy` — `cntlr_unhealthy`, when that is the
 longer, while it is **settling** (HL2) — and this coordinator's own
 verdicts on it unhealthy for two of its counted rounds in a row, or for its
-uncounted stretch of `cntlr_unhealthy` (AR10), and HL8 does not hold it:
-the candidate is the cntlr with the smallest `cntlr_id` among those with
-`primary` false, `disabled` false and `err_epoch` zero whose agent does not
-refuse its own `SyncupCntlr` (HL9), whose latest answer, of a round or of a
-`Syncup*`, is not unknown object (RW5: its node does not know it, so a
-promotion could build nothing), and whose latest report does not say that
-its sweep left a stack of the cntlr (`CntlrInfo.stack_left`), since a
-promotion would serve nothing until the removal goes through, and which
-moves no health epoch — and, of the cntlrs those tests leave, those on a
-controller node whose record carries no health epoch, whatever row set it
-(HL1), where at least one such candidate stands; each candidate on a node
-with one is then passed over and logged `standby passed over for its
-node's health epoch` at Warn with the candidate when that set changes
-(`electByNodes`; the pass reads the node records for it only when it is
-about to fail over with more than one candidate, AR1, and a cntlr whose
-node record is missing counts as on a well node; a lone candidate is
-taken, and where every candidate is on such a node the smallest id among
-all of them is). No test reads a standby's legs: a standby holds no leg and
-connects its legs only at its promotion (`architecture.md`, Standby cntlr),
-so no report of one says what it would reach as the primary, and the
-promotion attaches only the legs whose sides confirmed the new term's fence
-(RW24). None means `reaction skipped` (`no candidate`, naming the standbys
-passed over) and the pass continues (AR2), save the re-promotion below;
-else, unless one of the three refusals below holds it, the first two only
-an enabled primary, `model.FailoverPassingOver` of the old primary and the
-candidate, handed the standbys passed over for their refusal, their
-unknown object, their stack or their node's health epoch, so the election
-it re-validates inside its STM passes over them as well (MD6) — or, for a
-disabled primary that is healthy, the planned handover below. The first
+uncounted stretch of `cntlr_unhealthy`, or its own latest verdict on it
+HL10's of a term not served (AR10), and HL8 does not hold it:
+the candidates are the cntlrs with `primary` false, `disabled` false and
+`err_epoch` zero whose agent does not refuse its own `SyncupCntlr` (HL9),
+whose latest answer, of a round or of a `Syncup*`, is not unknown object
+(RW5: its node does not know it, so a promotion could build nothing), and
+whose latest report does not say that its sweep left a stack of the cntlr
+(`CntlrInfo.stack_left`), since a promotion would serve nothing until the
+removal goes through, and which moves no health epoch. Of those, a standby
+the memo marks for reaching no leg of some group (AR10: two reports in a
+row, each a round's answer from an observation new to the loop, that both
+list every leg of the same group in `CntlrInfo.unreached_leg_id_list`, the
+legs whose listener its agent's dial did not reach, `cnagent.md` CN60) is
+passed over while a candidate without the mark stands; where every
+candidate is marked, as when a disk node of a pool with one leg a group is
+down, none is passed over for it. The tests run in this order: the refusal,
+unknown object, the left stack, the mark. Then, of the cntlrs those tests
+leave, those on a controller node whose record carries no health epoch,
+whatever row set it (HL1), where at least one such candidate stands; each
+candidate on a node with one is then passed over and logged `standby passed
+over for its node's health epoch` at Warn with the candidate when that set
+changes (`electByNodes`; the pass reads the node records for it only when it
+is about to fail over with more than one candidate, AR1, and a cntlr whose
+node record is missing counts as on a well node; a lone candidate is taken,
+and where every candidate is on such a node the count below elects among all
+of them). Last, of the candidates left, the one whose last two reports list
+the fewest unreached legs (the legs both of them list, AR10), the smallest
+`cntlr_id` between equals, is elected, and each that lists more is passed
+over, logged `standby passed over for unreached legs` at Warn with the
+counts and the candidate when that set changes, and `no standby passed over
+for unreached legs` at Info when it empties; every pass logs that set, while
+the primary still serves, and the node test logs it again when it changes
+it. A pass whose count gives again the set an earlier node test replaced
+logs it as it ends, unless it comes to the node test too, so the set is
+held back only while that test goes on replacing it; an applied failover or
+handover forgets the set logged, so the next election logs its own. A
+standby marked for reaching no leg is logged `standby reaches no leg`
+at Warn, with the groups, when its set of such groups changes, and `standby
+reaches its legs again` at Info when it empties. No health rule reads what
+a standby reaches: the dial is the agent's, of the listeners of the legs its
+request carries, and a standby attaches no leg before its promotion
+(`architecture.md`, Standby cntlr), which attaches only the legs whose sides
+confirmed the new term's fence (RW24). The mirror refuses a start while the
+newest superblock among the legs given calls a missing leg healthy, so a
+standby that reaches fewer legs than another may start nothing. None means
+`reaction skipped` (`no candidate`, naming the standbys passed over) and the
+pass continues (AR2), save the re-promotion below; else, unless one of the
+three refusals below holds it, the first two only an enabled primary,
+`model.FailoverPassingOver` of the old primary and the candidate, handed the
+standbys passed over for their refusal, their unknown object, their mark,
+their stack, their node's health epoch or their count of unreached legs, so
+the election it re-validates inside its STM passes over them as well (MD6)
+— or, for a disabled primary that is healthy, the planned handover below.
+`model.HandOver`, `model.RepromotePrimary` and `model.ReplaceCntlrPassingOver`
+are handed the same list. The first
 refusal is judged ahead of the candidate, and where there is none it logs
 in place of `no candidate`; the third is judged where HL9 leaves no
 candidate, at least one cntlr being eligible but for its refusal, in place
@@ -4118,7 +4396,10 @@ old primary's `release_phase` set to `RELEASE_PHASE_HOLD_SENT`, so its
 request carries `release: HOLD`; it is handed the standbys passed over, as
 the takeover's op is, and logs `reaction applied` (kind `handover`, with
 the old term); the op refuses an old primary whose record carries an
-`err_epoch` by then, which the next pass takes over. RW22 runs the rest:
+`err_epoch` by then, which the next pass takes over, and one an operator
+enabled again by then, which keeps the role; a refusal is logged `reaction
+skipped` with the op (AR2), ends the pass with no takeover, and leaves no
+wait behind. RW22 runs the rest:
 the demotion hold that ends on the old primary's release, the release
 phases, the `release: FLIP` once the new primary serves, and the end of a
 handover whose old primary stops answering (RW22, RW24). The disable is
@@ -4162,7 +4443,10 @@ giving up on it. The hold lasts until that report: the promotion's, after
 its lease wait, or, for a new SP, the end of its first build (HL2's settle
 paragraph); a primary that never makes it is failed over at the same
 threshold AR7 would replace the cntlr at, unless one of the refusals below
-holds it. The hold applies only where `cntlr_unhealthy` is the longer, as
+holds it: a primary that reports no `ERROR` row while it waits gets its
+`err_epoch` from HL10's verdict of a term not served, dated at its
+promotion, so the role moves at about the promotion plus
+`cntlr_unhealthy`. The hold applies only where `cntlr_unhealthy` is the longer, as
 it is at the defaults: nothing orders the two thresholds (AR4), and an SP
 stored with a shorter `cntlr_unhealthy` would otherwise have its settling
 primaries failed over sooner than its settled ones. Without the hold, a
@@ -4191,8 +4475,10 @@ limits):
 * **Shared state.** Every `ERROR` row of its latest report that HL2 judges
   it by (every map of rows but `leg_id_to_leg`) is of HL2's shared-state
   class: `reaction skipped` (`shared_state`, with the primary's `cntlr_id`
-  and the smallest `slice_id` whose store does not load, or with none, the
-  smallest `td_id` whose volume lvol is lost or not adopted), judged ahead
+  and the smallest `slice_id` whose store row carries
+  `RES_REASON_STORE_LOAD_FAILED`, or with none, the smallest `td_id` whose
+  volume lvol is lost, not adopted or degraded, or with none, the smallest
+  `clone_id` whose source row reads the clone refused), judged ahead
   of the candidate, so a primary with none logs this rather than `no
   candidate`; nor does AR7 replace such a primary once it is due for
   replacement (AR7). The stores live on the pool's legs, so the next
@@ -4200,7 +4486,8 @@ limits):
   and nothing else, and the promoted cntlr, never settling, would lose the
   role again at `cntlr_unhealthy` — to the peer whose standby report had
   cleared its `err_epoch` — once per window, for as long as the volume
-  stayed lost or not adopted, or the store did not load.
+  stayed lost, not adopted or degraded, the clone refused, or the store
+  did not load.
 * **The same error.** The failover this coordinator last applied took the
   role from the candidate, the primary's `err_epoch` was set less than
   `cntlr_unhealthy` after that failover, and every `ERROR` row of the
@@ -4221,7 +4508,12 @@ limits):
   larger one it can first move it on to a cntlr that has not held it. An
   `err_epoch` set later is a new error, judged as any, and a report with no
   `ERROR` row — a primary read unreachable, whose rows the worker marks
-  `UNKNOWN` — is refused nothing. The hold ends once it has stood for
+  `UNKNOWN` — is refused nothing. A primary HL10 judges for a term not
+  served reports no `ERROR` row of its own; the rows the rule compares carry
+  one row more for that verdict, labelled `term_served`, in the record and
+  in the primary's report alike, so that a fault every cntlr shares moves
+  the role at most three times in a pool of two cntlrs, the bound below,
+  and not every `cntlr_unhealthy` for ever. The hold ends once it has stood for
   `cntlr_unhealthy`, counted by the coordinator's clock from the first pass
   at which it held for the failover it records: the role then moves as for
   any, back to the old primary when it is the candidate, and that failover
@@ -4294,17 +4586,33 @@ of the total: an internal `GrowSlice` that appends a data group with
 `ext_cnt` the slice's first data group's (grow by the original allocation
 unit) — unless the slice's data already covers its volumes: the data sizes
 of all its data groups, the newest included, reach the sum over the pool's
-thin devices of the bytes each can use in one slice, its size divided by
-the slice count and rounded up to whole store clusters. Then the grow is
-skipped with `data_covered`, so no grow starts once the slice's data
-covers its volumes, though the last grow can pass the need by up to one
-group, since a grow adds a whole group; a snapshot counts in full, since it
-shares clusters with its origin only until they diverge, so the sum is an
-upper bound of the need and the pool may grow further than strictly
-needed, never less; a thin device the state lists but lacks would make the
-need undercount, and the gate on the SP's records refuses such a pass
-before any reaction (AR1, MD3). A store's metadata region never grows
-(`architecture.md`, GrowSlice): no reaction adds metadata pages.
+thin devices of p × (1 + s), where p is the thin device's size divided by
+the slice count and rounded up to whole store clusters, and s is one for a
+snapshot volume (a non-zero `origin_td_id` on its own record, never a
+lookup of its origin, which may be deleted) and zero otherwise. Then the
+grow is skipped with `data_covered`, so no grow starts once the slice's
+data covers its volumes, though the last grow can pass the need by up to
+one group, since a grow adds a whole group. A snapshot volume counts
+twice: its own lvol and one hidden snapshot of its tree in each slice
+(`cnagent.md` CN47). The lvols of one tree in a slice's store share one
+size and each holds clusters of its own worth at most p, and the collection
+keeps a hidden snapshot with fewer than two clones only for a listed
+snapshot volume, whose doubled share covers it (`cnagent.md` CN48). So a
+tree of L thin devices, of which at most one has no origin, holds at most
+(2L − 1) × p, which is what the sum gives it while that volume lives, and
+less than the 2L × p it gives once that volume is deleted: the sum is an
+upper bound of the need, and the pool may grow further than strictly
+needed, never less. The bound is that of a collected store, with
+two limits: from a volume's delete until the converge that deletes its
+lvol and merges its hidden snapshot, the store still holds their
+clusters, which the sum no longer counts (the sweep's delete and the
+collection run in that one converge, and a merge takes no new cluster);
+and a store the cn agent calls suspect collects nothing until the agent
+loads it again (`cnagent.md` CN48). A thin device the state lists but
+lacks would make the need undercount, and the gate on the SP's records
+refuses such a pass before any reaction (AR1, MD3). A store's metadata
+region never grows (`architecture.md`, GrowSlice): no reaction adds
+metadata pages.
 
 **Pending rule (stateless).** A grow is *pending* while the store does not
 count the slice's newest data group: its reported data space, the total
@@ -4446,9 +4754,15 @@ old cntlr's `primary` as the new one's — `primary` true and `settling` true
 only in the sole-primary variant, `disabled` false, `err_epoch` zero (HL2:
 a primary replacement is created settling, as a promoted primary is, and
 AR5 judges it by the settling threshold until it reports its stack built
-and serving its term as primary). The op is handed the standbys AR5 passes
-over for their refusal, their unknown object, their left stack or their
-node's health epoch as well (`ReplaceCntlrPassingOver`), so its test for a
+and serving its term as primary, and HL10 bounds it from its own
+`primary_epoch`). A primary that never serves its term, with no candidate,
+is replaced at the same bound as AR5 would move its role, its `err_epoch`
+being HL10's, dated at its promotion: once, as AR7's second refusal holds
+a replacement that does not serve either (its rows carry HL10's
+`term_served` row, AR5). The op is handed the standbys AR5 passes
+over for their refusal, their unknown object, their mark, their left
+stack, their node's health epoch or their count of unreached legs as well
+(`ReplaceCntlrPassingOver`), so its test for a
 failover candidate passes over them as AR5's election does (MD6); and the
 pools that hold a clone of one of the SP's transfers, which the op's caller
 reads by one range over the cluster's clone records just before the op,
@@ -4488,11 +4802,11 @@ a standby building no store, so its `ERROR` rows are its own.
 
 * **Shared state.** A primary whose latest report has `ERROR` rows of HL2's
   shared-state class alone is not replaced — `reaction skipped`
-  (`shared_state`, with its `old_cntlr_id` and the `slice_id` or `td_id`
-  AR5's record names). The replacement would read the same rows from the
+  (`shared_state`, with its `old_cntlr_id` and the `slice_id`, `td_id` or
+  `clone_id` AR5's record names). The replacement would read the same rows from the
   same stores. A report can carry a lost volume's reason only when it comes
   from a converge's observation, a background read reading the absent lvol
-  with no reason, while a store that does not load carries its reason on
+  with no reason, while a store that is not valid carries its reason on
   both channels (HL2). A `Check*` reply carries an info when the info of
   the observation it answers from differs from the last one its stream
   sent, and always on a fresh stream's first reply (HL5), and a read that a
@@ -4608,23 +4922,45 @@ whose stage this pass moved (AR11), whose record in the snapshot still
 holds the stage it left. For each other repair:
 
 * **STARTED**: the pass finishes it (`FinishRepair`, with the cluster's
-  stored conf), whatever its abort flag says, once the current primary's
-  latest report shows its replace whole (`rep_id_to_repair_info`'s
-  `whole`: the new leg healthy in the group's mirror and the bad leg gone
-  from it); a STARTED repair not shown whole waits for its copy. The
-  finish puts the new leg in the bad leg's place and gives the bad leg's
-  side back to its disk node: the new leg then holds every write, and the
-  bad leg holds nothing the group needs.
+  stored conf and the `rep_id` of the snapshot's record), whatever its
+  abort flag says, once the current primary's latest report, of an
+  observation made at the snapshot's revision or later, shows its replace
+  whole (`rep_id_to_repair_info`'s `whole`: the new leg healthy in the
+  group's mirror and the bad leg gone from it). The finish puts the new leg
+  in the bad leg's place and gives the bad leg's side back to its disk
+  node: the new leg then holds every write, and the bad leg holds nothing
+  the group needs. The revision test is the one AR11's moves to ABORTED
+  make: a report of an older observation may describe the mirror from
+  before the pool's last change, and the finish frees a side on its word.
+  A STARTED repair not shown whole, its abort flag clear, is tried to abort
+  (`SetRepairAbort`, trigger `new_leg_unhealthy`, naming the new leg) when
+  the pass holds a current reading of the group's running mirror (the gate
+  on the group's mirror, below), that mirror holds the new leg in no slot
+  or in one that reads OUT, FAILING or REMOVED, and the new leg is due on
+  the clocks the try-to-abort of a CREATED repair reads (below). Reason:
+  the mirror drops a new leg whose disk node dies during the copy and keeps
+  the bad leg in place, and the verdict then says neither started nor
+  whole; a new leg the mirror dropped cannot be copied onto, and nothing
+  else ends the repair, so the group would stay a leg short until an
+  operator acted. A new leg whose slot fills or is healthy is never asked
+  about, whatever its epoch, so a leg a new primary adds back and fills
+  again is left to its copy. Any other STARTED repair waits for its copy.
 * **ABORTED**: the pass cancels it (`CancelRepair`, with the cluster's
   stored conf), which gives its fresh new leg's side back to its DN. When a
   new leg of the repair is due on the clocks the try-to-abort reads (the
   next case), and the bad leg still needs a repair by the triggers above,
-  while no other leg of the group needs one and no condition of the create
-  (below, 2 to 7) holds, the pass plans the group's next repair with those
-  new legs' disk nodes added to the scan's black list, and runs the cancel
-  and that create in one transaction (`CancelAndCreateRepair`), logging
+  while no condition of the create (below, 2 to 8) holds, the healthy-leg
+  test among them, the pass plans the group's next repair with those new
+  legs' disk nodes added to the scan's black list, and runs the cancel and
+  that create in one transaction (`CancelAndCreateRepair`), logging
   `reaction applied` for each: the cancel's names the nodes it avoided, the
-  create's carries what a create's does. Reason: the failed new leg's disk
+  create's carries what a create's does. Another leg of the group that
+  needs a repair too holds no such create while a leg beside the bad one is
+  healthy by the healthy-leg test (A healthy leg, below), which reads the
+  primary's latest report whatever its revision, as the try-to-abort's
+  third trigger does (the next case); with none healthy there, that other
+  leg leaves the cancel alone at once, before any condition of the create
+  is read, the gate's included. Reason: the failed new leg's disk
   node is named only in the record the cancel deletes, so a create in a
   later pass would draw from the same scan and could pick it again, after
   each cancel for as long as it passes its check rounds; joining the two
@@ -4633,7 +4969,8 @@ holds the stage it left. For each other repair:
   another group, since the fact is there only in this pass and the group
   held a repair already. When the first condition of the create that holds
   is the gate's `mirror_stale` — the primary's report older than the
-  snapshot, as it is right after the stage move's `SpRev` bump — the pass
+  snapshot, as it is right after the stage move's `SpRev` bump — and no
+  other leg of the group has left the cancel alone before the gate, the pass
   logs `reaction skipped` (`repair_cancel`, `mirror_stale`) and the repair
   waits for the primary's next report, since a cancel alone would drop the
   fact; the wait lasts as long as the create's own would, so a primary that
@@ -4660,9 +4997,10 @@ holds the stage it left. For each other repair:
   `err_epoch` of the new leg's side is at least `side_unhealthy` old, each
   with this coordinator's own unhealthy verdict on that leg or that side
   (AR10); or another leg of the group's `leg_list` needs repair by the
-  triggers above. The record names the trigger and its leg. A CREATED
-  repair whose flag is set waits for the primary's verdict and AR11's stage
-  move.
+  triggers above and no leg of the `leg_list` outside the repair's bad legs
+  is healthy by the healthy-leg test (A healthy leg, below). The record
+  names the trigger and its leg. A repair whose flag is set waits for the
+  primary's verdict and AR11's stage move.
 
 After the repairs, the drive step deletes the first ABORTED migration of
 `migr_name_list` that this pass did not move — an operator's or one leg
@@ -4692,14 +5030,18 @@ needs no `err_epoch` on the new leg, unlike case 2, because a new leg whose
 side is not provisioned is not attached, so only its side's health shows a
 DN that dies while it makes the side; the primary confirms the abort once
 its mirror holds the new leg in no slot, and the cancel gives the side
-back. Another leg that needs repair aborts the repair because the mirror
-copies onto the new leg from the group's other legs; that leg gets a
-repair of its own only once another leg is healthy again (A healthy leg,
-below), so each repair names one bad leg and a second bad leg waits for a
-repair of its own. The finish waits for the replace to be whole because a
-finish puts the new leg in the bad leg's place: a new leg the mirror still
-fills holds part of the group's data, and a group left on it alone would
-lose the rest.
+back. The mirror copies onto the new leg from the group's other legs, so
+the repair is called off for another leg that needs repair only when its
+copy has no source: no leg outside its bad legs is healthy. While a healthy
+leg stands, as in a group of three legs that loses two, a second bad leg
+waits for a repair of its own (`grp_has_repair`), made from that healthy
+leg in a pass after this repair's finish, so each repair names one bad leg
+and every repair runs to its end; calling the first one off for the second
+bad leg would only make it again in a later pass, a loop of create, abort
+and cancel that never gives the group a leg back. The finish waits for the
+replace to be whole because a finish puts the new leg in the bad leg's
+place: a new leg the mirror still fills holds part of the group's data, and
+a group left on it alone would lose the rest.
 
 **The create.** For each leg that needs repair, the smallest `leg_id`
 first, the conditions run in this order, a failing one logged as `reaction
@@ -4745,26 +5087,37 @@ skipped` with its reason:
    group with a migration, below), or the leg waits for it;
 6. the gate on the group's mirror (below), the `mirror_` reasons
    otherwise;
-7. the healthy-leg test (below), `no_healthy_leg` otherwise;
-8. the group has no repair, an operator's or the worker's own:
+7. the leg's slot in the group's running mirror does not fill, by the
+   report the gate found current: `leg_filling` otherwise. A leg the mirror
+   adds back after it returned keeps the `err_epoch` of its failure through
+   its catch-up or compare (HL2), so its clocks run on while it fills, and
+   a repair then would copy the whole group onto a fresh leg for a leg about
+   to be healthy, a wave of them for a disk node that held many legs. The
+   hold ends with the fill: a healthy slot clears the epoch, and a fill that
+   fails leaves the slot out, which the create meets as any other; the
+   cancel joined to a create plans no create for such a leg (The drive
+   step, above);
+8. the healthy-leg test (below), `no_healthy_leg` otherwise;
+9. the group has no repair, an operator's or the worker's own:
    `grp_has_repair` otherwise, naming the repair, since a group's legs
    change one at a time (`architecture.md`, [D22]) and its repair keeps the
    worker from creating
    another for the group until its finish or its cancel; the drive step
    moves the worker's own on, while an operator's waits for the operator
    (Known limits);
-9. the pool is not being deleted: a latched pool runs its drain and no
-   reaction (SPD6), so this one needs no test of the pass's own.
+10. the pool is not being deleted: a latched pool runs its drain and no
+    reaction (SPD6), so this one needs no test of the pass's own.
 
-Conditions 2 to 8 are each one leg's or one group's, read in the pass's
+Conditions 2 to 9 are each one leg's or one group's, read in the pass's
 snapshot or the primary's report before any scan, and each holds that leg or
 that group only: the scan goes on to the next candidate leg (AR2). Each can
 hold for a long time — the `operator_in_charge` flag until the operator
 clears it, a forced-start mark until the mark goes, a held leg until a
 person confirms its wipe, a migration until its copy is whole, a mirror that
-does not run until its legs come back or an operator acts, a group with no
-healthy leg until one answers again, an operator's repair until the operator
-acts — and ending the pass on one would leave every other group of the SP
+does not run until its legs come back or an operator acts, a leg that fills
+until its fill ends, a group with no healthy leg until one answers again, an
+operator's repair until the operator acts — and ending the pass on one would
+leave every other group of the SP
 degraded on one leg as long, where a further failure loses data. The drive
 step reads no mark: the worker's own repair of a group with a mark moves on
 as any other does, save that `SetRepairAbort` refuses its try-to-abort while
@@ -4778,7 +5131,38 @@ lineage hold (conditions 2 to 4), and none of the others: a group's legs
 change one at a time (`architecture.md`, [D22]), and `CreateRepair` refuses
 a group with a migration (MD6). A migration the primary's mirror made whole (WHOLE, AR11) is
 finished (`FinishMigration`), which gives the moved leg's side back, since
-the new leg then holds every write. A migration that copies (COPYING) is
+the new leg then holds every write, once the current primary's latest
+report proves it again (`migrationWholeNow`), as the gateway's finish does
+(`gateway.md`, Migrations): with no report, one of an observation older
+than the snapshot's revision, one with no row of the group's mirror or
+a row that reads `RES_STATUS_UNKNOWN`, or one whose row comes with no
+mirror reading of the group and reads neither `RES_STATUS_MISSING` nor
+`RES_STATUS_PENDING`, the finish waits
+(`migration_report_stale`): a dead stream's report counts as none, since
+its marking (HL1) keeps the revision and drops the readings, and the last
+reading the node gave may show the mirror running on the moved leg, as
+the gateway's finish is refused by a primary that does not answer; the
+agent writes `RES_STATUS_OK` only beside a mirror it lists and reads, so
+an OK row with no reading is the last row a read copies when its mirror
+listing does not answer (`cnagent.md` CN30), behind which the mirror may run on
+the moved leg, and an ERROR row with none is that listing's failure or a
+failed step's, which the agent's reply code reports and the gateway's
+finish refuses;
+with the group's mirror listed and not running it waits
+(`migration_mirror_not_running`); with the mirror running and not holding
+the new leg healthy and the moved leg in no slot it waits
+(`migration_not_whole_now`); with no mirror reading of the group and a
+row that says no mirror is there (`RES_STATUS_MISSING`: none listed, or the
+pool's level keeps none; `RES_STATUS_PENDING`: a start that waits), or a
+mirror stopped or being deleted, the stored state decides. Each wait logs `reaction skipped`
+under the finish's kind (`migration_finish`) with its reason and holds this
+group only. Reason: the record trails the mirror, and a forced start from
+the moved leg after the state became WHOLE runs the mirror on the leg the
+finish frees. A WHOLE migration's moved leg is in no slot of the running
+mirror, so its health epoch is set (HL2) and, after `leg_unhealthy`, the
+leg is a candidate of its own, whose repair ends the operator's migration
+by this finish: on purpose, since the moved leg holds nothing the group
+needs once the new leg holds every write. A migration that copies (COPYING) is
 cancelled (`CancelMigration`), which sets its abort flag: the primary
 drops the new leg while it still fills, which AR11 reads as ABORTED, or
 keeps it once the replace has made it healthy, which ends the migration
@@ -4797,7 +5181,11 @@ migration that copies while a leg of its group is bad copies from fewer
 legs than it was planned on, and the group's one change of legs is better
 spent on the repair; a whole copy is finished rather than thrown away, and
 the cancel loses nothing, the group's other legs holding the data the
-copy reads.
+copy reads. Every cancel of this worker's, here and in the drive step's
+delete of an ABORTED migration, is the unforced `CancelMigration`: the
+worker never forces a cancel (`ForceCancelMigration`), which frees a new
+leg with no word from the mirror and is an operator's call alone
+(`architecture.md`, Migrations).
 
 The create then runs `FindDnCandidatesAntiAffine` with the group's
 `ext_cnt`, a candidate count of `dn_batch_size`, a required count of one
@@ -4814,7 +5202,7 @@ pick as `candidate changed` when the group holds a DN outside the plan — a
 new leg that joined after the pass's snapshot — or when the pick has gone
 stale since the scan (MD6), and the next pass plans from a snapshot that
 holds what changed, as AR7's does. An empty scan logs `no candidate` and
-holds that group only, as conditions 2 to 8 hold theirs: another group,
+holds that group only, as conditions 2 to 9 hold theirs: another group,
 whose legs sit on other DNs, may place its new leg where this one cannot.
 A later group of the pass whose scan would ask for no less room and
 black-list every DN an empty scan black-listed is skipped with the same
@@ -4883,7 +5271,8 @@ AR9. **The worker never**: deletes a td, a subsystem or a transfer, or a
 clone that is not `deleting`, save its own latch of a clone the primary
 reports detached (CLD13), which begins that clone's drain; deletes a
 migration, save leg repair's end of a group's migration and its delete of
-an aborted one (AR8); touches a leg of a pool of one-leg mirrors, save the
+an aborted one (AR8) and the sp drain's migration batch (SPD16); forces
+the cancel of a migration; touches a leg of a pool of one-leg mirrors, save the
 withdrawal of a stuck grow (AR6), whose group no mirror was ever created
 from; acts on a suppressed SP; starts a migration; creates, finishes,
 cancels or tries to abort an operator's repair (`architecture.md`,
@@ -4893,10 +5282,10 @@ re-homes redundancy or roles, grows a pool, withdraws a grow that waits on
 a disk node that carries a health epoch, giving back what its group took,
 or ends a group's migration in the direction that loses nothing
 (`architecture.md`, Automatic reactions; AR6, AR8). It does delete the
-implicit children — cntlrs, repairs, slices, groups, legs, sides — of an SP
-a `DeleteStoragePool` has LATCHED, which is the sp drain and not a reaction
-(the empty lists that let it be latched mean it holds no td, subsystem,
-clone, transfer or migration), and it does delete a `Clone` a
+implicit children — cntlrs, repairs, migrations, slices, groups, legs,
+sides — of an SP a `DeleteStoragePool` has LATCHED, which is the sp drain
+and not a reaction (the empty lists that let it be latched mean it holds no
+td, subsystem, clone or transfer), and it does delete a `Clone` a
 `DeleteClone`, or its own latch of a detached clone (CLD13), has LATCHED —
 its chunk keys in batches, then the record together with its
 `clone_name_list` entry — which is the clone drain and not a reaction
@@ -4988,38 +5377,60 @@ migration is WHOLE (`architecture.md`, Migrations).
 AR13. **Forced-start clear and lineage clear.** For a live SP, right after
 AR15's marks and before AR3's suppression — so at every `sp_level` — the
 pass walks the SP's groups, the slices' in `slice_id_list` order, meta
-groups before data groups, and clears each forced-start mark
-(`architecture.md`, Repair) that the current primary's latest report (the
-report AR1 takes) shows done: the report is of an observation made at the
-mark's revision or later, and the group's mirror runs
-(`grp_id_to_mirror_info`) started with force (`forced`) at a term at or
-past the mark's revision, which is the term the mark was written for
-(`ForceStartGroup` gives the pool's primary a new term, MD6). The revision
-is the mark's, not the snapshot's that AR8's gate reads: the mark carries
-the revision its own write committed, so a report from before the write
-never clears it, and a later bump of the pool does not hold the clear back
-once a report from after the write shows the start. The op,
-`model.ClearForcedStart`, is handed the group's slice and id and the
-mark's leg and revision, and clears only the mark they name, skipping a
-group that is gone and a mark replaced or withdrawn since the snapshot
-(MD6); it takes no revision token and raises `SpRev`, so the fan-out hands
-every cntlr the group without its mark. A mark the report does not show
-done logs nothing, and neither does a primary that has reported none, nor
-a mark the op skips, which the next pass reads as it then stands; an op
-that refuses or fails logs `forced start kept` with its reason, the op's
-own for a refusal (MD7), and the next pass judges again. A clear logs
-`forced start cleared`, naming the group, the leg, the mark's revision, the
-primary, the revision of its report and the revision the op's own STM
-committed. Reasons: a mark that stayed would start the group's mirror with
-force again at its next start under a later term, from legs that may be
-stale by then, and the operator uses the forced start at the levels where
-reactions stop. A mark the primary never acted on stays until the operator
-withdraws it: while it stands leg repair holds the group (AR8), and the
-cn agent persists one attempt per group and term, so the same term never
-runs it twice (`architecture.md`, Repair). The clear is no reaction and
-not the pass's one action (AR2); leg repair's create, which reads the mark
-in the pass's snapshot, still holds the group in that pass (AR8). A
-latched SP clears no mark: its drain deletes its groups.
+groups before data groups, and writes what the current primary's latest
+report (the report AR1 takes) proves of each group's forced start, read
+from the report's `grp_id_to_forced_term`: by group, the largest term at
+which the primary's node force-started the group's mirror with success, as
+its made file records it (`cnagent.md` CN59, CN60). It clears each
+forced-start mark (`architecture.md`, Repair) that the report shows done:
+the report is of an observation made at the mark's revision or later, and
+it names the mark's revision as the group's forced term, which is the term
+the mark was written for or carried to (`ForceStartGroup` gives the pool's
+primary a new term and carries the pool's other standing marks to it, MD6).
+The test reads the agent's record of the start, not the mirror: the record
+exists only once the mirror answered the forced start, and stays whatever
+the mirror does since, a restart with no force, a stop or a delete. The
+revision is the mark's, not the snapshot's that AR8's gate reads: the mark
+carries the revision its own write committed, so a report from before the
+write never clears it, and a later bump of the pool does not hold the clear
+back once a report from after the write shows the start. It also records
+the group's forced term: a term the report names above the group's
+`forced_term` and not above the snapshot's revision raises it, with the
+clear or alone, a mark withdrawn after its start acted included; nothing
+lowers it. The primary refuses an ordinary start of the group whose newest
+superblock is of an older term (`cnagent.md` CN12), which keeps a start
+from the legs the forced start left out. The op,
+`model.ClearForcedStart`, is handed the group's slice and id, the mark's
+leg and revision when it is done (zero otherwise) and the reported term,
+and clears only the mark they name, skipping a group that is gone and a
+mark replaced or withdrawn since the snapshot (MD6); it takes no revision
+token and raises `SpRev`, so the fan-out hands every cntlr the group as
+written. A group the report proves nothing new of logs nothing, and neither
+does a primary that has reported none, nor a mark the op skips, which the
+next pass reads as it then stands; an op that refuses or fails logs
+`forced start kept` with its reason, the op's own for a refusal (MD7), and
+the next pass judges again. A clear logs `forced start cleared`, and a
+raised term `forced term recorded`, naming the group, the leg, the mark's
+revision, the reported term, the primary, the revision of its report and
+the revision the op's own STM committed. Reasons: a mark that stands holds
+the group's repairs and scrubs (AR8, AR16), and the next forced start of
+the pool would carry it to its term and start the mirror again from its
+legs, which may be stale by then; and the term is written by the worker from the report, not by the gateway's
+write of the mark, since that write proves no start: a mark can be
+refused, withdrawn or left behind the term, and a floor written then would
+name a term no superblock carries, so that every later ordinary start of
+the group would wait for ever. A mark the primary never acted on stays
+until the operator withdraws it or the next forced start of the pool
+carries it to its term: while it stands leg repair holds the group (AR8),
+and the cn agent persists one attempt per group and term, so the same term
+never runs it twice once a call may have written (`architecture.md`,
+Repair). A mark whose start ran on a node that left the primary role before
+one report of it was read stays too, behind the term, until it is carried
+or withdrawn, and the group gets no forced term from it (Known limits). The
+clear is no reaction and not the pass's one action (AR2); leg repair's
+create, which reads the mark in the pass's snapshot, still holds the group
+in that pass (AR8). A latched SP clears no mark: its drain deletes its
+groups.
 
 Right after it, over the same groups in the same order, the pass drops each
 lineage confirmation of a group (`Group.lineage_ok_list`: a person's
@@ -5145,7 +5556,10 @@ any pool where reactions run, the pass logs `scrub mismatches` at Warn for
 each group whose running mirror's reading counts regions whose legs a scrub
 found to differ (`mismatches`), with the regions the reading lists, the
 primary and its report's revision, once per change of that count; a count
-back at zero logs nothing. Reasons: the scrub compares a group's legs and
+back at zero logs nothing. The count is no health verdict and names no
+damage by itself, as it includes regions whose legs differ only in space
+the store never wrote (`architecture.md`, The scrub), so the pass sets no
+health epoch and starts no reaction from it. Reasons: the scrub compares a group's legs and
 reports what differs, and repairs nothing (`architecture.md`, The scrub),
 so the record and the status read are how the operator learns of a
 mismatch; one scrub at a time per SP bounds the load, since a scrub reads
@@ -5292,12 +5706,15 @@ SPD8. **Step selection.** The step's phase comes from the freshly loaded
 1. `cntlr_id_list` non-empty: **D1** `DrainSpCntlrs`;
 2. else `repair_name_list` non-empty: one repair batch, `DrainSpRepairs`
    on `SpDrainRepairBatch` of the same load (SPD15);
-3. else `slice_id_list` non-empty: **D2** `DrainSpSlice` on the LOWEST
+3. else `migr_name_list` non-empty: one migration batch,
+   `DrainSpMigrations` (SPD16);
+4. else `slice_id_list` non-empty: **D2** `DrainSpSlice` on the LOWEST
    listed slice id;
-4. else **D3** `FinishSpDelete`.
+5. else **D3** `FinishSpDelete`.
 
-A latched SP holds no migration: `DeleteStoragePool` refuses a pool that
-lists one, so no phase drains one. Nothing is remembered between steps and
+A latched SP may hold migrations: `DeleteStoragePool` latches a pool
+whatever its `migr_name_list` holds, and the migration batch deletes them
+(SPD16). Nothing is remembered between steps and
 there is no progress key — it would be a second copy of the truth that can
 disagree with the first — so crash, restart and shard handoff all resume
 through this same derivation. The accepted transient two-owner overlap
@@ -5329,9 +5746,30 @@ leg, since the pool is going away, clears its group's link to the repair,
 deletes the key with its entry in the pool's list in the same transaction,
 and bumps `SpRev`. The order is a precondition, as D2 makes D1's one: a
 repair batch refuses while cntlrs remain, D2 while repairs remain, and D3
-while any of the three lists holds an entry (SPD12). A name the pool no
+while any list it guards holds an entry (SPD12). A name the pool no
 longer lists is skipped, as for D2's slice, since another owner's batch
 removed it.
+
+SPD16. **The migration batch.** A latched pool's migrations go after its
+repairs and before its slices, every one in ONE batch,
+`DrainSpMigrations` (MD6): the first `MaxMigrCntPerSp` names of
+`migr_name_list`, which is every one, since no pool lists more. A
+migration goes in any state, COPYING, WHOLE or ABORTED: the pool is going
+away, and a migration whose group's mirror cannot run never becomes WHOLE
+or ABORTED, so a delete that waited for either would strand the pool. The
+batch gives back the side of every migration's new leg by its group's
+`ext_cnt`, which it finds by a walk of the slices for the moved side, and
+deletes the key with its entry in the pool's list in the same transaction,
+bumping `SpRev`. It writes no slice: no group field names a migration, and
+a mark of the new leg goes with its group in D2, as the old leg's side
+does, so every side of a pool with a WHOLE migration is released exactly
+once. The order is a precondition, as for SPD15: the batch refuses while
+cntlrs remain, so no cntlr's request ever shows a group whose migration
+vanished; D2 refuses while migrations remain, since a new side goes back
+by its group's `ext_cnt`, which the pop takes away; and D3 refuses while
+one remains (SPD12). An empty list is nothing to do, so a step from a
+snapshot one step behind writes nothing. The new side leaves its disk node
+through that node's sweep, as a drained repair's does (SPD13).
 
 SPD10. **D2 — one slice batch.** Up to `MaxDelGrpPerTxn` groups of ONE
 slice, popped from the TAIL of `data_grp_list` first and then, if budget
@@ -5350,8 +5788,9 @@ sub-object key wedges the drain, below) and fail the gateway's
 `GetStoragePool` with `ABORTED`, and every load would report it.
 
 SPD12. **D3 — the final keys.** `SpConf`, `SpName`, `SpRev` and `gateway.md`
-GW12's deletion half on `SpGlobal`, guarded on the cntlr, repair and slice
-lists all being empty so an owner one step behind cannot skip to the end.
+GW12's deletion half on `SpGlobal`, guarded on the cntlr, repair, migration
+and slice lists all being empty so an owner one step behind cannot skip to
+the end.
 It is the one drain STM that does NOT bump `SpRev`: it deletes the key,
 which is already the shard worker's stop signal, so the drain terminates
 itself in the transaction that finishes the job. The step runs under a
@@ -5369,8 +5808,11 @@ drained` follows (SPD6). After the commit the name is reusable.
 listed `Cntlr` key is absent, and when a listed `Slice` key is, since it
 sums the pool's footprint from every slice before it reads a cntlr; D2 when
 a listed `Slice` key is, which it reaches only once the pool has no cntlr
-left; and the SPD15 batches when a listed `Repair` key is, or the slice it
-names; each is the record that says which node reserved what, so without
+left; the SPD15 batches when a listed `Repair` key is, or the slice it
+names; and the SPD16 batch when a listed `Migration` key is, or a listed
+`Slice` key its walk reaches, or no group holds its moved side; each is the
+record that says which node reserved
+what, so without
 it the release cannot be made exact, and a drain that carried on would
 under-credit a node silently and for ever. The opposite call is made for a
 missing `DnConf` or `CnConf`: those are the RECEIVING ledger, there is
@@ -5381,8 +5823,8 @@ names the missing key on every tick in `sp drain failed` — the first step's
 refusal names the lost cntlr's or slice's id in its reason (`cntlr N not
 found`, `slice N not found`), and a later step's names the lost record's
 kind, the record carrying `slice_id` where the step drains a slice — and an
-operator restores it by hand — a raw etcd put of the `Cntlr`, `Slice` or
-`Repair` record — to let it finish. That is a louder and more recoverable
+operator restores it by hand — a raw etcd put of the `Cntlr`, `Slice`,
+`Repair` or `Migration` record — to let it finish. That is a louder and more recoverable
 state than a silent ledger drift, which is why it is the direction chosen.
 
 SPD13. **Asynchrony.** No drain STM waits on, calls or verifies any agent.
@@ -5413,20 +5855,27 @@ that DN count is bounded by `MaxDelGrpPerTxn` groups of at most
 (SPD15), so a popped group gives back the sides of its legs alone, one side
 per leg. An SPD15 batch costs a constant few for the SP's own keys and its
 slice, plus, per repair, its key read and deleted and its one side's DN, at
-most `MaxDelRepPerTxn` of them: a repair has one new leg of one side. D1,
-D3 and the latch are trivially legal. SPD14 is the tripwire pair that keeps
-it so. The D2 batch is one of the bounded transactions above etcd's default
-cap — the SPD15 batch, the created flip's transaction (RW19) and the cntlr
-replacement's (MD6) are others — and not the one `EtcdMaxTxnOps` is sized
-by: that is `CreateStoragePool`'s widest shape (`gateway.md`, Constants
-this document owns).
+most `MaxDelRepPerTxn` of them: a repair has one new leg of one side. The
+SPD16 batch costs a constant few for the SP's own keys, every slice read
+once at most by the walk that finds the moved sides, plus, per migration,
+its key read and deleted and its one side's DN, at most `MaxMigrCntPerSp`
+of them. D1, D3 and the latch are trivially legal. SPD14 is the tripwire
+pair that keeps it so. The D2 batch is one of the bounded transactions
+above etcd's default cap — the SPD15 batch and the created flip's
+transaction (RW19) are others, and so is the cntlr replacement's (MD6) save
+for the pools that clone from the pool's transfers, four compares each,
+which nothing caps (`architecture.md`, Known limits), while the SPD16 batch
+fits that cap — and not the one `EtcdMaxTxnOps` is sized by: that is
+`CreateStoragePool`'s widest shape (`gateway.md`, Constants this document
+owns).
 
 SPD14. **Tripwires.** The budget of SPD13 is kept legal by a pair of tests:
 an arithmetic assertion over the NAMED constants, and a maximum-shape batch
 committed against a real etcd started with `--max-txn-ops` at
-`EtcdMaxTxnOps`, for D2 and for the SPD15 batch, so a widening of
-`MaxDelGrpPerTxn`, `MaxLegCntPerGrp` or `MaxDelRepPerTxn` that would
-overrun the budget fails a test instead of a deployment (SPD1).
+`EtcdMaxTxnOps`, for D2, for the SPD15 batch and for the SPD16 batch, so
+a widening of `MaxDelGrpPerTxn`, `MaxLegCntPerGrp`, `MaxDelRepPerTxn`,
+`MaxMigrCntPerSp` or `MaxSliceCntPerSp` that would overrun the budget fails
+a test instead of a deployment (SPD1).
 
 ### The clone drain
 
@@ -5434,9 +5883,12 @@ The clone drain is the sp drain's sibling. `DeleteClone` does not sweep a
 clone's bitmap chunks. It LATCHES the clone — `deleting` true, the
 destination namespaces resumed, one `BumpSpRev` (`architecture.md`, Clones;
 `gateway.md`, Clones) — as the sp coordinator latches it itself once the
-primary's report shows the clone detached from its source (CLD13), and the
-sp coordinator removes the chunk keys in batches of a constant size and
-then the clone itself. A sweep of the whole rectangle of chunk keys in one
+primary's report shows the clone detached from its source (CLD13); the
+latched clone stays in the cntlrs' requests until its record goes or its
+volume is deleted (CLD5), and once the primary reports its volume detached
+from the source, or once that volume is deleted (CLD14), the sp
+coordinator removes the chunk keys in batches of a constant size and then
+the clone itself. A sweep of the whole rectangle of chunk keys in one
 transaction would grow with the slice and chunk ceilings, which can still
 grow; a batch is a constant number of ops whatever they become. A clone
 holds no side and charges no node, so no step of its drain touches a disk
@@ -5459,8 +5911,10 @@ drains can never run on one SP at once.
 
 CLD3. **The repeat delete is a no-op, checked in PHASE 1.** `DeleteClone` on
 a clone whose `deleting` is already true writes nothing, bumps nothing and
-calls no agent, the check sitting ahead of the hydration check because the
-stack is gone by then (CLD5), as `gateway.md`, Clones, describes.
+calls no agent, the check sitting ahead of the hydration check because a
+clone latched with force reports no detach until the primary has detached
+its volume, and its record goes soon after (CLD14), as `gateway.md`,
+Clones, describes.
 
 CLD4. **The latch, and what it does not remove.** `DeleteClone` latches the
 clone — the destination namespaces resumed, `deleting` true written into
@@ -5470,8 +5924,9 @@ the `Clone` record, whose key the latch rewrites and does not delete, one
 CLD13's latch stages too; the drain starts from that latch, and the
 surviving name is what CLD9 removes last (SPD11, the sp drain's slice-final
 rule, applying verbatim). A forced delete of a clone whose copy is not
-whole leaves the destination's volume without the clusters it never
-copied (`architecture.md`, Clones).
+whole has the primary detach the destination's volume from the source
+without the final check: the volume keeps the clusters copied and reads
+zeros in the others (`architecture.md`, Clones; `cnagent.md` CN52).
 
 CLD6. **The latch is one-way** — SPD5 scoped to a clone: no code path in any
 component writes `deleting` false on an existing `Clone`, so the latch of
@@ -5479,36 +5934,44 @@ component writes `deleting` false on an existing `Clone`, so the latch of
 component, and CLD9's emptiness argument, CLD1 and CLD3 all rest on a flag
 that never clears.
 
-CLD5. **Exclusion is the teardown.** From the first post-latch fan-out the
-deleting clone is absent from every cntlr's `clone_list` and from the
-primary's chunk-push plans (BM4 targets), at every `sp_level` (RW16); the
-cn agent's sweep tears the clone's objects down on its node — its source
-connection and its hydration with them (`architecture.md`, Teardown by
-sweep); there are ZERO agent changes: to an agent the exclusion is
-indistinguishable from a post-delete syncup. Full absence is deliberately
-distinct from level suppression, which keeps the clone in every cntlr's
-request and only stops what the level does not build (`architecture.md`,
-SpLevel). No syncup sent after the exclusion has reached the primary's
-child submits a push of the clone; the exclusion reaches it when the RW14
-sides-first hold the latch's fan-out lands in releases the cntlrs. Until
-then that child drives the pre-latch plan, whose clones still carry the
-clone's chunks, and a `SyncupCntlr` reply can submit a push from it (a
-leftover reply re-syncs every round, RW4 step 5) — one still running when
-the exclusion arrives among them, since a syncup reads its plan before the
-call and keeps it for the reply — while a pass, or the drain's wake-up
-(CLD7), inside the hold may already run CLD8 batches; a push already
-submitted also runs on after the hand-over. Such a push can find a chunk
-key a batch deleted and end with `bitmap push failed` (BM6), which is
-harmless: the clone is going away.
+CLD5. **The request carries the latch; the primary detaches.** From the
+first post-latch fan-out a deleting clone stays in every cntlr's
+`clone_list` with its `deleting` set, at every `sp_level`, for as long as
+the pool holds its destination thin device or a load lacks a thin device
+`td_name_list` names (RW16), and it is in no chunk-push plan of the
+primary (BM4 targets). The primary's cn agent stops its hydration, detaches
+its volume from the source — without the final check when the copy is not
+whole — drops its views and its source connection and reports it
+`detached` (`cnagent.md` CN52); its chunk files go in the sweep once the
+final STM takes the clone out of the request (CLD9; `architecture.md`,
+Teardown by sweep). A deleting clone whose destination the pool does not
+hold is out of every request at once, and the sweep removes the volume
+and the clone's objects with it. Level suppression is distinct: it keeps a
+clone in every cntlr's request and only stops what the level does not
+build (`architecture.md`, SpLevel). No syncup sent after the latch has
+reached the primary's child submits a push of the clone; the latch
+reaches it when the RW14 sides-first hold the latch's fan-out lands in
+releases the cntlrs. Until then that child drives the pre-latch plan,
+whose clones still carry the clone's chunks, and a `SyncupCntlr` reply can
+submit a push from it (a leftover reply re-syncs every round, RW4 step 5)
+— one still running when the latch arrives among them, since a syncup
+reads its plan before the call and keeps it for the reply — while a pass,
+or the drain's wake-up (CLD7), may already run CLD8 batches once the
+primary has reported the detach (CLD14); a push already submitted also
+runs on after the hand-over. Such a push can find a chunk key a batch
+deleted and end with `bitmap push failed` (BM6), which is harmless: the
+clone is going away.
 
 CLD7. **Cadence and step selection.** The drain runs ALONGSIDE the normal
 reaction pass, not instead of it — this is the deliberate deviation from
 SPD6, whose latched SP runs only drain steps: here the SP is healthy and
 its other children must keep converging. Each pass runs at most one step
 per deleting clone, bounded by `MaxCloneCntPerSp`, in `clone_name_list`
-order; the steps run ahead of EVERY gate of the pass — the cluster-conf
-cache lookup, `ValidateClusterConf`, the SP's own records and `bdev_conf`
-gates (AR1) and AR3's suppression — because none of them applies. A batch
+order, and only for a deleting clone the primary reports detached or
+whose thin device the pool does not hold (CLD14); the steps run ahead of
+EVERY gate of the pass — the cluster-conf cache lookup,
+`ValidateClusterConf`, the SP's own records and `bdev_conf` gates (AR1)
+and AR3's suppression — because none of them applies. A batch
 whose call succeeds also wakes the coordinator at once (CLD12), and that
 wake-up runs these steps alone: it loads the SP afresh and runs at most one
 step per deleting clone, in the same order and with no gate in front of
@@ -5533,14 +5996,14 @@ snapshot scan, at most `MaxDelBmPerTxn` of them, each delete an idempotent
 pop; refuses a larger batch, so a caller that handed over its whole scan
 could not silently rebuild the unbounded sweep. It MUST NOT rewrite the
 `Clone` record, and it neither reads nor bumps `SpRev`. No bump, because
-the keys belong to a clone the latch already took out of every cntlr's
-request (CLD5): a bump would re-send the SP's whole desired state to every
-side and cntlr for deletes no agent reads. No read, because CLD2's load of
+no request carries a clone's chunks and the latch took the clone out of
+the primary's chunk pushes (CLD5): a bump would re-send the SP's whole
+desired state to every side and cntlr for deletes no agent reads. No read, because CLD2's load of
 the `SpConf` already refuses an SP that is gone, the sp drain's final step
 deleting the `SpConf` and the `SpRev` in one transaction (SPD12). A batch
 whose call succeeds wakes the drain for its next step itself, not through a
 bump (CLD7, CLD12). Physical effect: none. The CN drops its local chunk
-files in the sweep that follows the exclusion (CLD5), agents never read
+files in the sweep that follows the final STM (CLD5), agents never read
 etcd, and a push of the clone that reads a chunk key a batch deleted ends
 there, harmlessly (CLD5).
 
@@ -5562,11 +6025,13 @@ Unlike the sp drain's D3 this BUMPS `SpRev`: the SP outlives the clone, so
 the bump is every mutator's normal epilogue rather than a stop-signal
 deletion.
 
-CLD10. **Asynchrony and retry.** SPD13 verbatim: no drain STM waits on,
-calls or verifies any agent; etcd emptiness MAY outrun physical teardown,
-and a CN that is down keeps its stale objects until its next syncup, which
-removes them because the clone is out of the request and not because
-anything recorded that it should be. A failed step whose transaction did
+CLD10. **Asynchrony and retry.** No drain STM calls or verifies any
+agent: the steps wait for the primary's report of the detach (CLD14),
+which the coordinator holds from its own children, and the STMs then run
+on etcd alone; etcd emptiness MAY outrun the removal of the clone's chunk
+files, and a CN that is down keeps its stale objects until its next
+syncup, which removes them because the clone is out of the request and not
+because anything recorded that it should be. A failed step whose transaction did
 not commit changes nothing, bumps nothing and is run again by the next pass
 or wake-up that runs the drain (CLD7), forever and with no backoff (RW12),
 as for the sp drain (SPD6). A step whose call fails after etcd applied its
@@ -5574,21 +6039,27 @@ transaction logs `clone drain failed` all the same, posts no wake-up and is
 not retried as such: the next step is derived afresh (CLD7) from chunk keys
 that hold none of the batch's, and a final STM that committed took the
 clone's name out of `clone_name_list`, so no step runs for that clone again
-and no `clone drained` follows. Progress has exactly two user-visible
-states — `deleting` true, then `NOT_FOUND` — accepted deliberately, since
-even a maximum-shape drain is a handful of sub-second transactions after
-the latch: its batches and the final STM (CLD12).
+and no `clone drained` follows. `GetClone` shows exactly two states of a
+deleting clone — `deleting` true, then `NOT_FOUND` — accepted
+deliberately, since even a maximum-shape drain is a handful of sub-second
+transactions once its steps are due (CLD14): its batches and the final STM
+(CLD12). The wait for the detach before them shows in the clone's row of
+the gateway's status read (`architecture.md`, Clusters), not in
+`GetClone`.
 
 CLD12. **Termination and the revision contract.** The latch and the final
 STM each end in `BumpSpRev` with their own op tag; a batch bumps nothing
 (CLD8), and neither does a repeat delete or a step whose transaction did
-not commit. Termination is structural: no committed batch can ever ADD a
+not commit; outside the drain, CLD15's record of the clone's start bumps
+once more in a clone's life. The drain's start rests on the primary's
+report of the detach or on the delete of the clone's volume (CLD14); from
+there termination is structural: no committed batch can ever ADD a
 chunk key (CLD1 closed the only writer), the set is finite, the final STM
 removes the clone, and a pass or a wake-up that finds no deleting clone
-runs no drain step, so the drain commits and bumps nothing (that pass's own
-reactions are unaffected, CLD7) — under one owner, one bump of the pool for
-the latch and one for the final STM per deleted clone, whatever its batch
-count. Note the shrink is a property of the SET, not of each batch: the
+due runs no drain step, so the drain commits and bumps nothing (that
+pass's own reactions are unaffected, CLD7) — under one owner, one bump of
+the pool for the latch and one for the final STM per deleted clone,
+whatever its batch count. Note the shrink is a property of the SET, not of each batch: the
 loser of an accepted two-owner overlap commits a batch of keys the winner
 already popped, so ITS batch shrinks nothing — and still terminates,
 because its next step re-scans, sees the winner's deletes and moves on.
@@ -5638,7 +6109,8 @@ that shows the clone of that id detached proves it at any later time, and
 the op checks the id again. A primary that has reported nothing, and a
 clone not shown detached, latch nothing and log nothing; a deleting clone
 is the drain's (CLD7), whose first step comes on the next pass, the latch
-posting no wake-up. A latch logs `clone latched`, naming the clone, the
+posting no wake-up, and whose wait for the detach (CLD14) is over at once:
+the report that latched it shows the detach. A latch logs `clone latched`, naming the clone, the
 primary and the revision of its report, with the revision its own STM
 committed; an op that refuses or fails logs `clone latch skipped` with its
 reason, the op's own for a refusal (MD7), and the next pass judges again;
@@ -5650,6 +6122,60 @@ CLD4's does, since the clone record is the only record of why the
 destination's namespaces were suspended, and a clone gone with them still
 suspended would leave them so with nothing to say why; and the step only
 follows the primary's report, as AR11 and AR13 do.
+
+CLD14. **A deleting clone's drain waits for its detach.** A step of a
+deleting clone's drain (CLD7) runs only when the clone is out of the
+requests — the pool does not hold its destination thin device, on a load
+that holds every thin device `td_name_list` names (RW16) — or when the
+pool's current primary, as the load of the pass or of the wake-up names
+it, has a latest report (the one AR1 takes) whose `clone_id_to_clone_info`
+reads the clone `detached`: its volume reads the source no more.
+Otherwise the clone's record, its chunk keys and its name stay, and so do
+the source's paths and the transfer's admission, which the record alone
+keeps in the requests (RW16), and `DeleteTransfer`'s refusal
+(`gateway.md`, Transfers). The report's revision is not compared, for
+CLD13's reason. The wait holds at every `sp_level` and ahead of every gate
+of the pass, as the drain does (CLD7). The primary detaches at every level
+that keeps the stores (`cnagent.md` CN19), so at `SP_LEVEL_NO_STORE` and
+above, with no primary or with no report, the clone waits for as long as
+that lasts, and so does one whose volume opened without its source
+(`cnagent.md` CN52); `DeleteThinDevice` of the clone's destination, which
+the gateway accepts for a deleting clone (`architecture.md`, Thin devices),
+ends the wait. A clone that waits gets no step in that pass or wake-up and
+logs `clone drain waits` with its `clone_name`, `clone_id` and `reason` —
+`no_report` for no primary, or a primary whose child has reported nothing
+or still drives the standby plan, and `not_detached` for a report that
+does not show the detach — once per change of its reason, as AR3's record,
+through a memo of the coordinator that keeps the last reason of each clone
+that waits, and only of the clones that wait. Reason: the clone
+record is the one thing that keeps the source's paths and the transfer's
+admission in the requests, so a drain that removed it before the detach
+would leave the volume an esnap clone of a source no request names, whose
+lvols a new primary opens without their source and which then serves
+nothing.
+
+CLD15. **The worker records a clone's start.** For a live SP, right before
+CLD13's latch — so at every `sp_level` — the pass walks the SP's clones in
+`clone_name_list` order, and for each one that is neither `deleting` nor
+`parented` and whose typed state in the current primary's latest report
+reads `parented` (every slice's lvol of the destination an esnap clone of
+the clone's source) it runs `model.SetCloneParented`, which refuses as
+CLD13's op refuses, writes nothing for a clone already `parented` or
+`deleting`, and otherwise sets the clone's `parented`, one `SpRev` bump.
+The flag is never cleared. The report's revision is not compared: the
+fact is of that clone id, and nothing undoes it before a detach, which
+needs the flag. A write logs `clone parented`, naming the clone, the
+primary and the revision of its report, with the revision its own STM
+committed; an op that refuses or fails logs `clone parented skipped` with
+its reason, the op's own for a refusal (MD7), and the next pass judges
+again; an op that finds the clone `parented` or `deleting` already logs
+nothing. It is not the pass's one action (AR2). Reason: the primary sets
+a parent only for a clone whose request lacks the flag and detaches only
+one whose request carries it (`cnagent.md` CN14, CN52), so a slice whose
+lvol lists no external snapshot is a detached one under `parented` and one
+never parented without it, which no listing of the node tells apart and
+which a new primary or a restarted agent decides from its request alone
+(`cnagent.md` CN18).
 
 ## Log records
 
@@ -5725,6 +6251,8 @@ failed` one that did not commit, which the next report tries again (RW13).
 
 **Health and the sp role.** `health changed` every HL1 or HL2 transition,
 HL9's included, an `error_row` whose `res_name` is `SyncupCntlr refused`,
+and HL10's, an `error_row` whose `res_name` is `term not served` and whose
+`err_epoch` is the cntlr's `primary_epoch`, not the time of the observation,
 judged against the memo HL3 re-seeds from the record — the correction of an
 epoch another observer wrote or cleared included —, a clean one with the
 reason `initial` while its monitor has written nothing yet and `recovered`
@@ -5762,8 +6290,10 @@ holding the revision, and so reports nothing (RW14, HL7); `sp demotion
 unsynced` the end of RW22's demotion hold by its timer, one record per
 demotion hold and never per round, and expected at every takeover whose old
 primary does not report its demotion applied within the wait — always for
-an old primary on a dead CN, or one cut off from the worker — and at a
-replacement of the primary, whose deleted cntlr reports nothing (RW22); `sp
+an old primary on a dead CN, or one cut off from the worker — at a planned
+handover whose old primary does not report its release ended within
+`HandoverReleaseTimeout`, and at a replacement of the primary, whose
+deleted cntlr reports nothing (RW22); `sp
 demotion clear failed` a clear of a demoted cntlr's `demoted_revision`, or
 of a replacement's mark, at the end of that hold, or of the fence round
 after it, that failed, with its error (RW22); `sp release phase moved` a
@@ -5785,7 +6315,16 @@ again at its revision (RW24); `standby passed over for its node's health
 epoch` at Warn the standbys the failover's election passes over for their
 controller node's health epoch, with the candidate (`cntlr_ids`,
 `cand_cntlr_id`), once per change of that set and again after each applied
-failover or handover (AR5).
+failover or handover (AR5); `standby reaches no leg` at Warn a standby two
+of whose reports in a row both reach no leg of the same group, with those
+groups (`cntlr_id`, `grp_ids`), once per change of that set, and `standby reaches
+its legs again` at Info its end (AR5); `standby passed over for unreached
+legs` at Warn the standbys the election passes over for more unreached legs
+than its candidate's, with their counts and the candidate's (`cntlr_ids`,
+`unreached_leg_cnts`, `new_cntlr_id`, `new_unreached_leg_cnt`), once per
+change of that set and again after each applied failover or handover, and
+`no standby passed over for unreached legs` at Info its end, naming the
+standbys it held (AR5).
 
 **Bitmap pushes.** `bitmap pushed` every push that got a reply, with the
 agent's code (BM3); `bitmap push failed` a push that got none — the chunk
@@ -5846,9 +6385,10 @@ repair waits for the operator, and the other reasons at Info (AR11);
 `migration state moved` a migration's stage move whose call succeeded and
 `migration state kept` one whose call failed, with its reason (AR11);
 `forced start cleared` a clear of a forced-start mark whose call wrote,
-with the revision its own STM committed, and `forced start kept` a clear
-AR13 finds due and does not make, with its reason, the op's name as `op`
-when the op refused it, or its error (AR13); `lineage confirmations
+with the revision its own STM committed, `forced term recorded` a raise of
+a group's forced term whose call wrote, with the group and the term, and
+`forced start kept` a write AR13 finds due and does not make, with its
+reason, the op's name as `op` when the op refused it, or its error (AR13); `lineage confirmations
 cleared` and `lineage confirmations kept`, the same two for the clear of
 the lineage confirmations, with their count (AR13);
 `future health epochs lowered`, at Warn, a write of the pass's clock over
@@ -5870,19 +6410,29 @@ revision, with how many edits the op applied and the revision its own STM
 committed, `scrubs kept` a write whose call failed, with its error, or with
 its reason and `op` when the op refused it, and `scrub mismatches`, at
 Warn, a group whose scrub found regions whose legs differ, with their count
-and the regions, once per change of the count (AR16); `clone latched` a
+and the regions, once per change of the count (AR16); `clone parented` a
+write of a clone's `parented` whose call wrote, naming the clone, the
+primary and its report's revision, with the revision its own STM
+committed, and `clone parented skipped` a write CLD15 finds due and does
+not make, with its reason, the op's name as `op` when the op refused it, or
+its error (CLD15); `clone latched` a
 latch of a clone the primary reports detached whose call wrote, naming the
 clone, the primary and its report's revision, with the revision its own STM
 committed, and `clone latch skipped` a latch CLD13 finds due and does not
 make, with its reason, the op's name as `op` when the op refused it, or its
 error (CLD13) — none of these steps is a reaction, so none logs a reaction
 record;
-`sp drain step` every D1, repair and D2 step whose call succeeded (SPD8),
-each with its own phase, and `sp drained` a D3 whose call succeeded, the
+`sp drain step` every D1, repair, migration and D2 step whose call
+succeeded (SPD8), each with its own phase — the migration batch's is
+`migrations`, with the names it is handed and the count it deletes
+(SPD16) — and `sp drained` a D3 whose call succeeded, the
 step that ends the drain (SPD12), so no step record carries a final phase;
 `sp drain failed` a drain step of any phase whose call failed, with its
 phase, retried on the next tick with no terminal-failure state when its
 transaction did not commit (SPD6);
+`clone drain waits` a deleting clone whose drain waits for the primary's
+detach, with its `reason`, `no_report` or `not_detached`, once per change
+of its reason (CLD14);
 `clone drain step` every batch whose call succeeded and `clone drained` a
 final STM whose call succeeded (CLD8, CLD9, CLD10), so no step record
 carries a final step; `clone drain failed` a clone-drain step whose call
@@ -5932,15 +6482,17 @@ private etcd lets the cases run in parallel. The agents are fake agents of
 connection cache takes (RW7), and the cluster is planted through
 `integtest/plant` with the placement the case chooses; the paragraphs on the
 fake agent and on the driver below say what each does. A worker starts through
-an unexported entry beside `Run` that takes the clock, the dial, the four
+an unexported entry beside `Run` that takes the clock, the dial, the five
 fixed timeouts — the per-call deadlines of a `Syncup*` and of a push (RW5,
-BM3), the bound of the demotion hold (RW22) and the bound of each CM5
-delete — and the wait before a coordinator's first pass (AR1).
-`Run` hands it the production ones — `DefaultWorkerSyncupTimeout`,
-`DefaultWorkerPushTimeout`, `DemotionHoldTimeout` and `DefaultEtcdOpTimeout` —
-and a case short ones, with the health-check intervals, the event thresholds
-and the vote timers shortened too, so that a call no fake answers costs a case
-seconds, not a minute; both hand it AR1's random wait. The `etcdutil` client
+BM3), the two bounds of the demotion hold, a takeover's and a planned
+handover's (RW22), and the bound of each CM5 delete — and the wait before
+a coordinator's first pass (AR1). `Run` hands it the production ones —
+`DefaultWorkerSyncupTimeout`, `DefaultWorkerPushTimeout`,
+`DemotionHoldTimeout`, `HandoverReleaseTimeout` and `DefaultEtcdOpTimeout` —
+and a case short ones, the handover's bound longer than the takeover's,
+with the health-check intervals, the event thresholds and the vote timers
+shortened too, so that a call no fake answers costs a case seconds, not a
+minute; both hand it AR1's random wait. The `etcdutil` client
 bounds each of its own operations as EU5 says whatever the entry is handed. A
 whole-worker case stops a worker in CM5's order, or crashes it: the worker's
 agent connections and etcd client are cut before its context ends, so a call
@@ -6001,7 +6553,10 @@ fence at once, its end by the sides' confirmations or by its bound, the
 relay of a later confirmation to the primary, a round at a term change
 with no demotion — and the planned handover — its release phases in their
 order, a demotion hold that ends on the old primary's release at the new
-term, its resume from each stored phase after a stop of the coordinator,
+term, or at `HandoverReleaseTimeout` when the release does not come, also
+when a takeover joins it, while a takeover's alone ends at
+`DemotionHoldTimeout`, its resume from each stored phase after a stop of
+the coordinator,
 and its end once the new primary serves while the old primary's rounds go
 unanswered for `cntlr_unhealthy`, and no earlier (RW22, RW24); whole-worker
 cases prove that a disabled primary hands its role over, HOLD then FLIP,
@@ -6109,9 +6664,11 @@ allocation charges it.
   (RW4 step 5);
 * reaction — every automatic reaction fires on its trigger and holds on its
   guard, and a settling primary is held to `cntlr_unhealthy`; a settling
-  primary whose clone's source row reads missing stays settling while the
-  row carries no reason and settles once it carries the source-fault
-  reason; a store past its mark by its typed fields grows a data group,
+  primary that reports the rows of a wait on a clone's source (the source
+  row missing, the clone's lvol row and the gate row over its volume
+  pending) stays settling while one of them carries no reason and settles
+  once each carries the source-fault reason; a store past its mark by its
+  typed fields grows a data group,
   and no second grow starts while the store does not count the newest
   group (AR6); a store whose metadata pages in use reach the warning share
   logs `store metadata pages low` and grows nothing (AR6); leg repair's
@@ -6134,15 +6691,17 @@ allocation charges it.
   frees its bad leg's side; a second repair is aborted, its abort
   confirmed, moved to ABORTED and cancelled, giving its new side back; the
   mark of an operator's forced start rides to every cntlr and is cleared
-  once a report of an observation at or after its revision shows the
-  group's mirror running, started with force at a term at or past the
-  mark's; while a mark stands, it holds leg repair's create of its group's
-  due leg ahead of the gate on its mirror, and once the mark is cleared,
-  the clear handing every cntlr the group without the mark, leg repair's
-  create runs in a later pass; at a level where reactions stop a mark is
-  cleared too, though not while the primary's reports are of an
-  observation older than the mark, nor while its report of the mark's
-  revision shows no mirror started with force; a group's
+  once a report of an observation at or after its revision names the
+  mark's revision as the group's forced term (`grp_id_to_forced_term`,
+  which the fake primary reports once its reading shows the group's mirror
+  running, started with force), the clear recording that term as the
+  group's `forced_term`; while a mark stands, it holds leg repair's create
+  of its group's due leg ahead of the gate on its mirror, and once the
+  mark is cleared, the clear handing every cntlr the group without the
+  mark, leg repair's create runs in a later pass; at a level where
+  reactions stop a mark is cleared too, though not while the primary's
+  reports are of an observation older than the mark, nor while its report
+  of the mark's revision names no such term; a group's
   `operator_in_charge` flag is set while reactions stop and cleared later,
   each write raising the pool's revision once: while it stands leg repair
   holds the group's due leg on every pass, ahead of the group's repair, and
@@ -6174,16 +6733,21 @@ allocation charges it.
   epoch that never answers its syncup holds the cntlrs for the whole
   interval, while one whose epoch the fan-out's load holds is not waited
   for and the cntlrs follow the healthy side's answer; a bump inside a hold
-  takes the sides again from its own load; and after a takeover's demotion
-  hold and fence round the wait leaves out a side that the load of the
-  plans those holds kept found unhealthy;
+  takes the sides again from its own load; and after a planned handover's
+  demotion hold and fence round the wait leaves out a side that the load of
+  the plans those holds kept found unhealthy;
 * drain — the sp drain takes an SP apart in bounded steps and restores every
-  ledger, the clone drain removes a clone's chunks in batches that bump no
+  ledger, a pool latched with a migration that copies included, whose
+  migration one batch deletes with its new leg's side given back to a
+  third disk node (SPD16); the clone drain removes a clone's chunks in batches that bump no
   `SpRev`, so the pool's revision moves once for the latch and once for the
-  last step (CLD12), and reaches the CN as an exclusion; a clone the fake
-  primary reports detached is latched by the worker (CLD13) and drained in
-  turn; both drains resume from etcd alone after a restart of the fleet,
-  under its first worker before the other two rejoin;
+  last step (CLD12), and reaches the CN as the clone's removal from the
+  request; a clone the fake primary reports detached is latched by the
+  worker (CLD13) and drained in turn; both drains resume from etcd alone
+  after a restart of the fleet, under its first worker before the other two
+  rejoin, and a clone latched with the fleet stopped waits there, its
+  key kept and `clone drain waits` logged with `not_detached`, until the
+  fake primary reports it detached (CLD14);
 * vote — every shard has exactly one owner through a join, a crash, a
   graceful stop and a self-fence, and every request names its sender;
 * handoff — a killed owner's shards are re-driven at the same revision with
@@ -6290,17 +6854,21 @@ parts below; AR8's skip of a group with an operator's repair, its hold on a
 group with a forced-start mark and its hold on a group whose
 `operator_in_charge` flag is set, the drive step's try-to-abort and cancel
 running under the flag, AR11 on an operator's repairs, AR13's forced-start
-clear, its clear at a level where reactions stop included, and AR16's stamp,
+clear and the forced term it records, its clear at a level where reactions
+stop included, and AR16's stamp,
 request and end of a scrub the fake primary reads done at once, by the
 repair case; AR15's created flags by every case that plants a pool; AR10
 on the failover's threshold trigger, with AR5 at the default primary
 threshold (`architecture.md`, Common validation), by the failover case;
-SPD6 to SPD13, CLD5, CLD7 to CLD12 and CLD13 (save what the drain's
-wake-up leaves out and SPD8's repair phase, below) by the drain case, whose
+SPD6 to SPD13, SPD16, CLD5, CLD7 to CLD12, CLD13 and CLD14 (save what
+the drain's wake-up leaves out and SPD8's repair phase, below) by the drain
+case, whose
 `workerctl` latches only stand in for the gateway's SPD3, SPD4, CLD1, CLD3
 and CLD4; MD2 to MD6, EU1 to EU6 and CM1 to CM6 by every case, every launch
 and the driver, save the parts below; and the log records by every
-assertion. Left to the unit tests and the worker package's Go cases: BM1
+assertion. Left to the unit tests and the worker package's Go cases:
+CLD15, since no fake reports a clone `parented` unless a case sets the
+lever, which none does; BM1
 to BM6, the clones' has-data pushes, which no suite case stages, the bitmap
 case keeping the re-drive of a rejected syncup alone; AR5's test of the
 candidates' controller nodes (`electByNodes`) and its record, since no
@@ -6393,7 +6961,8 @@ failed`, which the drain case asserts at zero after every drain; `sp flip
 failed`, `dn formatted write failed`, `sp release phase write failed`,
 `groups created kept`, `stores created kept`, `leg uuids kept`, `scrubs
 kept`, `forced start kept` and `clone latch skipped`, since every write of
-theirs a suite case stages commits; `cluster conf missing`, which every
+theirs a suite case stages commits; `clone parented` and `clone parented
+skipped`, since no suite case sets the `parented` lever; `cluster conf missing`, which every
 suite case avoids by writing its cluster conf before any rev key and no
 suite case asserts either way; `syncup leftover`, which no fake produces on
 its own, since no fake computes a sweep verdict, and no suite case forces
@@ -6408,8 +6977,10 @@ ends: the three-member mode's full store refuses every put, but that mode
 plants no pool, so no failover and no demotion hold runs there; `sp links
 read failed`, since no suite case fails a read of the cluster's other
 pools; `sp group missing`, since no suite case plants a repair whose group
-is missing; `migration state moved` and `migration state kept`, since no
-suite case plants a migration; and `legs held by lineage` and `lineage
+is missing; `migration state moved` and `migration state kept`, since the one suite
+case that plants a migration, the drain case, sets no lever on it, and
+the fake primary reports a joining leg filling until a lever says
+otherwise; and `legs held by lineage` and `lineage
 confirmations cleared` and `lineage confirmations kept`, since no suite
 case has a fake report a held leg or confirms a wipe. `repair stage
 skipped` is staged by no case either, every stage move the repair and
@@ -6599,7 +7170,9 @@ the cn plays a restart of its `dnv_tgt`: a cntlr whose request makes it the
 primary at a term the restart took then reports the standby shape and the
 lost stack's rows but its legs, every row `ERROR` and
 `RES_REASON_DATA_PLANE_RESTARTED`, until a request of a higher term comes,
-while a standby, which builds no stack, is never lost;
+while a standby, which builds no stack, is never lost; each cntlr's rounds
+then answer `ReplyCodeLeftover` until a syncup of it is accepted, as the cn
+agent's reads name what the restart took (`cnagent.md` CN63);
 and the node reports a new data plane instance; the terms, fences, lost
 terms and instances are kept with the requests, so a restarted fake keeps
 them. `InspectGrp` answers from the same reading: the group's mirror,
@@ -6610,7 +7183,15 @@ start's dry run, refused while the
 mirror runs on the primary or a given leg is unread, listing `COPY_TARGET`
 for a given joining leg and `OLDER_LEG` for a left-out leg of a newer
 superblock. `GetThinDeviceBm` answers the window's bitmap of a volume whose
-namespaces are parked and drained, no cluster holding data. A cn fake
+namespaces are parked and drained and into which no clone of the request
+copies (its `clones` lever says `detached`), no cluster holding data, as
+the cn agent's `volumeQuiet` refuses the rest (`cnagent.md` CN26). A
+primary's reading parks a namespace by the cn agent's pass rule
+(`cnagent.md` CN41): a clone with auto-resume that is not deleting unparks
+its destination once its record says `parented`, or, while the stores
+stand, once its `clones` lever does, which stands for the node's listing of
+the copy's start; `GetCnStore`'s parked list takes the records alone
+(`nsParked`). A cn fake
 answers `GetCnStore`, which the gateway suite's restore check reads, as the
 cn agent does: its node's last accepted request and a summary of each
 cntlr request that request's pointer list names, an unknown object for any
@@ -6661,12 +7242,21 @@ up. The cntlr levers shape a primary's report: `mirrors` by `grp_id`
 state, `absent`, `fill_done`, `fill_total`, `fail_reason`,
 `missed_regions`, `missed_unknown`), `stores` by `slice_id`
 (`used_clusters`, `used_md_pages`, `total_md_pages`), `clones` by
-`clone_id` (`hydrated`, `total`, `detached`, `degraded`), `repairs` by name
+`clone_id` (`hydrated`, `total`, `detached`, `degraded`, `parented`),
+`repairs` by name
 (`refusal`, a refused new leg holding no slot), `held_legs` (each until a
 confirmation of the group's lineage list names its record), `term_served`,
-`released`, `stack_left`, `inspect` by `grp_id` (`refusal`,
+`released`, `stack_left`, `unreached_legs` (the legs a cntlr whose request
+does not make it the primary lists in `unreached_leg_id_list`), `inspect`
+by `grp_id` (`refusal`,
 `refusal_list`, `members` by `leg_id`) and `thin_bms` by `td_id`
-(`allocated`, `refusal`); the side levers are `ready` and `fence_hold`; the
+(`allocated`, `refusal`). A primary whose reading shows a group's mirror
+running and started with force, by the group's mark at the request's term
+or by the `forced` lever, keeps that term in its state file, as the cn
+agent's made file keeps a forced start that acted, and reports the largest
+per group in `grp_id_to_forced_term`; a `forced` false or a `state` other
+than running records none, so a mark stands there (AR13). The side levers
+are `ready` and `fence_hold`; the
 node lever `data_plane_restarted`; and `disk_counts` on the disk node, sent
 only beside an `OK` `lvstore_info` row with the store's typed fields. A
 lever's row overrides a derived one, its reason included. Two levers shape
@@ -6747,22 +7337,32 @@ produce, is not caught.
   candidate on a node with no health epoch stands.** AR5's election passes
   over a standby on a controller node with a health epoch only while a
   candidate on a node with no health epoch stands: a lone candidate is
-  taken, and where every candidate is on such a node the smallest id among
-  them is. Any row of the node sets its health epoch (HL1), a missed round
+  taken, and where every candidate is on such a node the count of
+  unreached legs elects among them, the smallest id between equals. Any row
+  of the node sets its health epoch (HL1), a missed round
   among them, so a short fault of the nodes of every standby can send the
   failover to one whose node cannot serve, and the pool serves nothing
   until the role moves again at `cntlr_unhealthy`. The node's epoch keeps
   new cntlrs off it (HL1) and the status read lists it; nothing moves the
-  cntlrs already there. No test reads what a standby would reach as the
-  primary, since a standby holds no leg: a standby cut off from a disk
-  node is elected as any, and its promotion attaches only the legs it
-  reaches and the fence round confirmed (RW24). A group starts without such
-  a leg only when its newest superblock does not call the leg healthy;
-  otherwise the group, the groups after it in the slice and so the pool's
-  term wait, pending, until the new primary reaches the leg confirmed or an
-  operator forces the start (`architecture.md`, Known limits), and AR5
-  holds the settling primary for `cntlr_unhealthy` (HL2) before it moves
-  the role again.
+  cntlrs already there. What a standby reaches is read from its agent's TCP
+  dial of each leg's listener (`cnagent.md` CN60): the dial proves that the
+  listener answers, not that the disk node admits the standby's host NQN,
+  fences to it or exports the leg, so a standby that reaches every listener
+  can still be refused a leg, and its promotion attaches only the legs the
+  fence round confirmed (RW24). A read whose dial of an address still
+  runs past the read's wait answers the address's last failure again
+  (`cnagent.md` CN10), as on a node cut off from more disk nodes than its
+  agent dials at once, so two reports can carry one dial there. The marks
+  and the counts are the
+  coordinator's memory (AR10): after a restart or a handoff they are empty
+  for the two reports they need, and a failover in that window elects by id
+  among the standbys its other tests leave. A standby so elected that cannot
+  start a group whose newest superblock calls a leg it does not reach
+  healthy leaves the group, the groups after it in the slice and so the
+  pool's term waiting, pending, until it reaches the leg confirmed or an
+  operator forces the start (`architecture.md`, Known limits); HL10 judges
+  it unhealthy at `cntlr_unhealthy` after its promotion, and AR5 moves the
+  role then.
 * **A forced start cannot bring back a primary deposed at a level where
   reactions stop.** When a group's last healthy leg fails under its running
   mirror, the primary loses the pool's lease and is deposed: its teardown
@@ -6777,6 +7377,15 @@ produce, is not caught.
   leg alone. The forced start serves a primary that holds its legs and
   whose mirror will not start, the form the end-to-end case `react` runs;
   the deposed form is not run.
+* **A forced start whose primary leaves the role before one report of it
+  leaves no forced term and keeps its mark.** AR13 reads the start from the
+  primary's report of its made file, which is the node's own: when the role
+  moves to another node after the forced start acted and before a report of
+  it was read, no later primary reports the term, so the mark stays behind
+  the pool's term until the next forced start of the pool carries it or the
+  operator withdraws it, and the group's `forced_term` is not raised by it.
+  A later ordinary start of the group from the legs that forced start left
+  out is then refused by no floor (`architecture.md`, Repair).
 * **An agent that is alive but slow holds its object's rounds.** A syncup
   holds its object's loop (RW1) until the agent answers or the syncup
   timeout ends it. The keepalive ends it early only when the agent stops
@@ -6906,7 +7515,24 @@ produce, is not caught.
   transaction and a restore brings back one whole copy, so only a hand
   edit of etcd or a program's bug reaches this. The refusal is the safe
   side: the agents read the lists as complete, and a request without a lost
-  thin device would delete its data for good.
+  thin device would delete its data for good. A clone record of any pool
+  of the cluster that does not decode, or a range of the cluster's clone
+  records that fails, stops more: the fan-out of every pool that has a
+  transfer reads every clone record of the cluster to find the pools that
+  clone from its transfers (RW16, `xferClones`), and while that read fails
+  it builds no request, a failover's included, logs `sp links read failed`
+  and retries on its ticker. AR7's replacement makes the same read for
+  every pool, with a transfer or not (`modelReactionOps.replaceCntlr`), so
+  while it fails no dead cntlr of any pool of the cluster is replaced: each
+  pass logs `reaction skipped` (kind `replace_cntlr`) with the read's error
+  and `model.ReplaceCntlrPassingOver` does not run. A record that does not
+  decode cannot be told from a clone of one of the pool's transfers, and a
+  request built without it would take that clone's hosts off the transfer;
+  the gateway's `readClusterClones` refuses for the same reason, so its
+  `CreateCntlr` and `DeleteCntlr` of a pool with a transfer and its
+  `DeleteTransfer` answer `ABORTED` meanwhile (`gateway.md` GW21). A range
+  that fails passes at a later try; a record that does not decode lasts
+  until an operator puts it back.
 * **A partitioned observer is tolerated, not repaired.** An observer whose
   watch of a role is broken while its puts succeed is caught by VW8 (b) only
   if that watch stops echoing its own puts too; a watch that delivers its
@@ -6990,6 +7616,17 @@ produce, is not caught.
   by the difference, so a threshold that counts from it, as after a
   handoff, is reached that much early. Time sync on every machine keeps
   the difference small (`operations.md`, Prepare a node).
+* **A `primary_epoch` later than the worker's clock holds HL10's bound
+  until that clock catches up.** The epoch is the clock of the gateway or
+  the worker whose transaction asked the cntlr to serve, and no pass lowers
+  it as AR4 lowers a health epoch: the child's plan carries the record's
+  value, and HL10 judges nothing while the record and the plan disagree.
+  A primary that does not serve its term is so judged late by the
+  difference, and the role moves that much later; one a slower clock wrote
+  is judged that much early. `SetCntlrErrEpoch` raises an epoch to such a
+  `primary_epoch` (MD6), and AR4 lowers it in the next pass. Time sync on
+  every machine keeps the difference small (`operations.md`, Prepare a
+  node).
 * **The grown-chunk memo of BM5** (`architecture.md`, [D8]) lives as long
   as its child: a handoff, and any restart of the child on the same worker
   (RW14), can leave a shorter chunk at the agent (cost: extra copying,
@@ -7085,8 +7722,9 @@ produce, is not caught.
   group keeps its legs until enough of them come back for the primary to
   start its mirror or for a leg to read healthy, or until an operator acts
   — a forced start from a named leg (`architecture.md`, Repair), whose mark
-  the worker clears once the primary reports the mirror started with force
-  (AR13), and while which it holds leg repair off the group (AR8); the
+  the worker clears once the primary reports the forced start at the mark's
+  revision (`grp_id_to_forced_term`, AR13), and while which it holds leg
+  repair off the group (AR8); the
   worker never writes a mark of its own.
 * **A group whose only healthy leg dies while the mirror copies onto a
   repair's new leg waits for an operator.** The finish waits for the
@@ -7098,23 +7736,28 @@ produce, is not caught.
   force-starts it (`architecture.md`, Repair).
 * **A copy that never ends, or never starts, keeps its repair, or its
   migration, open.** The drive step finishes a STARTED repair only once
-  the primary's report shows its replace whole, and tries to abort only a
-  CREATED one (AR8); a migration is the operator's, and the worker ends one
-  only before it repairs a leg of its group other than the leg the
-  migration moves (AR8).
+  the primary's report shows its replace whole, and tries to abort a
+  STARTED one only once the mirror has dropped its new leg (AR8); a
+  migration is the operator's, and the worker ends one only before it
+  repairs a leg of its group other than the leg the migration moves (AR8).
   No clock bounds a copy, so a replace that never ends, its new
   leg filling with no end, as when the mirror's request for the data bitmap
   is never answered (`cnagent.md`, Known limits), keeps the repair STARTED,
   and with it every other repair of its group off (AR8), or the migration
-  COPYING, until an operator cancels the migration, or aborts and cancels
-  the repair. A new leg the primary's wipe guard keeps out (`cnagent.md`
-  CN43) waits before its copy starts: in no slot and pending, it gets no
-  `err_epoch` (HL2), so while its side stays healthy no clock of AR8's
-  try-to-abort runs, and its repair stays CREATED, each pass logging
-  `add_refused` (AR11), or its migration COPYING, until a pass of the
-  primary lets the leg through, AR8 ends it on another trigger (the bad
-  leg healthy again, another leg needing repair), or the operator steps in
-  as above. A clock would also end copies that are only long.
+  COPYING, until an operator cancels the migration, with force when the
+  group's mirror does not run (`architecture.md`, Migrations), or aborts
+  and cancels the repair. A leg the mirror adds back whose catch-up or compare never
+  ends keeps AR8's create for the leg held (`leg_filling`, The create) as
+  long, its slot filling with no end and its group a copy short, until the
+  fill ends or an operator moves the group off the leg. A new leg the primary's wipe guard keeps out
+  (`cnagent.md` CN43) waits before its copy starts: in no slot and
+  pending, it gets no `err_epoch` (HL2), so while its side stays healthy no
+  clock of AR8's try-to-abort runs, and its repair stays CREATED, each pass
+  logging `add_refused` (AR11), or its migration COPYING, until a pass of
+  the primary lets the leg through, AR8 ends it on another trigger (the bad
+  leg healthy again, another leg needing repair with no healthy leg left),
+  or the operator steps in as above. A clock would also end copies that
+  are only long.
 * **The gate reads the primary's last report.** A leg that dies between two
   reports of the primary reads healthy in the gate and in the healthy-leg
   test until a report shows its controller row in error or its slot out,
@@ -7134,9 +7777,15 @@ produce, is not caught.
   start that waits for a leg the fence round left unconfirmed or for a
   store that does not load, or a lease wait that does not end (HL2) —
   keeps the SP on it that long once it is unhealthy, where a settled
-  primary is judged by `primary_unhealthy` alone; an old primary that
-  recovered meanwhile gets the role back only then, and not while the new
-  primary fails only on rows it failed on (AR5's same error).
+  primary is judged by `primary_unhealthy` alone; one that only waits, with
+  no `ERROR` row, is judged unhealthy at `cntlr_unhealthy` after its
+  promotion (HL10), so the role moves then. An old primary that recovered
+  meanwhile gets the role back only then, and not while the new primary
+  fails only on rows it failed on (AR5's same error). A pool whose
+  `cntlr_unhealthy` is set below the time a start needs — the lease wait of
+  an unclean start, a long store load — loses a primary that is only slow,
+  at the bound, and the role can move up to three times in a pool of two
+  cntlrs before AR5's same error holds it.
 * **A planned handover whose old primary answers but never reports its
   release, or the end of its FLIP, does not end.** RW22 moves a
   handover's phase on from the old cntlr's reports, and ends it early only
@@ -7157,7 +7806,7 @@ produce, is not caught.
   agents again.
 * **A planned handover whose old primary releases slowly waits the lease
   and compares the legs.** RW22's demotion hold waits for the old
-  primary's release in HOLD for `DemotionHoldTimeout` at most; then the
+  primary's release in HOLD for `HandoverReleaseTimeout` at most; then the
   fence round (RW24) fences it off the legs and the new primary gets its
   request all the same. The new primary skips its lease wait only when
   every leg is confirmed and every mirror of the pool starts clean
@@ -7169,9 +7818,17 @@ produce, is not caught.
   mirrors it did not stop compare every region that holds data before
   their first read there (`architecture.md`, Known limits). A side that
   does not confirm within the round costs the lease wait as well. The
-  hosts' IO waits for all of it, and the old cntlr's `release_phase` stays
-  `RELEASE_PHASE_HOLD_SENT` until it reports its release ended. No test
-  runs a release that outlasts the hold.
+  hosts' IO waits for all of it, up to the old gates' `MaxGateSuspendMs`
+  from the HOLD, past which those gates fail it with a path status and the
+  hosts retry it on the new primary (RW24); the old cntlr's
+  `release_phase` stays `RELEASE_PHASE_HOLD_SENT` until it reports its
+  release ended. An old primary that dies inside its release costs the
+  whole `HandoverReleaseTimeout` before the fence round, and a demotion
+  that joins the hold, as a takeover of the new primary does, re-arms the
+  whole `HandoverReleaseTimeout` from the join (RW22), so that hold and the
+  fence round after it can outlast the old gates' `MaxGateSuspendMs`, past
+  which those gates fail the queued IO with a path status (RW24). No lane
+  case runs a release that outlasts the hold.
 * **A failover during a replacement's demotion hold drops the
   replacement's mark.** A replacement of the primary writes its revision
   and the deleted primary's id into the new primary's record
@@ -7186,6 +7843,20 @@ produce, is not caught.
   fence, and its hosts' IO on that path fails on the fence rather than
   wait. A coordinator that runs through the failover keeps the deleted
   cntlr in its hold (RW22), and safety rests on no hold.
+* **A cntlr replacement can miss a clone made during it.** The
+  replacement's op (`modelReactionOps.replaceCntlr`) finds the pools that
+  clone from the pool's transfers by one range of the cluster's clone
+  records (`xferClones`), outside its transaction and with no revision
+  guard, and `model.ReplaceCntlrPassingOver` bumps those pools (MD6, AR7);
+  the gateway's `CreateCntlr` and `DeleteCntlr` guard the same range with
+  the pool's revision (`cntlrLinkPlan`, `gateway.md` GW21). A clone of one
+  of the pool's transfers created in another pool between the range and
+  the write is not bumped, so that pool's requests keep the replaced cntlr
+  as the clone's source path, and lack the replacement, until the pool's
+  next revision, and a replacement of the primary leaves the copy waiting
+  that long. Closing it would carry the pool's revision from the range
+  into the op as an expected revision, which no other call of this worker
+  passes (MD6). A known issue.
 * **A planned handover of a primary that never serves its term is a
   takeover.** AR5 starts a handover only once the disabled primary reports
   its term served, and past `FenceRoundIntervals` `cntlr_interval`s of
@@ -7231,6 +7902,16 @@ produce, is not caught.
   dies before a round is judged, is held up to one more start hold for each
   of them. A start after the node's data plane restarted is held not at
   all (HL8), so its primaries fail over at the usual time.
+* **A restart of a controller node's `dnv_tgt` costs each of its primaries
+  a new term** (HL8, AR5). A cntlr whose node's `dnv_tgt` restarted under
+  its term reports its rows with `RES_REASON_DATA_PLANE_RESTARTED` and
+  builds nothing under that term (`cnagent.md` CN39); the worker gives the
+  node no start hold, and the pool serves again only under a new term, by
+  a failover to a candidate or, with none, the re-promotion of the same
+  cntlr. So every such restart, a planned one too unless each primary is
+  handed over first, costs the pool the detection, the fence round and the
+  new primary's lease wait (`dataplane.md`, Known limits), and while no
+  worker drives the pool it stays down.
 * **An object its node never came to know waits for its bound, and a node
   that does not know itself is not judged** (RW5). A side's or a cntlr's
   rounds answered unknown object give no verdict for the cluster's start
@@ -7280,9 +7961,11 @@ produce, is not caught.
   hold waits for that does not report delays every cntlr request of its
   SP's fan-out but a demotion by up to one `cntlr_interval`, which RW9 lets
   be as long as `MaxHealthCheckInterval`, a failover's promotion included;
-  a failover whose old primary does not report its demotion applied holds
+  a takeover whose old primary does not report its demotion applied holds
   its sides and its promotion for the whole `DemotionHoldTimeout` first,
-  and its promotion for RW24's fence round after it, up to
+  and a planned handover whose old primary does not report its release
+  ended holds them for the whole `HandoverReleaseTimeout` first; either
+  holds its promotion for RW24's fence round after that, up to
   `FenceRoundIntervals` more `cntlr_interval`s while a side that answers
   its rounds has not confirmed; and a replacement of the primary that RW22
   finds holds its sides and its new primary for the whole
@@ -7312,8 +7995,11 @@ produce, is not caught.
   groups after it in the slice and so the pool's term wait, pending, until
   that relay or an operator's forced start (`architecture.md`, Known
   limits), and no path serves the pool's hosts meanwhile; AR5 holds the new
-  primary as settling for `cntlr_unhealthy` (HL2) before it moves the role
-  again. A disk node that cannot fence, or is so loaded that it misses its
+  primary as settling for `cntlr_unhealthy` (HL2), and HL10 judges it
+  unhealthy at `cntlr_unhealthy` after its promotion, its term not served,
+  so AR5 moves the role then, to a candidate the election does not pass
+  over, or AR7 replaces the cntlr where none stands. A disk node that cannot
+  fence, or is so loaded that it misses its
   check rounds, costs every failover of its pools that bound while it stays
   so, and a wait for its confirmation where its leg is healthy in the newest
   superblock. The round never weakens the fence: an unconfirmed leg is never
@@ -7330,7 +8016,26 @@ produce, is not caught.
   migration that moves the bad leg itself. A migration whose abort flag is
   set holds
   the group the same way until the primary drops its new leg
-  (`migration_aborting`).
+  (`migration_aborting`), and so does a WHOLE migration whose finish the
+  primary's report does not prove (`migration_not_whole_now`, AR8) until an
+  operator acts on the group's mirror.
+* **A whole migration's old leg reads unhealthy, and the worker finishes
+  the migration after `leg_unhealthy`.** Once the replace is whole the
+  moved leg is in no slot of the running mirror while it stays in the
+  group's `leg_list` until the finish, so HL2 sets its health epoch though
+  its side and its disk node are well, and the status read lists it
+  unhealthy; once `leg_unhealthy` has passed it is a repair candidate of
+  its own, and AR8 finishes the operator's migration ahead of that repair.
+  The end is the one the operator would make; the health record and the
+  finish of an operator's object come with no one's choice.
+* **A re-promotion can follow rows the worker itself marked unknown.**
+  AR5's re-promotion of a pool's only cntlr (`repromoteDue`) reads the
+  reasons of the primary's latest report (`termLost`), and a missed round
+  marks the rows `RES_STATUS_UNKNOWN` and keeps their reasons (HL2): a
+  cntlr that reported a restarted data plane or a lost lease and then
+  stopped answering is promoted again under a new term, which reaches no
+  one, and the promotion clears its health epoch, so AR7's replacement of
+  it starts `cntlr_unhealthy` again from its next missed round.
 * **A lost volume costs a failover or a replacement, and the second
   refusals that bound them are a memory.** The same holds for a volume's
   lvol the cn agent does not adopt. A report can mark a created volume's
@@ -7411,12 +8116,16 @@ produce, is not caught.
   pending grow — so a stale reading there can bring a failover, a handover,
   a replacement, a grow or a repair that a fresh one would refuse, or
   refuse one that a fresh one would allow (AR5, AR6, AR7, AR8): a row that
-  turned since that observation is read as it was, though the gate never
-  reads an observation older than the snapshot's revision (AR8). Steps
-  that act on a report that no op reads again are only delayed by a stale
-  one: AR8's finish of a repair whose replace the report shows whole, and
-  its finish of a WHOLE migration, since a replace shown whole has put
-  every write on the new leg; AR11's moves, which `SetRepairStage` and
+  turned since that observation is read as it was, though neither the gate
+  nor the finish of a repair reads an observation older than the
+  snapshot's revision (AR8). AR8's finish of a repair whose replace the
+  report shows whole is only delayed by a report stale in time (HL7): that
+  report is at or past the snapshot's revision and `FinishRepair` pins the
+  `rep_id` (MD6), so it can only show less of the copy than a fresh one
+  would. Steps that act on a report that no op reads again are only
+  delayed by a stale one: AR8's finish of a WHOLE migration, since a
+  replace shown whole has put every write on the new leg; AR11's moves,
+  which `SetRepairStage` and
   `SetMigrationState` re-check against the stage, the id and the flag
   (MD6); AR15's marks, which a report of any revision proves; and AR16's
   end of a scrub request, on the primary's reading that names it done,

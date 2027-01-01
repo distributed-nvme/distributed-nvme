@@ -35,6 +35,14 @@ const legsLegSize = 128 << 20
 // of term on each.
 func newLegsWorld(t *testing.T, term uint64, extra ...uint64) *legsWorld {
 	t.Helper()
+	return newLegsWorldFrom(t, "", term, extra...)
+}
+
+// newLegsWorldFrom is newLegsWorld with an agent whose leg source address
+// is legSrc ("" for none).
+func newLegsWorldFrom(t *testing.T, legSrc string, term uint64,
+	extra ...uint64) *legsWorld {
+	t.Helper()
 	n := tgtfake.NewNetwork()
 	dn := tgtfake.New(tgtfake.Options{Role: tgtfake.RoleDN, Network: n,
 		Name: "dn"})
@@ -45,7 +53,7 @@ func newLegsWorld(t *testing.T, term uint64, extra ...uint64) *legsWorld {
 	dc := tgt.New(dn.Socket(), tgt.Options{Timeout: 5 * time.Second})
 	t.Cleanup(func() { dc.Close() })
 	h := newHarness(t, harnessOpts{fake: tgtfake.Options{
-		Role: tgtfake.RoleCN, Network: n, Name: "cn"}})
+		Role: tgtfake.RoleCN, Network: n, Name: "cn"}, legSrc: legSrc})
 	w := &legsWorld{harness: h, dn: dn, dc: dc}
 	for _, legs := range testLegs {
 		for _, id := range legs {
@@ -272,7 +280,8 @@ func TestLegsFenceConfirmsTheTermsHostOnly(t *testing.T) {
 }
 
 // A confirmed leg is attached with this term's host NQN and the leg
-// options; a leg the request does not confirm is not, and its row waits.
+// options, its Fabrics Connect bound the pool's leg deadline; a leg the
+// request does not confirm is not, and its row waits.
 func TestLegsAttachGivesTheTermsHostAndTheOptions(t *testing.T) {
 	const term = 3
 	w := newLegsWorld(t, term)
@@ -299,7 +308,8 @@ func TestLegsAttachGivesTheTermsHostAndTheOptions(t *testing.T) {
 		want := map[string]any{"subnqn": legsNqn(id), "hostnqn": legsHost(term),
 			"traddr": "127.0.0.1", "trsvcid": "4421",
 			"ctrlr_loss_timeout_sec": 30.0, "reconnect_delay_sec": 1.0,
-			"fast_io_fail_timeout_sec": 0.0}
+			"fast_io_fail_timeout_sec":   0.0,
+			"fabrics_connect_timeout_us": 2000000.0}
 		for k, v := range want {
 			if m[k] != v {
 				t.Errorf("%s: %s %v, want %v", name, k, m[k], v)
@@ -327,6 +337,120 @@ func TestLegsAttachGivesTheTermsHostAndTheOptions(t *testing.T) {
 	for _, id := range testLegs[testMdGrp] {
 		if r := legRow(info, id); r.GetStatus() != pb.ResStatus_RES_STATUS_OK {
 			t.Errorf("leg %x row %v", id, r)
+		}
+	}
+}
+
+// The Fabrics Connect bound of a leg's attach follows the request's leg
+// deadline, whatever the build of dnv_tgt.
+func TestLegsAttachBoundsTheConnectByTheLegDeadline(t *testing.T) {
+	const term = 3
+	w := newLegsWorld(t, term)
+	req := fenceLegs(cntlrReq(2, term, true), testLegs[testMdGrp]...)
+	req.BdevConf.LeaseConf.DeadlineMs = 1500
+	w.hold(req)
+	w.fake.ResetCalls()
+	w.legsPass()
+	attaches := w.calls(tgt.MethodBdevNvmeAttachController)
+	if len(attaches) != 2 {
+		t.Fatalf("%d attaches", len(attaches))
+	}
+	for _, c := range attaches {
+		m := legsParams(t, c)
+		if got := m["fabrics_connect_timeout_us"]; got != 1500000.0 {
+			t.Errorf("%s: fabrics_connect_timeout_us %v, want 1500000",
+				m["name"], got)
+		}
+	}
+}
+
+// An agent with a leg source address attaches every leg of its address's
+// family from it, and the controller lists it as its source; an agent whose
+// address is of the other family passes none, since SPDK parses the
+// address in the destination's family.
+func TestLegsAttachCarriesTheLegSourceAddress(t *testing.T) {
+	const term = 3
+	for _, tc := range []struct {
+		legSrc, want string
+	}{
+		{"192.0.2.31", "192.0.2.31"},
+		{"fd00::31", ""},
+	} {
+		t.Run(tc.legSrc, func(t *testing.T) {
+			w := newLegsWorldFrom(t, tc.legSrc, term)
+			w.hold(fenceLegs(cntlrReq(2, term, true), testLegs[testMdGrp]...))
+			w.fake.ResetCalls()
+			p := w.legsPass()
+			attaches := w.calls(tgt.MethodBdevNvmeAttachController)
+			if len(attaches) != 2 {
+				t.Fatalf("%d attaches", len(attaches))
+			}
+			for _, c := range attaches {
+				m := legsParams(t, c)
+				got, has := m["hostaddr"]
+				if (tc.want == "") == has || (has && got != tc.want) {
+					t.Errorf("%s: hostaddr %v (present %v), want %q",
+						m["name"], got, has, tc.want)
+				}
+				if _, ok := m["hostsvcid"]; ok {
+					t.Errorf("%s: a hostsvcid", m["name"])
+				}
+			}
+			for _, id := range testLegs[testMdGrp] {
+				c, err := w.client.GetNvmeController(w.ctx, p.legCtrl(id))
+				if err != nil || c == nil || len(c.Ctrlrs) != 1 {
+					t.Fatalf("leg %x controller %v, %v", id, c, err)
+				}
+				if got := c.Ctrlrs[0].Host.Addr; got != tc.want {
+					t.Errorf("leg %x controller's host.addr %q, want %q", id,
+						got, tc.want)
+				}
+			}
+			info := p.finish()
+			for _, id := range testLegs[testMdGrp] {
+				if r := legRow(info, id); r.GetStatus() != pb.ResStatus_RES_STATUS_OK {
+					t.Errorf("leg %x row %v", id, r)
+				}
+			}
+		})
+	}
+}
+
+// A listed controller of the leg is kept whatever its source address: an
+// agent started with a leg source address over controllers attached with
+// none neither attaches nor detaches a leg, and its legs' rows read OK.
+func TestLegsKeepAControllerWhateverItsSource(t *testing.T) {
+	const term = 3
+	w := newLegsWorld(t, term)
+	req := fenceLegs(cntlrReq(2, term, true), testLegs[testMdGrp]...)
+	w.hold(req)
+	p := w.legsPass()
+	p.finish()
+	for _, id := range testLegs[testMdGrp] {
+		if _, ok := p.legBdevs[id]; !ok {
+			t.Fatalf("leg %x not attached", id)
+		}
+	}
+	w.stop()
+	w.fake.ResetCalls()
+	w2 := &legsWorld{harness: newHarness(t, harnessOpts{dir: w.dir,
+		reuse: w.fake, legSrc: "127.0.0.2"}), dn: w.dn, dc: w.dc}
+	w2.hold(req)
+	p2 := w2.legsPass()
+	info := p2.finish()
+	for _, method := range []string{tgt.MethodBdevNvmeAttachController,
+		tgt.MethodBdevNvmeDetachController} {
+		if got := w2.calls(method); len(got) != 0 {
+			t.Errorf("the agent with a leg source address sent %d %s", len(got),
+				method)
+		}
+	}
+	for _, id := range testLegs[testMdGrp] {
+		if r := legRow(info, id); r.GetStatus() != pb.ResStatus_RES_STATUS_OK {
+			t.Errorf("leg %x row %v", id, r)
+		}
+		if p2.legBdevs[id] == "" {
+			t.Errorf("leg %x not kept", id)
 		}
 	}
 }

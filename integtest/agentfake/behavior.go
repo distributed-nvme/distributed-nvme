@@ -110,14 +110,22 @@ type StoreLever struct {
 }
 
 // CloneLever sets a primary's reading of one clone (CntlrInfo.CloneInfo):
-// its hydrated and total clusters, and its detached and degraded marks. A
-// nil count keeps the derived one: nothing hydrated of the destination
-// volume's clusters.
+// its hydrated and total clusters, and its detached, degraded and parented
+// marks. A nil count keeps the derived one: nothing hydrated of the
+// destination volume's clusters. Parented is false unless set, so a
+// scripted clone's start writes nothing to the clone's record (dnv-worker.md
+// CLD15) and the suites' revision counts stay; set, it stands for the
+// clone's copy started on the node, which also takes an auto_resume clone's
+// destination out of the park while the stores stand
+// (cntlrReading.cloneUnparks). Detached, as the cn agent's detached mark,
+// also ends the clone's refusal of a bitmap read of its destination
+// (GetThinDeviceBm).
 type CloneLever struct {
 	Hydrated *uint64
 	Total    *uint64
 	Detached bool
 	Degraded bool
+	Parented bool
 }
 
 // MemberLever overrides one leg's member of a primary's InspectGrp reply
@@ -251,7 +259,10 @@ type Object struct {
 	// the cn, its setting also takes from every cntlr the stack of the term
 	// its held request carries: such a cntlr reports the standby shape, its
 	// rows ERROR with RES_REASON_DATA_PLANE_RESTARTED, until a request at a
-	// higher term is applied. Clearing it plays an agent restarted after it
+	// higher term is applied; and every cntlr's rounds answer
+	// ReplyCodeLeftover until a SyncupCntlr of it is accepted, as the cn
+	// agent's reads name what the restart took (cnagent.md CN63). Clearing
+	// it plays an agent restarted after it
 	// saved the new instance. The restart, the instance and the terms it
 	// took are kept with the stored state, so a restarted fake neither
 	// forgets them nor plays the restart of a lever still set again.
@@ -333,7 +344,12 @@ type Object struct {
 	// group's lineage_ok_list names its record. TermServed and Released
 	// replace the derived term_served of a primary and released of a
 	// standby (CntlrInfo), zero for none; StackLeft sets stack_left on a
-	// cntlr that is no serving primary. Inspect overrides its InspectGrp
+	// cntlr that is no serving primary; UnreachedLegs are the legs it lists
+	// in unreached_leg_id_list while its request does not make it the
+	// primary and its level keeps a primary's legs (below
+	// SP_LEVEL_NO_SIDE), as a standby whose dials of those legs' listeners
+	// fail (cnagent.md CN60), and none at a level where the agent dials
+	// nothing. Inspect overrides its InspectGrp
 	// reply about a group by grp_id (InspectLever), and ThinBms its bitmap
 	// read of a volume by td_id (ThinBmLever).
 	Repairs    map[string]RepairVerdict
@@ -344,8 +360,11 @@ type Object struct {
 	TermServed *uint64
 	Released   *uint64
 	StackLeft  bool
-	Inspect    map[uint64]InspectLever
-	ThinBms    map[uint64]ThinBmLever
+	// UnreachedLegs is kept ascending and each leg once, as the agent
+	// lists them.
+	UnreachedLegs []uint64
+	Inspect       map[uint64]InspectLever
+	ThinBms       map[uint64]ThinBmLever
 }
 
 // Behavior is the whole set of levers of one agent: the behavior file's
@@ -424,6 +443,7 @@ func (ob *Object) clone() *Object {
 		}
 	}
 	out.HeldLegs = slices.Clone(ob.HeldLegs)
+	out.UnreachedLegs = slices.Clone(ob.UnreachedLegs)
 	out.TermServed = clonePtr(ob.TermServed)
 	out.Released = clonePtr(ob.Released)
 	if ob.Inspect != nil {
@@ -557,6 +577,7 @@ func (ob *Object) validate(where, key string) error {
 		{"term_served", ob.TermServed != nil},
 		{"released", ob.Released != nil},
 		{"stack_left", ob.StackLeft},
+		{"unreached_legs", ob.UnreachedLegs != nil},
 		{"inspect", ob.Inspect != nil},
 		{"thin_bms", ob.ThinBms != nil},
 		{"chunk_id_list", ob.ChunkIdList != nil},
@@ -833,6 +854,7 @@ type cloneJSON struct {
 	Total    *uint64 `json:"total,omitempty"`
 	Detached bool    `json:"detached,omitempty"`
 	Degraded bool    `json:"degraded,omitempty"`
+	Parented bool    `json:"parented,omitempty"`
 }
 
 // heldLegJSON is one entry of the behavior file's "held_legs" list.
@@ -884,8 +906,10 @@ type objectJSON struct {
 	TermServed *uint64                       `json:"term_served,omitempty"`
 	Released   *uint64                       `json:"released,omitempty"`
 	StackLeft  bool                          `json:"stack_left,omitempty"`
-	Inspect    map[string]*inspectJSON       `json:"inspect,omitempty"`
-	ThinBms    map[string]*thinBmJSON        `json:"thin_bms,omitempty"`
+	// UnreachedLegs are leg ids.
+	UnreachedLegs []uint64                `json:"unreached_legs,omitempty"`
+	Inspect       map[string]*inspectJSON `json:"inspect,omitempty"`
+	ThinBms       map[string]*thinBmJSON  `json:"thin_bms,omitempty"`
 }
 
 // behaviorJSON is the whole behavior file.
@@ -1103,6 +1127,10 @@ func (oj *objectJSON) convert(where string) (*Object, error) {
 		Released:           oj.Released,
 		StackLeft:          oj.StackLeft,
 	}
+	if oj.UnreachedLegs != nil {
+		ob.UnreachedLegs = slices.Compact(slices.Sorted(
+			slices.Values(oj.UnreachedLegs)))
+	}
 	if oj.Status != nil {
 		resStatus, err := parseResStatus(*oj.Status)
 		if err != nil {
@@ -1199,6 +1227,7 @@ func (oj *objectJSON) convert(where string) (*Object, error) {
 			Total:    cj.Total,
 			Detached: cj.Detached,
 			Degraded: cj.Degraded,
+			Parented: cj.Parented,
 		}
 	}
 	for key, ij := range oj.Inspect {

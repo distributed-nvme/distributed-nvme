@@ -417,6 +417,21 @@ lvs_read_uuid(void *cb_arg, struct spdk_blob *blob, int lvolerrno)
 	}
 
 	rc = spdk_blob_get_xattr_value(blob, "uuid", (const void **)&attr, &value_len);
+	if (rc == -ENOENT) {
+		/*
+		 * The create writes uuid and name in one metadata page, its last write, and hands
+		 * the store to its caller only in the callback that follows it (the lvol bdev
+		 * module lists the store there, where an lvol's create looks it up): a super blob
+		 * without a uuid is that of a create that never completed, and no lvol was ever
+		 * made in it. Answer as for a base that holds no valid store, so that the store
+		 * can be created over it.
+		 */
+		SPDK_NOTICELOG("The create of the lvol store never completed: "
+			       "its super blob has no uuid\n");
+		req->lvserrno = -EILSEQ;
+		lvs_close_super_blob(blob, close_super_blob_with_error_cb, req);
+		return;
+	}
 	if (rc != 0 || value_len != SPDK_UUID_STRING_LEN || attr[SPDK_UUID_STRING_LEN - 1] != '\0') {
 		SPDK_INFOLOG(lvol, "degraded_set or incorrect UUID\n");
 		req->lvserrno = -EINVAL;
@@ -465,6 +480,17 @@ lvs_open_super(void *cb_arg, spdk_blob_id blobid, int lvolerrno)
 		SPDK_INFOLOG(lvol, "Super blob not found\n");
 		lvs_free(lvs);
 		req->lvserrno = -ENODEV;
+		if (lvolerrno == -ENOENT) {
+			/*
+			 * The blobstore's super block names no super blob: the create of the store
+			 * wrote its blobstore and never set the super blob, so no lvol was ever made
+			 * in it. Answer as for a base that holds no valid store, so that the store
+			 * can be created over it.
+			 */
+			SPDK_NOTICELOG("The create of the lvol store never completed: "
+				       "its blobstore has no super blob\n");
+			req->lvserrno = -EILSEQ;
+		}
 		lvs_load_failed_unload(bs, req);
 		return;
 	}

@@ -81,21 +81,26 @@ struct rpc_ctx {
 static TAILQ_HEAD(, rpc_ctx) g_rpc_waiting = TAILQ_HEAD_INITIALIZER(g_rpc_waiting);
 static bool g_rpc_shutdown;
 
+/* prefix starts the message of the two errors answered here (a start's
+ * DNV_START_UNWRITTEN: nothing was opened). */
 static struct rpc_ctx *
-rpc_ctx_new(struct spdk_jsonrpc_request *request, const char *method, const char *name)
+rpc_ctx_new_prefixed(struct spdk_jsonrpc_request *request, const char *method, const char *name,
+		     const char *prefix)
 {
 	struct rpc_ctx *ctx;
 
 	if (g_rpc_shutdown) {
 		/* The server goes away with the application: answer now. */
-		spdk_jsonrpc_send_error_response(request, -ESHUTDOWN, "the application is shutting down");
+		spdk_jsonrpc_send_error_response_fmt(request, -ESHUTDOWN,
+						     "%sthe application is shutting down", prefix);
 		return NULL;
 	}
 	ctx = calloc(1, sizeof(*ctx));
 
 	if (ctx == NULL) {
 		SPDK_ERRLOG("%s: out of memory\n", method);
-		spdk_jsonrpc_send_error_response(request, -ENOMEM, spdk_strerror(ENOMEM));
+		spdk_jsonrpc_send_error_response_fmt(request, -ENOMEM, "%s%s", prefix,
+						     spdk_strerror(ENOMEM));
 		return NULL;
 	}
 	ctx->request = request;
@@ -106,6 +111,12 @@ rpc_ctx_new(struct spdk_jsonrpc_request *request, const char *method, const char
 	TAILQ_INSERT_TAIL(&g_rpc_waiting, ctx, link);
 	ctx->waiting = true;
 	return ctx;
+}
+
+static struct rpc_ctx *
+rpc_ctx_new(struct spdk_jsonrpc_request *request, const char *method, const char *name)
+{
+	return rpc_ctx_new_prefixed(request, method, name, "");
 }
 
 /* The request has been answered (exactly once). */
@@ -579,6 +590,21 @@ rpc_write_status(struct spdk_json_write_ctx *w, const struct dnv_mirror_status *
 	spdk_json_write_array_end(w);
 	spdk_json_write_object_end(w);
 
+	/* DESIGN 9.3, 13: the last fill of this instance that stopped because no
+	 * healthy leg could be read in a region; null while none did. */
+	if (st->fill_stop.set) {
+		spdk_json_write_named_object_begin(w, "fill_stop");
+		rpc_write_fixed_str(w, "target", st->fill_stop.target, sizeof(st->fill_stop.target),
+				    true);
+		spdk_json_write_named_int32(w, "source_slot", st->fill_stop.source_slot);
+		spdk_json_write_named_uint64(w, "region", st->fill_stop.region);
+		spdk_json_write_named_uint64(w, "time", st->fill_stop.wall_ms);
+		spdk_json_write_named_uint64(w, "count", st->fill_stop.count);
+		spdk_json_write_object_end(w);
+	} else {
+		spdk_json_write_named_null(w, "fill_stop");
+	}
+
 	spdk_json_write_named_object_begin(w, "lease");
 	rpc_write_fixed_str(w, "group", st->lease.group, sizeof(st->lease.group), false);
 	spdk_json_write_named_uint64(w, "term", st->lease.term);
@@ -833,6 +859,9 @@ struct rpc_start {
 	uint32_t		lease_ms;
 	uint32_t		deadline_ms;
 	uint64_t		rate_mib_s;
+	char			*uuid;
+	uint64_t		min_term;
+	bool			dry_run;
 };
 
 static const struct spdk_json_object_decoder rpc_start_decoders[] = {
@@ -844,13 +873,99 @@ static const struct spdk_json_object_decoder rpc_start_decoders[] = {
 	{"lease_ms", offsetof(struct rpc_start, lease_ms), spdk_json_decode_uint32, true},
 	{"deadline_ms", offsetof(struct rpc_start, deadline_ms), spdk_json_decode_uint32, true},
 	{"rate_mib_s", offsetof(struct rpc_start, rate_mib_s), spdk_json_decode_uint64, true},
+	{"uuid", offsetof(struct rpc_start, uuid), spdk_json_decode_string, true},
+	{"min_term", offsetof(struct rpc_start, min_term), spdk_json_decode_uint64, true},
+	{"dry_run", offsetof(struct rpc_start, dry_run), spdk_json_decode_bool, true},
 };
+
+static void
+rpc_write_uuid_or_null(struct spdk_json_write_ctx *w, const char *name, bool set,
+		       const struct spdk_uuid *u)
+{
+	if (set) {
+		spdk_json_write_named_uuid(w, name, u);
+	} else {
+		spdk_json_write_named_null(w, name);
+	}
+}
+
+/* dnv_api_dry_cb: what the start would decide, as one object (DESIGN 13). */
+static void
+rpc_start_dry_cb(void *cb_arg, const struct dnv_dry_result *r)
+{
+	struct rpc_ctx *ctx = cb_arg;
+	struct spdk_json_write_ctx *w;
+	int i;
+
+	if (rpc_ctx_orphan_done(ctx)) {
+		return;
+	}
+	w = spdk_jsonrpc_begin_result(ctx->request);
+	spdk_json_write_object_begin(w);
+	spdk_json_write_named_bool(w, "dry_run", true);
+	rpc_write_fixed_str(w, "name", r->name, sizeof(r->name), false);
+	spdk_json_write_named_bool(w, "force", r->force);
+	spdk_json_write_named_uint64(w, "term", r->term);
+	spdk_json_write_named_bool(w, "would_start", r->would_start);
+	if (r->would_start) {
+		spdk_json_write_named_null(w, "refusal");
+	} else {
+		spdk_json_write_named_object_begin(w, "refusal");
+		spdk_json_write_named_int32(w, "errno", r->rc);
+		rpc_write_str_or_null(w, "verdict", r->verdict);
+		rpc_write_str_or_null(w, "bdev", r->bad_leg >= 0 && r->bad_leg < r->nlegs ?
+				      r->legs[r->bad_leg].bdev : NULL);
+		rpc_write_fixed_str(w, "message", r->message, sizeof(r->message), false);
+		spdk_json_write_object_end(w);
+	}
+	rpc_write_uuid_or_null(w, "array_uuid", r->has_s, &r->array_uuid);
+	if (r->has_s && r->s_leg >= 0 && r->s_leg < r->nlegs) {
+		spdk_json_write_named_object_begin(w, "newest");
+		rpc_write_fixed_str(w, "bdev", r->legs[r->s_leg].bdev,
+				    sizeof(r->legs[r->s_leg].bdev), false);
+		spdk_json_write_named_uint64(w, "term", r->s_term);
+		spdk_json_write_named_uint64(w, "generation", r->s_generation);
+		spdk_json_write_object_end(w);
+	} else {
+		spdk_json_write_named_null(w, "newest");
+	}
+	spdk_json_write_named_bool(w, "clean", r->clean);
+	spdk_json_write_named_array_begin(w, "legs");
+	for (i = 0; i < r->nlegs; i++) {
+		const struct dnv_dry_leg *l = &r->legs[i];
+
+		spdk_json_write_object_begin(w);
+		rpc_write_fixed_str(w, "bdev", l->bdev, sizeof(l->bdev), false);
+		rpc_write_str_or_null(w, "read", l->read);
+		rpc_write_uuid_or_null(w, "leg_uuid", l->has_sb, &l->leg_uuid);
+		spdk_json_write_named_uint64(w, "term", l->term);
+		spdk_json_write_named_uint64(w, "generation", l->generation);
+		if (l->slot >= 0) {
+			spdk_json_write_named_int32(w, "slot", l->slot);
+		} else {
+			spdk_json_write_named_null(w, "slot");
+		}
+		rpc_write_str_or_null(w, "state", l->state);
+		spdk_json_write_object_end(w);
+	}
+	spdk_json_write_array_end(w);
+	spdk_json_write_named_array_begin(w, "left_out");
+	for (i = 0; i < r->nleft_out; i++) {
+		spdk_json_write_uuid(w, &r->left_out[i]);
+	}
+	spdk_json_write_array_end(w);
+	spdk_json_write_object_end(w);
+	spdk_jsonrpc_end_result(ctx->request, w);
+	rpc_ctx_mark_answered(ctx);
+	rpc_ctx_release(ctx);
+}
 
 static void
 rpc_dnv_mirror_start(struct spdk_jsonrpc_request *request, const struct spdk_json_val *params)
 {
 	static const char *method = "dnv_mirror_start";
 	struct rpc_start req = {};
+	struct spdk_uuid uuid = {};
 	struct dnv_start_req *sr;
 	struct rpc_ctx *ctx;
 	size_t i;
@@ -866,8 +981,16 @@ rpc_dnv_mirror_start(struct spdk_jsonrpc_request *request, const struct spdk_jso
 	    !rpc_check_legs(request, method, &req.legs, 1, DNV_MIRROR_MAX_SLOTS)) {
 		goto out;
 	}
+	/* DESIGN 7.2 step 2: the array the start expects. */
+	if (req.uuid != NULL && spdk_uuid_parse(&uuid, req.uuid) != 0) {
+		rpc_send_invalid(request, "%s: 'uuid' is not a UUID: %s", method, req.uuid);
+		goto out;
+	}
 
-	ctx = rpc_ctx_new(request, method, req.name);
+	/* DESIGN 13: a call refused before anything was opened wrote nothing;
+	 * a dry run answers a result, never such an error. */
+	ctx = rpc_ctx_new_prefixed(request, method, req.name,
+				   req.dry_run ? "" : DNV_START_UNWRITTEN);
 	if (ctx == NULL) {
 		goto out;
 	}
@@ -883,16 +1006,28 @@ rpc_dnv_mirror_start(struct spdk_jsonrpc_request *request, const struct spdk_jso
 	sr->lease_ms = req.lease_ms;
 	sr->deadline_ms = req.deadline_ms;
 	sr->rate_mib_s = req.rate_mib_s;
-	/* DESIGN 7.4: the reply of a forced start says it may lose writes */
-	ctx->want_warning = req.force;
+	if (req.uuid != NULL) {
+		sr->has_uuid = true;
+		spdk_uuid_copy(&sr->uuid, &uuid);
+	}
+	sr->min_term = req.min_term;
+	sr->dry_run = req.dry_run;
 
 	rpc_ctx_enter(ctx);
-	dnv_api_start(sr, rpc_then_status_cb, ctx);
+	if (req.dry_run) {
+		/* DESIGN 7.2, 13: decide only; nothing is opened for write. */
+		dnv_api_start_dry_run(sr, rpc_start_dry_cb, ctx);
+	} else {
+		/* DESIGN 7.4: the reply of a forced start says it may lose writes */
+		ctx->want_warning = req.force;
+		dnv_api_start(sr, rpc_then_status_cb, ctx);
+	}
 	rpc_ctx_leave(ctx);
 out:
 	free(req.name);
 	rpc_str_list_free(&req.legs);
 	free(req.lease_group);
+	free(req.uuid);
 }
 SPDK_RPC_REGISTER("dnv_mirror_start", rpc_dnv_mirror_start, SPDK_RPC_RUNTIME)
 
@@ -1653,9 +1788,11 @@ static const struct spdk_json_object_decoder rpc_read_superblock_decoders[] = {
 	{"bdev", offsetof(struct rpc_read_superblock, bdev), spdk_json_decode_string},
 };
 
-/* dnv_api_sb_cb: both slots decoded, or the error of the read. */
+/* dnv_api_sb_cb: both slots decoded (a slot whose read failed marked
+ * unread), or the error of the reads. */
 static void
-rpc_read_superblock_cb(void *cb_arg, int rc, const char *msg, const void *buf8k)
+rpc_read_superblock_cb(void *cb_arg, int rc, const char *msg, const void *buf8k,
+		       uint8_t unread_mask)
 {
 	struct rpc_ctx *ctx = cb_arg;
 	struct spdk_json_write_ctx *w;
@@ -1668,7 +1805,7 @@ rpc_read_superblock_cb(void *cb_arg, int rc, const char *msg, const void *buf8k)
 		return;
 	}
 	w = spdk_jsonrpc_begin_result(ctx->request);
-	dnv_sb_write_answer(w, ctx->name, buf8k);
+	dnv_sb_write_answer(w, ctx->name, buf8k, unread_mask);
 	spdk_jsonrpc_end_result(ctx->request, w);
 	rpc_ctx_mark_answered(ctx);
 	rpc_ctx_release(ctx);

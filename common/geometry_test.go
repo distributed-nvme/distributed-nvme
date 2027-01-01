@@ -1,7 +1,9 @@
 package common
 
 import (
+	"math"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -428,6 +430,71 @@ func TestSliceSizesRefusals(t *testing.T) {
 		geoPage); err == nil {
 		t.Error("zero initial data groups were accepted")
 	}
+	// A store above the clusters it counts: 255 data groups of 2^45 bytes
+	// are 255 × 2^25 clusters of 1 MiB, above the store's count before the
+	// metadata region is added; 255 data groups of 16843008 MiB are
+	// 4294967040 clusters, within it, and the metadata region takes the
+	// store above it.
+	for _, tc := range []struct {
+		dataSize  uint64
+		groupsFit bool
+	}{{1 << 45, false}, {16843008 * geoMiB, true}} {
+		groups := CheckStoreClusters(255*tc.dataSize, geoCS)
+		if (groups == nil) != tc.groupsFit {
+			t.Errorf("255 data groups of %d bytes alone: %v, want fit %v",
+				tc.dataSize, groups, tc.groupsFit)
+		}
+		z, err := NewSliceSizes(tc.dataSize, 255, 10, 1, geoCS, geoRS,
+			geoPage)
+		if err == nil {
+			t.Errorf("255 data groups of %d bytes were accepted: "+
+				"max_growable_size %d", tc.dataSize, z.MaxGrowableSize)
+		} else if !strings.Contains(err.Error(),
+			"store's limit of 4294967295") {
+			t.Errorf("255 data groups of %d bytes: %v does not name the "+
+				"store's limit", tc.dataSize, err)
+		}
+	}
+	// No product wraps for a shape that is accepted: 127 data groups of
+	// 8 MiB and the 8 MiB metadata region are 1024 clusters, which times a
+	// ratio of 2^54 is 2^64.
+	if z, err := NewSliceSizes(8*geoMiB, 127, 1<<54, 1, geoCS, geoRS,
+		geoPage); err == nil {
+		t.Errorf("a ratio of 2^54 over 1024 clusters was accepted: %d "+
+			"metadata pages wanted", z.MdPagesWanted)
+	}
+}
+
+// TestStoreClustersLimit: a store counts its clusters in 32 bits, so a
+// max_growable_size of 4294967295 clusters passes and one byte more, a
+// cluster more once rounded up, is refused with the limit in the text.
+func TestStoreClustersLimit(t *testing.T) {
+	if MaxStoreClusters != 4294967295 {
+		t.Fatalf("MaxStoreClusters = %d, want the store's 4294967295",
+			uint64(MaxStoreClusters))
+	}
+	for _, cluster := range []uint64{geoMiB, 64 * geoMiB} {
+		top := MaxStoreClusters * cluster
+		for _, size := range []uint64{cluster, top - 1, top} {
+			if err := CheckStoreClusters(size, cluster); err != nil {
+				t.Errorf("CheckStoreClusters(%d, %d): %v", size, cluster, err)
+			}
+		}
+		for _, size := range []uint64{top + 1, top + cluster} {
+			err := CheckStoreClusters(size, cluster)
+			if err == nil {
+				t.Errorf("CheckStoreClusters(%d, %d) accepted", size, cluster)
+				continue
+			}
+			if !strings.Contains(err.Error(), "store's limit of 4294967295") {
+				t.Errorf("CheckStoreClusters(%d, %d): %v does not name the "+
+					"limit", size, cluster, err)
+			}
+		}
+	}
+	if CheckStoreClusters(geoMiB, 0) == nil {
+		t.Error("a zero cluster size was accepted")
+	}
 }
 
 func TestMembersAndVolumes(t *testing.T) {
@@ -593,5 +660,79 @@ func TestMdGroupExtCnt(t *testing.T) {
 	}
 	if _, err := MdGroupExtCnt(8*geoMiB, 0, geoRS); err == nil {
 		t.Error("a zero extent was accepted")
+	}
+}
+
+// SliceDataNeed sums each thin device's share of a slice, rounded up to
+// whole clusters, and each snapshot volume's share once more, rounded alike;
+// it saturates; no slice or no cluster size needs nothing.
+func TestSliceDataNeed(t *testing.T) {
+	const mib = uint64(1) << 20
+	for _, c := range []struct {
+		name    string
+		sizes   []uint64
+		snaps   []uint64
+		slices  uint64
+		cluster uint64
+		want    uint64
+	}{
+		{"one volume, one slice", []uint64{64 * mib}, nil, 1, mib, 64 * mib},
+		{"two volumes over four slices", []uint64{64 * mib, 128 * mib}, nil,
+			4, mib, 16*mib + 32*mib},
+		{"a share rounded up to a cluster", []uint64{3 * mib}, nil, 2, mib,
+			2 * mib},
+		{"a share rounded up twice", []uint64{5}, nil, 2, 4, 4},
+		{"saturated", []uint64{math.MaxUint64, math.MaxUint64}, nil, 1, mib,
+			math.MaxUint64},
+		{"no volume", nil, nil, 1, mib, 0},
+		{"no slice", []uint64{64 * mib}, nil, 0, mib, 0},
+		{"no cluster size", []uint64{64 * mib}, nil, 1, 0, 0},
+		{"an origin and its snapshot over four slices",
+			[]uint64{64 * mib, 64 * mib}, []uint64{64 * mib}, 4, mib,
+			3 * 16 * mib},
+		{"a snapshot's share rounded up as a volume's",
+			[]uint64{3 * mib, 3 * mib}, []uint64{3 * mib}, 2, mib, 3 * 2 * mib},
+		{"a snapshot's share rounded up twice", []uint64{5, 5}, []uint64{5},
+			2, 4, 3 * 4},
+		{"saturated by a snapshot", []uint64{math.MaxUint64 / 2},
+			[]uint64{math.MaxUint64 / 2, math.MaxUint64 / 2}, 1, 1,
+			math.MaxUint64},
+		{"a snapshot of no slice", []uint64{64 * mib}, []uint64{64 * mib},
+			0, mib, 0},
+		{"a snapshot of no cluster size", []uint64{64 * mib},
+			[]uint64{64 * mib}, 1, 0, 0},
+	} {
+		got := SliceDataNeed(c.sizes, c.snaps, c.slices, c.cluster)
+		if got != c.want {
+			t.Errorf("%s: %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// GrowUncounted holds while the store's data space is no more than the
+// groups but the newest; under two groups it never holds.
+func TestGrowUncounted(t *testing.T) {
+	const mib = uint64(1) << 20
+	for _, c := range []struct {
+		name  string
+		sizes []uint64
+		store uint64
+		want  bool
+	}{
+		{"no group", nil, 0, false},
+		{"one group, empty store", []uint64{64 * mib}, 0, false},
+		{"two groups, the store spans one", []uint64{64 * mib, 64 * mib},
+			64 * mib, true},
+		{"two groups, the store a little less", []uint64{64 * mib, 64 * mib},
+			63 * mib, true},
+		{"two groups, the store spans both", []uint64{64 * mib, 64 * mib},
+			128 * mib, false},
+		{"three groups, the store spans two and more", []uint64{mib, mib, mib},
+			2*mib + 1, false},
+		{"saturated sum", []uint64{math.MaxUint64, 1, 1}, math.MaxUint64, true},
+	} {
+		if got := GrowUncounted(c.sizes, c.store); got != c.want {
+			t.Errorf("%s: %t, want %t", c.name, got, c.want)
+		}
 	}
 }

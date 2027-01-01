@@ -319,9 +319,13 @@ func cwGatesActive(t *testing.T, info *pb.CntlrInfo) {
 const cwSrcPort = "4440"
 
 // cwCloneReq is the pool's creation with its volume a clone of the source
-// pool's transfer (clonesReq), confirmed at term 1.
-func cwCloneReq() *pb.SyncupCntlrRequest {
-	return fenceAll(clonesReq(1, cwSrcPort))
+// pool's transfer (clonesReq), confirmed at term 1; parented is the clone
+// record's flag (the worker sets it once a reply shows the clone's lvols
+// esnap clones).
+func cwCloneReq(parented bool) *pb.SyncupCntlrRequest {
+	req := clonesReq(1, cwSrcPort)
+	req.CloneList[0].Parented = parented
+	return fenceAll(req)
 }
 
 // cwHydrated waits until the clone's hydrator on h's agent found nothing
@@ -358,11 +362,14 @@ func cwAgainOnLeftover(w *cwWorld, h *harness, req *pb.SyncupCntlrRequest) {
 
 // cwClone is the worker's bring-up of the clone: the pool's creation, its
 // lease wait, the hydration, and the syncup whose converge detaches the
-// clone once the verdict says it is hydrated.
+// clone once the verdict says it is hydrated. The worker's record of the
+// clone carries parented from the hydration on (w.phase 1): the build's
+// reply showed the clone's lvols esnap clones, and the detach needs it.
 func cwClone(w *cwWorld, h *harness) {
-	cwBuild(w, h, cwCloneReq())
+	cwBuild(w, h, cwCloneReq(w.phase > 0))
 	if cwHydrated(h) {
-		cwSyncupCntlr(h, cwCloneReq())
+		w.phase = 1
+		cwSyncupCntlr(h, cwCloneReq(true))
 	}
 }
 
@@ -541,10 +548,10 @@ var cwScenarios = []cwScenario{
 			// A clone source a restarted agent finds detached is an
 			// orphan of this process: its removal waits the sweep's
 			// grace, and the worker sends again on the leftover.
-			cwAgainOnLeftover(w, w.cn.h, cwCloneReq())
+			cwAgainOnLeftover(w, w.cn.h, cwCloneReq(true))
 		},
 		check: func(t *testing.T, w *cwWorld) {
-			info := cwConverged(t, w.cn, cwCloneReq())
+			info := cwConverged(t, w.cn, cwCloneReq(true))
 			if ci := info.GetCloneIdToCloneInfo()[clonesClone]; !ci.GetDetached() {
 				t.Errorf("clone %v", ci)
 			}
@@ -666,6 +673,11 @@ func cwWalk(t *testing.T, sc cwScenario, method string, nth int,
 	}
 	w.cn.reap()
 	ref.Remove()
+	// The held call, and any call the process sent with it, goes on in
+	// dnv_tgt after the process ended: the next process starts once
+	// dnv_tgt is done with them, as a restart that finds their effects,
+	// not one that races them.
+	cwIdle(t, w.cn.fake)
 	if applied {
 		// An applied call left unanswered is no refusal of the walk.
 		seq = -1
@@ -677,6 +689,19 @@ func cwWalk(t *testing.T, sc cwScenario, method string, nth int,
 	if t.Failed() {
 		t.Logf("calls that change something: %s", strings.Join(
 			tgtfake.Methods(w.cn.fake.Mutations()), " "))
+	}
+}
+
+// cwIdle waits until the fake has no client and is done with every call
+// it received (tgtfake.Fake.Idle).
+func cwIdle(t *testing.T, f *tgtfake.Fake) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for !f.Idle() {
+		if time.Now().After(deadline) {
+			t.Fatal("dnv_tgt never ended the calls of the ended process")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

@@ -42,8 +42,10 @@ func (g *gatherer) node(ctx context.Context, etcDir string) {
 // tgtReads are the reads the gather dumps of each dnv_tgt, in order, each a
 // method that takes no params; tgtDumps adds framework_get_config for each
 // subsystem after framework_get_subsystems, and
-// nvmf_subsystem_get_controllers for each subsystem after
-// nvmf_get_subsystems.
+// nvmf_subsystem_get_controllers and nvmf_subsystem_get_listeners (the
+// listeners, with their ANA states for a subsystem that reports ANA: a
+// controller node's host-facing and transfer subsystems) for each
+// subsystem after nvmf_get_subsystems.
 var tgtReads = []string{
 	tgt.MethodDnvTgtGetInfo,
 	tgt.MethodFrameworkGetSubsystems,
@@ -135,6 +137,7 @@ func (g *gatherer) tgtDumps(ctx context.Context, sock string,
 				nqns = append(nqns, s.Nqn)
 			}
 			named(tgt.MethodNvmfSubsystemGetControllers, "nqn", nqns)
+			named(tgt.MethodNvmfSubsystemGetListeners, "nqn", nqns)
 		}
 	}
 }

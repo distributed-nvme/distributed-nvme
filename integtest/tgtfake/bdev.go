@@ -2,6 +2,7 @@ package tgtfake
 
 import (
 	"encoding/json"
+	"maps"
 	"slices"
 	"syscall"
 	"time"
@@ -15,18 +16,45 @@ type ioOp int
 const (
 	ioRead ioOp = iota
 	ioWrite
+	// ioZero is a Write Zeroes: a write to every bdev but an error bdev,
+	// which hands it on unfailed to a base that has Write Zeroes of its
+	// own (SPDK's error bdev injects into reads, writes, unmaps and
+	// flushes only), and fails it as a write over a base whose zeros the
+	// bdev layer writes (zeroesByWrites).
+	ioZero
 )
 
-// IoStat are a bdev's IO counters, as bdev_get_iostat reports them.
+// IoStat are a bdev's IO counters, as bdev_get_iostat reports them: the
+// byte and operation counts, the latencies in ticks (tickRate per second)
+// with each kind's largest and smallest, the smallest 0 while no IO of the
+// kind ran, and the failed IOs by SPDK's status name.
 type IoStat struct {
-	BytesRead     uint64
-	NumReadOps    uint64
-	BytesWritten  uint64
-	NumWriteOps   uint64
-	BytesUnmapped uint64
-	NumUnmapOps   uint64
+	BytesRead            uint64
+	NumReadOps           uint64
+	BytesWritten         uint64
+	NumWriteOps          uint64
+	BytesUnmapped        uint64
+	NumUnmapOps          uint64
+	BytesCopied          uint64
+	NumCopyOps           uint64
+	ReadLatencyTicks     uint64
+	MaxReadLatencyTicks  uint64
+	MinReadLatencyTicks  uint64
+	WriteLatencyTicks    uint64
+	MaxWriteLatencyTicks uint64
+	MinWriteLatencyTicks uint64
+	UnmapLatencyTicks    uint64
+	MaxUnmapLatencyTicks uint64
+	MinUnmapLatencyTicks uint64
+	CopyLatencyTicks     uint64
+	MaxCopyLatencyTicks  uint64
+	MinCopyLatencyTicks  uint64
+	IoError              map[string]uint32
 }
 
+// add adds d's IO to the counters: the counts and the latencies summed, a
+// maximum taking the larger value and a minimum the smaller one that is
+// not 0, the failed IOs summed by status.
 func (s *IoStat) add(d IoStat) {
 	s.BytesRead += d.BytesRead
 	s.NumReadOps += d.NumReadOps
@@ -34,6 +62,57 @@ func (s *IoStat) add(d IoStat) {
 	s.NumWriteOps += d.NumWriteOps
 	s.BytesUnmapped += d.BytesUnmapped
 	s.NumUnmapOps += d.NumUnmapOps
+	s.BytesCopied += d.BytesCopied
+	s.NumCopyOps += d.NumCopyOps
+	s.ReadLatencyTicks += d.ReadLatencyTicks
+	s.WriteLatencyTicks += d.WriteLatencyTicks
+	s.UnmapLatencyTicks += d.UnmapLatencyTicks
+	s.CopyLatencyTicks += d.CopyLatencyTicks
+	s.MaxReadLatencyTicks = max(s.MaxReadLatencyTicks, d.MaxReadLatencyTicks)
+	s.MaxWriteLatencyTicks = max(s.MaxWriteLatencyTicks, d.MaxWriteLatencyTicks)
+	s.MaxUnmapLatencyTicks = max(s.MaxUnmapLatencyTicks, d.MaxUnmapLatencyTicks)
+	s.MaxCopyLatencyTicks = max(s.MaxCopyLatencyTicks, d.MaxCopyLatencyTicks)
+	s.MinReadLatencyTicks = minRan(s.MinReadLatencyTicks, d.MinReadLatencyTicks)
+	s.MinWriteLatencyTicks = minRan(s.MinWriteLatencyTicks, d.MinWriteLatencyTicks)
+	s.MinUnmapLatencyTicks = minRan(s.MinUnmapLatencyTicks, d.MinUnmapLatencyTicks)
+	s.MinCopyLatencyTicks = minRan(s.MinCopyLatencyTicks, d.MinCopyLatencyTicks)
+	for status, n := range d.IoError {
+		if n == 0 {
+			continue
+		}
+		if s.IoError == nil {
+			s.IoError = map[string]uint32{}
+		}
+		s.IoError[status] += n
+	}
+}
+
+// minRan is the smaller of two minimum latencies, 0 standing for none ran.
+func minRan(a, b uint64) uint64 {
+	switch {
+	case a == 0:
+		return b
+	case b == 0:
+		return a
+	}
+	return min(a, b)
+}
+
+// reset clears the counters as bdev_get_iostat's reset_mode does after the
+// read (spdk_bdev_reset_io_stat): "error" the failed IOs; "maxmin" each
+// maximum and minimum; "all" both and every count and latency sum.
+func (s *IoStat) reset(mode string) {
+	switch mode {
+	case "all":
+		*s = IoStat{}
+	case "error":
+		s.IoError = nil
+	case "maxmin":
+		s.MaxReadLatencyTicks, s.MinReadLatencyTicks = 0, 0
+		s.MaxWriteLatencyTicks, s.MinWriteLatencyTicks = 0, 0
+		s.MaxUnmapLatencyTicks, s.MinUnmapLatencyTicks = 0, 0
+		s.MaxCopyLatencyTicks, s.MinCopyLatencyTicks = 0, 0
+	}
 }
 
 // The claim types of SPDK's bdev layer, as bdev_get_bdevs names them.
@@ -68,6 +147,13 @@ type bdev struct {
 	writeCache bool
 	// ioTypes is supported_io_types; nil: defaultIoTypes.
 	ioTypes map[string]bool
+	// zeroesByWrites says the bdev has no Write Zeroes of its own, so that
+	// SPDK's bdev layer makes a Write Zeroes sent to it of writes of its
+	// zero buffer (supported_io_types still lists write_zeroes, as
+	// spdk_bdev_io_type_supported counts that): an aio bdev made without
+	// fallocate (bdev_aio_io_type_supported), and an error bdev over such a
+	// bdev, whose types are its base's own (bdev_part_io_type_supported).
+	zeroesByWrites bool
 	// info is driver_specific's content, an object keyed by the module
 	// (nil: an empty object); it runs under the lock at each listing.
 	info func() any
@@ -88,9 +174,15 @@ type bdev struct {
 	claimType string
 	claimMod  string
 	claimName string
-	descs     []*desc
-	stat      IoStat
-	removing  bool
+	// claimKey is the key of a read_many_write_shared claim, 0 for any
+	// other claim or none.
+	claimKey uint64
+	descs    []*desc
+	stat     IoStat
+	removing bool
+	// readFails are the reads of the bdev's data still to fail
+	// (FailBdevReads).
+	readFails int
 }
 
 // desc is an open descriptor of a bdev: an opener, possibly its claimer.
@@ -131,16 +223,13 @@ func (f *Fake) bdevList() []*bdev {
 // lookupBdev is the bdev named or aliased name, as spdk_bdev_get_by_name
 // finds it: names compare exactly, so a UUID is found in lower case only,
 // as the bdev's name or its UUID alias. It answers nil when there is none.
+// It reads the index of every registered bdev's names (state.bdevNames),
+// a bdev being removed among them: no two bdevs share a name or an alias.
 func (f *Fake) lookupBdev(name string) *bdev {
 	if name == "" {
 		return nil
 	}
-	for _, b := range f.st.bdevs {
-		if b.name == name || slices.Contains(b.aliases, name) {
-			return b
-		}
-	}
-	return nil
+	return f.st.bdevNames[name]
 }
 
 // nameTaken says whether a bdev holds name as its name or an alias.
@@ -170,6 +259,9 @@ func (f *Fake) registerBdev(b *bdev) error {
 	}
 	b.aliases = aliases
 	f.st.bdevs = append(f.st.bdevs, b)
+	for n := range seen {
+		f.st.bdevNames[n] = b
+	}
 	return nil
 }
 
@@ -179,7 +271,23 @@ func (f *Fake) addAlias(b *bdev, alias string) error {
 		return errno(syscall.EEXIST)
 	}
 	b.aliases = append(b.aliases, alias)
+	f.st.bdevNames[alias] = b
 	return nil
+}
+
+// dropBdev takes b out of the registered bdevs, its name and aliases out
+// of the index; a bdev not registered changes nothing.
+func (f *Fake) dropBdev(b *bdev) {
+	i := slices.Index(f.st.bdevs, b)
+	if i < 0 {
+		return
+	}
+	f.st.bdevs = append(f.st.bdevs[:i:i], f.st.bdevs[i+1:]...)
+	for _, n := range append([]string{b.name}, b.aliases...) {
+		if f.st.bdevNames[n] == b {
+			delete(f.st.bdevNames, n)
+		}
+	}
 }
 
 // openBdev opens a descriptor of the bdev name for module: -ENODEV when there
@@ -199,9 +307,10 @@ func (f *Fake) openBdev(name string, write bool, module string, onRemove func(f 
 
 // claim makes d's module the claimer of its bdev with claim typ, named
 // name, as SPDK's claims do: -EPERM when another claim holds it (claims of
-// the same many-reader type share it), when d claimed already, or, for
+// read_many_write_none share it), when d claimed already, or, for
 // read_many_write_one, while another descriptor is open for writing;
-// -EINVAL for read_many_write_none on a write descriptor.
+// -EINVAL for read_many_write_none on a write descriptor. A
+// read_many_write_shared claim is claimShared's.
 func (d *desc) claim(typ, name string) error {
 	b := d.b
 	if d.claimed {
@@ -212,11 +321,11 @@ func (d *desc) claim(typ, name string) error {
 		if b.claimType != "" {
 			return errno(syscall.EPERM)
 		}
-	case claimReadManyWriteNone, claimReadManyWriteShared:
+	case claimReadManyWriteNone:
 		if b.claimType != "" && b.claimType != typ {
 			return errno(syscall.EPERM)
 		}
-		if typ == claimReadManyWriteNone && d.write {
+		if d.write {
 			return errno(syscall.EINVAL)
 		}
 	default:
@@ -234,6 +343,35 @@ func (d *desc) claim(typ, name string) error {
 	}
 	d.claimed = true
 	b.claimType, b.claimMod, b.claimName = typ, d.module, name
+	return nil
+}
+
+// claimShared makes d one of the claimers of its bdev's read_many_write_shared
+// claim of key, named name, as spdk_bdev_module_claim_bdev_desc does, in its
+// order: -EPERM when the bdev holds a claim of another type or d claimed
+// already; -EINVAL for key 0; -EPERM, on an unclaimed bdev, while another
+// descriptor is open for writing, and, on a claimed one, for another key.
+// The claim makes d a writer: a later writer opens read-only and claims.
+func (d *desc) claimShared(key uint64, name string) error {
+	b := d.b
+	switch {
+	case b.claimType != "" && b.claimType != claimReadManyWriteShared, d.claimed:
+		return errno(syscall.EPERM)
+	case key == 0:
+		return errno(syscall.EINVAL)
+	case b.claimType == "":
+		for _, o := range b.descs {
+			if o != d && o.write {
+				return errno(syscall.EPERM)
+			}
+		}
+	case key != b.claimKey:
+		return errno(syscall.EPERM)
+	}
+	d.claimed, d.write = true, true
+	if b.claimType == "" {
+		b.claimType, b.claimMod, b.claimName, b.claimKey = claimReadManyWriteShared, d.module, name, key
+	}
 	return nil
 }
 
@@ -258,7 +396,7 @@ func (d *desc) close() {
 				return
 			}
 		}
-		b.claimType, b.claimMod, b.claimName = "", "", ""
+		b.claimType, b.claimMod, b.claimName, b.claimKey = "", "", "", 0
 	}
 }
 
@@ -281,12 +419,7 @@ func (f *Fake) unregisterBdev(b *bdev) {
 	if b.destruct != nil {
 		b.destruct(f)
 	}
-	for i, o := range f.st.bdevs {
-		if o == b {
-			f.st.bdevs = append(f.st.bdevs[:i:i], f.st.bdevs[i+1:]...)
-			break
-		}
-	}
+	f.dropBdev(b)
 }
 
 // unregisterBdevByName unregisters the bdev name of module, as
@@ -317,13 +450,9 @@ func (f *Fake) teardownBdevs() {
 			pick = f.st.bdevs[len(f.st.bdevs)-1]
 		}
 		f.unregisterBdev(pick)
-		for i, o := range f.st.bdevs {
-			if o == pick {
-				// Being removed already, by a hook up the stack.
-				f.st.bdevs = append(f.st.bdevs[:i:i], f.st.bdevs[i+1:]...)
-				break
-			}
-		}
+		// A bdev a hook up the stack was removing already is left
+		// registered by unregisterBdev.
+		f.dropBdev(pick)
 	}
 }
 
@@ -335,6 +464,10 @@ func (f *Fake) mediumOf(name string, op ioOp) (*Medium, error) {
 	b := f.lookupBdev(name)
 	if b == nil || b.removing {
 		return nil, errno(syscall.ENODEV)
+	}
+	if op == ioRead && b.readFails > 0 {
+		b.readFails--
+		return nil, errno(syscall.EIO)
 	}
 	for range 64 {
 		switch {
@@ -352,10 +485,69 @@ func (f *Fake) mediumOf(name string, op ioOp) (*Medium, error) {
 	return nil, errno(syscall.ELOOP)
 }
 
+// FailBdevReads makes the next n reads of bdev name's data fail with an IO
+// error, as reads armed on an error bdev fail, on any bdev of the instance
+// (a leg's NVMe bdev too): a superblock read of a mirror leg reads each slot
+// with one read, so n 1 fails slot A alone.
+func (f *Fake) FailBdevReads(name string, n int) error {
+	return f.lever("FailBdevReads", true, func() error {
+		b := f.lookupBdev(name)
+		if b == nil || b.removing {
+			return errnof(syscall.ENODEV, "no bdev named %s", name)
+		}
+		b.readFails = n
+		return nil
+	})
+}
+
 // countIO adds s to the counters of bdev name, if it exists.
 func (f *Fake) countIO(name string, s IoStat) {
 	if b := f.lookupBdev(name); b != nil {
 		b.stat.add(s)
+	}
+}
+
+// readStack is the bdevs of this instance a read of b's data passes, b
+// first: each vbdev's base (under) and a member view's source, down to the
+// bdev that holds the data or reads it elsewhere (a disk, a namespace, a
+// mirror). SPDK's bdev layer counts the read on each of them.
+func (f *Fake) readStack(b *bdev) []*bdev {
+	var out []*bdev
+	for range 64 {
+		if b == nil || b.removing {
+			break
+		}
+		out = append(out, b)
+		next := b.under
+		if v := f.stripes().byName[b.name]; next == "" && v != nil && v.b == b &&
+			v.kind == stripeKindView && len(v.members) > 0 {
+			next = v.members[0].bdev
+		}
+		if next == "" {
+			break
+		}
+		b = f.lookupBdev(next)
+	}
+	return out
+}
+
+// readLatency is how long a read through stack takes: the sum of the
+// average read latencies of the delay bdevs in it.
+func (f *Fake) readLatency(stack []*bdev) time.Duration {
+	var us uint64
+	for _, b := range stack {
+		if dl := f.delayBdevs().assoc[b.name]; b.module == modDelay && dl != nil && dl.b == b {
+			us += dl.latency["avg_read"]
+		}
+	}
+	return time.Duration(us) * time.Microsecond
+}
+
+// countReads counts n completed reads of size bytes each on every bdev of
+// stack.
+func countReads(stack []*bdev, n, size uint64) {
+	for _, b := range stack {
+		b.stat.add(IoStat{NumReadOps: n, BytesRead: n * size})
 	}
 }
 
@@ -422,6 +614,9 @@ type iostatInfo struct {
 	CopyLatencyTicks     uint64 `json:"copy_latency_ticks"`
 	MaxCopyLatencyTicks  uint64 `json:"max_copy_latency_ticks"`
 	MinCopyLatencyTicks  uint64 `json:"min_copy_latency_ticks"`
+	// IoError is written as an empty object when no IO failed, as SPDK
+	// writes the device's counters.
+	IoError map[string]uint32 `json:"io_error"`
 }
 
 // tickRate is the fake's tick rate: ticks are nanoseconds since New.
@@ -453,6 +648,9 @@ func init() {
 	})
 	registerModule(modPassthru, func(*Fake) any {
 		return &passthruModule{names: map[string]*passthruBdev{}}
+	})
+	registerModule(modProbe, func(*Fake) any {
+		return &probeModule{reads: map[*bdev]probeRead{}}
 	})
 }
 
@@ -533,12 +731,20 @@ func bdevGetIostat(f *Fake, params json.RawMessage) (any, error) {
 	out := []iostatInfo{}
 	for _, b := range bs {
 		s := b.stat
+		errs := map[string]uint32{}
+		maps.Copy(errs, s.IoError)
 		out = append(out, iostatInfo{Name: b.name, BytesRead: s.BytesRead, NumReadOps: s.NumReadOps,
 			BytesWritten: s.BytesWritten, NumWriteOps: s.NumWriteOps,
-			BytesUnmapped: s.BytesUnmapped, NumUnmapOps: s.NumUnmapOps})
-		if p.ResetMode == "all" {
-			b.stat = IoStat{}
-		}
+			BytesUnmapped: s.BytesUnmapped, NumUnmapOps: s.NumUnmapOps,
+			BytesCopied: s.BytesCopied, NumCopyOps: s.NumCopyOps,
+			ReadLatencyTicks: s.ReadLatencyTicks, MaxReadLatencyTicks: s.MaxReadLatencyTicks,
+			MinReadLatencyTicks: s.MinReadLatencyTicks, WriteLatencyTicks: s.WriteLatencyTicks,
+			MaxWriteLatencyTicks: s.MaxWriteLatencyTicks, MinWriteLatencyTicks: s.MinWriteLatencyTicks,
+			UnmapLatencyTicks: s.UnmapLatencyTicks, MaxUnmapLatencyTicks: s.MaxUnmapLatencyTicks,
+			MinUnmapLatencyTicks: s.MinUnmapLatencyTicks, CopyLatencyTicks: s.CopyLatencyTicks,
+			MaxCopyLatencyTicks: s.MaxCopyLatencyTicks, MinCopyLatencyTicks: s.MinCopyLatencyTicks,
+			IoError: errs})
+		b.stat.reset(p.ResetMode)
 	}
 	return map[string]any{
 		"tick_rate": tickRate,
@@ -587,9 +793,10 @@ func bdevAioCreate(f *Fake, params json.RawMessage) (any, error) {
 	}
 	path, readonly := p.Filename, p.Readonly
 	b := &bdev{name: p.Name, uuid: p.UUID, productName: "AIO disk", module: modAio,
-		blockSize: bs, numBlocks: disk.Size / uint64(bs), writeCache: true}
+		blockSize: bs, numBlocks: disk.Size / uint64(bs), writeCache: true,
+		zeroesByWrites: !p.Fallocate}
 	b.backing = func(f *Fake, op ioOp) (*Medium, error) {
-		if f.media.File(path) != disk || readonly && op == ioWrite {
+		if f.media.File(path) != disk || readonly && op != ioRead || op == ioRead && disk.readsFail() {
 			return nil, errno(syscall.EIO)
 		}
 		return disk.medium, nil
@@ -908,13 +1115,22 @@ func (f *Fake) makeErrorDisk(base, uuid string) error {
 	baseB := d.b
 	e.d = d
 	e.b = &bdev{name: tgt.ErrorBdevPrefix + base, uuid: uuid, productName: "Error Injection Disk",
-		module: modError, blockSize: baseB.blockSize, numBlocks: baseB.numBlocks, writeCache: baseB.writeCache}
+		module: modError, blockSize: baseB.blockSize, numBlocks: baseB.numBlocks, writeCache: baseB.writeCache,
+		zeroesByWrites: baseB.zeroesByWrites}
 	e.b.info = func() any {
 		return map[string]any{"error_disk": map[string]any{"base_bdev": baseB.name}}
 	}
 	e.b.backing = func(f *Fake, op ioOp) (*Medium, error) {
 		t := "read"
-		if op == ioWrite {
+		switch {
+		case op == ioZero && !e.b.zeroesByWrites:
+			// A Write Zeroes goes on to a base that has it, never failed
+			// (vbdev_error_get_error_type).
+			return f.mediumOf(baseB.name, op)
+		case op == ioZero:
+			// The bdev layer writes the zeros through the error bdev.
+			t, op = "write", ioWrite
+		case op == ioWrite:
 			t = "write"
 		}
 		if in := e.inject[t]; in != nil && in.num > 0 && in.errorType != "nomem" {
@@ -1207,4 +1423,110 @@ func bdevPassthruDelete(f *Fake, params json.RawMessage) (any, error) {
 	}
 	delete(f.passthruBdevs().names, p.Name)
 	return true, nil
+}
+
+// The probe of a bdev, dnv_tgt's own read of one block
+// (dataplane/app/dnv_tgt/dnv_tgt_probe.c), served by both builds.
+const (
+	// modProbe is the name of the probe's state of an instance.
+	modProbe = "dnv_tgt_probe"
+	// The probe's timeout_ms: its default and its range.
+	probeDefaultMs = 2000
+	probeMaxMs     = 60000
+)
+
+// probeModule is the probe's state of an instance: the read of each bdev
+// that a probe began and that has not ended, at most one per bdev, as the
+// handler keeps one read in flight for each bdev. The instance's end drops
+// it, with the waits of its calls.
+type probeModule struct {
+	reads map[*bdev]probeRead
+}
+
+// probeRead is a probe's read of a bdev: when it began and when it ends.
+type probeRead struct {
+	start, end time.Time
+}
+
+func (f *Fake) probes() *probeModule { return moduleState[*probeModule](f, modProbe) }
+
+// probeResult is dnv_tgt_probe_bdev's answer: the read ended in success,
+// and spdk_bdev_has_write_cache of the bdev.
+type probeResult struct {
+	Ok         bool `json:"ok"`
+	WriteCache bool `json:"write_cache"`
+}
+
+// dnvTgtProbeBdev reads one block of a bdev (by name or alias) and answers
+// probeResult, or the errors of the C handler: -32602 for params that do
+// not decode; -EINVAL for a timeout_ms outside 1 to 60000 or a block beyond
+// the end; -ENODEV for no such bdev; -EIO when the read fails (mediumOf: a
+// gone file or drive, FailReads, an error bdev's injected read failure,
+// FailBdevReads); -ETIMEDOUT when it does not end within timeout_ms. A read
+// takes the sum of the average read latencies of the delay bdevs it passes
+// (readLatency); while one is in flight a call of the same bdev answers at
+// once, with no read: -ETIMEDOUT when that read is at least the call's
+// timeout_ms old, -EBUSY when it is younger. A read that ends in success
+// counts on each bdev it passes.
+func dnvTgtProbeBdev(f *Fake, params json.RawMessage) (any, error) {
+	var p struct {
+		Name         string  `json:"name"`
+		OffsetBlocks uint64  `json:"offset_blocks"`
+		TimeoutMs    *uint32 `json:"timeout_ms"`
+	}
+	if !decodeParams(params, &p, "name") {
+		return nil, errInvalidParams
+	}
+	timeoutMs := uint32(probeDefaultMs)
+	if p.TimeoutMs != nil {
+		timeoutMs = *p.TimeoutMs
+	}
+	if timeoutMs < 1 || timeoutMs > probeMaxMs {
+		return nil, errnof(syscall.EINVAL, "timeout_ms must be 1 to %d", probeMaxMs)
+	}
+	b := f.lookupBdev(p.Name)
+	if b == nil || b.removing {
+		return nil, errnof(syscall.ENODEV, "no bdev named %s", p.Name)
+	}
+	if p.OffsetBlocks >= b.numBlocks {
+		return nil, errnof(syscall.EINVAL, "block %d is beyond the end of %s (%d blocks)",
+			p.OffsetBlocks, p.Name, b.numBlocks)
+	}
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+	now := time.Now()
+	m := f.probes()
+	if r, ok := m.reads[b]; ok && now.Before(r.end) {
+		if age := now.Sub(r.start); age >= timeout {
+			return nil, errnof(syscall.ETIMEDOUT, "a probe read of %s begun %d ms ago has not ended",
+				p.Name, age.Milliseconds())
+		}
+		return nil, errnof(syscall.EBUSY, "a probe read of %s is in flight", p.Name)
+	}
+	writeCache := b.writeCache
+	stack := f.readStack(b)
+	read := func(f *Fake) (any, error) {
+		if _, err := f.mediumOf(b.name, ioRead); err != nil {
+			return nil, errnof(syscall.EIO, "the read of block %d of %s failed: nvme status sct %d sc %d, "+
+				"aio result %d", p.OffsetBlocks, p.Name, 0, 6, -int(syscall.EIO))
+		}
+		countReads(stack, 1, uint64(b.blockSize))
+		return probeResult{Ok: true, WriteCache: writeCache}, nil
+	}
+	lat := f.readLatency(stack)
+	if lat == 0 {
+		return read(f)
+	}
+	m.reads[b] = probeRead{start: now, end: now.Add(lat)}
+	wait := min(lat, timeout)
+	return &await{cond: func(*Fake) bool { return !time.Now().Before(now.Add(wait)) },
+		done: func(f *Fake, _ bool) (any, error) {
+			if lat > timeout {
+				return nil, errnof(syscall.ETIMEDOUT, "the read of block %d of %s did not end within %d ms",
+					p.OffsetBlocks, p.Name, timeoutMs)
+			}
+			if r, ok := f.probes().reads[b]; ok && r.start.Equal(now) {
+				delete(f.probes().reads, b)
+			}
+			return read(f)
+		}}, nil
 }

@@ -522,15 +522,25 @@ func (s *Server) GetClusterCapacity(
 	if sliceCnt == 0 {
 		sliceCnt = common.DefaultSliceCntPerSp
 	}
+	// The most data groups of the pools asked about size the metadata group
+	// the largest first data group goes with; a zero takes the cluster's
+	// stored bdev_conf, what a pool create that names none inherits.
+	maxGroups := req.GetMaxDataGroups()
+	if maxGroups == 0 {
+		maxGroups = model.ResolveBdevConf(cc.GetBdevConf()).GetStoreConf().
+			GetMaxDataGroups()
+	}
 	reply.Space = model.ClusterSpaceOf(cc, dns, cns,
-		bucketSum(spGlobal.GetShardBucket()), legCnt, cntlrCnt, sliceCnt)
+		bucketSum(spGlobal.GetShardBucket()), legCnt, cntlrCnt, sliceCnt,
+		maxGroups)
 	return reply, nil
 }
 
 // validateCapacityShape refuses a GetClusterCapacity shape no
 // CreateStoragePool takes (architecture.md, Clusters): more legs a group
 // than the allocator places, a cntlr count above MaxCntlrCntPerSp, a slice
-// count above MaxSliceCntPerSp. A zero is the default and passes.
+// count above MaxSliceCntPerSp, a max_data_groups above MaxMaxDataGroups. A
+// zero is the default and passes.
 func validateCapacityShape(req *pb.GetClusterCapacityRequest) error {
 	if legs := req.GetLegCnt(); legs > common.MaxLegCntPerGrp {
 		return errInvalid("leg_cnt %d is outside [1, %d]",
@@ -543,6 +553,10 @@ func validateCapacityShape(req *pb.GetClusterCapacityRequest) error {
 	if slices := req.GetSliceCnt(); slices > common.MaxSliceCntPerSp {
 		return errInvalid("slice_cnt %d is outside [1, %d]",
 			slices, common.MaxSliceCntPerSp)
+	}
+	if groups := req.GetMaxDataGroups(); groups > common.MaxMaxDataGroups {
+		return errInvalid("max_data_groups %d is outside [%d, %d]", groups,
+			common.MinMaxDataGroups, common.MaxMaxDataGroups)
 	}
 	return nil
 }

@@ -173,7 +173,7 @@ func TestStripeViews(t *testing.T) {
 	}
 	// No one may write the source the views hold.
 	_, err = c.DnvGateCreate(ctx, tgt.DnvGateCreateParams{Name: "g", NumBlocks: 16, Base: "src"})
-	mtWant(t, "writer", err, -int(syscall.EPERM), "cannot open src for writing: Operation not permitted")
+	mtWant(t, "writer", err, -int(syscall.EPERM), "cannot claim src: Operation not permitted")
 	views, err := c.DnvStripeViewGet(ctx, "")
 	if err != nil || len(views) != 2 {
 		t.Fatalf("%+v %v", views, err)
@@ -252,5 +252,33 @@ func TestStripeMemberRemoved(t *testing.T) {
 	st, err := c.GetStripe(ctx, "st")
 	if err != nil || st.Members[1].State != concatClosed || st.Members[0].State != concatPresent || st.Unit != 4096 {
 		t.Fatalf("%+v %v", st, err)
+	}
+}
+
+// The test lever SetStripeDeleting changes the state the stripe lists and
+// nothing else.
+func TestStripeSetDeleting(t *testing.T) {
+	f, c := stFake(t)
+	ctx := context.Background()
+	if _, err := c.DnvStripeCreate(ctx, tgt.DnvStripeCreateParams{Name: "st", Members: []string{"s0", "s1"},
+		Unit: 4096}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.SetStripeDeleting("st", true); err != nil {
+		t.Fatal(err)
+	}
+	st, err := c.GetStripe(ctx, "st")
+	if err != nil || st.State != "deleting" || st.Operation == nil || *st.Operation != "delete" ||
+		len(st.Members) != 2 {
+		t.Fatalf("%+v %v", st, err)
+	}
+	if err := f.SetStripeDeleting("st", false); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = c.GetStripe(ctx, "st"); err != nil || st.State != "online" || st.Operation != nil {
+		t.Fatalf("%+v %v", st, err)
+	}
+	if err := f.SetStripeDeleting("none", true); err == nil {
+		t.Fatal("a lever on no stripe")
 	}
 }

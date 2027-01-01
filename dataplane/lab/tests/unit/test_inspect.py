@@ -8,8 +8,11 @@ import collections
 import hashlib
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
@@ -186,6 +189,28 @@ class Bsinspect(unittest.TestCase):
         bad['md0']['rc'] = 1
         self.assertEqual(len(li.bsinspect_problems(bad)), 2)
         self.assertEqual(li.bsinspect_problems({'tool': None, 'error': 'x'}), ['x'])
+
+    def test_crafted_super(self):
+        """The tree's bsinspect.py builds the block (pure Python); its own "super" reads it
+        back: the signature, a valid CRC, LVOLSTORE and the cluster size asked for."""
+        self.assertIsNotNone(li.bsinspect_path(), 'bsinspect.py is not in the tree')
+        for cs in (0, 1 << 20):
+            block = li.crafted_super(cs)
+            self.assertEqual(len(block), sz.BLOCK_SIZE)
+            with tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, 'img')
+                with open(path, 'wb') as f:
+                    f.write(block)
+                r = subprocess.run([sys.executable, li.bsinspect_path(), 'super', '--img', path],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   timeout=60)
+            kv = li.parse_kv(r.stdout)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((kv.get('signature'), kv.get('crc_ok'), kv.get('bstype'),
+                              kv.get('cluster_size')), ('SPDKBLOB', '1', 'LVOLSTORE', str(cs)))
+        with mock.patch.object(li, 'bsinspect_path', return_value=None):
+            with self.assertRaises(RuntimeError):
+                li.crafted_super(0)
 
 
 class RpcLines(unittest.TestCase):

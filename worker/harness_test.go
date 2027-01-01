@@ -72,7 +72,8 @@ import (
 // The harness's timers: the worker suite's shape (dnv-worker.md, Integration
 // test plan, Topology), shortened. A check round every second, the shortest
 // interval a stored conf holds; a vote interval below a second, with a grace
-// window past twice it (CM3); and the four fixed timeouts at a second or two.
+// window past twice it (CM3); and the five fixed timeouts at a second to
+// three.
 const (
 	harnessVoteInterval = 500 * time.Millisecond
 	harnessGraceTime    = 1500 * time.Millisecond
@@ -89,13 +90,16 @@ const (
 	harnessPoll = 25 * time.Millisecond
 )
 
-// harnessTimeouts are the four fixed timeouts every harness worker runs with.
+// harnessTimeouts are the five fixed timeouts every harness worker runs with.
+// A planned handover's release wait is three times the demotion hold, so a
+// case can tell the two bounds apart.
 func harnessTimeouts() timeouts {
 	return timeouts{
-		syncup:       2 * time.Second,
-		push:         2 * time.Second,
-		demotionHold: time.Second,
-		etcdOp:       2 * time.Second,
+		syncup:          2 * time.Second,
+		push:            2 * time.Second,
+		demotionHold:    time.Second,
+		handoverRelease: 3 * time.Second,
+		etcdOp:          2 * time.Second,
 	}
 }
 

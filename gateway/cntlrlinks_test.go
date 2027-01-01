@@ -385,7 +385,8 @@ func TestReplaceAHealthyPrimaryByHand(t *testing.T) {
 
 	shard := conf.GetShardCode()
 	if err := model.HandOver(env.ctx, env.cli, env.cid, shard, spId,
-		sptSpName, oldId, standbyId, nil); err != nil {
+		sptSpName, oldId, standbyId, uint64(time.Now().Unix()),
+		nil); err != nil {
 		t.Fatalf("HandOver: %v", err)
 	}
 	for _, step := range [][2]pb.ReleasePhase{

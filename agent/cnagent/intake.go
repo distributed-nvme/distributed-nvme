@@ -347,7 +347,9 @@ func (s *CnAgentServer) noteConfirmations(st *cntlrState,
 // subsystems, their gates, and for a primary its leg controllers (the groups'
 // legs and the joining legs), mirrors, concats, stores, volume lvols
 // (aliases), stripes, and its clones' source controllers and member views, but
-// those of a clone st holds detached. st may be nil.
+// those of a clone st holds detached and of a clone whose volume the request
+// does not name (a clone latched for deletion whose volume went). st may be
+// nil.
 func (s *CnAgentServer) wantedNames(req *pb.SyncupCntlrRequest,
 	st *cntlrState) map[string]struct{} {
 	out := map[string]struct{}{}
@@ -409,7 +411,8 @@ func (s *CnAgentServer) wantedNames(req *pb.SyncupCntlrRequest,
 		}
 	}
 	for _, cl := range req.GetCloneList() {
-		if st != nil && cloneDetached(st, cl.GetCloneId()) {
+		if st != nil && cloneDetached(st, cl.GetCloneId()) ||
+			tdOf(req, cl.GetDstTdId()) == nil {
 			continue
 		}
 		td := cl.GetDstTdId()

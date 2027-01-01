@@ -105,17 +105,33 @@ func TestTransferHostsAcrossAFailoverOfTheDestination(t *testing.T) {
 		t.Fatalf("transfer hosts after the failover %q, want %q", got, want)
 	}
 
-	links, err := loadSpLinks(ctx, h.cli, c.cl.Id, load(dst.Ref.Name))
-	if err != nil {
-		t.Fatalf("loadSpLinks sp1: %v", err)
-	}
 	src := load(c.sp.Ref.Name)
 	var paths []*pb.NvmeTrConf
 	for _, cntlrId := range src.Conf.GetCntlrIdList() {
 		paths = append(paths, src.Cntlrs[cntlrId].GetNvmeTrConf())
 	}
-	if !trConfsEqual(links.srcCntlrs[stdSpId], paths) {
-		t.Fatalf("sp1's clone paths %v, want sp0's cntlrs %v",
-			links.srcCntlrs[stdSpId], paths)
+	wantPaths := func(what string) {
+		t.Helper()
+		links, err := loadSpLinks(ctx, h.cli, c.cl.Id, load(dst.Ref.Name))
+		if err != nil {
+			t.Fatalf("loadSpLinks sp1: %v", err)
+		}
+		if !trConfsEqual(links.srcCntlrs[stdSpId], paths) {
+			t.Fatalf("sp1's clone paths %s %v, want sp0's cntlrs %v", what,
+				links.srcCntlrs[stdSpId], paths)
+		}
 	}
+	wantPaths("")
+
+	// Latched, the clone keeps its paths and the transfer its hosts until
+	// the record goes (dnv-worker.md CLD14): the primary of sp1 detaches its
+	// volume from the source first.
+	if _, err := plant.SetCloneDeleting(ctx, h.cli, c.cl, dst.Ref,
+		spec.Name); err != nil {
+		t.Fatalf("SetCloneDeleting: %v", err)
+	}
+	if got := hostsOf(); !slices.Equal(got, want) {
+		t.Fatalf("transfer hosts after the latch %q, want %q", got, want)
+	}
+	wantPaths("after the latch")
 }
