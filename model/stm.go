@@ -127,9 +127,9 @@ func appendAddr(
 // sideAddrs walks the slices of the SP in Conf.slice_id_list order, the
 // repairs in Conf.repair_name_list order and the migrations in
 // Conf.migr_name_list order, and returns every distinct Side.addr_port —
-// both groups of a slice; the new legs of every repair and of every
-// migration, which live in their record until it is finished. The walk
-// keeps that order so that one load's node reads keep a fixed order.
+// every group of both group lists of a slice; the new legs of every repair
+// and of every migration, which live in their record until it is finished.
+// The walk keeps that order so that one load's node reads keep a fixed order.
 func sideAddrs(state *SpState) []string {
 	conf := state.Conf
 	var addrs []string

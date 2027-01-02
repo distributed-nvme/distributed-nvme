@@ -2348,7 +2348,7 @@ share names):
 |---|---|---|
 | DN disk | AIO bdev (a drive: `bdev_nvme` controller, bdev `...n1`) | `dnv-{c}-{dn}-dk` |
 | DN disk adapter (the disk option `blk4k`) | `dnv_blk4k` over the disk | `dnv-{c}-{dn}-da` |
-| DN disk format | lvol store | `dnv-{c}-{dn}` |
+| DN store | lvol store | `dnv-{c}-{dn}` |
 | side | thick lvol | `d4-{sp}-{side}` |
 | leg export | NVMe-oF subsystem, nsid 1 | `nqn.2024-01.io.dnv:5:{c}:{sp}:{leg}` |
 | cntlr host at a term | `bdev_nvme` host NQN | `nqn.2024-01.io.dnv:6:{c}:{sp}:{cntlr}:{term}` |

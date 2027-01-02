@@ -1,5 +1,5 @@
 // Command cnagentctl is a gRPC driver of one cn agent, for the cn agent's
-// checks on the lane and by hand, and the e2e suite's host-id helper. The
+// checks on the lane and by hand, and their host-id helper. The
 // agent serves plaintext gRPC without server reflection, so grpcurl cannot
 // drive it; this binary speaks the generated ControllerNodeAgent client
 // instead and prints every reply as protojson (proto field names) on stdout
@@ -20,8 +20,8 @@
 // The agent answers a check round and an info read from its latest
 // observation of the object (dnagent.md SH28), and only a round starts a read
 // of the node (dnagent.md SH29). The info reads here stay plain memory reads;
-// check-cn and check-cntlr --fresh, and wait-hydrated, send rounds until one
-// carries an observation read after the command began (fresh.go).
+// check-cn and check-cntlr --fresh, wait-hydrated and wait-cntlr send rounds
+// until one carries an observation read after the command began (fresh.go).
 package main
 
 import (
@@ -890,8 +890,8 @@ func cmdWaitHydrated(args []string) {
 }
 
 // cmdHostId prints the deterministic NVMe host id of a hostnqn. Every
-// `nvme connect` a suite issues by hand for an emulated host identity must
-// pass it: the kernel allows one hostnqn per hostid, and a machine that
+// `nvme connect` an agent smoke issues by hand for a host identity it plays
+// must pass it: the kernel allows one hostnqn per hostid, and a machine that
 // plays several identities would otherwise have them all collide on the
 // node-wide /etc/nvme/hostid (common.NvmeHostId).
 func cmdHostId(args []string) {

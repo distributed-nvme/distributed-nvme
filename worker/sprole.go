@@ -1,4 +1,4 @@
-// The sp role of dnv-worker.md (RW14-RW20, RW22).
+// The sp role of dnv-worker.md (RW14-RW20, RW22, RW24).
 //
 // The sp revision worker is not a per-object loop but a COORDINATOR: on every
 // desired change (an SpRev put: revision + sp_name) it loads the whole SP with
@@ -135,8 +135,8 @@ const (
 	msgSpDemotionClearFailed = "sp demotion clear failed"
 	// msgSpFenceRoundEnded is the end of RW24's fence round by its reports or
 	// its bound: every side the round waits for showed its fence confirmed
-	// at the round's term and host, or common.FenceRoundIntervals
-	// cntlr_intervals passed. One record per such end, with the wait it
+	// at the round's term and host, or common.FenceRoundIntervals times the
+	// cntlr_interval passed. One record per such end, with the wait it
 	// took, the count of sides that had not confirmed, and the count of
 	// sides it did not wait for because their latest check round got no
 	// answer.
@@ -626,10 +626,11 @@ type legRow struct {
 	resName string
 }
 
-// spReport is what an sp child hands back to its coordinator. One reply
-// produces at most one report, and the coordinator batches whatever arrived
-// within one drain of the channel (RW18: several sides reported within one
-// round MAY share one STM).
+// spReport is what an sp child hands back to its coordinator. A cntlr's reply
+// produces at most one report, a side's at most one each for its flip, for
+// its revision and fence and for its answer, and the coordinator batches
+// whatever arrived within one drain of the channel (RW18: several sides
+// reported within one round MAY share one STM).
 type spReport struct {
 	// provisioned names a side whose request carried provisioned == false and
 	// whose agent reports its lvol ready (RW18).
@@ -757,7 +758,7 @@ type spWorker struct {
 	moreUnreachedLogged    []uint64
 	moreUnreachedReplaced  []uint64
 	moreUnreachedReplacing bool
-	// react is the reaction half of the coordinator (AR1-AR16): the model
+	// react is the reaction half of the coordinator (AR1-AR18): the model
 	// surface of the automatic reactions, the little memo their log records
 	// need, and the records AR5 and AR7 decide by, of the last failover and the
 	// last replacement of a primary it applied (reaction.go).
@@ -843,7 +844,8 @@ func (w *spWorker) update(d desiredState) {
 
 // stop cancels the coordinator and joins it (RW11, SW5). Its children are
 // stopped in parallel on the way out, and joined with the stops its diff left
-// running, so a stop costs one in-flight call, not one per child.
+// running, so a stop costs one child's in-flight calls — a cntlr child's
+// Syncup* and then its push (cntlrStopper) — not those of every child in turn.
 func (w *spWorker) stop() {
 	w.cancel()
 	<-w.done
@@ -1645,9 +1647,10 @@ func (w *spWorker) buildCntlrPlans(
 			// CLD5: a LATCHED clone stays in every cntlr's clone_list, its
 			// `deleting` set, at every sp_level, for as long as the pool
 			// holds its destination (cloneInRequests): the primary detaches
-			// its volume from the source, and its sweep keeps the clone's
-			// objects and chunk files until the clone leaves the request
-			// (CLD14, CLD9). It is in no chunk-push plan: the primary's child
+			// its volume from the source and drops its views and its
+			// source controller, and its agent keeps the clone's chunk
+			// files until the clone leaves the request (CLD14, CLD9).
+			// It is in no chunk-push plan: the primary's child
 			// is handed the latched clone when the RW14 sides-first hold the
 			// latch's fan-out lands in releases the cntlrs, and no push of
 			// the clone is submitted from then on. Until then it drives the
@@ -1669,9 +1672,9 @@ func (w *spWorker) buildCntlrPlans(
 		}
 	}
 	// architecture.md, Repair: the worker carries every repair and every
-	// migration to every cntlr, the only component that talks to them; a
-	// cntlr finds a group's repair through Group.rep_name and a migration's
-	// group through its src_side_id.
+	// migration to every cntlr, the only component that carries desired state
+	// to them; a cntlr finds a group's repair through Group.rep_name and a
+	// migration's group through its src_side_id.
 	repairs := cntlrRepairs(state)
 	migrs := cntlrMigrations(state)
 	var term uint64
@@ -1925,7 +1928,7 @@ func (w *spWorker) holdCntlrs(plan *spPlan) {
 // awaitedSides is the set of sides RW14's barrier waits for, out of the side
 // plans of one fan-out: those whose record had no err_epoch in that fan-out's
 // load (HL2). A side already unhealthy is not waited for; the side of a
-// repair's or a migration's new leg is, since the primary connects it.
+// repair's or a migration's new leg is, since the primary attaches its leg.
 func awaitedSides(sides map[sideKey]*sidePlan) map[sideKey]bool {
 	out := make(map[sideKey]bool, len(sides))
 	for key, p := range sides {
@@ -2027,9 +2030,10 @@ func (h *cntlrHold) marksOf() map[uint64]uint64 {
 }
 
 // holdDemotion is RW22's demotion hold: every cntlr the fan-out demotes is
-// handed its standby plan at once, so that its agent moves its namespaces to
-// ANA inaccessible before any side fences it, and the side plans and the
-// other cntlr plans wait until each demoted cntlr reports its demotion
+// handed its standby plan at once, so that its agent sets its namespaces'
+// ANA groups inaccessible, or under a release in HOLD holds the hosts' IO at
+// its gates, before any side fences it, and the side plans and the other
+// cntlr plans wait until each demoted cntlr reports its demotion
 // applied, or the hold's bound passes (demotionBound): the demotion hold of
 // deps (common.DemotionHoldTimeout in production), or, when a demoted
 // cntlr's plan carries a release in HOLD, the handover's release wait of
@@ -2253,9 +2257,9 @@ func (w *spWorker) fencing() bool {
 // until every side the round waits for has reported its pool's fence
 // confirmed at the round's term and host, or its latest check round got no
 // answer (fenceUnsynced), or until the round's bound,
-// common.FenceRoundIntervals cntlr_intervals, for which it re-arms the hold's
-// timer. The round waits for every side of the fan-out, whatever its
-// err_epoch: a leg whose side does not confirm is not attached by the
+// common.FenceRoundIntervals times the cntlr_interval, for which it re-arms
+// the hold's timer. The round waits for every side of the fan-out, whatever
+// its err_epoch: a leg whose side does not confirm is not attached by the
 // promotion, so a side that answers is worth the wait.
 func (w *spWorker) startFence(sides map[sideKey]*sidePlan, fence *pb.Fence) {
 	held := w.held
@@ -2331,9 +2335,9 @@ func (w *spWorker) fenceUnanswered() int {
 }
 
 // endFence ends RW24's fence round, by the confirmations or by its bound:
-// RW14's sides-first barrier begins over every side of the round's newest
-// fan-out but those the round waited for and that did not confirm, with its
-// own bound of one cntlr_interval from now, and the
+// RW14's sides-first barrier begins over the sides of the round's newest
+// fan-out it waits for (awaitedSides) less the round's sides that did not
+// confirm, with its own bound of one cntlr_interval from now, and the
 // records of the demotions the round held are cleared (clearDemotions). After
 // a round its fan-out began with no demotion hold (fanRound) the barrier is
 // RW14's at that fan-out: it waits for the sides whose rounds got no answer,
@@ -2367,8 +2371,8 @@ func (w *spWorker) endFence(ctx context.Context) {
 			// any fan-out.
 			continue
 		}
-		// The round waited for this side in vain: the barrier does not
-		// wait for it again.
+		// The side did not confirm in the round: the barrier does not
+		// wait for it.
 		delete(awaited, key)
 	}
 	bound := w.tickPeriod()
@@ -2440,8 +2444,8 @@ func (w *spWorker) unsyncedSides() int {
 
 // expireHold is the bound of whatever is held. RW22's demotion hold ends and
 // RW24's fence round or RW14's barrier begins; the fence round ends
-// common.FenceRoundIntervals cntlr_intervals after it began, whatever the
-// sides confirmed, and RW14's barrier begins; RW14's barrier releases the
+// common.FenceRoundIntervals times the cntlr_interval after it began, whatever
+// the sides confirmed, and RW14's barrier begins; RW14's barrier releases the
 // cntlrs one cntlr_interval after it began, whatever the sides reported, and
 // the record counts the side children it waited for that had not reported
 // the revision.
@@ -2947,7 +2951,8 @@ type revisionedRequest interface {
 // stopSpChildren runs a set of child stops concurrently and joins them (SW5):
 // each may take up to the syncup timeout of deps
 // (common.DefaultWorkerSyncupTimeout in production) to finish an in-flight
-// unary call, so they must not be stopped one by one.
+// unary call, and a cntlr child's the push timeout of deps more for its push
+// in flight (cntlrStopper), so they must not be stopped one by one.
 func stopSpChildren(stops []func()) {
 	if len(stops) == 0 {
 		return
@@ -3333,7 +3338,8 @@ func (w *spWorker) applyMigrFlips(
 //     shows every gate of the old cntlr with no base.
 //
 // A write that fails is logged and tried again on a later report; one that
-// commits is not written again until a plan shows a phase (phaseWritten).
+// commits is not written again: the moves go on from the phase written until
+// a plan shows it (phaseWritten).
 func (w *spWorker) moveReleasePhases(ctx context.Context) {
 	var primary *cntlrChild
 	var term uint64
@@ -3664,10 +3670,10 @@ func (d *sideDriver) install(p *sidePlan) {
 }
 
 // current is the plan the child drives: whatever the coordinator installed
-// last. Every loop-goroutine entry point takes it exactly once, so a fan-out
-// that changed the plan without changing the desired state — a re-resolution
-// tick, or a clone chunk appended at the same revision — still reaches the
-// agent on the next round rather than waiting for the next bump.
+// last. Every loop-goroutine entry point takes it exactly once, so a plan a
+// fan-out installed without a desired change — a re-resolution tick's, whose
+// request is the one the child already drives (keepChild) — is taken at the
+// child's next round rather than at the next bump.
 func (d *sideDriver) current() *sidePlan {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -3768,10 +3774,11 @@ func (d *sideDriver) observe(ctx context.Context, r *replyState) {
 // agent answers and one that got no answer, which RW24's fence round reads:
 // a side whose latest round got no answer is not waited for. A round that
 // fails (revWorker.fail: no reply in time, a broken stream, an observation
-// too old, a starting answer past the start hold; and a round answered
-// unknown object past its bound, revWorker.unknownPastHold) is no answer; a
-// reply the child judges, of a round or of a Syncup*, but one that answers
-// unknown object, and a starting answer within the hold, are answers.
+// too old, a starting answer past the start hold or after a data plane
+// restart; and a round answered unknown object past its bound,
+// revWorker.unknownPastHold) is no answer; a reply the child judges, of a
+// round or of a Syncup*, but one that answers unknown object, and a starting
+// answer the hold covers, are answers.
 func (d *sideDriver) noteAnswer(ctx context.Context, answered bool) {
 	if d.quiet == !answered {
 		return
@@ -3794,7 +3801,7 @@ func (d *sideDriver) noteAnswer(ctx context.Context, answered bool) {
 // provisioned only ever goes false -> true, so a synced false with a desired
 // true means the flip already happened. Reading the current request is also
 // what makes RW18's handoff rule work — a new owner has synced nothing yet and
-// must still flip whatever its first round finds done.
+// must still flip whatever the first reply it judges finds done (HL7).
 func (d *sideDriver) reportProvisioned(
 	ctx context.Context,
 	r *replyState,
@@ -3882,8 +3889,10 @@ func (d *sideDriver) startEnded(ctx context.Context) {
 	}
 }
 
-// unreachable folds a broken stream, a missed reply or a reply whose
-// observation is too old (HL7) into the side's health (HL2). The in-memory
+// unreachable folds a broken stream, a missed reply, a reply whose
+// observation is too old (HL7), a starting answer past the start hold or
+// after a data plane restart (HL8), or an unknown-object answer past its
+// bound (unknownPastHold) into the side's health (HL2). The in-memory
 // info is marked RES_STATUS_UNKNOWN (architecture.md, Live-state reporting)
 // and never written to etcd.
 func (d *sideDriver) unreachable(ctx context.Context) {
@@ -3990,8 +3999,9 @@ type cntlrDriver struct {
 	// infoRev is the revision of the observation lastInfo reports: the
 	// revision of the reply that carried it, or of a later round's reply
 	// that left its info out as unchanged from the stream's (noteUnchanged).
-	// AR8's gate holds a repair's create, and the retire timer a delete,
-	// while it is older than the pass's snapshot (grpRowHold).
+	// AR8's gate holds a repair's create, and its drive step a STARTED
+	// repair's finish, while it is older than the pass's snapshot
+	// (mirrorHold, driveRepairs).
 	infoRev uint64
 	// streamInfo is the CntlrInfo the open CheckCntlr stream last carried:
 	// what a round's reply that leaves its info out as unchanged repeats,
@@ -4022,7 +4032,7 @@ type cntlrDriver struct {
 	// with a code that says it knows the cntlr and will not apply the
 	// request — an invalid conf or a failed save — zero once a reply accepts
 	// one or a round shows the agent holding the driven revision (HL9).
-	// Each round of the enabled primary that answers below it is then
+	// Each round of the primary that answers below it is then
 	// unhealthy, and a cntlr so refused is no failover candidate. sentRev
 	// is the revision of the SyncupCntlr the child sent last, which a
 	// refusal refuses.
@@ -4413,7 +4423,7 @@ func (d *cntlrDriver) observe(ctx context.Context, r *replyState) {
 	// RW22: any reply is an answer of the cntlr's agent.
 	d.memo.noteAnswered(d.cntlrId, true)
 	d.noteRefusal(r, plan)
-	// HL2, AR5: a cntlr whose latest answer is "unknown object" is one its
+	// RW5, AR5: a cntlr whose latest answer is "unknown object" is one its
 	// node does not know, which the failover passes over.
 	d.memo.noteUnknown(d.cntlrId, r.code == common.ReplyCodeUnknownObject)
 	// HL5: the reply is judged by its own report (ownInfo), never by
@@ -4673,7 +4683,7 @@ func (d *cntlrDriver) termNotServed(
 // none before it, as after a restart of the child: it leaves the mark and
 // the count as they were, unless it reads no group at all, which clears
 // the mark. A reply that is not accepted or answers another revision
-// changes nothing either, and any reply while the plan is a primary's or a
+// changes nothing either, and any report while the plan is a primary's or a
 // disabled cntlr's clears the mark and the count, with no record.
 func (d *cntlrDriver) noteNoLeg(
 	ctx context.Context,
@@ -4784,8 +4794,8 @@ func (d *cntlrDriver) noteRefusal(r *replyState, plan *cntlrPlan) {
 }
 
 // refusing is HL9's verdict on one round: the plan makes the cntlr the
-// enabled primary, its agent refused the plan's revision, and the round
-// answers, accepted, from an observation of an older one.
+// primary, its agent refused the plan's revision, and the round answers,
+// accepted, from an observation of an older one.
 func (d *cntlrDriver) refusing(r *replyState, plan *cntlrPlan) bool {
 	return r.fromRound && accepted(r.code) && plan.effectivePrimary() &&
 		d.refusedRev != 0 && d.refusedRev == plan.req.GetRevision() &&
@@ -4795,8 +4805,10 @@ func (d *cntlrDriver) refusing(r *replyState, plan *cntlrPlan) bool {
 // legRows is the PRIMARY's report on every leg its plan names (HL2), the new
 // legs of repairs and migrations included: legObservation of the leg's
 // controller row and its slot of the group's mirror, a STARTED repair's new
-// leg judged as one that has held a slot. ERROR sets the leg's err_epoch, OK
-// clears it, everything else neither.
+// leg judged as one that has held a slot. An ERROR controller row, a slot
+// OUT, FAILING or REMOVED, or, for a member or a STARTED repair's new leg, no
+// slot in the running mirror sets the leg's err_epoch, a HEALTHY slot clears
+// it, and a leg with neither verdict gets no row.
 func legRows(info *pb.CntlrInfo, plan *cntlrPlan) []legRow {
 	rows := make([]legRow, 0, len(plan.legs))
 	for _, legId := range sortedKeys(plan.legs) {
@@ -4833,11 +4845,13 @@ func (d *cntlrDriver) startEnded(ctx context.Context) {
 	d.memo.noteStartEnded(d.cntlrId)
 }
 
-// unreachable folds a broken stream, a missed reply or a reply whose
-// observation is too old (HL7) into the cntlr's health (HL2; architecture.md,
-// Live-state reporting). It reports nothing about the legs: only an ERROR row
-// from the primary sets a leg's err_epoch, and an unreachable primary is the
-// CNTLR's health, not the legs'. Only a round reaches it, so it adds to
+// unreachable folds a broken stream, a missed reply, a reply whose
+// observation is too old (HL7), a starting answer past the start hold or
+// after a data plane restart (HL8), or an unknown-object answer past its
+// bound (unknownPastHold) into the cntlr's health (HL2; architecture.md,
+// Live-state reporting). It reports nothing about the legs: only the
+// primary's report of a leg sets its err_epoch, and an unreachable primary is
+// the CNTLR's health, not the legs'. Only a round reaches it, so it adds to
 // AR10's run, on every such round: there is no observation to be new.
 func (d *cntlrDriver) unreachable(ctx context.Context) {
 	d.markInfoUnknown()
@@ -4954,9 +4968,9 @@ func cntlrCheckRequest(
 // RES_STATUS_OK.
 //
 // Anything else is "not yet": no entry at all (a standby), a partial map, or
-// any MISSING/ERROR/PROVISIONING/UNKNOWN row. The reply's revision is
-// deliberately not compared with anything — a volume's lvols are facts of the
-// slice stores, and identity is guarded inside model.FlipCreated's STM.
+// any MISSING/ERROR/PROVISIONING/PENDING/UNKNOWN row. The reply's revision
+// is deliberately not compared with anything — a volume's lvols are facts of
+// the slice stores, and identity is guarded inside model.FlipCreated's STM.
 func completedTds(info *pb.CntlrInfo, sliceIds []uint64) []uint64 {
 	vols := info.GetTdIdToVolume()
 	if len(vols) == 0 || len(sliceIds) == 0 {

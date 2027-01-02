@@ -12,7 +12,7 @@
 # react_fsync_ functions), which stage 11 runs at a rate of its own.
 
 # ---------------------------------------------------------------------------
-# The agents (e2e_integtest.md, Topology and parameters)
+# The nodes (e2e_integtest.md, Topology and parameters)
 # (the rest of this section is in integtest/e2e/setup.sh)
 # ---------------------------------------------------------------------------
 
@@ -30,11 +30,12 @@ cn_sig() { # <v> <STOP|CONT>
 
 # ---------------------------------------------------------------------------
 # Predicates
-# (the rest of this section is in integtest/e2e/react.sh)
+# (the rest of this section is in integtest/e2e/lib.sh)
 # ---------------------------------------------------------------------------
 
 # worker_last_failover prints the cntlr ids of the LAST failover record of the
-# same log as "<old_cntlr_id> <new_cntlr_id>", or nothing when there is none.
+# worker's log, the one worker_failover_cnt counts in, as "<old_cntlr_id>
+# <new_cntlr_id>", or nothing when there is none.
 # The record is slog JSON with the ids as bare numbers, parsed on the driver;
 # `fromjson?` drops a line torn by a write still in progress.
 worker_last_failover() {
@@ -152,8 +153,8 @@ worker_last_failover() {
 # connector, and stacd's paths are dropped and the suite's own made again
 # before the ending, so case_teardown finds host0 as setup leaves it. The
 # write loop writes outside the driver-side watchdog, as its writes are meant
-# to queue through the stall, so it reports through files, as host_sha_probe's
-# reader does.
+# to queue through the stall, so it runs detached and reports through files
+# (rule 5, E2E7).
 #
 # FROM THE STOP TO THE RESUME the driver issues no host0 device IO, not even a
 # cache drop, whose `sync` would wait on the stalled head (rule 5); everything
@@ -167,7 +168,8 @@ worker_last_failover() {
 # w0 is the scratch thin device under the loop's namespace, a bare jq
 # identifier like every td name here (t0/s0/t1/c0/a0 are the other cases').
 # Its namespace is ns idx 2 of $SS0, with $UUID2, as copy's and react's are;
-# its id gets its own global for the reason REACT_NS2_ID's comment gives.
+# its id gets a global of its own, as REACT_NS2_ID does: the waits on the
+# namespace and the delete's reply name it by id.
 # Stage 11 makes react's fsync writer's volume, TD_FSYNC under ns idx
 # FSYNC_IDX of $SS0 with $UUID_FSYNC (react_fsync_volume), and deletes both.
 TD_CUT=w0
@@ -526,7 +528,7 @@ cut_kmsg_clean() { # <when>
 	host_kmsg_clean 0 "$CUT_KMSG_TAG" "$1"
 }
 
-# cut_new_primary_ready is the rebuild wait of stages 05, 10 and 11:
+# cut_new_primary_ready is the rebuild wait of stages 05, 10, 11 and 12:
 # primary_stack_ready, which follows the role, stopped the moment the role
 # leaves the cntlr AR5 elected, and then the worker's own word that it
 # settled — the settling read react_new_primary_ready makes, for that
@@ -636,7 +638,7 @@ cut_target() {
 	assert_field "$CTL_OUT" '.name_to_td | length' 2 \
 		"the sp holds $TD0 and $TD_CUT"
 	# `created` covers the slice lvols; the volume a namespace's gate takes as
-	# its base is the whole volume row, as react_target says.
+	# its base is the whole volume row, as rc_volumes_ready's comment says.
 	wait_until "$WAIT_PROVISION" \
 		"the primary cntlr $PRIMARY_CNTLR_ID to build the volumes of both thin devices" \
 		rc_volumes_ready "$PRIMARY_CNTLR_ID" 2
@@ -897,7 +899,7 @@ cut_resume() {
 	sp_totals
 	stack_wait_reset
 	# WAIT_BUILD: a whole stack from nothing, on a node that held no leg (a
-	# standby connects its legs only at the takeover).
+	# standby attaches its legs only once the takeover makes it the primary).
 	wait_until "$WAIT_BUILD" \
 		"the new primary cntlr $CUT_NEW_ID on cn$CUT_NEW_CN to build $SLICE_CNT slices, $SP_GRP_TOTAL groups and $((SP_LEG_TOTAL + SP_REPAIR_TOTAL)) legs and settle" \
 		cut_new_primary_ready "$CUT_NEW_ID"
@@ -1393,8 +1395,8 @@ cut_drop_target() {
 	stage 09 "delete ns idx 2 and $TD_CUT, leaving $SS0 ns 1 and $TD0"
 	ctl_ok ns delete --nqn "$SS0" --idx 2
 	assert_field "$CTL_OUT" '.ns_id' "$CUT_NS2_ID" "DeleteNamespaceReply.ns_id"
-	# A real removal, so the head disk goes (react_drop_target says why that
-	# is the one direction wait_dev_gone means anything).
+	# A real removal, so the head disk goes (host_dev_present's comment says
+	# why that is the one direction wait_dev_gone means anything).
 	wait_dev_gone 0 "$UUID2"
 	ctl_ok td delete --name "$TD_CUT"
 	assert_field "$CTL_OUT" '.td_id' "$CUT_TD_ID" "DeleteThinDeviceReply.td_id"
@@ -1648,7 +1650,7 @@ cut_fence_writer() {
 # it leaves in FENCE_BDEV: <ctrlr>n1 over FENCE_SS, as SPDK's host names a
 # namespace's bdev <ctrlr>n<nsid>; its uuid is no match, since the host gives
 # the bdev the namespace's NGUID as its uuid where it has one
-# (module/bdev/nvme/bdev_nvme.c nvme_disk_create), not the namespace's UUID.
+# (module/bdev/nvme/bdev_nvme.c nbdev_create), not the namespace's UUID.
 cut_h1_bdev_found() {
 	local out
 	out=$(ls_rpc host1 bdev_get_bdevs 2>/dev/null) || return 1

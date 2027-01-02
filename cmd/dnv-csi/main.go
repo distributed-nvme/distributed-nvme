@@ -37,7 +37,8 @@ func main() {
 	}
 }
 
-// newRootCmd builds the command: one root, the controller subcommand.
+// newRootCmd builds the command: one root, the controller and node
+// subcommands.
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "dnv-csi",

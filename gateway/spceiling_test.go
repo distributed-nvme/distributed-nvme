@@ -46,7 +46,7 @@ import (
 // Per-operation allocation, at the CEILING rather than at the two slices
 // TestCreateStoragePoolWriteSet uses, on both sides: the DN
 // black list grows across groups, so the spCreateGrpsPerSlice x
-// MaxSliceCntPerSp x MaxAllocLegPerGrp sides sit on that many DISTINCT disk
+// MaxSliceCntPerSp x MaxLegCntPerGrp sides sit on that many DISTINCT disk
 // nodes, and the CN picks — the growing CN black list and, every CN here being
 // its own location, that section's tier-1 location exclusion as well — put the
 // MaxCntlrCntPerSp cntlrs on that many distinct controller nodes. The budget
@@ -66,7 +66,7 @@ import (
 //   - sptNewEnv gives every DN a DISTINCT Location (its own addr_port), and
 //     model.FindDnCandidates keeps at most one candidate per location per
 //     scan. DNs planted with a shared location would yield ONE candidate per
-//     scan, PickRandom would return 1 < MaxAllocLegPerGrp, and the first
+//     scan, PickRandom would return 1 < MaxLegCntPerGrp, and the first
 //     group of three legs would be refused RESOURCE_EXHAUSTED — a failure that has
 //     nothing to do with the transaction size.
 //   - one cntlr's CN reserves the WHOLE SP (architecture.md, Per-operation
@@ -146,8 +146,8 @@ func TestCreateStoragePoolAtTheCeiling(t *testing.T) {
 	}
 	// The request names no stripe, so the pool takes the cluster's 1 MiB
 	// narrowed to the slice ceiling (architecture.md, Common validation):
-	// 128 KiB, whose product with 32 slices is exactly the bound a host's
-	// commands to a controller node keep.
+	// 128 KiB, whose product with 32 slices is exactly the widest stripe row
+	// dnv_stripe takes (MaxNvmeTcpCmdBytes).
 	if stripe := conf.GetBdevConf().GetStripeConf().GetUnit(); stripe != 128*1024 {
 		t.Errorf("stored stripe unit %d at %d slices, want 131072: the "+
 			"cluster's %d narrowed to the bound %d",

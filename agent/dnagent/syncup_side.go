@@ -282,11 +282,12 @@ func (e errMissing) Error() string {
 	return e.details + "; a re-sent syncup builds it"
 }
 
-// exportRow is a side's export row once the fence step ran: the export
-// step's own row when it decided one, the fence's refusal or failure,
-// PENDING while the fence waits, which it does whenever its record is not
-// confirmed (unconfirmedWaits), MISSING in a read that finds the fence's
-// host not admitted, OK otherwise.
+// exportRow is a side's export row once the fence step ran: the fence's
+// refusal, before all else; the export step's own row when it decided one;
+// the fence's failure; MISSING while the leg subsystem is not made; PENDING
+// while the fence waits, which it does whenever its record is not confirmed
+// (unconfirmedWaits); MISSING in a read that finds the fence's host not
+// admitted; OK otherwise.
 func (s *DnAgentServer) exportRow(
 	t *agent.ResTracker,
 	d dnIds,

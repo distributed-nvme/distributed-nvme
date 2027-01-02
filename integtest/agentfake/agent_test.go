@@ -454,7 +454,7 @@ func TestGateStaleSyncupRevision(t *testing.T) {
 // so the fake's gatePushLocked has nothing to compare and a chunk planned
 // against a report the desired state has since superseded is still recorded.
 // The descriptor check is the part a future edit cannot quietly undo — a
-// revision field could only come back by being added to the proto again.
+// revision field could only appear by being added to the proto.
 func TestPushIsNotGatedOnRevision(t *testing.T) {
 	agent := newTestAgent(t)
 	_, cnClient := startAgent(t, agent)

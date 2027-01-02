@@ -91,8 +91,8 @@ func opsOf(p value) (map[string]value, error) {
 	return m, nil
 }
 
-// checkPattern says whether p is a well-formed pattern; Load runs it so that
-// a script with a broken expectation fails before it runs.
+// checkPattern says whether p is a well-formed pattern; ParseScript runs it so
+// that a script with a broken expectation fails before it runs.
 func checkPattern(p value) error {
 	ops, err := opsOf(p)
 	if err != nil {

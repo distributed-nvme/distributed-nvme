@@ -43,8 +43,8 @@ const (
 	vwNqnE = "nqn.2024-01.io.dnv:ss-e"
 )
 
-// The CN ports of the fixtures: port1 and port2 of the cdc suite's target
-// (integtest/cdc_test.sh), on one CN.
+// The CN ports of the fixtures: two addresses and two ports, which the
+// fixtures' transport configurations combine.
 const (
 	vwAddr1  = "192.168.0.21"
 	vwAddr2  = "192.168.0.22"
@@ -1480,7 +1480,7 @@ func TestSnapshotIsolation(t *testing.T) {
 // cdc.md, Log records — the `view changed` record
 // ---------------------------------------------------------------------------
 
-// TestViewChangedRecords proves the LG contract for DS6: exactly one
+// TestViewChangedRecords proves cdc.md, Log records, for DS6: exactly one
 // `view changed` per impacted host, carrying hostnqn, genctr and numrec, and
 // none at all for a host the change did not impact.
 func TestViewChangedRecords(t *testing.T) {

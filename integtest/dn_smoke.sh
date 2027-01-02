@@ -61,11 +61,11 @@
 #             bytes, so that the read of block 0 comes back short and SPDK's
 #             aio module fails it and keeps the bdev; the agent's disk probe
 #             then makes the disk row an error ("probe: ...") within 40 s,
-#             the store row stays OK, the agent logs "dn disk probe failed"
-#             once and sends no mutating call; the image grown back with its
-#             content makes the row OK again and the agent logs "dn disk probe
-#             recovered" once; the agent stopped, its store unloaded and its
-#             disk deleted by hand
+#             the DN store row (lvstore_info) stays OK, the agent logs
+#             "dn disk probe failed" once and sends no mutating call; the
+#             image grown back with its content makes the row OK again and
+#             the agent logs "dn disk probe recovered" once; the agent
+#             stopped, its store unloaded and its disk deleted by hand
 #   teardown  the kernel controllers of this run disconnected; SyncupDn with
 #             no side: the subsystems, the lvols and the side and fence files
 #             go; the agents stopped; the stores unloaded and the disks deleted
@@ -656,8 +656,8 @@ records() {
 	jq -R -r --arg t "$2" 'fromjson? | select(.trace_id == $t) | "\(.msg)|\(.level)"' <<< "$1"
 }
 
-# syncup_dn I [SIDE_FLAG...]: SyncupDn of agent I at its next revision, its
-# store formatted once the dn stage reported it.
+# syncup_dn I [FLAG...]: SyncupDn of agent I at its next revision, with the
+# FLAGs: its side, and --formatted once the dn stage reported its store.
 syncup_dn() {
 	local i=$1
 	shift

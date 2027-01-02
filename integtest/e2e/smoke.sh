@@ -7,8 +7,7 @@
 # the parts and what each holds.
 
 # ---------------------------------------------------------------------------
-# The ending every case shares (e2e_integtest.md, The cases; E2E5)
-# (the rest of this section is in integtest/e2e/setup.sh)
+# The smoke case's stage before its ending
 # ---------------------------------------------------------------------------
 
 # --- the default log level (e2e_integtest.md, The cases, smoke) -------------
@@ -116,7 +115,7 @@ case_smoke_log_levels() {
 # Case: smoke (e2e_integtest.md, The cases, smoke)
 # ---------------------------------------------------------------------------
 #
-# "setup 1-12, then teardown … then the residue assertions." Setup has
+# Setup 1-12, then the teardown and the residue assertions. Setup has
 # already run when this is called — main builds the pool before the case
 # loop — so smoke adds no operation of its own. It holds the pair of
 # statements the other cases each assume: the pool this run builds comes up

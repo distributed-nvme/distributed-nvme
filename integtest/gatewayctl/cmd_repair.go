@@ -10,8 +10,8 @@
 // leg force-start-grp starts the group's mirror from, or the leg
 // confirm-leg-wipe confirms. abort-repair drives TryToAbortRepair, the
 // spelling dnvctl gives the same call (`repair abort`). All are pure etcd
-// but force-start-grp and confirm-leg-wipe, whose gateway reads the
-// primary's report on the way (gateway.md AG1).
+// but finish-repair, inspect-grp, force-start-grp and confirm-leg-wipe,
+// whose gateway calls the primary's agent on the way (gateway.md AG1).
 package main
 
 import (

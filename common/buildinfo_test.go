@@ -5,10 +5,10 @@ import (
 	"testing"
 )
 
-// TestBuildVersion pins what every program prints for --version and logs in
-// its start record (architecture.md, Components: invocation reference): the
-// module version Go stamps into the binary, as `go version -m` prints it, and
-// "(devel)" when the build carries none.
+// TestBuildVersion pins what every program prints for --version and every
+// daemon logs in its start record (architecture.md, Components: invocation
+// reference): the module version Go stamps into the binary, as
+// `go version -m` prints it, and "(devel)" when the build carries none.
 func TestBuildVersion(t *testing.T) {
 	defer func(read func() (*debug.BuildInfo, bool)) { readBuildInfo = read }(readBuildInfo)
 	for _, tc := range []struct {

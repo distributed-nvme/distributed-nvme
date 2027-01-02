@@ -24,8 +24,8 @@ with these modules and are not listed.
   `LimitedOsClient`'s concurrent operations (`osclient.md`, Construction and
   concurrency limit).
 * `github.com/spf13/cobra` — the command trees: the root command of every
-  daemon, the `dn` and `cn` subcommands of `dnv-agent` (`dnagent.md` CM1) and
-  dnvctl's noun-grouped tree (`dnvctl.md`, Files).
+  daemon, the `dn`, `cn`, `check` and `collect` subcommands of `dnv-agent`
+  (`dnagent.md` CM1) and dnvctl's noun-grouped tree (`dnvctl.md`, Files).
 * `github.com/spf13/pflag` — cobra's flag package, imported directly by
   `ctl/`, whose shared flag helpers and leaf-value readers work on a
   `pflag.FlagSet` (`dnvctl.md`, Conventions); it arrives with cobra and
@@ -57,4 +57,5 @@ the three etcd-facing binaries, `dnv-worker`, `dnv-gateway` and `dnv-cdc`,
 always through `etcdutil`; the agents, dnvctl and dnv-csi stay etcd-free
 (`layout.md`,
 Dependency rules; `dnvctl.md` CT6). Of the integration-test drivers,
-`workerctl` and `cdcctl` link the client the same way.
+`workerctl` and `cdcctl` link the client the same way, and `cnagentctl`
+through `model`.

@@ -21,12 +21,17 @@ import (
 //
 // architecture.md, Controller nodes, defines them as the disk-node RPCs of
 // architecture.md, Disk nodes, mirrored, so this file is kept
-// step for step the same as disknode.go and only these five points differ:
+// step for step the same as disknode.go and only these points differ:
 //
 //   - the pre-STM size call is `ControllerNodeAgent.GetCnSize`, and its reply
 //     is a budget read through the CN rule of architecture.md, Size → extents
-//     (cnCapBudget) rather than a measured disk size used verbatim;
+//     (cnCapBudget) rather than a measured disk size used verbatim, with no
+//     extent kept back for a store; its host name serves the default
+//     location alone, `CnConf` having no `host_name`;
 //   - the per-cluster ceiling is `common.MaxCnCntPerCluster`;
+//   - the create writes the capacity key at once when the node is
+//     allocatable (model.CnAllocatable): a controller node has no format
+//     mark to wait for;
 //   - delete's occupancy precondition is `cntlr_ptr_list`, and its proof
 //     without force (checkCnClean) calls `GetCnInfo` and reads no counts,
 //     since a controller node holds no disk;
@@ -36,7 +41,8 @@ import (
 //     UpdateControllerNodeDisabled skip the model.ValidateClusterConf check
 //     their disk-node twins make before moving a key the stored ladder names
 //     (gateway.md GW11);
-//   - InspectControllerNode calls `GetCnInfo`.
+//   - InspectControllerNode calls `GetCnInfo`, which takes no read_io_stats:
+//     its reply carries no counters.
 //
 // None of the six bumps a revision, and no op-name constant is therefore
 // declared: no bump helper and no model op that names an op is called from
@@ -57,8 +63,9 @@ import (
 // is computed from (architecture.md, Size → extents). This is the one place
 // the CN flow is not a character-for-character mirror of the DN one: a DN
 // reports a disk it has measured and the gateway believes it, while a CN
-// reports how much working space for clones and migrations the operator lets
-// dnv use — an opinion, and therefore one read with a floor and a ceiling.
+// reports the budget the operator lets the cntlrs it hosts charge it, each
+// its pool's footprint — an opinion, and therefore one read with a floor and
+// a ceiling.
 //
 // 0 means "no opinion" and takes DefaultCnCap, which is MaxCnCap, the
 // largest budget; a NON-ZERO reply below MinCnCap is treated exactly like 0
@@ -572,8 +579,9 @@ func (s *Server) UpdateControllerNodeDisabled(
 }
 
 // InspectControllerNode is the InspectControllerNode of architecture.md,
-// Controller nodes: the node as its agent last observed it — its port
-// (architecture.md, `service ControllerNodeAgent`) — for diagnostics.
+// Controller nodes: the node as its agent last observed it — the rows of its
+// listener and of its local store, and its `dnv_tgt` (architecture.md,
+// Live-state reporting) — for diagnostics.
 //
 // The reply is the agent's, whole: `applied_revision` and `cn_info` both
 // come from the GetCnInfo reply (architecture.md, Controller nodes,

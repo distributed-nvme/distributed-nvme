@@ -861,12 +861,12 @@ type rpcsRefusal struct {
 // name and leaves out (removed from the array, another array's), the legs
 // it would keep healthy, the mirror's dry runs (given the given legs,
 // force, the group's array UUID, the pool's leg deadline, the term above
-// the held request's revision; none when the agent's own checks refuse),
-// its refusal list (COPY_TARGET for a given new leg; OLDER_LEG for a
-// left-out leg newer than every given one, or not read (a slot of it too)
-// and healthy while a given one was out, by a given leg's superblock or the
-// last report), each overridden when the request names its kind, and the
-// legs left out.
+// the held request's revision and term; none when the agent's own checks
+// refuse), its refusal list (COPY_TARGET for a given new leg; OLDER_LEG
+// for a left-out leg newer than every given one, or not read (a slot of it
+// too) and healthy while a given one was out, by a given leg's superblock
+// or the last report), each overridden when the request names its kind,
+// and the legs left out.
 func TestRpcsInspectDryRun(t *testing.T) {
 	older := pb.ForcedStartOverride_FORCED_START_OVERRIDE_OLDER_LEG
 	copyTarget := pb.ForcedStartOverride_FORCED_START_OVERRIDE_COPY_TARGET
@@ -1275,7 +1275,7 @@ func TestRpcsInspectReadsOutsideTheLocks(t *testing.T) {
 // rpcsCloneId is the clone of the push tests, of a source of two slices.
 const rpcsCloneId = 0x70
 
-// rpcsPush pushes a chunk of the clone.
+// push pushes a chunk of the clone.
 func (r *rpcsRig) push(slice, bm uint32, bitmap []byte) *pb.PushCloneBitmapReply {
 	r.t.Helper()
 	reply, err := r.h.s.PushCloneBitmap(r.h.ctx, &pb.PushCloneBitmapRequest{

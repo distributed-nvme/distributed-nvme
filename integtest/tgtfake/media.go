@@ -139,7 +139,7 @@ func (m *Media) Files() []string {
 }
 
 // Medium is stored content: what a module writes to a bdev that must outlive
-// the module's process, as a disk, an lvol's blob or a mirror's data region
+// the module's process, as a disk, an lvol's blob or a mirror's data area
 // holds it. The content is abstract: each writer keeps a struct of its own
 // under a key of its own ("lvstore", "dnv_mirror.sb", ...) and changes it in
 // place under the lock of the Network the Media serves, so that the content

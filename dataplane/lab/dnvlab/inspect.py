@@ -41,8 +41,8 @@ a super block the tool's "craft" builds with a chosen cluster size and a valid C
 case writes where a store's super block would be read (flows_go.crafted_store_image).
 
 RPC answers and process logs. A node's RpcLog keeps results only in its file
-(<case>/rpc-<node>.jsonl): rpc_records(w, node, since) reads them back (a mirror start's
-resync state, a load's lvols_found and lvols_opened, an unload's answer). log_since(w, name,
+(<case>/rpc-<node>.jsonl): rpc_records(w, node, since) reads them back (the lab's own calls;
+the agents' calls are their logs' "tgt rpc" records, failover.rpc_records). log_since(w, name,
 offset) is a dnv_tgt's log after an offset (log_size): "Performing recovery on blobstore" says
 a store load was dirty.
 """

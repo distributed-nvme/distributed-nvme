@@ -17,7 +17,7 @@ import (
 )
 
 // The whole-worker scenario cases of the two drains (dnv-worker.md, The sp
-// drain, SPD1 to SPD16, and The clone drain, CLD1 to CLD12). A pool that is
+// drain, SPD1 to SPD16, and The clone drain, CLD1 to CLD15). A pool that is
 // drained is planted without its thin device and subsystem, as
 // DeleteStoragePool latches only a pool that holds none (SPD4).
 

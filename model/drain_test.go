@@ -134,7 +134,7 @@ func (e *opsEnv) chargeCn(addrPort string, cntlrId uint64) {
 
 // seedSpGlobal writes the cluster's SpGlobal with this SP's bucket slot taken,
 // as the create the fixture stands for left it. newOpsEnv writes none — no
-// other op reads it — and D3 applies GW12's deletion half to it.
+// other op reads it — and D3 applies gateway.md GW12's deletion half to it.
 func (e *opsEnv) seedSpGlobal() {
 	e.t.Helper()
 	bucket := make([]uint32, common.ShardBucketSize)
@@ -169,7 +169,7 @@ func (e *opsEnv) chargeFixture() {
 // latchForDrain puts the fixture SP in the state D2 and D3 run against: the
 // flag set (SPD3's latch), the cntlr list already emptied (D1's committed
 // effect) and the SpGlobal seeded so D3 has a bucket to release. It exists so
-// that the slice tests cannot pass by accident on an SP whose cntlrs are still
+// that the slice tests cannot pass by accident on an SP whose primary is still
 // stacking it.
 func (e *opsEnv) latchForDrain() {
 	e.t.Helper()
@@ -480,9 +480,10 @@ func TestDrainSpSliceAccounting(t *testing.T) {
 	// carries entries from every SP that placed a leg on it. The drain walks
 	// every side of its SP, so a release that matched on side_id alone would
 	// strip the OTHER SP's pointers off every shared DN, leaving its sides
-	// unreferenced to the orphan sweep and to DeleteDiskNode's "still has
-	// sides" gate. Nothing else in this suite distinguishes the two
-	// predicates: every other fixture puts one SP's sides on a DN.
+	// for the dn agent to remove as dropped (dnagent.md DN32) and unseen by
+	// DeleteDiskNode's "still has sides" gate. Nothing else in this suite
+	// distinguishes the two predicates: every other fixture puts one SP's
+	// sides on a DN.
 	foreign := &pb.SidePointer{
 		SpId:   opsSpId + 1,
 		LegId:  drainLegBase + drainDataSideBase,
@@ -527,13 +528,14 @@ func TestDrainSpSliceAccounting(t *testing.T) {
 
 // TestDrainSpSliceRefusesWhileCntlrsRemain is SPD8's order made a precondition
 // of the transaction: a caller that derived D2 from a stale snapshot must not
-// start popping groups while cntlrs are still stacking the whole SP.
+// start popping groups while cntlrs remain and the primary still stacks the
+// whole SP.
 //
-// Cntlrs-first is not cosmetic (SPD9). Every cntlr stacks the WHOLE SP on its
-// CN and the coordinator keeps syncing during the drain, so a slices-first
-// drain would make every CN reload its pool concats and stop mirrors on every
-// batch, racing the DN export teardown each time, for stacks nothing will
-// ever use.
+// Cntlrs-first is not cosmetic (SPD9). The primary stacks the WHOLE SP on its
+// CN, every cntlr's CN reserves the SP's size, and the coordinator keeps
+// syncing during the drain, so a slices-first drain would pull groups out
+// from under the primary's concats on every batch, racing the DN export
+// teardown each time, for stacks nothing will ever use.
 func TestDrainSpSliceRefusesWhileCntlrsRemain(t *testing.T) {
 	env := newOpsEnv(t)
 	env.chargeFixture()
@@ -693,10 +695,10 @@ func TestDrainSpSliceAtTheCeiling(t *testing.T) {
 // D3 — FinishSpDelete (SPD12)
 // ---------------------------------------------------------------------------
 
-// TestFinishSpDelete is SPD12: the last three keys and GW12's deletion half, in
-// one transaction that deliberately does NOT bump — it deletes the rev key,
-// which is the shard worker's stop signal, so the drain terminates itself in
-// the same transaction that finishes the job.
+// TestFinishSpDelete is SPD12: the last three keys and gateway.md GW12's
+// deletion half, in one transaction that deliberately does NOT bump — it
+// deletes the rev key, which is the shard worker's stop signal, so the drain
+// terminates itself in the same transaction that finishes the job.
 func TestFinishSpDelete(t *testing.T) {
 	env := newOpsEnv(t)
 	env.latchForDrain()
@@ -1187,10 +1189,11 @@ func TestDrainToleratesALostNodeRecord(t *testing.T) {
 	})
 }
 
-// TestReleaseShardIsTheDeletionHalf pins model.ReleaseShard, which moved here
-// from the gateway so that FinishSpDelete can apply GW12's deletion half from
-// the worker: DeleteCluster's bucket-sum gate is only exact while every writer
-// of a bucket agrees on the rule.
+// TestReleaseShardIsTheDeletionHalf pins model.ReleaseShard, which lives in
+// model, the gateway's releaseShard calling it, so that FinishSpDelete can
+// apply gateway.md GW12's deletion half from the worker: DeleteCluster's
+// bucket-sum gate is only exact while every writer of a bucket agrees on the
+// rule.
 func TestReleaseShardIsTheDeletionHalf(t *testing.T) {
 	bucket := make([]uint32, common.ShardBucketSize)
 	bucket[3] = 2

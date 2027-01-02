@@ -49,10 +49,10 @@ type inspectRecords struct {
 // revision and its primary (grpPrimaryTarget); with a leg in the request it
 // makes the refusals ForceStartGroup's planning read would make of a start
 // from those legs — a pool being deleted, the level, the legs, a disabled
-// primary — keeping the first for the dry run instead of failing the call
-// (forceStartRefusal). The
-// pure checks before the snapshot are the names, the legs
-// (forceStartLegList) and the overrides, as ForceStartGroup's
+// primary, a carried mark's leg — keeping the first for the dry run instead
+// of failing the call (forceStartRefusal, forceStartPrimaryChecks,
+// carriedLegsRefusal). The pure checks before the snapshot are the names,
+// the legs (forceStartLegList) and the overrides, as ForceStartGroup's
 // (validateOverrideList), which only a dry run reads, so a list with no leg
 // is INVALID_ARGUMENT. Then two calls to the primary's agent: GetCntlrInfo,
 // for each leg's row, the report's stamp and the revision of the request the

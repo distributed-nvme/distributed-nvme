@@ -28,8 +28,8 @@ import (
 //     suspended (20 s, action resume), the stripes over the store deleted,
 //     the store unloaded clean, the concat deleted, and the slice built
 //     again by the same pass; when its store does not come back, the gates
-//     are released, their ANA groups made inaccessible, and the concat's
-//     row asks for a takeover.
+//     are released, the ANA groups of their host-facing namespaces made
+//     inaccessible, and the concat's row asks for a takeover.
 //   - The store is never created over something that may be one: a store
 //     the node lists on the concat under the slice's store name is adopted,
 //     whatever the record says (made before its report reached etcd); else
@@ -358,9 +358,10 @@ func (p *pass) storeStripesOver(lvs string) []string {
 
 // restackEnd ends the re-stacks of the pass: a slice stacked again whose
 // store did not come back has the gates the re-stacks suspended released
-// and their ANA groups made inaccessible, and its concat's row asks for a
-// takeover. A slice whose store came back needs nothing: its gates resume
-// at the gate step, or at their suspend's deadline.
+// (a transfer's among them) and the ANA groups of their host-facing
+// namespaces made inaccessible, and its concat's row asks for a takeover.
+// A slice whose store came back needs nothing: its gates resume at the
+// gate step, or at their suspend's deadline.
 func (p *pass) restackEnd() {
 	suspended := storeRestacks.take(p)
 	var failed []uint64

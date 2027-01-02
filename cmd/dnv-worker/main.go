@@ -315,8 +315,8 @@ var runWorker = worker.Run
 // worker to stop, delete this worker's registrations, join the shard workers,
 // close the cache and the client); a second signal during that window gives up
 // on the drain and exits immediately with status 1, because an in-flight
-// Syncup*/Push* may hold the process for up to
-// common.DefaultWorkerSyncupTimeout.
+// Syncup* and then a Push* may hold the process for up to
+// common.DefaultWorkerSyncupTimeout plus common.DefaultWorkerPushTimeout.
 //
 // exit is a parameter so the unit tests can observe the second-signal path
 // without terminating the test binary.

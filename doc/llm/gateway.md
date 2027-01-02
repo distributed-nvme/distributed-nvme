@@ -138,7 +138,8 @@ Bitmap push protocol. Its size keeps a grown chunk value plus the rev-bump
 put of one `AppendCloneBitmap` inside etcd's default request cap, so a clone
 append asks nothing of `EtcdMaxRequestBytes`, and every `PushCloneBitmap`
 message far inside `GrpcMaxMsgSize`. It is a clone positioning quantum and
-nothing else: no other bitmap crosses the gateway.
+nothing else: the one other bitmap that crosses the gateway, the bitmap
+read's reply (GW14), is placed by its own window of clusters.
 
 `EtcdMaxTxnOps` is a deployment requirement, not a client setting: every
 etcd serving dnv runs with `--max-txn-ops` at this value or higher, well
@@ -169,9 +170,12 @@ are `dnv-worker.md`'s (Constants this document owns), and each is held to
 its count by a tripwire like the create's. The gateway's other transactions
 stay under etcd's default: `CreateClone`, which reads every other clone of
 its pool, `UpdateStoragePoolCntlidSlotList`, which reads every cntlr, the
-repair, migration and forced-start operations, each of which reads one
-slice, at most one repair, the pool's migrations and the one DN of a new
-leg, and `DeleteThinDevice` and `UpdateNamespaceDev`, whatever the td count:
+repair operations, each of which reads one slice, at most one repair, the
+pool's migrations and the one DN of a new leg, the migration operations,
+which walk the pool's slices for the group of the moved side, the forced
+start, which reads every cntlr, every migration and every slice of the
+pool for its primary, its legs and the marks it carries, and
+`DeleteThinDevice` and `UpdateNamespaceDev`, whatever the td count:
 each deciding STM commits having read no td but the ones its plan named,
 because the walk over the thin devices is a read-only plan outside it,
 verified by the pool's identity and revision (Thin devices, Subsystems and
@@ -373,10 +377,11 @@ the check (`dnv-worker.md` MD6); a mismatch is an `ErrPrecondition` with
 zero exactly when the request carried no token message — and zero means
 "skip" there just as absence does here, so the two layers agree by
 construction; what the worker's own calls pass is `dnv-worker.md` MD6's.
-`ForceStartGroup` without `cancel` and `FinishMigration` once it has read
-the primary's report are the two exceptions: each passes its planning
-snapshot's revision whatever the request carried, since its loss guard or
-its proof judged the pool of that snapshot (Repairs, Migrations). A token that is merely
+`ForceStartGroup` without `cancel`, `FinishMigration` once it has read
+the primary's report and `CancelMigration` with `force` are the three
+exceptions: each passes its planning snapshot's revision whatever the
+request carried, since its loss guard, its proof or its forced cancel
+judged the pool of that snapshot (Repairs, Migrations). A token that is merely
 *present* with a zero revision never reaches `model`: this check refuses it
 first.
 
@@ -537,7 +542,8 @@ the STM, which re-reads each pick's exact capacity key (the bin index, free
 extents and endpoint its `Cand` carries) and fails `ErrPrecondition`
 "candidate changed" when one is gone; when the pick's DN, as the STM reads
 its record, is not one a side may be placed on — deleted, disabled, not
-formatted or short of extents (`verifyPick`); or when the RPC's
+formatted or otherwise taken out of allocation, or short of extents
+(`verifyPick`); or when the RPC's
 own plan re-check fails — `CreateStoragePool`'s cluster id, leg count and
 slice geometry (`architecture.md`, Storage pools), and the gain checks of
 `CreateCntlr`, `CreateMigration` and `CreateRepair` (`architecture.md`,
@@ -731,7 +737,7 @@ one range over the cluster's clone records (`readClusterClones`, under
 `model.ClonePrefix`), outside any transaction, since a transaction cannot
 range. A range that fails, or a clone record that does not decode, is
 `ABORTED`, since a read that cannot say which clones exist must not go on.
-The range serves the two RPCs whose rule needs the clones of a
+The range serves the three RPCs whose rule needs the clones of a
 transfer. The cntlr set of a pool is an input of other pools' requests
 (`architecture.md`, Cntlrs, Clones), so `CreateCntlr` and `DeleteCntlr`
 bump, in their STM, the `SpRev` of the source pool of each clone their pool
@@ -1022,7 +1028,8 @@ The exact mirror of Disk nodes over `CnConf`, the CN capacity key, `CnRev`
 and `CnGlobal`, with these differences: `CreateControllerNode` calls
 `GetCnSize` and maps the reply through `cnCapBudget`, the budget rule of
 `architecture.md`, Size → extents, takes the reply's host name as the
-default `location` as `CreateDiskNode` does, and keeps its capacity key by
+default `location` as `CreateDiskNode` does and stores it nowhere else,
+`CnConf` having no `host_name`, and keeps its capacity key by
 the presence rule from the create on, a controller node having no format
 mark; the per-cluster ceiling is
 `MaxCnCntPerCluster`; the delete's occupancy precondition is
@@ -1242,8 +1249,9 @@ reproduces exactly the same write set.
   request's `ext_cnt` — the slice's first data group's (`model.GrowExtCnt`),
   a slice with none to size it by being `FAILED_PRECONDITION`; the CN-budget
   pre-check (`growSliceCnBudget`), a second `Snapshot` over the SP's cntlrs
-  and their `CnConf`s at one store revision — every cntlr stacks the new
-  group, so every one of their CNs needs that size free, and a shortfall is
+  and their `CnConf`s at one store revision — every cntlr's CN reserves the
+  new group's size, so every one of their CNs needs that size free, and a
+  shortfall is
   the `RESOURCE_EXHAUSTED` of `architecture.md`, GrowSlice, named with the
   CN that is short; a cntlr or `CnConf` key gone under the snapshot is
   skipped, not raised, because this only gives the common case its
@@ -1555,8 +1563,9 @@ below name.
   namespace index and layout, its `dst_td_id`, the `hydrate_conf` resolved
   (`resolveHydrateConf`, GW11) and `auto_resume`; append to `clone_name_list`;
   bump the source pool's `SpRev` when the source is a transfer of another pool
-  of this cluster (`bumpCloneSrcPool`, GW21); `BumpSpRev`. The STM reads no
-  `ClusterConf`, no slice, no cntlr and no node. Reply `clone_id`. The
+  of this cluster (`bumpCloneSrcPool`, GW21); `BumpSpRev`. The STM reads
+  `ClusterConf` for its resolution alone, and no slice, no cntlr and no
+  node. Reply `clone_id`. The
   gateway cannot see whether a host wrote the destination, nor the size of
   a source of another cluster: the primary checks both and refuses such a
   clone with an `ERROR` row on its source (`RES_REASON_CLONE_REFUSED`),
@@ -1578,8 +1587,8 @@ below name.
   (`dnv-worker.md` CLD14). Otherwise,
   when `force` is false, also resolve the **primary** cntlr's `addr_port`
   and `cn_id` — an SP with no primary cntlr is `FAILED_PRECONDITION`: there
-  is nobody to prove the copy with, and a promotion makes the retry succeed
-  (`force` true skips the lookup entirely: no agent call follows, which is
+  is nobody to prove the copy with, and the one pool with none is a pool
+  latched for deletion whose cntlrs the sp drain removed (`force` true skips the lookup entirely: no agent call follows, which is
   what lets force delete a clone whose cntlr is unreachable). Between the
   phases, `force` false calls `GetCntlrInfo` (`checkCloneHydrated`): the
   primary's typed clone state in its latest observation of the cntlr must
@@ -1927,7 +1936,8 @@ read and their op (Agent calls), as `FinishMigration` does (Migrations). The two
   the revision it commits the primary's `primary_revision`, the pool's new
   term, writes the call's clock as the primary's `primary_epoch`
   (`dnv-worker.md` HL10), writes the mark at it, and carries every other
-  standing mark to it. A cancel stops the planning read after the group,
+  standing mark to it. A cancel meets no level gate, in the planning read
+  or in the op, stops the planning read after the group,
   reads no agent, carries nothing, is held to the request's token alone,
   and the op answers a group with no mark with no write and no bump. Reply
   `grp_id`, `revision` as the op returns it, and `carried_grp_id_list`, the
@@ -1995,8 +2005,9 @@ read and their op (Agent calls), as `FinishMigration` does (Migrations). The two
 then the agent calls, the report of a park when a namespace exports the td
 and the read. It addresses the SP through its **primary** cntlr
 (`openBitmapTarget`), so an SP with none is `FAILED_PRECONDITION`: there is
-no controller to ask, and a promotion makes the retry succeed, which is
-what a precondition means. The codes are those of `architecture.md`,
+no controller to ask. A pool's create makes its first primary and no
+reaction drops the role, so the one pool with none is a pool latched for
+deletion whose cntlrs the sp drain removed (`dnv-worker.md` SPD7). The codes are those of `architecture.md`,
 Bitmap reads, and the ones the bullet below names.
 
 * **GetThinDeviceBitmap** — the reply echoes the request's `slice_idx` and
@@ -2037,8 +2048,9 @@ a pool with no primary, nor a `FinishMigration` refused for its state or a
 `CancelMigration` with `force` of a migration that is not COPYING
 (Migrations), a `GetThinDeviceBitmap` of a volume no namespace of the pool exports, which
 reads no report of a park (Bitmap reads), `GetClusterStatus` for a pool
-being deleted or with no primary (GW20), nor a node delete with `force`
-(Disk nodes). The two pre-STM size calls take the cluster id from a plain
+being deleted or with neither a primary nor a standby it asks (GW20), nor
+a node delete with `force` (Disk nodes). The two pre-STM size calls take
+the cluster id from a plain
 pre-read of `ClusterConf`, the in-STM read staying authoritative; the
 status read's calls take it from its own plain `ClusterConf` read, the
 read's first (GW20); the other calls after resolution take it from the
@@ -2101,8 +2113,8 @@ with no row (`architecture.md`, Repairs).
 AG4. **Two-phase rule.** Any handler with a mid-flight agent call re-runs
 **full resolution and the token check** in its deciding STM, save that the
 ones whose deciding STM is a `model` op — `FinishRepair`,
-`FinishMigration`, `ForceStartGroup` and `ConfirmLegWipe` — re-read the pool
-under the cluster id their planning
+`FinishMigration`, `CancelMigration` with `force`, `ForceStartGroup` and
+`ConfirmLegWipe` — re-read the pool under the cluster id their planning
 snapshot resolved and never read `ClusterConf` again (GW5). No facts from
 phase 1 are trusted in phase 2 except as hints; for a request that carries
 a token, the token check makes any interleaved mutation visible as
@@ -2310,7 +2322,8 @@ so no state leaks between them; each creates its own cluster through the
 gateway, never through `workerctl`.
 
 * smoke (one gateway) — the full lifecycle: every RPC's happy path but
-  `ListStoragePools`, which the parallel and restart cases run, and
+  `ListStoragePools`, which the parallel and restart cases run,
+  `GetClusterStatus`, which the faults case runs, and
   `WithdrawGrow`, which the gateway's Go tests drive and whose request the
   dnvctl suite's sweep checks, each mutation's exact write set read back:
   the disk nodes' records with no capacity key until the suite plays the dn

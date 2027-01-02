@@ -284,9 +284,9 @@ func TestRunCommandLevel(t *testing.T) {
 }
 
 // R9: the read list of commandReadsOnly. Every form below the reads reads;
-// every command the CSI node plugin, the node check, the gather and the
-// local store run to change the node does not, nor does a read tool given a
-// writing verb.
+// every command the CSI node plugin, the gather and the local store run to
+// change the node does not, nor does any other tool that writes, nor a read
+// tool given a writing verb.
 func TestCommandReadsOnly(t *testing.T) {
 	reads := [][]string{
 		{"nvme", "list"},
@@ -325,7 +325,7 @@ func TestCommandReadsOnly(t *testing.T) {
 		{"mount", "--bind", "/a", "/b"},
 		{"umount", "/mnt"},
 		{"rmdir", "/mnt/x"},
-		// the local store's and the gather's
+		// the local store's and the gather's, then other tools that write
 		{"rm", "-f", "/a"},
 		{"rm", "-rf", "/tmp/x"},
 		{"mktemp", "-d"},

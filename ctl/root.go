@@ -733,7 +733,7 @@ func u32ListOf(name string) ([]uint32, error) {
 // request field (dnvctl.md, Conventions, Value types): decimal with no
 // leading zero, or hex after 0x, in either case. Go's base-0 parse, which
 // strconv and pflag use, also reads a leading zero as octal and takes 0o,
-// 0b, underscores and a sign; an id copied from a device name or an NQN,
+// 0b, underscores and a sign; an id copied from an object name or an NQN,
 // which spell ids as zero-padded hex with no prefix, would then name
 // another object with no error.
 var numberSyntax = regexp.MustCompile(`^(0|[1-9][0-9]*|0[xX][0-9a-fA-F]+)$`)
@@ -902,10 +902,11 @@ func cnRev() (*pb.CnRev, error) {
 // Shared flag helpers (dnvctl.md, Conventions)
 // ---------------------------------------------------------------------------
 
-// pageFlags adds the two flags every paged List* takes. A count of 0 asks for
-// the server's default page size; dnvctl does not substitute one (CT8).
+// pageFlags adds the two flags every paged read takes, the four List* and
+// the status read. A count of 0 asks for the server's default page size;
+// dnvctl does not substitute one (CT8).
 //
-// --count is a Uint32 because `count` is uint32 on all four List* requests.
+// --count is a Uint32 because `count` is uint32 on all five paged requests.
 // Declaring it wider and narrowing on read would turn an out-of-range value
 // into a silent wrap to 0 — i.e. into "use the server default", the opposite
 // of what was asked — whereas pflag rejects it outright as the parse failure

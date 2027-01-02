@@ -45,7 +45,7 @@ var renderCases = []renderCase{
 		// The sweep golden for step 03 (integtest/dnvctl_test.sh): an EMPTY
 		// canned reply, which is what pins EmitUnpopulated and the key order at
 		// once. Every field is at its proto3 default and every one of them is
-		// still visible — the uint64 as a STRING, the five message fields as
+		// still visible — the uint64 as a STRING, the four message fields as
 		// null.
 		name:  "cluster get, empty reply",
 		rpc:   "GetCluster",
@@ -472,9 +472,9 @@ var renderCases = []renderCase{
 			`"start_cluster":"8589934592"}` + "\n",
 	},
 	{
-		// An empty bitmap is a legal answer (a window past the end of the
-		// device), and it must render as the empty string rather than as
-		// null or as base64's "".
+		// An empty bitmap is a legal answer (a window that starts where the
+		// slice's part of the volume ends), and it must render as the empty
+		// string rather than as null or as base64's "".
 		name:  "td get-bm, empty bitmap",
 		rpc:   "GetThinDeviceBitmap",
 		argv:  []string{"td", "get-bm", "--name", "t0"},

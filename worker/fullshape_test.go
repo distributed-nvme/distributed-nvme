@@ -744,7 +744,8 @@ func (wp *widePool) assertWideShape(t *testing.T) {
 	// The planter narrows the cluster's stripe to the pool's slice count as
 	// CreateStoragePool does (model.ResolveSpBdevConf; architecture.md,
 	// Common validation): at the slice ceiling the cluster's own stripe
-	// would give the pool's volumes an optimal IO size over the bound.
+	// would make a row of the pool's volumes, the unit times the slice
+	// count, wider than MaxNvmeTcpCmdBytes, which dnv_stripe refuses.
 	clusterStripe := wp.cl.Conf.GetBdevConf().GetStripeConf().GetUnit()
 	stripe := state.Conf.GetBdevConf().GetStripeConf().GetUnit()
 	if want := model.FitStripe(
@@ -852,10 +853,11 @@ func (wp *widePool) waitWideConverged(t *testing.T, what string) convergence {
 // the new primary's fence; one migration's copy is made whole on the new
 // primary, the worker moves it to WHOLE and the operator's finish ends it,
 // and the others still copy; and, emptied as the gateway requires before a
-// delete (SPD4) — the clones by the worker's own clone drain (CLD7, CLD9),
-// the other migrations by their cancel — the pool drains to its end (SPD8
-// to SPD12): every key of it is gone, every node's free extent count is
-// back, and every node's fake is told it holds nothing (SPD13).
+// delete (SPD4) — the clones by the worker's own clone drain (CLD7, CLD9) —
+// and its other migrations cancelled, which the gateway does not require,
+// the pool drains to its end (SPD8 to SPD12): every key of it is gone,
+// every node's free extent count is back, and every node's fake is told it
+// holds nothing (SPD13).
 func TestFullShapeWidestPool(t *testing.T) {
 	t.Parallel()
 	skipFullShape(t)

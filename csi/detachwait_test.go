@@ -432,9 +432,9 @@ func TestADetachThatWritesNothingWaitsForTheFreshRevision(t *testing.T) {
 // A pool that is being deleted or is gone, and a subsystem that is gone,
 // end the wait at once as done: what is gone takes no attach, and the
 // gateway marks a pool deleting only once it holds no subsystem; the cn
-// agents' sweep takes down a subsystem whose record is gone, its namespaces
-// at the cntlr's next converge, and a host still connected can keep its IO
-// until then (csi.md CSI10). The fake lets
+// agents' sweep takes down a subsystem whose record is gone, and the sp
+// drain the rest of a deleting pool, so a host still connected can keep its
+// IO until then (csi.md CSI10). The fake lets
 // the test mark a pool deleting with the subsystem still there, which the
 // rule covers too.
 func TestTheDetachWaitEndsForAGoneOrDeletingPool(t *testing.T) {

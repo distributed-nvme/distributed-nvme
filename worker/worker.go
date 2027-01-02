@@ -315,9 +315,10 @@ func newTraceCtx(ctx context.Context, seed string) context.Context {
 // shard worker to stop, gracefully and in parallel (SW5 -> RW11), without
 // waiting; delete this worker's own registrations best-effort so peers start
 // their grace windows now rather than after the dead threshold; join the shard
-// workers, which may take up to common.DefaultWorkerSyncupTimeout; close the
-// cache watch; close the etcd client. It returns nil: nothing about a shutdown
-// is an error.
+// workers, which may take up to common.DefaultWorkerSyncupTimeout plus
+// common.DefaultWorkerPushTimeout (a cntlr child stops its loop, then its
+// bitmap pusher); close the cache watch; close the etcd client. It returns
+// nil: nothing about a shutdown is an error.
 //
 // Everything after the seed is run's, with the production clock, the agent
 // dial of grpc.md, Wiring, and the production timeouts.

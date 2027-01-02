@@ -31,12 +31,12 @@ const sptDrainSteps = 64
 
 // sptDrain runs the drain of one latched SP to completion.
 //
-// It is SPD8's derivation in a loop, with no pass and no wake-up: read the
-// SpConf, take the first matching phase, commit it, repeat until the SpConf is
-// gone. Every step is one of the model ops the worker calls, an SPD15 batch
-// cut from a pool load as the worker cuts it and the SPD16 batch of every
-// listed migration, so what this asserts about the END state is what the
-// worker produces.
+// It is dnv-worker.md SPD8's derivation in a loop, with no pass and no
+// wake-up: read the SpConf, take the first matching phase, commit it, repeat
+// until the SpConf is gone. Every step is one of the model ops the worker
+// calls, an SPD15 batch cut from a pool load as the worker cuts it and the
+// SPD16 batch of every listed migration, so what this asserts about the END
+// state is what the worker produces.
 //
 // A step that fails is fatal rather than retried: in a unit test there is no
 // "the world heals later" (SPD6), and a drain that cannot make progress is
@@ -84,7 +84,8 @@ func sptDrain(env *sptEnv, spName string) {
 		spName, sptDrainSteps)
 }
 
-// sptLoad is model.LoadSp of one SP, which an SPD15 batch is cut from.
+// sptLoad is model.LoadSp of one SP, which a dnv-worker.md SPD15 batch is cut
+// from.
 func sptLoad(env *sptEnv, spName string) *model.SpState {
 	env.t.Helper()
 	state, err := model.LoadSp(env.ctx, env.cli, env.cid, spName)
@@ -94,8 +95,9 @@ func sptLoad(env *sptEnv, spName string) *model.SpState {
 	return state
 }
 
-// sptLowestId is SPD10's target rule: the LOWEST listed slice id, so that two
-// overlapping drivers choose the same one however the list is stored.
+// sptLowestId is dnv-worker.md SPD10's target rule: the LOWEST listed slice
+// id, so that two overlapping drivers choose the same one however the list is
+// stored.
 func sptLowestId(ids []uint64) uint64 {
 	lowest := ids[0]
 	for _, id := range ids[1:] {
@@ -190,8 +192,8 @@ func TestDeleteStoragePoolLatchesOnly(t *testing.T) {
 	}
 }
 
-// TestDeleteStoragePoolRepeatIsANoOp is SPD3, pinned in BOTH directions: the
-// first delete MUST bump and the repeat MUST NOT.
+// TestDeleteStoragePoolRepeatIsANoOp is dnv-worker.md SPD3, pinned in BOTH
+// directions: the first delete MUST bump and the repeat MUST NOT.
 //
 // One direction alone passes a broken implementation. A latch that bumped on
 // every call would pass an assertion that only checked the first bump, and one
@@ -222,7 +224,8 @@ func TestDeleteStoragePoolRepeatIsANoOp(t *testing.T) {
 		t.Errorf("a repeat delete wrote %v", changed)
 	}
 	// A repeat delete with no token at all is the same no-op: GW6 is
-	// presence-based, and absence opts out of the check, not out of SPD3.
+	// presence-based, and absence opts out of the check, not out of
+	// dnv-worker.md SPD3.
 	if _, err := env.srv.DeleteStoragePool(
 		env.ctx, &pb.DeleteStoragePoolRequest{
 			ClusterName: env.name,
@@ -233,9 +236,9 @@ func TestDeleteStoragePoolRepeatIsANoOp(t *testing.T) {
 	if got := env.spRev(shard, spId); got != 2 {
 		t.Errorf("a token-less repeat bumped sp_rev to %d, want 2", got)
 	}
-	// A STALE token still ABORTs on a deleting SP: SPD3 puts GW6 ahead of the
-	// `deleting` short-circuit, so a client that lost the race is told so
-	// rather than being answered OK.
+	// A STALE token still ABORTs on a deleting SP: dnv-worker.md SPD3 puts GW6
+	// ahead of the `deleting` short-circuit, so a client that lost the race is
+	// told so rather than being answered OK.
 	_, err := env.srv.DeleteStoragePool(
 		env.ctx, &pb.DeleteStoragePoolRequest{
 			ClusterName: env.name,
@@ -246,10 +249,10 @@ func TestDeleteStoragePoolRepeatIsANoOp(t *testing.T) {
 	sptWantStale(t, err)
 }
 
-// TestDeleteStoragePoolDuringDrain pins the two consequences SPD12 and SPD4
-// state for the record: the name is NOT reusable until D3 commits, and every
-// other mutator keeps refusing while the drain runs — at every stage of it,
-// not only right after the latch.
+// TestDeleteStoragePoolDuringDrain pins the two consequences dnv-worker.md
+// SPD12 and SPD4 state for the record: the name is NOT reusable until D3
+// commits, and every other mutator keeps refusing while the drain runs — at
+// every stage of it, not only right after the latch.
 func TestDeleteStoragePoolDuringDrain(t *testing.T) {
 	env := sptNewEnv(t, sptDnCnt, sptCnCnt, sptCnFree)
 	spId := env.createSp(sptDefaultSpec(sptSpName))

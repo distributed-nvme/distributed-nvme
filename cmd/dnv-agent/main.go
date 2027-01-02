@@ -25,8 +25,9 @@ import (
 	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
-// envPrefix makes every flag but --version settable as
-// DNV_AGENT_<FLAG_WITH_UNDERSCORES>.
+// envPrefix makes every flag of the roles and of the node check settable as
+// DNV_AGENT_<FLAG_WITH_UNDERSCORES>; the gather reads its flags off the
+// command line alone.
 const envPrefix = "DNV_AGENT"
 
 // requiredCommon are the values both roles must have. They are validated
@@ -246,9 +247,10 @@ func newCollectCmd() *cobra.Command {
 	return cmd
 }
 
-// runCollect runs the gather: the agent's log, the node's dnv_tgt
-// processes on --tgt-socket and their journals of --tgt-unit, and the local
-// store. It logs at Warn, dnvctl's default level (log.md R6).
+// runCollect runs the gather from its flags: the agent's log, the node's
+// dnv_tgt processes on --tgt-socket, their journals of --tgt-unit and the
+// dnv_tgt settings in --etc-dir, and the local store. It logs at Warn,
+// dnvctl's default level (log.md R6).
 func runCollect(cmd *cobra.Command, _ []string) error {
 	common.SetLogLevel(slog.LevelWarn)
 	flags := cmd.Flags()
@@ -381,7 +383,7 @@ func startLogLevel(level slog.Level) (stop func()) {
 
 // signalContext is the agent's stop by signal (CM4): the first SIGINT or
 // SIGTERM cancels the context, which starts Serve's bounded stop; a second
-// one ends the process at once with status 1, as every other dnv program's
+// one ends the process at once with status 1, as every other dnv daemon's
 // does (watchSignals), skipping the join of background work, so a child of
 // it outlives the agent (SH27). signal.NotifyContext
 // is not used: it stops reading after the first signal, which would swallow

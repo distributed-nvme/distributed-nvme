@@ -23,9 +23,9 @@
 # controller node, off for a disk node), the duplicate-host policy
 # restrict_per_listener, the NVMe/TCP transport with its queue caps, and for
 # a disk node the higher subsystem limit, for a controller node the leg
-# controllers' timeout and retry options. SPDK runs its start-up calls,
-# starts its framework, then runs the rest, so the file holds no
-# framework_start_init. Keep the role's settings as shipped: they are part of
+# controllers' timeout and retry options and its TCP connect bound. SPDK runs
+# its start-up calls, starts its framework, then runs the rest, so the file
+# holds no framework_start_init. Keep the role's settings as shipped: they are part of
 # what the agents rely on. The one exception is a disk node's subsystem limit,
 # max_subsystems, which may be raised, never lowered: the agents refuse a
 # process below the shipped 4096, which holds 4095 legs beside the discovery

@@ -947,8 +947,8 @@ func TestAgentPathInspectRepliesTheAppliedRevision(t *testing.T) {
 			reply.GetObsStamp(), reply.GetObsAge(), fakeAgentNoObsStamp(), nil)
 	})
 
-	// spFixture is the shared bed of the cntlr, side and clone side
-	// subtests: two fakes,
+	// spFixture is the shared bed of the cntlr, side, repair side and
+	// migration side subtests: two fakes,
 	// each serving both agent services — the first registered as a DN and
 	// the one CN, the second as the second DN the whole-SP distinct-DN rule
 	// (architecture.md, Per-operation allocation) demands (1 slice is still a
@@ -1374,19 +1374,20 @@ func TestAgentPathHangingAgentAbortsWithinBudget(t *testing.T) {
 }
 
 // TestAgentPathForceFalseRefusesUnreachableAgent pins AG3's exception for
-// the force false checks: for DeleteClone and FinishMigration an unreachable
-// agent is FAILED_PRECONDITION, not the usual ABORTED, because the caller
-// cannot PROVE hydration finished, or a WHOLE migration's mirror whole, and
-// silence is not proof (architecture.md, Clones and Migrations), and for
-// DeleteDiskNode and DeleteControllerNode the same, because the caller
-// cannot prove the node clean (architecture.md, Disk nodes, Controller
-// nodes).
+// the proofs: for DeleteClone's force false check and FinishMigration's
+// proof an unreachable agent is FAILED_PRECONDITION, not the usual ABORTED,
+// because the caller cannot PROVE hydration finished, or a WHOLE migration's
+// finish safe, and silence is not proof (architecture.md, Clones and
+// Migrations), and for the force false checks of DeleteDiskNode and
+// DeleteControllerNode the same, because the caller cannot prove the node
+// clean (architecture.md, Disk nodes, Controller nodes).
 //
-// Both subtests seed etcd by hand rather than building an SP through the
-// creating handlers: the subject is the between-the-phases call and the code
-// it maps to, and a hand-written phase-1 read set is the smallest state that
-// reaches it. Each also asserts the deciding STM never ran — the record is
-// still there and SpRev never bumped (AG1's placement).
+// Every subtest seeds etcd by hand rather than building its objects through
+// the creating handlers: the subject is the between-the-phases call and the
+// code it maps to, and a hand-written phase-1 read set is the smallest state
+// that reaches it. Each also asserts the deciding STM never ran — the record
+// is still there, and for the two pool calls SpRev never bumped (AG1's
+// placement).
 func TestAgentPathForceFalseRefusesUnreachableAgent(t *testing.T) {
 	const spRev = uint64(5)
 
@@ -1485,9 +1486,10 @@ func TestAgentPathForceFalseRefusesUnreachableAgent(t *testing.T) {
 		})
 		agentpathPut(t, cli, model.SpRevKey(shard, cid, spId),
 			&pb.SpRev{SpName: spName, Revision: spRev})
-		// One leg carrying both sides of the migration: that is the shape
-		// architecture.md, Migrations, finishes, and the destination's addr_port is
-		// the DN the hydration question is put to.
+		// The group that holds the migration's source side: the finish's
+		// planning read finds the group and the old leg by src_side_id
+		// (migrOpenChecks), and the proof then asks the primary alone, so
+		// nothing reads the destination side planted beside the source.
 		agentpathPut(t, cli, model.SliceKey(cid, spId, sliceId), &pb.Slice{
 			DataGrpList: []*pb.Group{{
 				GrpId:  grpId,
@@ -2104,14 +2106,15 @@ func TestRaceSameNameCreatesHaveOneWinner(t *testing.T) {
 // TestOnlyTheInspectsAskForCounters pins who asks an agent to read its
 // devices' counters at the call: of the gateway's GetCntlrInfo callers —
 // the bitmap park check, the clone delete check, InspectGroup,
-// readCntlrInfo (the repair finish's whole proof, the forced start's loss
-// guard, ConfirmLegWipe's hold check and GetMigration's fill),
-// InspectStoragePool's read of the store rows, the status read's call of
-// each pool's primary and InspectCntlr — only InspectCntlr sets
-// read_io_stats, and of its GetDnInfo callers only
-// InspectDiskNode does, so no RPC that runs on another's path makes an
-// agent read the node. It reads the package's sources, so a new caller is
-// held to the rule too.
+// readCntlrInfo (the repair finish's whole proof, the migration finish's
+// proof, the forced cancel's read, the forced start's loss guard,
+// ConfirmLegWipe's hold check and GetMigration's fill),
+// InspectStoragePool's read of the stores' typed fields, the status read's
+// calls of each pool's primary and of its enabled standbys with no health
+// epoch, and InspectCntlr — only InspectCntlr sets read_io_stats, and of its
+// GetDnInfo callers only InspectDiskNode does, so no RPC that runs on
+// another's path makes an agent read the node. It reads the package's
+// sources, so a new caller is held to the rule too.
 func TestOnlyTheInspectsAskForCounters(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {

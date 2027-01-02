@@ -199,7 +199,7 @@ func dnSetDisabledCmd() *cobra.Command {
 // the DN agent's GetDnInfo — the agent's latest observation of the node, not
 // etcd, whose reply pairs the DnInfo with the revision the agent held when
 // that observation's reading started, and adds the observation's stamp and
-// age.
+// age and the disk bdev's counters, which the agent reads at the call.
 func dnInspectCmd() *cobra.Command {
 	cmd := leaf("inspect", "read a disk node's latest observation from its "+
 		"agent (InspectDiskNode)",

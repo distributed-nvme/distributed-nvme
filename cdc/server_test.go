@@ -211,8 +211,8 @@ func TestServerShutdownWithNoConnections(t *testing.T) {
 // listens.
 const srvSilence = 500 * time.Millisecond
 
-// srvWaitingRecord is the CM4 Error row of an instance whose first scan has
-// not landed yet.
+// srvWaitingRecord is the CM4 Error record of an instance whose first scan
+// has not landed yet.
 const srvWaitingRecord = "cdc waiting for first scan"
 
 // srvAnswerWithin returns the controller's next PDU if one arrives within d,

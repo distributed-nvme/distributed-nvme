@@ -85,9 +85,9 @@ func (p *pass) watchGates(parked func(*pb.Namespace) bool) []watchedGate {
 // accepted, the request makes the cntlr the primary and its term is neither
 // lost nor deposed; (b) the term file says the term served under the pass's
 // instance; (c) the level keeps the volumes' bases and gives a gate mode;
-// (d) the pool's lease is held (poolLeaseHeld); (e) no slice is to be
-// stacked again: a gate over a concat that lost a member is the converge's
-// re-stack.
+// (d) the pool's lease is held (poolLeaseHeld); (e) no member of a slice's
+// concat went away (storeGoneMembers): a gate over a concat that lost a
+// member is the converge's re-stack.
 func (p *pass) watchPoolOk(mirrors []string) bool {
 	if !p.probe.ok() || len(p.probe.Failures()) != 0 || p.refused != "" ||
 		p.refusal() != "" || !p.primary || p.lost || p.deposed {

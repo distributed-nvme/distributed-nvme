@@ -5,7 +5,7 @@ the SPDK process that serves a node's data plane: the process model, the
 unit, start-up configs and node preparation that run it, its two builds
 and the one the release ships, the client package `tgt` with its
 connections, timeouts, error classes and records, the checks an agent
-makes of the process it connects to, the names
+makes of the process it connects to, the app's probe of a bdev, the names
 of the SPDK objects dnv makes in it, the failover timers, and the tests
 that hold the Go side to the process: the fake `dnv_tgt`, the conformance
 suite, the lane harness and the data plane's lab, the agents' suite on the
@@ -264,11 +264,13 @@ answer through it, so that all of them read each the same way. It imports
 `common` and the standard library only (`layout.md`, Dependency rules). It
 names every RPC the agents, their test hooks and the conformance scripts
 call by a constant (`MethodDnvTgtGetInfo`, `MethodBdevGetBdevs`, ...) and
-gives each a typed method on `Client`, named after it; a mode of one RPC
-that answers another shape has a method of its own (`DnvMirrorStartDryRun`,
-`dnv_mirror_start` with `dry_run`, which `DnvMirrorStart` refuses unsent). What each RPC does
-and answers is its owner's, stock SPDK's, the fork's or a module's (Scope
-and placement); which answers of a method an agent acts on, and how, is its
+gives each one the agents or their test hooks call a typed method on
+`Client`, named after it (the conformance driver sends a script's call by
+its method's name, `CallRaw`); a mode of one RPC that answers another shape
+has a method of its own (`DnvMirrorStartDryRun`, `dnv_mirror_start` with
+`dry_run`, which `DnvMirrorStart` refuses unsent). What each RPC does and
+answers is its owner's, stock SPDK's, the fork's or a module's (Scope and
+placement); which answers of a method an agent acts on, and how, is its
 role document's.
 
 ### Connections
@@ -296,7 +298,7 @@ not marked is never kept waiting by bulk calls alone. No call holds a
 connection while it waits for its bulk place, so the two waits cannot
 deadlock; the bulk wait too lasts only as long as the call's context
 allows, and its error names the share. The call's timeout counts from the
-moment it has its connection.
+moment it has its place in the pool (DP13).
 
 DP11. **The connections of one process are a budget.** SPDK serves a fixed
 number of JSON-RPC connections per process and accepts no more until one
@@ -328,9 +330,11 @@ timeout, counted from the moment it has its place in the pool: the client's
 (`Options.Timeout`, `DefaultTimeout` when unset), or the one its method
 names (`CallTimeout`):
 
-- a store load (`BdevLvolLoadLvstore`) takes `LoadTimeout` of the store's
-  metadata pages, the default and `LoadPageTimeout` for each page, since a
-  load reads every page;
+- a store load (`BdevLvolLoadLvstore`) takes its caller's timeout, for
+  which the agents give `common.StoreLoadTimeout` of the store's metadata
+  pages, a base and `common.StoreLoadPageTimeout` for each page, since a
+  load after an unclean stop reads every page; a call that gives none
+  takes `LoadTimeout` of no page;
 - a host removal (`NvmfSubsystemRemoveHost`) takes `RemoveHostTimeout`: the
   wait it asks of `dnv_tgt` (`timeout_ms`; SPDK's own, `DefaultRemoveHostMs`,
   when unset) and `RemoveHostMargin` beyond it, so that `dnv_tgt`'s own
@@ -401,7 +405,7 @@ text (DP25):
 - every error answer of a start that wrote nothing begins with
   `tgt.MirrorNothingWritten`, but for the RPC's refusal of its params,
   which comes before any leg is opened (`StartRefusal` cuts it from the
-  message, and rows never show it): a forced start so refused is tried
+  message, which a row shows without it): a forced start so refused is tried
   again at the next converge of its term, and one refused without it
   never again (`cnagent.md` CN42);
 - a start refused with ERANGE ("below the group's forced-start term"): the
@@ -430,7 +434,9 @@ an error on every other failure, no answer above all.
 
 DP17. **One record per call.** The client writes one record, `MsgRpc`, for
 every call it sends or refuses unsent, all but a call whose params do not
-encode, which never leaves the program: one record when the call ends, as
+encode and one its typed method refuses before it calls (a scrub of more
+than `MaxScrubRegions` regions, a dry run given to `DnvMirrorStart`), which
+never leave the program: one record when the call ends, as
 `log.md` R9 has each logging point do, with the method, the parameters and
 how long the call took, the result when the process logs at Debug, and the
 error when it failed. A mutating call logs at Info. A read — a method one
@@ -518,8 +524,9 @@ Every object dnv makes in `dnv_tgt` is named from ids, so that an agent
 finds its own objects again by their names after any restart. In the names
 below `{c}` is the cluster id, and the other ids are the ids of the records
 (`architecture.md`, Globals: id allocation + shard buckets), each written
-as 16 lower-case hex digits; `{bdf}` is a PCI address and `{i}` the index
-of a stripe's member; `{nqn}` is `NqnPrefix`.
+as 16 lower-case hex digits; `{bdf}` is a PCI address; `{term}`, a pool's
+term, and `{i}`, the index of a stripe's member, are written as the ids
+are; `{nqn}` is `NqnPrefix`.
 
 DP21. **The names.**
 
@@ -547,8 +554,9 @@ DP21. **The names.**
 
 A cntlr's host NQN carries its term: each cntlr has one host NQN per term,
 so that a fence admits exactly one primary's host. The clone-source host
-NQN carries none: a transfer subsystem serves only reads of a snapshot, is
-never fenced, and stays valid across failovers of the destination pool.
+NQN carries none: a transfer subsystem serves only reads of its origin's
+volume and is never fenced, and the NQN stays valid across failovers of the
+destination pool.
 The mirror's array UUID, the stripe's and the transfer gate's are
 deterministic UUIDs of a kind word and the object's ids, so that an agent
 tells its own array from a stranger's on a leg's superblock. Every name
@@ -692,19 +700,22 @@ store whose create was cut short, whose load answers EILSEQ
 its failed IO (`SetGateInFlight`, `FailGateIO`) and a volume's used
 clusters (`WriteClusters`), which need IO: where a script holds `dnv_tgt`
 to them on the lane, the fake cannot run that script yet (DP25); a host's
-controllers (`ConnectHost`, `SetHostSticky`, `DrainHosts`); and the
-refusals no script brings about on demand (Known limits, Refusals no
-script brings about). A leg failed by its deadline needs an IO that waits
-past it, and the fake has none that lasts, so it never plays one.
+controllers (`ConnectHost`, `SetHostSticky`, `DrainHosts`); a `pcie`
+drive with its namespace bdev and its write-cache flag (`AddDrive`), as
+the lane has no NVMe drive; and the refusals no script brings about on
+demand (Known limits, Refusals no script brings about). A leg failed by
+its deadline needs an IO that waits past it, and the fake has none that
+lasts, so it never plays one.
 
 ### Conformance suite
 
 DP25. **One set of scripts holds the fake and `dnv_tgt` to the same
 answers.** `integtest/tgtconform` holds scripts, each a sequence of calls
-with the answers expected, compared after the generated UUIDs, times and
-counters are normalized, and the driver that runs them through the agents'
-own client. A step can also end a process, by a kill or by SIGTERM, and
-start it again with the same role config, socket, mask and memory, the
+with the answers expected, each a pattern of the members it names, a
+generated UUID, time or counter compared by its type or range or with a
+value an earlier step saved, and the driver that runs them through the
+agents' own client. A step can also end a process, by a kill or by SIGTERM,
+and start it again with the same role config, socket, mask and memory, the
 steps after it going to the new instance: the fake plays it as the end of
 an instance and a boot (DP24), the lane as a signal to the real process and
 a start as the harness starts it (`integtest/tgtconform/restart_lane.sh`).
@@ -724,9 +735,9 @@ first run holds it (`layout.md`, Directory tree, The runner). Every method the a
 apart that a script can bring about on demand, has a script, and the
 package's tests fail when one has none. A difference fails the suite: the
 fix goes into the fake, or, where `dnv_tgt` is wrong, into the known
-limits. A step the fake cannot play yet is listed in the package's tests
-with the fix the fake needs, and the list fails once the step passes, so
-that it never outlives the gap.
+limits. A step, or a whole script, the fake cannot play yet is listed in
+the package's tests with the fix the fake needs, and the list fails once
+it passes, so that it never outlives the gap.
 
 ### The lane harness
 
@@ -858,8 +869,9 @@ release variant" of `dataplane/lab/README.md`).
 - **The units and the node preparation are not run under systemd.** No
   suite starts `dnv-tgt@.service` or `dnv-node-prep.service`: the lane
   harness starts each `dnv_tgt` itself, with its role's config, socket,
-  mask and memory (DP26), and the tutorial suite runs the node preparation
-  script by hand for the hugepages alone. So no run shows the unit's restart of a failed
+  mask and memory (DP26), and the tutorial suite and the node check's lane
+  test run the node preparation script by hand for the hugepages alone. So
+  no run shows the unit's restart of a failed
   process, its start limit, its runtime directory or its order after the
   node preparation and the network, which at a stop of the machine stops
   the process before the network, nor the agents' units' wants and order
@@ -1009,7 +1021,7 @@ release variant" of `dataplane/lab/README.md`).
 - **Held IO and the shared buffer pools.** A held IO keeps its data
   buffer, a read's too, since the target takes it from the process's IO
   buffer pools before it submits the IO. Each namespace's gate holds up to
-  `gateQueueLimit` IOs (`cnagent.md`), as many as SPDK's default pool has
+  `gateQueueLimit` IOs (`cnagent.md` CN49), as many as SPDK's default pool has
   large buffers, so one held busy namespace can stall the IO of every
   other namespace of its controller node that needs a large buffer, until
   its hold ends. A wait for space keeps them for the gate hold at most on

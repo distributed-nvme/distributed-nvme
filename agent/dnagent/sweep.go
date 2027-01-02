@@ -16,7 +16,7 @@ import (
 //
 // A side whose pointer the held SyncupDn does not list is removed at once
 // (DN32): its subsystem, then a test wrapper over it, then its lvol, then its
-// files; its state goes with them, and its pool's fence state once no side of
+// file; its state goes with them, and its pool's fence state once no side of
 // the pool is held. A step that fails keeps the side, and the disk node's
 // reply names it, so that the worker sends the SyncupDn again; so does a store
 // the disk node's converge did not accept, whose lvols prove nothing. A pool's

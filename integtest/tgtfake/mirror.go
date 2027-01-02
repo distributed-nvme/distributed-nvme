@@ -33,14 +33,14 @@ import (
 // What lands on the media. Each leg's Medium holds the leg's two superblock
 // slots and the saved-map record of an orderly stop under mirrorSBKey, and
 // the mirror's data under mirrorDataKey: one Medium per array, shared by its
-// legs as their data regions are, so that a store written through the
+// legs as their data areas are, so that a store written through the
 // mirror (Fake.mediumOf) is found again by a start from any healthy leg, on
 // this fake or after a restart. A copy that fills a leg gives it the array's
 // data. A create, with wipe or without, first zeroes the start of the data
 // area of every leg (a Write Zeroes each, which an error bdev under a leg
 // fails as dnv_tgt's does, and then no superblock slot is written): each
 // leg that takes it gets the
-// new array's data region, a new Medium, and what the old one held cannot be
+// new array's data area, a new Medium, and what the old one held cannot be
 // read again, as no store's record can be read past a head of zeros. Then
 // it zeroes slot A and writes generation 1 to slot B. An add or replace with
 // wipe clears only the new leg's slots. A superblock goes to each leg it names
@@ -914,7 +914,7 @@ func dnvMirrorCreate(f *Fake, params json.RawMessage) (any, error) {
 	}
 	// The create's first write zeroes the start of the data area of every
 	// leg (one Write Zeroes each, all sent): a leg that takes it holds the
-	// array's new, empty data region. A leg that fails it fails the create,
+	// array's new, empty data area. A leg that fails it fails the create,
 	// named by the lowest slot, before any superblock slot is written. An
 	// error bdev under a leg fails it only where its base has no Write
 	// Zeroes of its own (ioZero).
@@ -2760,7 +2760,7 @@ func dnvMirrorGet(f *Fake, params json.RawMessage) (any, error) {
 	return out, nil
 }
 
-// mirrorAccepting is fill_check_accepting: membership changes and scrubs
+// accepting is fill_check_accepting: membership changes and scrubs
 // need a running mirror.
 func (m *mirror) accepting() error {
 	if m.state != tgt.MirrorRunning {
@@ -3463,7 +3463,7 @@ func orNull(s string) string {
 	return s
 }
 
-// slotJSON is one slot of the answer.
+// json is one slot of the answer.
 func (sl mirrorSBSlot) json(i int) any {
 	sb, why, e := sl.check()
 	if sb == nil {

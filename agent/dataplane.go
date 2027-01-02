@@ -91,9 +91,9 @@ func BuildRefusal(info *tgt.TgtInfo) string {
 // this order: an API version the client is not built for
 // (tgt.APIVersionSupported), an instance it does not name, a build this
 // agent does not run on (BuildRefusal), each of which ends the check, then
-// every setting other than the role's. err is a read that failed or that
-// dnv_tgt did not answer: the process can be judged neither way, and info is
-// nil unless dnv_tgt_get_info answered.
+// every setting that differs, zero_on_allocate last. err is a read that
+// failed or that dnv_tgt did not answer: the process can be judged neither
+// way, and info is nil unless dnv_tgt_get_info answered.
 func CheckDataPlane(
 	ctx context.Context,
 	c *tgt.Client,

@@ -13,7 +13,7 @@ import (
 	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
-// names formats the SPDK object names and NQNs the worker sends: the host
+// names formats the NQNs the worker sends: the host
 // NQN of a cntlr's term (RW24) and a cntlr's clone-source host NQN (RW16).
 // No name the worker forms holds the local store's prefix.
 var names = common.NewNameFmt(common.DefaultLocalStorPrefix)

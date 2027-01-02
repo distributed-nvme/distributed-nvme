@@ -2316,12 +2316,12 @@ func TestStatusLostNameRecord(t *testing.T) {
 
 // TestStatusSubsystemHostCutPending pins the line of a subsystem row, and of
 // a transfer's subsystem row, that reads RES_STATUS_PENDING: the cn agent
-// gives that status only while a host taken off the list keeps its
-// connection, and its converges then move the subsystem's namespaces to ANA
-// inaccessible. A PENDING row of another table gives no line, and neither
-// does an OK subsystem row. A PENDING subsystem row with
-// RES_REASON_SHARED_NQN gives a line of its own text, and not the host
-// cut's.
+// gives that status while a host taken off the list keeps controllers on the
+// node, or while its removal waits for the subsystem's gates to go idle, and
+// serves the hosts left on the list as usual. A PENDING row of another table
+// gives no line, and neither does an OK subsystem row. A PENDING subsystem
+// row with RES_REASON_SHARED_NQN gives a line of its own text, and not the
+// host cut's.
 func TestStatusSubsystemHostCutPending(t *testing.T) {
 	env := newStEnv(t)
 	cn, fake := env.addCn("cn")

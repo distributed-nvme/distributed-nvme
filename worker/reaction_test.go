@@ -1703,7 +1703,7 @@ func TestReactionQuietPassDoesNothing(t *testing.T) {
 // AR3 — suppression
 // ---------------------------------------------------------------------------
 
-// TestReactionSuppressed pins AR3's surviving half: nothing runs at
+// TestReactionSuppressed pins AR3's sp_level half: nothing runs at
 // sp_level >= SP_LEVEL_NO_STORE, and the record is emitted once per
 // transition rather than once per pass.
 //
@@ -1784,16 +1784,16 @@ func TestReactionDisabledCntlrIsHandsOff(t *testing.T) {
 // AR5 — the failover triggers
 // ---------------------------------------------------------------------------
 
-// TestReactionDisabledPrimaryFailsOver pins AR5's second trigger: `disabled`
+// TestReactionDisabledPrimaryFailsOver pins AR5's disabled trigger: `disabled`
 // on the PRIMARY fires on its own and immediately (architecture.md, Cntlrs —
-// "disabling the current primary triggers the primary re-election of Automatic
-// reactions"), with no threshold to wait out. A healthy disabled primary is
+// "A disabled primary keeps serving until the worker has moved its role"),
+// with no threshold to wait out. A healthy disabled primary is
 // handed over: once its report carries its term served, model.HandOver runs;
 // before that the pass waits, logging term_not_served, and ends; past
 // common.FenceRoundIntervals cntlr_intervals of waiting the primary is taken
 // over by a plain failover. A disabled primary with a health epoch is taken
-// over at once. AR3's hands-off rule is unchanged in the other direction: a
-// disabled cntlr is still never a candidate.
+// over at once. AR3's hands-off rule holds in the other direction: a
+// disabled cntlr is never a candidate.
 func TestReactionDisabledPrimaryFailsOver(t *testing.T) {
 	served := func(h *reactHarness) {
 		h.reportAt(reactSpRevision)
@@ -2075,13 +2075,12 @@ func sharedStateFixture(t *testing.T) *model.SpState {
 }
 
 // lostStackInfo is the primary's report once the slice store has lost
-// reactLostTd's lvol. With converge it is the converge's: the lvol row
-// carries the reason volume lost, and every other row of the td's stack
-// fails with it: its stripe, its namespace's gate and namespace, the
-// transfer out of that namespace and the clone onto the td. Otherwise it is
-// a background read's, which the rounds after that read answer from
-// (dnagent.md SH29): its probes read the absent volume MISSING, with no
-// reason. Everything else is OK.
+// reactLostTd's lvol. Every row of the td's stack fails: its stripe, its
+// namespace's gate and namespace, the transfer out of that namespace and the
+// clone onto the td. With converge the lvol row carries the reason volume
+// lost, as the cn agent's converge and its background read both give it
+// (reading.volume, agent/cnagent/rows.go); otherwise the lvol row reads
+// MISSING with no reason. Everything else is OK.
 func lostStackInfo(converge bool) *pb.CntlrInfo {
 	lvol := &pb.ResInfo{
 		ResName: "lvol", Status: pb.ResStatus_RES_STATUS_MISSING,
@@ -2136,8 +2135,8 @@ func lostStackInfo(converge bool) *pb.CntlrInfo {
 // stripe, namespace, lvol row, transfer or clone among them — an lvol row
 // failing for any other reason, the lost volume's text in a row with no
 // reason, the reason on
-// a row that does not read ERROR, an uncreated td, a probe's report, which
-// carries no reason, a primary read unreachable after the converge's report,
+// a row that does not read ERROR, an uncreated td, an lvol row MISSING with
+// no reason, a primary read unreachable after the converge's report,
 // its rows UNKNOWN with their details and reason kept, and a disabled
 // primary, whose trigger is the operator's.
 func TestReactionSharedStateErrorIsNotATrigger(t *testing.T) {
@@ -2407,8 +2406,8 @@ func TestReactionSameErrorHoldRepromotesALostTerm(t *testing.T) {
 }
 
 // TestReactionRoleNotHandedBackOverTheSameError pins AR5's second refusal: a
-// failover on a probe's report of the lost td — no refusal of the first kind,
-// the report carrying no reason — hands the role to a peer that fails on the
+// failover on a report of the lost td whose lvol row carries no reason — no
+// refusal of the first kind — hands the role to a peer that fails on the
 // same rows, and the role is not handed back to the cntlr that lost it while
 // the primary fails only on rows that cntlr failed on, from an error set
 // within cntlr_unhealthy of that failover: the error is presumed to have
@@ -2744,8 +2743,8 @@ func TestReactionGrowAFullStore(t *testing.T) {
 	h.wantOps("grow")
 }
 
-// TestReactionDataGrowPending pins AR6's stateless pending rule for the DATA
-// unit: the first grow runs, no second one starts while the reported total is
+// TestReactionDataGrowPending pins AR6's stateless pending rule for a data
+// grow: the first grow runs, no second one starts while the reported total is
 // still the pre-grow total, and one does again as soon as the new group is
 // visible in it.
 func TestReactionDataGrowPending(t *testing.T) {
@@ -2850,14 +2849,13 @@ func reactPendingDataGrow(t *testing.T, h *reactHarness) uint64 {
 }
 
 // TestReactionPendingGrowDoesNotBlockThePass pins AR6's "while pending, no
-// grow OF THAT KIND starts" against AR2's one-action rule: a grow that is not
-// APPLICABLE — pending, or capped by the meta ladder of architecture.md,
-// GrowSlice — is not an action, so it holds back neither the pool's other grow
-// kind nor AR7 and AR8.
+// grow of that slice starts" against AR2's one-action rule: a grow that is not
+// APPLICABLE — pending, or held by the group ceiling of architecture.md,
+// GrowSlice — is not an action, so it holds back neither AR7 nor AR8.
 //
-// Without this the deferral is self-locking: the one reaction that can clear a
-// grow the CN deferred on a provisioning leg is AR8 on that very group, and it
-// is the reaction the pending grow would be disabling.
+// Without this a grow that stays pending — the store counts no new group
+// while a side of it is not provisioned — would keep the pool's cntlr
+// replacements and leg repairs from running for as long.
 func TestReactionPendingGrowDoesNotBlockThePass(t *testing.T) {
 
 	t.Run("replace cntlr while data is pending", func(t *testing.T) {
@@ -3139,8 +3137,8 @@ func TestReactionReplaceSolePrimary(t *testing.T) {
 // nothing, nor for a primary that has a failover candidate, which is AR5's
 // alone, nor for a disabled primary, which is never AR7's target. The report
 // judged is the one the pass holds, the primary's latest (AR1), so each other
-// case gets the primary replaced: an own row beside the stack, a probe's
-// report, which carries no reason, the converge's lvol row with the lost
+// case gets the primary replaced: an own row beside the stack, an lvol row
+// MISSING with no reason, the converge's lvol row with the lost
 // volume's text and no reason, a primary read unreachable after the converge's report,
 // and a primary whose child has reported nothing.
 func TestReactionSharedStateErrorIsNotReplaced(t *testing.T) {
@@ -3313,8 +3311,8 @@ const (
 
 // TestReactionReplacementNotReplacedOverTheSameError pins AR7's second
 // refusal. The sole primary of an SP with no failover candidate is replaced
-// over a probe's report of the lost td — no refusal of the first kind, the
-// report carrying no reason — and the replacement reads the same rows from
+// over a report of the lost td whose lvol row carries no reason — no
+// refusal of the first kind — and the replacement reads the same rows from
 // the same pool: it is not replaced while every ERROR row of its report is
 // one the primary it replaced failed on, from an error set within
 // cntlr_unhealthy of that replacement. The error is presumed to have
@@ -3353,7 +3351,7 @@ func TestReactionReplacementNotReplacedOverTheSameError(t *testing.T) {
 		h.setPrimaryInfo(fresh, rows)
 	}
 	// replaced runs the pass that replaces the sole primary A — the standby
-	// is disabled — over a probe's report and commits the replacement,
+	// is disabled — over a report with no reason and commits the replacement,
 	// reactFreshA, whose report holds rows.
 	replaced := func(t *testing.T, rows *pb.CntlrInfo) *reactHarness {
 		t.Helper()
@@ -3878,9 +3876,9 @@ func TestReactionNeedsOwnVerdict(t *testing.T) {
 	})
 
 	t.Run("a grow: the Syncup's ERROR rows, a missed round, a clean round", func(t *testing.T) {
-		// The slice-16 order: the converge reports the new groups ERROR while
-		// a member is not connected yet, the next round misses, and the round
-		// after it answers clean. A round answers at once from the agent's
+		// A Syncup reply that reports ERROR rows, a round that misses, and
+		// the round after it, which answers clean. A round answers at once
+		// from the agent's
 		// latest observation, so here it misses when no reply comes in time,
 		// or when its observation is too old while a converge holds the
 		// cntlr's reads off (HL7).
@@ -4039,11 +4037,10 @@ func TestReactionPassGoesOnPastAMissingNodeRecord(t *testing.T) {
 // architecture.md, Common validation). Both stored confs are needed and both
 // are checked before the reactions are evaluated: every allocating reaction
 // computes with the cluster's extent_size and batch sizes, and AR6 reads
-// low_water_mark_pct and data_block_size straight off the SP's own bdev_conf.
-// Every group's length to zero (RW15) is checked too: the fan-out builds no
-// request for an SP with a group whose stored counts give its sides none
-// (RW14), so a reaction committed past it could not be delivered, and so is
-// every record a list of the SP names (MD3), for the same reason. Any one of
+// low_water_mark_pct and max_data_groups straight off the SP's own bdev_conf.
+// Every record a list of the SP names is checked too (MD3): while one is
+// missing the fan-out builds no request (RW14), so a reaction committed past
+// it could not be delivered. Any one of
 // them unusable makes the pass a complete no-op — no candidate scan, no model
 // op, no `reaction applied` and no `reaction skipped` — with one Error record
 // naming the field.
@@ -4597,7 +4594,7 @@ func TestReactionABuildFailingOnEveryCntlrMovesTheRoleOnce(t *testing.T) {
 }
 
 // TestReactionFailoverPassesOverAnUnknownStandby pins AR5's election with
-// HL2: a standby whose latest answer was "unknown object", one its node
+// RW5: a standby whose latest answer was "unknown object", one its node
 // never came to know, is passed over and handed to the op to pass over too;
 // with no other standby, the pass logs no candidate and names no refusal.
 func TestReactionFailoverPassesOverAnUnknownStandby(t *testing.T) {

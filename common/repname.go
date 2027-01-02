@@ -10,8 +10,8 @@ import (
 // validation). The gateway refuses it in CreateRepair's rep_name, so no
 // operator's repair carries it, and the calls that address a repair by its
 // name take it, so an operator can still drive a worker's repair. The model
-// tells the two kinds of repair apart by it (model.CreateRepair,
-// model.FinishRepair).
+// tells the two kinds of repair apart by it (model.CreateRepairLevelGate,
+// model.CreateRepair).
 const RepNameReservedPrefix = "__internal__"
 
 // WorkerRepName is the name of the repair the sp worker creates for the group

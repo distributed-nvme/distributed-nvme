@@ -82,7 +82,7 @@ func (s *watchStore) keys() []string {
 	return out
 }
 
-// rev is the revision the next Range will be served at.
+// currentRev is the revision the next Range will be served at.
 func (s *watchStore) currentRev() int64 {
 	s.fakeStore.mu.Lock()
 	defer s.fakeStore.mu.Unlock()

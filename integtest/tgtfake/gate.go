@@ -502,7 +502,7 @@ func (f *Fake) afterTransition(g *gate) {
 	}
 }
 
-// gateHoldStart starts or renews the hold.
+// holdStart starts or renews the hold.
 func (g *gate) holdStart(reason string, deadlineMs uint32, action string, sct, sc uint32) {
 	now := time.Now()
 	if g.hold == nil {

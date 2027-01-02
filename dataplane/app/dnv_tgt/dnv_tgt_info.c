@@ -23,10 +23,10 @@
  *    spdk_get_version refuses them.
  *
  * api_version names the meaning of dnv_tgt's RPCs that an agent relies on;
- * an agent accepts the range it was built for. The instance and the start
- * time are made by a constructor, before main() and so before the RPC server
- * listens: every answer of one process carries the same pair, and a new
- * process a new instance.
+ * an agent accepts exactly the version it was built for. The instance and
+ * the start time are made by a constructor, before main() and so before the
+ * RPC server listens: every answer of one process carries the same pair, and
+ * a new process a new instance.
  */
 
 #include "spdk/stdinc.h"

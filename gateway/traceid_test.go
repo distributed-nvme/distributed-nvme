@@ -19,11 +19,11 @@ import (
 //
 // The proof point is the AGENT's incoming metadata, not a log line and not
 // the handler's ctx: the minted id has to survive the whole path — incoming
-// metadata → common's server interceptor (T2) → the handler ctx → common's
-// client interceptor (T1/T3) → the wire — and only the far end sees all of
-// it. The agent-path fake already records exactly that (agentpath_test.go
-// captureInterceptor / seenTraceIds), so the two halves of the trace-id
-// contract are asserted by the same recorder.
+// metadata → common's server interceptor (grpc.md T2) → the handler ctx →
+// common's client interceptor (T1/T3) → the wire — and only the far end sees
+// all of it. The agent-path fake already records exactly that
+// (agentpath_test.go captureInterceptor / seenTraceIds), so the two halves of
+// the trace-id contract are asserted by the same recorder.
 
 // traceIdFixture is one gateway served on bufconn with the production chain,
 // a raw client for it, and one fake agent registered as the cluster's only
@@ -44,8 +44,8 @@ type traceIdFixture struct {
 // forwarded". The cluster is seeded the same way and for the same reason.
 //
 // The client carries NO interceptors, which is the experiment: common's
-// client chain is precisely what would supply a trace id (T1), so an id
-// arriving at the fake can only have been minted by the server chain.
+// client chain is precisely what would supply a trace id (grpc.md T1), so an
+// id arriving at the fake can only have been minted by the server chain.
 func traceIdSetup(t *testing.T) *traceIdFixture {
 	t.Helper()
 	srv, cli := agentpathServer(t)

@@ -18,21 +18,21 @@ func (h *harness) probeFile() string {
 	return filepath.Base(h.srv.nf.LocalDnProbePath(testCluster, h.dn))
 }
 
-// readDn runs a background read of the disk node and answers its store
-// row.
+// readDnStoreRow runs a background read of the disk node and answers its
+// local store row.
 func (h *harness) readDnStoreRow() *pb.ResInfo {
 	h.srv.refreshDn(traceCtx("read"), h.dkey(), h.srv.getDn(h.dkey()))
 	return h.dnInfo().GetDnInfo().GetLocalStoreInfo()
 }
 
-// The disk node's store row follows the store's disk: OK after a converge
-// and on a read while the disk takes writes, and such a read writes no probe
-// file. A request refused because the disk refused its save, the disk
-// node's or a side's, turns the row ERROR on the next read with the save's
-// error; each read while it is ERROR writes the probe file, and a refused
-// probe keeps the row ERROR with its epoch unmoved. A probe that holds turns
-// the row OK in the same read and leaves no file. A SyncupDn whose save
-// holds reads OK on its converge.
+// The disk node's local store row follows the store's disk: OK after a
+// converge and on a read while the disk takes writes, and such a read writes
+// no probe file. A request refused because the disk refused its save, the
+// disk node's or a side's, turns the row ERROR on the next read with the
+// save's error; each read while it is ERROR writes the probe file, and a
+// refused probe keeps the row ERROR with its epoch unmoved. A probe that
+// holds turns the row OK in the same read and leaves no file. A SyncupDn
+// whose save holds reads OK on its converge.
 func TestTheStoreRowFollowsTheStoreDisk(t *testing.T) {
 	h := newHarness(t, harnessOpts{noStart: true})
 	oc := h.withFaultOc()
@@ -98,8 +98,8 @@ func TestReconcileRemovesTheProbeFiles(t *testing.T) {
 }
 
 // The store test: a store disk that fills while nothing is saved refuses
-// the test's write, and the next read's store row reads the refusal; once
-// the disk takes writes again, the read's probe clears it. A test on a
+// the test's write, and the next read's local store row reads the refusal;
+// once the disk takes writes again, the read's probe clears it. A test on a
 // healthy disk leaves no file behind, and while a refusal holds the test
 // writes nothing.
 func TestAStoreTestMarksAFullDisk(t *testing.T) {

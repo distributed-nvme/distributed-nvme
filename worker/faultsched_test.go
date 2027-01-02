@@ -1008,9 +1008,9 @@ func (fs *faultSched) repairTargets(
 
 // abortRepairTargets are an operator's aborts of a CREATED repair, a
 // worker's or an operator's; the primary drops the new leg, which holds no
-// place or fills, so the worker moves the repair to ABORTED (AR11), where
-// an operator's repair waits for the operator's cancel and a worker's for
-// the drive step's (AR8).
+// slot or still fills one, so the worker moves the repair to ABORTED
+// (AR11), where an operator's repair waits for the operator's cancel and a
+// worker's for the drive step's (AR8).
 func (fs *faultSched) abortRepairTargets(t *testing.T) []faultTarget {
 	return fs.repairTargets(t,
 		func(_ *model.SpState, rep *pb.Repair) bool {

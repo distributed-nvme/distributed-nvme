@@ -597,14 +597,15 @@ func TestDrainStepArmsOnlyOnProgress(t *testing.T) {
 //
 // The fixture tells the two apart through AR3: its SP sits at
 // SP_LEVEL_NO_STORE with a latched clone, and passes every gate of AR1
-// (testClusterConf, spFixture's bdev_conf and groups), so a reaction pass
-// logs `reaction suppressed` after its clone drain step, and the wake-up logs
-// no such record. The fan-out loads ErrNotFound and so builds no child; the
-// later loads succeed. The clone batch fails on purpose: a failed step posts
-// no token, so the wake-up does not feed itself, and the second token, posted
-// once the first wake-up has made its call, is taken only after that wake-up
-// has returned. The test stops the coordinator, which joins run(), before it
-// counts the records, so every record both wake-ups log is in by then.
+// (testClusterConf, spFixture's records, none missing, and its bdev_conf),
+// so a reaction pass logs `reaction suppressed` after its clone drain step,
+// and the wake-up logs no such record. The fan-out loads ErrNotFound and so
+// builds no child; the later loads succeed. The clone batch fails on purpose:
+// a failed step posts no token, so the wake-up does not feed itself, and the
+// second token, posted once the first wake-up has made its call, is taken
+// only after that wake-up has returned. The test stops the coordinator, which
+// joins run(), before it counts the records, so every record both wake-ups
+// log is in by then.
 func TestDrainSelfTickIsWired(t *testing.T) {
 	h := newSpHarness(t)
 	state := spFixture()
@@ -823,8 +824,8 @@ func TestDrainTickReseedsNoHealth(t *testing.T) {
 // and the same clear. The SP's own two gates stay out of its way. A live SP's
 // clone drain batch takes no gate at all, the cluster-conf gate included —
 // and unlike the pass, whose reactions still refuse a bad conf, the wake-up
-// then logs no refusal either (the final step's own conf check is
-// TestCloneDrainFinalStepTakesTheClusterConf's). Nor does it clear the
+// then logs no refusal either (the final step, which reads no cluster conf,
+// is TestCloneDrainFinalStepTakesTheClusterConf's). Nor does it clear the
 // pass's refusal memo, which the wake-up clears only for a latched SP's
 // step, so a steady bad conf costs one record however many wake-ups fall
 // between two passes (dnv-worker.md, Log records).

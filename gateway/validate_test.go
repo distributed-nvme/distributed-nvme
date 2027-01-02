@@ -214,8 +214,7 @@ func TestValidateRepNameAndTheWorkersName(t *testing.T) {
 
 // TestValidateNqn pins the NQN row: non-empty, at most MaxNqnLength bytes,
 // ValidNqnPattern — a date, a lower-case domain, a ':' and a non-empty suffix
-// of letters, digits, '.', '_', ':' and '-' — and no "..", since a
-// subsystem's NQN and an allowed host's each name a configfs directory.
+// of letters, digits, '.', '_', ':' and '-' — and no "..".
 func TestValidateNqn(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -293,9 +292,10 @@ func TestValidateHostFacingNqn(t *testing.T) {
 // TestValidateCloneSrcNqn pins the clone source row of architecture.md,
 // Common validation: a src_nqn in the dnv namespace is taken only when it
 // decodes as a transfer NQN, of this cluster or another; one that decodes
-// to nothing, or as any other dnv kind, is refused, since the cn agent
-// would never disconnect its source once its clone has gone. A name outside
-// the namespace keeps validateNqn's rule.
+// to nothing, or as any other dnv kind, is refused, since it names no volume
+// a clone could copy: a leg's subsystem exports one side of a mirror, the
+// other kinds are host NQNs, and one that decodes to nothing names nothing
+// dnv makes. A name outside the namespace keeps validateNqn's rule.
 func TestValidateCloneSrcNqn(t *testing.T) {
 	nf := common.NewNameFmt("")
 	cases := []struct {
@@ -833,7 +833,7 @@ func TestValidateTrConf(t *testing.T) {
 		{"no tr_svc_id", &pb.NvmeTrConf{TrType: "tcp", AdrFam: "ipv4",
 			TrAddr: "192.168.0.17"}, codes.InvalidArgument},
 	}
-	// The two words dnv serves: tr_type tcp in lower case, which the kernel
+	// The two words dnv serves: tr_type tcp in lower case, which the cdc
 	// matches exactly, and adr_fam ipv4 or ipv6, the two the cdc renders.
 	for _, words := range []struct {
 		trType, adrFam string
@@ -1605,14 +1605,14 @@ func TestValidateQosRatio(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestValidateCntlidSlotList pins the slot-list rules: every value below
-// CnCntlidSlotCnt and no duplicates, because architecture.md, cntlid slots,
+// CntlidSlotCnt and no duplicates, because architecture.md, cntlid slots,
 // gives the cntlrs of one SP distinct slots and a repeated entry would silently
 // shrink the usable list.
 //
 // allowEmpty is the one difference between the two callers:
 // CreateStoragePool defaults an empty list to [0..7], while
 // UpdateStoragePoolCntlidSlotList refuses one — an SP with no slots can
-// produce no side.
+// place no cntlr.
 func TestValidateCntlidSlotList(t *testing.T) {
 	all := make([]uint32, 0, common.CntlidSlotCnt)
 	for slot := uint32(0); slot < common.CntlidSlotCnt; slot++ {
@@ -1916,8 +1916,9 @@ func TestValidateBitmap(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestValidateGrowExtCnt pins GrowSlice's rule on ext_cnt (architecture.md,
-// GrowSlice): a grow adds one data group of the extents the request states,
-// so a zero ext_cnt names no size and is refused rather than defaulted.
+// GrowSlice): a zero ext_cnt is refused rather than defaulted. A grow adds
+// one data group, which the request's ext_cnt only asks for: the group's size
+// is computed (model.GrowExtCnt).
 func TestValidateGrowExtCnt(t *testing.T) {
 	validateWantCode(t, "validateGrowExtCnt", validateGrowExtCnt(4),
 		codes.OK)

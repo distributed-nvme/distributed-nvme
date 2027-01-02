@@ -844,7 +844,7 @@ func TestCheckExitsAndPrints(t *testing.T) {
 }
 
 // The node check reads; it changes nothing on the node that outlasts it: it
-// writes no file, starts no child, runs only stat and readlink, and calls
+// writes no file, runs no command but stat and readlink, and calls
 // dnv_tgt's reads alone; a controller node's leg source address is tested
 // by a bind, which leaves nothing behind.
 func TestCheckChangesNothing(t *testing.T) {

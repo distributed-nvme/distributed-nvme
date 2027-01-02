@@ -19,8 +19,9 @@ import (
 
 // LowerRecordsPerTxn is how many records one transaction of the write reads
 // at most: each costs a compare and a put, well inside common.EtcdMaxTxnOps,
-// so the widest pool's cntlrs, slices, repairs and migrations fit in the
-// first.
+// so the widest pool's cntlrs and slices, which FutureEpochRecords lists
+// first, fit in the first; a pool holds up to one repair per group, so its
+// repairs and the migrations after them can reach a later one.
 const LowerRecordsPerTxn = 256
 
 // EpochRecord names the kind of record an EpochRecordRef points at.

@@ -527,8 +527,8 @@ func TestConfCacheAgainstEtcd(t *testing.T) {
 	// Deliberately NOT a conf the gateway could have written: no
 	// health_check_conf at all. It comes back exactly as it went in, over the
 	// real client and the real decode path, because architecture.md, Common
-	// validation, moved every default to the write side and the cache resolves
-	// nothing.
+	// validation, resolves every default on the write side and the cache
+	// resolves nothing.
 	stored := &pb.ClusterConf{
 		CreationEpoch: epoch,
 		QosRatio:      &pb.QosRatio{BytesPerIops: 512},

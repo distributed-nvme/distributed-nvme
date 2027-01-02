@@ -27,8 +27,8 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// A real etcd server, shared by the tests that need one (EU7); a test that
-// writes tens of MiB starts one of its own (newPrivateTestClient)
+// A real etcd server, shared by the tests that need one (dnv-worker.md EU7);
+// a test that writes tens of MiB starts one of its own (newPrivateTestClient)
 // ---------------------------------------------------------------------------
 //
 // The same shape as model/etcdenv_test.go's helper, deliberately duplicated
@@ -320,7 +320,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// newTestClient returns a Client against the shared etcd (EU7).
+// newTestClient returns a Client against the shared etcd (dnv-worker.md EU7).
 func newTestClient(t *testing.T) *etcdutil.Client {
 	t.Helper()
 	return newClientAt(t, testEndpoint)

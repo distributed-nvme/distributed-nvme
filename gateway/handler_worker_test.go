@@ -21,7 +21,8 @@ import (
 //
 // The registry is cluster-independent, so neither a cluster name nor testCid
 // keeps these tests apart from each other: the registry is one key space for
-// the whole etcd. No other test of the package writes a WorkerReg key and none
+// the whole etcd. The only other tests of the package that write a WorkerReg
+// key, the status tests of the cluster rows, empty it the same way, and none
 // runs in parallel, so each test here empties the registry before it starts
 // and again when it ends (hwkClearRegistry), and asserts the whole reply.
 

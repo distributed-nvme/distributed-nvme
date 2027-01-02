@@ -17,8 +17,9 @@
 // facts no etcd record keeps, AR10's uncounted stretches (noteStretches),
 // which time a primary judged unhealthy with no counted round, AR5's start of
 // a planned handover's wait for the primary's served term (handoverWait),
-// and AR6's notes of the passes that first read a store past its mark
-// (timeGrows), which only time a grow.
+// AR6's notes of the passes that first read a store past its mark
+// (timeGrows), which only time a grow, and the memos that keep a standing
+// condition to one log record, which decide nothing.
 // Two owners overlapping on one SP therefore cannot apply an action twice —
 // every action is a model op that re-validates its own preconditions inside
 // its STM (MD6/MD7), and the loser gets model.ErrPrecondition back, except
@@ -63,8 +64,9 @@ const (
 // The "kind" attribute of the two records (AR2; dnv-worker.md, Log records).
 // Every reaction the worker can run is one of these; nothing else is ever
 // logged as a kind. handover is AR5's planned handover of a healthy primary's
-// role, repromote its new term for a primary with no candidate that lost its
-// term, grow_withdraw auto-grow's withdrawal of a stuck grow
+// role, repromote its new term for a primary that lost its term, with no
+// candidate or with none but the one AR5's second refusal holds,
+// grow_withdraw auto-grow's withdrawal of a stuck grow
 // (AR6). The last six are leg repair's (AR8): the create of a worker's
 // repair, the three steps that drive one, and the cancel and the finish of a
 // migration of a group a bad leg is in.
@@ -101,9 +103,10 @@ const (
 	// a primary created, only on rows the primary it replaced failed on. The
 	// record's kind tells the two apart.
 	reasonSameError = "same_error"
-	// reasonCandidateRefuses is AR5's third refusal: every healthy,
-	// enabled standby's agent refuses its own SyncupCntlr (HL9), so none is
-	// a candidate, and the record names the smallest of them.
+	// reasonCandidateRefuses is AR5's third refusal, and AR7's third: no
+	// healthy, enabled standby is left a candidate, and the agent of one at
+	// least refuses its own SyncupCntlr (HL9); the record names the smallest
+	// refusing one.
 	reasonCandidateRefuses = "candidate_refuses"
 	// reasonTermNotServed is a planned handover's wait (AR5): the primary
 	// has not reported its term served (CntlrInfo.term_served), and the
@@ -149,9 +152,10 @@ const (
 	// reasonGrpForcedStart is AR8's hold on a group that carries an
 	// operator's forced-start mark (architecture.md, Repair): the operator is
 	// acting on the group, so leg repair creates no repair for it until the
-	// mark goes: the worker clears it from the primary's report (AR13), or
-	// the operator withdraws it. It is the pass's own reason: no STM of the
-	// create reads the mark.
+	// mark goes: the worker clears it from the primary's report (AR13), the
+	// operator withdraws it, or a finish of the group's repair or migration
+	// takes the leg it names out of the group (MD6). It is the pass's own
+	// reason: no STM of the create reads the mark.
 	reasonGrpForcedStart = "grp_forced_start"
 	// reasonLineageHeld is AR8's hold on a leg the primary reports held by
 	// the lineage rule (CntlrInfo.held_leg_list): the leg's superblock
@@ -332,10 +336,9 @@ const (
 	reasonAddRefused = "add_refused"
 )
 
-// Non-normative records of the pass. The strings above (dnv-worker.md, Log
-// records) are the ones the worker suite (dnv-worker.md, Integration test plan)
-// greps; these exist so an operator can see why an SP is not being
-// reacted on at all.
+// Two more records of the pass (dnv-worker.md, Log records): the first shows
+// an operator why an SP is not being reacted on at all, and the second times
+// a grow.
 const (
 	// msgReactionSuppressed is AR3, logged on the transition only: an SP at
 	// sp_level >= SP_LEVEL_NO_STORE would otherwise produce one record per
@@ -601,8 +604,10 @@ type reactionOps interface {
 	// clearForcedStart is the forced-start clear (AR13; MD6's
 	// ClearForcedStart): it withdraws the mark ref names, on the group ref
 	// names in its slice, unless the store no longer holds that mark as the
-	// pass's snapshot read it. It reports whether it wrote and the SpRev
-	// revision its STM committed.
+	// pass's snapshot read it, and raises the group's forced_term to the
+	// term ref carries when that is larger. It reports whether it withdrew
+	// the mark and the SpRev revision its STM committed, zero when it wrote
+	// nothing.
 	clearForcedStart(
 		ctx context.Context,
 		cid uint64,
@@ -1265,9 +1270,10 @@ func (o *modelReactionOps) finishCloneDelete(
 }
 
 // reactor is the sp coordinator's reaction half (AR1-AR18): the model
-// surface, plus the three memos that exist only to keep the log honest and
+// surface, plus the memos that exist only to keep the log honest and
 // the records AR5 and AR7 decide by: the last failover, the last
-// replacement and the uncounted stretches (AR10). Apart from AR10's memo of
+// replacement, the uncounted stretches (AR10) and the start of a planned
+// handover's wait. Apart from AR10's memo of
 // the coordinator's own verdicts (verdictMemo), which gates every threshold
 // reaction, no other decision is taken from a memo — AR6's pending rule and
 // AR8's repair rules
@@ -1307,7 +1313,7 @@ type reactor struct {
 	mismatches map[uint64]uint64
 	// handoverWait is when, by the pass's clock, AR5 began to wait for the
 	// primary of handoverOf to report its term served before a planned
-	// handover; zero while no handover waits.
+	// handover; handoverOf is zero while no handover waits.
 	handoverWait uint64
 	handoverOf   uint64
 	// stretches is, per cntlr, the pass that first read its latest verdict
@@ -1422,7 +1428,8 @@ func (w *spWorker) reactor() *reactor {
 // failoverRun is the run of unhealthy health verdicts in a row, from the
 // primary's Check* rounds alone, that AR5's threshold trigger needs besides
 // its threshold (AR10), unless the primary's uncounted stretch has lasted
-// cntlr_unhealthy (uncountedFor), which also needs this many passes: one
+// cntlr_unhealthy (uncountedFor), which also needs this many passes, or HL10
+// judges it for a term not served (verdictMemo.unserved): one
 // round missed or slow, followed by a clean answer of either kind, fails no
 // primary over, while a primary that answers no round, or answers every
 // round from an observation too old (HL7), gives its second such verdict one
@@ -1447,11 +1454,12 @@ type verdictMemo struct {
 	cntlrs map[uint64]bool
 	// runs counts, for each cntlr, the unhealthy verdicts its Check* rounds
 	// gave in a row, each judged by the round's own report (noteRound) — an
-	// ERROR row in an observation new to the child's loop (RW23), or no
-	// reply in time, or one whose observation is too old (HL7) — since its
-	// last clean answer of either kind. A Syncup* reply with an ERROR row
-	// neither starts a run nor adds to one: a converge still waiting for a
-	// member reports its groups ERROR, and the next primary would wait too.
+	// ERROR row, HL9's refusal or HL10's term not served in an observation
+	// new to the child's loop (RW23), or no reply in time, or one whose
+	// observation is too old (HL7) — since its last clean answer of either
+	// kind. A Syncup* reply with an ERROR row neither starts a run nor adds
+	// to one: a converge that waits for a leg or for its lease reports its
+	// rows PENDING or ERROR, and the next primary would wait too.
 	// The run outlives the child, and no look of a child's counts again by
 	// its rows under the child restarted after it (RW14, RW23): the new
 	// loop's first round starts the age's count, and every observation the
@@ -1487,7 +1495,7 @@ type verdictMemo struct {
 	stackLeft map[uint64]bool
 	// unknown holds the cntlrs whose latest answer, of a round or of a
 	// Syncup*, was "unknown object": their node does not know them, so AR5
-	// does not fail a primary over onto one (HL2).
+	// does not fail a primary over onto one (RW5).
 	unknown map[uint64]bool
 	// noLeg holds the enabled standbys two of whose reports in a row, at
 	// their plan's revision, list every leg of some group of the pool
@@ -1591,7 +1599,7 @@ func (m *verdictMemo) noteAnswered(cntlrId uint64, answered bool) {
 }
 
 // noteUnknown records whether a cntlr's latest answer was "unknown object"
-// (HL2; AR5).
+// (RW5; AR5).
 func (m *verdictMemo) noteUnknown(cntlrId uint64, unknown bool) {
 	if m == nil {
 		return
@@ -1702,9 +1710,10 @@ func (m *verdictMemo) noteCntlr(cntlrId uint64, unhealthy bool) {
 }
 
 // noteRound records what one Check* round of a cntlr reported, judged by that
-// round's own report (cntlrDriver.roundInfo): unhealthy — an ERROR row, or no
-// reply in time, or an observation too old (HL7) — adds one to the cntlr's
-// run, clean ends it. A round that answers from an observation its child's
+// round's own report (cntlrDriver.roundInfo): unhealthy — an ERROR row, HL9's
+// refusal, HL10's term not served, or no reply in time, or an observation
+// too old (HL7) — adds one to the cntlr's run, clean ends it. A round that
+// answers from an observation its child's
 // loop has seen already is not noted at all (RW23), nor is one that gives
 // no verdict (HL7).
 func (m *verdictMemo) noteRound(cntlrId uint64, unhealthy bool) {
@@ -1983,7 +1992,7 @@ type spPass struct {
 	// (electByNodes). 0 = none. refusingCand is the smallest standby passed
 	// over because its agent refuses its own SyncupCntlr (HL9), 0 = none,
 	// and passedOver every standby passed over, for such a refusal, for a
-	// latest answer of unknown object (HL2), for a report that its sweep
+	// latest answer of unknown object (RW5), for a report that its sweep
 	// left a stack, for reaching no leg of some group while another
 	// candidate stands, for more unreached legs than the candidate's, or for
 	// a controller node with a health epoch (electByNodes), which the ops'
@@ -2007,9 +2016,10 @@ type spPass struct {
 	// last judged unhealthy, which alone a threshold may fire on, and each
 	// cntlr's run of unhealthy verdicts from its rounds.
 	judged judgedSet
-	// moved names the repairs whose stage this pass moved (AR11), which
-	// AR8's drive step passes over: the snapshot's record of such a repair
-	// holds the stage it moved from, and the next pass reads the new one.
+	// moved names the repairs and the migrations whose stage this pass moved
+	// (AR11), which AR8's drive step passes over: the snapshot's record of
+	// such a one holds the stage it moved from, and the next pass reads the
+	// new one.
 	moved map[string]bool
 	// growShort and repairShort are this pass's memo of empty DN scans (AR2):
 	// a scan that found no room for ext_cnt E, with black list B, also finds
@@ -2081,8 +2091,8 @@ func (e emptyScan) covers(extCnt uint64, black []string) bool {
 //
 // The snapshot is taken fresh here rather than reused from the fan-out: a pass
 // must see the err_epochs this same worker wrote since (HL3), and
-// model.LoadSpWithoutNodes is one Snapshot (EU4) even though it loads more
-// than a pass reads.
+// model.LoadSpWithoutNodes is one load at one store revision (MD3) even
+// though it loads more than a pass reads.
 //
 // A drain step's wake-up runs the drain half of this pass alone, in the same
 // order and behind the same gates (drainTick): the load, the clone drain, and
@@ -2104,7 +2114,7 @@ func (w *spWorker) reactionPass(ctx context.Context) {
 	// CLD7: the clone drain runs ALONGSIDE the reactions rather than instead of
 	// them — the SP is healthy and its other children must keep converging —
 	// and ahead of EVERY gate below, because none of them applies to it. It
-	// reads no SP geometry and no sp_level, and its batches no cluster conf.
+	// reads no SP geometry, no sp_level and no cluster conf.
 	// A gate that could stop every step would strand a latched clone
 	// permanently, the latch being one-way.
 	w.drainClones(ctx, state)
@@ -2260,8 +2270,8 @@ func (w *spWorker) loadPassState(ctx context.Context) (*model.SpState, bool) {
 // validate is refused through refuseReactionConf. The callers clear that
 // refusal's memo once every gate of theirs has passed, and this gate never
 // does: a usable cluster conf clearing it would wipe a live SP's memo of its
-// own bdev_conf or group refusal, and that refusal would then be logged on
-// every pass instead of once.
+// own bdev_conf or listed-record refusal, and that refusal would then be
+// logged on every pass instead of once.
 func (w *spWorker) passClusterConf(ctx context.Context) (*pb.ClusterConf, bool) {
 	cc, ok := w.deps.conf.get(w.cid)
 	if !ok {
@@ -2276,8 +2286,8 @@ func (w *spWorker) passClusterConf(ctx context.Context) (*pb.ClusterConf, bool) 
 
 // refuseReactionConf records the pass gate's refusal, once per distinct error.
 // It shares the coordinator's memo with the fan-out's refusal but keeps its
-// own half, so an SP whose bdev_conf is bad, or whose group gives its sides
-// no length to zero, reports both the fan-out it did not build and the pass
+// own half, so an SP whose bdev_conf is bad, or that lacks a record one of
+// its lists names, reports both the fan-out it did not build and the pass
 // it did not run — once each, not once per tick.
 func (w *spWorker) refuseReactionConf(ctx context.Context, err error) {
 	if w.confRefusal.cc == err.Error() {
@@ -2316,7 +2326,7 @@ func (w *spWorker) newPass(state *model.SpState, cc *pb.ClusterConf) *spPass {
 			continue
 		}
 		if p.judged.unknown[cntlrId] && !p.judged.refusing[cntlrId] {
-			// HL2: a standby whose latest answer was "unknown object" is a
+			// RW5: a standby whose latest answer was "unknown object" is a
 			// cntlr its node does not know, which a promotion could not build;
 			// the election in model.Failover and the candidate test of
 			// model.ReplaceCntlr pass over it too (passedOver). It names no
@@ -2358,8 +2368,8 @@ func (w *spWorker) newPass(state *model.SpState, cc *pb.ClusterConf) *spPass {
 			}
 			continue
 		}
-		// AR5: the healthy, enabled, non-primary cntlrs whose agent does not
-		// refuse its syncups, walked ascending.
+		// AR5: the healthy, enabled, non-primary cntlrs the tests above
+		// leave, walked ascending.
 		left = append(left, cntlrId)
 	}
 	if len(left) == 0 && len(noLeg) > 0 {
@@ -2623,8 +2633,9 @@ const reasonAgentsUnreached = "agents_unreached"
 //
 // The no-candidate case and the three refusals (shared_state, same_error,
 // candidate_refuses) deliberately do NOT end the pass (AR2): they are AR5's
-// skips that let the next reaction run. A primary with no candidate that
-// lost its term, by a restart of its node's data plane or by a lost lease, is
+// skips that let the next reaction run. A primary that lost its term, by a
+// restart of its node's data plane or by a lost lease, with no candidate or
+// with none but the one same_error holds, is
 // given a new term instead (tryRepromote), and a disabled primary that is
 // healthy hands its role over by a planned handover (tryHandover) rather than
 // a takeover.
@@ -2634,8 +2645,8 @@ func (w *spWorker) tryFailover(ctx context.Context, p *spPass) bool {
 		return false
 	}
 	// AR5 has two triggers. A `disabled` primary is one in its own right
-	// (architecture.md, Cntlrs: "disabling the current primary triggers the
-	// primary re-election of Automatic reactions") and fires immediately —
+	// (architecture.md, Cntlrs: a disabled primary keeps serving until the
+	// worker has moved its role) and fires immediately —
 	// disabling is explicit operator intent — so no threshold is waited out.
 	// Only an enabled primary has to have been unhealthy for a threshold:
 	// primary_unhealthy, or, while it is settling, the longer of that and
@@ -2675,8 +2686,10 @@ func (w *spWorker) tryFailover(ctx context.Context, p *spPass) bool {
 		}
 		// AR5's first refusal: a report whose every ERROR row is of HL2's
 		// shared-state class — the stack of a volume whose lvol a store
-		// lost, or a store whose base holds no valid store (or a store of
-		// another name), with the rows over it — is no trigger. The stores
+		// lost, holds unadopted or holds degraded, the source row of a clone
+		// the primary refuses to start, or a store whose base holds no valid
+		// store (or a store of another name), with the rows over it
+		// (sharedStateOf) — is no trigger. The stores
 		// live on the legs, so the next primary reads the same rows: a
 		// failover moves the host paths and nothing else. The err_epoch stays set, and every pass says why AR5 moves
 		// nothing, and goes on (AR2) — to AR7, which declines to replace a
@@ -2690,8 +2703,9 @@ func (w *spWorker) tryFailover(ctx context.Context, p *spPass) bool {
 		}
 	}
 	if p.failoverCand == 0 && p.refusingCand != 0 {
-		// AR5's third refusal (HL9): every healthy, enabled standby's
-		// agent refuses its own SyncupCntlr, so none would apply the
+		// AR5's third refusal (HL9): no healthy, enabled standby is left a
+		// candidate, and the agent of one at least refuses its own
+		// SyncupCntlr, so none would take the
 		// promotion; the role stays, and the pass goes on (AR2) to AR7,
 		// which may replace a primary with no candidate.
 		w.reactionSkipped(ctx, reactionFailover, reasonCandidateRefuses,
@@ -2979,8 +2993,8 @@ type failoverMemo struct {
 // over the same error — once per cntlr_unhealthy while the primary never
 // settles, sooner once it has. An enabled primary whose report HL2's classes
 // call shared state is not failed over at all (the first refusal); this keeps
-// an error they do not name — a background read's report of a lost volume,
-// which carries no reason (sharedStateOf), among them — from sending the
+// an error they do not name — a cause every cntlr meets that no reason
+// names (sharedStateOf) — from sending the
 // role back to the cntlr it last left while the new primary fails no row the
 // old one did not until the hold ends: in an SP of two cntlrs it moves the
 // role once and back once, and in a
@@ -3210,10 +3224,11 @@ func (w *spWorker) tryGrow(ctx context.Context, p *spPass) bool {
 }
 
 // runGrow runs one AR6 grow on one slice. It reports whether the pass ends
-// here, which distinguishes the two shapes of "no grow ran":
+// here, which distinguishes the shapes of "no grow ran":
 //
 //   - the grow cannot run on the pass's snapshot — pending (AR6) with no
-//     group to withdraw, the group ceiling of architecture.md, GrowSlice,
+//     group to withdraw, covered (AR6), the group ceiling of
+//     architecture.md, GrowSlice,
 //     no data group to size a grow by, a CN of the SP short of budget, or no
 //     DN with room (the scan came back short): the record is emitted and
 //     false is returned, so the walk goes on to the next slice and finally
@@ -3277,8 +3292,9 @@ func (w *spWorker) runGrow(
 		return false
 	}
 	// The CN budget, by the rule model.GrowSlice applies inside its STM
-	// (model.CnBudgetShort): every cntlr of the SP stacks the new group, so a
-	// CN that cannot take it makes the grow impossible however many DNs have
+	// (model.CnBudgetShort): the CN of every cntlr of the SP is charged the
+	// new group's extents, so a CN that cannot take them makes the grow
+	// impossible however many DNs have
 	// room. A lack of budget can last, so the pass goes on; the same refusal
 	// from inside the transaction means the CN changed since the snapshot and
 	// ends the pass (AR2).
@@ -3397,8 +3413,8 @@ func dnStamped(state *model.SpState, addrs []string) bool {
 // the pass whatever its outcome, as a grow's op does. The next pass that
 // finds the store past its mark finds the grow no longer pending and grows
 // again, unless the group ceiling refuses it; the disk node, whose health
-// epoch withdrawTarget required, has no capacity key and is offered for no
-// new side.
+// epoch the trigger required (dnStamped), has no capacity key and is offered
+// for no new side.
 func (w *spWorker) withdrawGrow(
 	ctx context.Context,
 	p *spPass,
@@ -3548,15 +3564,16 @@ func (w *spWorker) replaceTarget(
 		if cntlr.GetPrimary() && p.refusingCand != 0 &&
 			p.judged.refusing[cntlrId] {
 			// AR7's third refusal, judged first and on AR10's memo (HL9):
-			// the primary refuses its own SyncupCntlr, and so does every
-			// healthy standby. A refusal every cntlr shares moves no role.
+			// the primary refuses its own SyncupCntlr, and no healthy,
+			// enabled standby is a candidate, one at least refusing its own
+			// too. A refusal every cntlr shares moves no role.
 			// The rule presumes the refusal is the request's, as with a conf
 			// every agent finds invalid, which a replacement would refuse as
 			// well and so never build, while the primary still serves the
 			// revision it last applied. The memo holds no cause: where every
 			// one of those nodes fails its saves instead, a replacement on a
-			// CN whose store takes writes would build, and the primary is
-			// held all the same (dnv-worker.md, Known limits).
+			// CN whose local store takes writes would build, and the primary
+			// is held all the same (dnv-worker.md, Known limits).
 			w.reactionSkipped(ctx, reactionReplaceCntlr,
 				reasonCandidateRefuses,
 				slog.Uint64("old_cntlr_id", cntlrId),
@@ -3572,17 +3589,15 @@ func (w *spWorker) replaceTarget(
 		//
 		// The first is AR5's first (sharedStateOf): a primary whose every
 		// ERROR row is of HL2's shared-state class is not replaced. The
-		// replacement would read the same rows from the same stores. The
-		// report carries the lost volume's reason only while it is a
-		// converge's observation (dnv-worker.md, Known limits), and a store
-		// whose base holds no valid store its reason on both channels.
+		// replacement would read the same rows from the same stores. A
+		// background read's observation carries the rows' reasons as a
+		// converge's does: readRows (agent/cnagent/rows.go).
 		//
 		// The second is AR5's second, for a replacement
-		// (errorFollowedReplacement): a background read's observation of the
-		// same loss carries no reason, so the first lets the primary be
-		// replaced on a round answering from it, and the replacement,
+		// (errorFollowedReplacement): a cause every cntlr meets that no
+		// reason names is not held by the first, and the replacement,
 		// reading the same rows, would be replaced in turn once per
-		// cntlr_unhealthy, for as long as the td stayed lost.
+		// cntlr_unhealthy, for as long as the cause lasted.
 		if cntlrId == p.primaryId {
 			if shared := sharedStateOf(p.info, p.state); shared.holds() {
 				w.reactionSkipped(ctx, reactionReplaceCntlr, reasonSharedState,
@@ -3826,7 +3841,8 @@ func operatorHold(target *repairTarget) (string, []slog.Attr) {
 		// (architecture.md, Repair), so the operator is acting on it and
 		// leg repair leaves it alone until the mark goes: the worker
 		// clears it once the primary reports the mirror started by it
-		// (AR13), or the operator withdraws it. The hold is THIS group's
+		// (AR13), the operator withdraws it, or a finish takes the leg it
+		// names out of the group (MD6). The hold is THIS group's
 		// (AR2), so the scan goes on; it is the pass's alone, since no STM
 		// of the create reads the mark.
 		return reasonGrpForcedStart, []slog.Attr{
@@ -4128,14 +4144,14 @@ func runningMirror(info *pb.CntlrInfo, grpId uint64) *pb.MirrorInfo {
 }
 
 // legNeedsRepair is AR8's two triggers. Both require Leg.err_epoch != 0, which
-// the primary's report sets for a leg its mirror holds OUT, FAILING or in no
-// slot, or whose controller row reads ERROR (HL2): a side the worker cannot
-// reach while the primary still holds the leg healthy triggers nothing. Both
-// also require this coordinator's own verdict (AR10): on the leg, and in
+// the primary's report sets for a leg its mirror holds OUT, FAILING, REMOVED
+// or in no slot, or whose controller row reads ERROR (HL2): a side the worker
+// cannot reach while the primary still holds the leg healthy triggers nothing.
+// Both also require this coordinator's own verdict (AR10): on the leg, and in
 // case 2 on the side whose clock fires as well.
 //
-//	Case 1 — the leg has been unhealthy for leg_unhealthy: the primary has no
-//	         healthy path to it, possibly a CN↔DN problem, hence the long wait.
+//	Case 1 — the leg has been unhealthy for leg_unhealthy: the primary does not
+//	         hold it healthy, possibly a CN↔DN problem, hence the long wait.
 //	Case 2 — the leg is unhealthy AND its side has been unhealthy for
 //	         side_unhealthy: the DN itself is probably dead, hence the short
 //	         wait.
@@ -5085,8 +5101,8 @@ const (
 // a pool of mirrors of more than one leg, in a cluster whose interval is not
 // zero. Each edit carries the schedule the snapshot read, so a second
 // owner's write over the same read applies nothing (MD6). The mismatches a
-// done scrub found are logged as well (logScrubMismatches): the scrub
-// reports them, and repairs none.
+// scrub found are logged first, whatever the interval and the leg count
+// (logScrubMismatches): the scrub reports them, and repairs none.
 func (w *spWorker) scheduleScrubs(ctx context.Context, p *spPass) {
 	w.logScrubMismatches(ctx, p)
 	days := uint64(p.cc.GetScrubConf().GetIntervalDays())
@@ -5862,7 +5878,7 @@ func (w *spWorker) reactionSkipped(
 // carries the error text. Whether the pass ends is the caller's: AR2 ends it
 // on a refusal, save the drive step's (driveFailed), the create's under the
 // group's operator_in_charge flag (createRepair), the joined create's
-// (cancelRepair) and a migration end's (endLegMigration).
+// (cancelRepair) and a migration end's (endGrpMigration).
 func (w *spWorker) reactionFailed(
 	ctx context.Context,
 	kind string,

@@ -17,8 +17,10 @@ import (
 // Level is how a result of the node check stands (dnagent.md CM5): a
 // failure where the agent cannot work or safety rests on the fact; a
 // warning for a node setting the check warns for rather than fails, which
-// must still be set, a known limit, a fact outside what dnv is tested with,
-// or a fact the check could not read, whose detail starts "not read".
+// must still be set, a process that runs with other settings or another
+// file than its unit's next start gives it, a disk the check cannot judge,
+// a failure a flag passes, or a fact the check could not read, whose detail
+// starts "not read".
 type Level string
 
 const (

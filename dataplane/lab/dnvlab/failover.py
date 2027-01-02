@@ -90,8 +90,8 @@ Steps (each syncs what it changes and fails on a row that is not ok, unless allo
   start_world(w, kh)        the CN processes' dup_host_policy (restrict_per_listener: the Go CN
                             agent refuses another), the timer rule, then flows.start_world, the
                             policy read back from every CN
-  handover(w, pool, to)     the old primary's term served (A1, within FenceRoundIntervals x
-                            cntlr_interval; past it a takeover instead when the caller asks,
+  handover(w, pool, to)     the old primary's term served (row 151, within FenceRoundIntervals
+                            x cntlr_interval; past it a takeover instead when the caller asks,
                             else the case fails), promote, the old primary's SyncupCntlr with
                             release HOLD and its typed released (the demotion hold, within the
                             release deadline + 2 s), the fence round, the new primary's converge
@@ -155,9 +155,9 @@ SERVED_S = 120.0                # a new primary's term served (the lease wait is
 FENCE_ROUND_INTERVALS = 5       # common.FenceRoundIntervals
 CNTLR_INTERVAL_S = 2            # the default cntlr_interval (common.DefaultHealthCheckInterval)
 HANDOVER_SERVED_S = FENCE_ROUND_INTERVALS * CNTLR_INTERVAL_S    # a planned handover's wait for
-#                                 the old primary's term served (A1), then a takeover instead
+#                                 the old primary's term served (row 151), then a takeover instead
 RELEASED_S = RELEASE_DEADLINE_MS / 1000.0 + 2.0     # the old primary's released after the HOLD
-#                                 (B.4: the release deadline + 2 s)
+#                                 (the release deadline + 2 s)
 DEMOTION_HOLD_S = 3.0           # common.DemotionHoldTimeout: the product's demotion hold of a
 #                                 takeover, after which its fence round goes on
 HANDOVER_RELEASE_S = 15.0       # common.HandoverReleaseTimeout: the product's wait for a planned
@@ -1224,13 +1224,13 @@ def fence_result(fr):
 
 def handover(w, pool, to_cn=None, what='handover', after_release=None, allow=None,
              unserved='fail', expect='skip'):
-    """A planned handover (Q23, 3.5), each wait by cntlr_until (the request again each round,
-    check rounds between): the old primary's term served (A1), within HANDOVER_SERVED_S (3.5
-    step 1; past it, unserved 'takeover' takes the pool over instead, without HOLD or FLIP:
-    handover_unserved; 'fail' fails the case: a planned handover case wants the handover);
+    """A planned handover (decision row 153), each wait by cntlr_until (the request again each
+    round, check rounds between): the old primary's term served (row 151), within
+    HANDOVER_SERVED_S (past it, unserved 'takeover' takes the pool over instead, without HOLD or
+    FLIP: handover_unserved; 'fail' fails the case: a planned handover case wants the handover);
     promote to_cn (default the first standby); the old primary's SyncupCntlr as a standby with
     release HOLD at the new term (its listener kept, its gates queueing, its stack released in
-    order) and its typed released, within RELEASED_S of the HOLD (B.4's bound; a release past
+    order) and its typed released, within RELEASED_S of the HOLD (a release past
     the product's wait for it, HANDOVER_RELEASE_S, is logged); after_release() (a check right
     after it); the fence round; the new primary's converge until its term is served (every
     mirror started clean, so no lease wait) and its rows ok (allow()ed); the old primary's FLIP
@@ -1260,7 +1260,7 @@ def handover(w, pool, to_cn=None, what='handover', after_release=None, allow=Non
     new_ct = r.cntlr(p, new)
     m = marks(w)
     nw = len(faults.timeline(w))
-    # A1: no handover before the primary serves its term (3.5 step 1)
+    # decision row 151: no handover before the primary serves its term
     t_a1 = time.monotonic()
     try:
         cntlr_until(w, p, old_ct, lambda i: i.term_served == p.term, HANDOVER_SERVED_S,
@@ -1356,9 +1356,9 @@ def handover(w, pool, to_cn=None, what='handover', after_release=None, allow=Non
 
 
 def handover_unserved(w, pool, new, what, allow, served_wait_s):
-    """3.5 step 1's fallback: the old primary did not report its term served within
+    """Decision row 151's fallback: the old primary did not report its term served within
     HANDOVER_SERVED_S, so the pool is taken over (takeover, kill False: no HOLD, no FLIP; an
-    unserved term only deletes its mirrors, A1, so no orderly stop is lost), and the old
+    unserved term only deletes its mirrors, row 151, so no orderly stop is lost), and the old
     primary, alive, gets its standby SyncupCntlr (release NONE) and tears down. takeover's
     Result with unserved True, served_wait_s and rows_old."""
     r = w.record

@@ -816,7 +816,7 @@ func TestStoreDeleteConcat(t *testing.T) {
 	}
 }
 
-// storeDecode is a set_data_regions call's params and its bitmap.
+// storeDecode is a dnv_mirror_set_data_regions call's params and its bitmap.
 func storeDecode(t *testing.T, raw json.RawMessage) (
 	tgt.DnvMirrorSetDataRegionsParams, []byte) {
 	t.Helper()

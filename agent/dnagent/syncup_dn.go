@@ -14,7 +14,7 @@ import (
 // the revision gate and the conf gate (a zero extent size), the save of the
 // request, then the converge of the disk node (convergeDn) with the removal of
 // the sides it does not list and the sweep. It marks its converge as it
-// arrives and cancels the reads it waits for (beginDnSyncup).
+// arrives and cancels the reads beginDnSyncup names.
 func (s *DnAgentServer) SyncupDn(
 	ctx context.Context,
 	req *pb.SyncupDnRequest,
@@ -99,10 +99,12 @@ func (s *DnAgentServer) syncupDn(
 }
 
 // convergeDn converges, or with mutate false reads, one disk node (DN27 to
-// DN34, DN47): its data plane, the local store row, the disk and its adapter,
-// the store and its counts, the listener; then, mutating, the removal of the
-// sides its request does not list, the sweep in mode, and the fence records of
-// pools with nothing left. A failed step never stops the pass but what depends
+// DN34, DN47): its data plane, the local store row, the listener, one
+// listing, the disk and its adapter, the store and its counts; then,
+// mutating, the removal of the sides its request does not list, the sweep in
+// mode, and the fence records of pools with nothing left; reading, the rows
+// found missing and the held sides its request does not list, then the sweep
+// in mode. A failed step never stops the pass but what depends
 // on it. A process the agent does not trust stops it before any other call: it
 // answers why, with no info. The caller holds the node write lock when mutate
 // is true, the read lock otherwise.

@@ -242,9 +242,9 @@ func TestReconcileRemovesTheProbeFiles(t *testing.T) {
 }
 
 // The store test marks a quiet node: a write of the probe file the store
-// disk refuses turns the CN's store row to an error in the next read, with
-// no save needed; once the disk takes the read's probe again, the row is
-// clean. An agent that holds no CN tests nothing.
+// disk refuses turns the CN's local store row to an error in the next
+// read, with no save needed; once the disk takes the read's probe again,
+// the row is clean. An agent that holds no CN tests nothing.
 func TestTheStoreTestMarksAQuietNode(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root writes into a read-only folder")

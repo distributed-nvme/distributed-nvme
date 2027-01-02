@@ -163,7 +163,8 @@ func cloneCreateCmd() *cobra.Command {
 // skipped, which is how a copy is abandoned: the primary detaches the volume
 // from its source without the final check, so the volume keeps the clusters
 // copied and reads zeros in the others, and the clone's record goes once the
-// primary has detached the volume.
+// primary has reported that detach, or once the volume is deleted
+// (dnv-worker.md CLD14).
 func cloneDeleteCmd() *cobra.Command {
 	cmd := leaf("delete", "delete a clone (DeleteClone)",
 		func() (job, error) {

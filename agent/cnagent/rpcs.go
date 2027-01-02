@@ -232,8 +232,9 @@ func thinBmWindow(size, sliceCnt, cluster, start, cnt uint64) (uint64,
 // parkedNs, cnagent.md CN41; the park drained its gate at the request's
 // revision; and the gate fails every IO by the park's own mode, as the
 // reading's parked_drained says); a clone that still copies into the
-// volume; a gate of the pool whose base, open or closed by a suspend, is the
-// volume's lvol in a slice or its stripe, opened for writes, that is no
+// volume; a gate of the pool whose base, open, closed by a suspend or the
+// old one a resume drains, is the volume's lvol in a slice or its stripe,
+// opened for writes, that is no
 // parked and drained namespace's gate (a namespace deleted or pointed at
 // another volume, whose gate the converge has not taken away yet). A
 // listing that did not answer
@@ -411,14 +412,15 @@ func (p *pass) allocatedPage(alias string,
 // the bdev read-only, a leg of a running mirror too) and the valid slot
 // with the larger key is its superblock. A member that is not read says
 // why in read_error, as does a read that failed or found a slot of a
-// newer version than this agent reads.
+// newer version than the mirror reads.
 //
 // The call holds the node read lock and the cntlr's object lock only while
 // it reads the request, the node's mirror and which legs are attached; the
 // superblock reads and the dry run run after the locks are let go, in a
 // goroutine the call waits for until its own ctx ends: a read of a leg
-// whose disk node stalls may last until its controller is given up, and a
-// lock held through it would stop every converge of the cntlr behind it. A
+// whose disk node stalls lasts until the deadline the mirror gives each
+// slot's read, and a lock held through it would stop every converge of the
+// cntlr behind it. A
 // read that outlives the call ends on its own, its answer dropped.
 func (s *CnAgentServer) inspectGrp(ctx context.Context,
 	req *pb.InspectGrpRequest) (*pb.InspectGrpReply, error) {
@@ -679,7 +681,8 @@ func sbNewer(a, b *pb.LegSuperblock) bool {
 // not read (not attached, a read that failed, a slot not read, no valid
 // slot) and was healthy while a given leg was out:
 // as a given leg's superblock of the array, the group's mirror on the
-// node, or the cntlr's last report of it, names the two (healthyWhileOut).
+// node, the cntlr's last report of it, or what the cntlr's earlier passes
+// saw (look.behind), names the two (healthyWhileOut).
 // With no given leg's superblock of the array, every left-out member
 // holding one is newer. A left-out member holding another array's
 // superblock holds nothing of this one. The given legs are those of the
@@ -933,7 +936,7 @@ func sbStateOf(sb *pb.LegSuperblock,
 // place. A chunk byte-identical to the one held is already persisted and
 // answers at once; one that differs (a chunk grows in place) replaces the
 // file. The chunk is persisted before it is held: a save that fails
-// answers code 5 and the set keeps what it held, so the reply's
+// answers code 5 and the set keeps what it held, so a SyncupCntlr reply's
 // bm_info_list does not list a chunk the files do not hold and the worker
 // pushes it again. The hydrator picks its clusters from the held chunks at
 // the cntlr's next converge.
@@ -1022,7 +1025,7 @@ func (s *CnAgentServer) getCnStore(ctx context.Context,
 
 // cnStoredCntlr sums up one held cntlr request: its pointer, revision and
 // role, its thin devices, the NQNs of its subsystems in order, the ns_id of
-// every namespace and of every parked one (cnStoreParked) in order, and the
+// every namespace and of every parked one (nsParked) in order, and the
 // largest side id and the count of the sides of every leg of its slices'
 // groups and of the new legs of its repairs and migrations, as the gateway
 // counts the restored layout. A stored request is never modified, so the

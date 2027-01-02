@@ -281,7 +281,7 @@ func (c *cwNode) syncupCn(h *harness, req *pb.SyncupCnRequest) *pb.SyncupCnReply
 	return reply
 }
 
-// syncupCntlr sends a SyncupCntlr to h's agent, as syncupCn.
+// cwSyncupCntlr sends a SyncupCntlr to h's agent, as syncupCn.
 func cwSyncupCntlr(h *harness, req *pb.SyncupCntlrRequest) *pb.SyncupCntlrReply {
 	reply, _ := h.s.SyncupCntlr(context.Background(), req)
 	return reply

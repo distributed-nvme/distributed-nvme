@@ -85,9 +85,10 @@ type SlotLever struct {
 // the regions its scrub found differing and ScrubMismatchRegions the
 // regions it records, and Slots each leg's slot by leg_id (SlotLever). A
 // nil field keeps the derived reading: running at the request's term while
-// a member leg is in it, every member leg healthy, a repair's or a
-// migration's new leg filling, forced when the group's forced-start mark
-// carries the request's term, and the group's scrub request done.
+// a member leg is in it, each member leg healthy or out while the primary
+// keeps it out, a repair's or a migration's new leg filling, forced when the
+// group's forced-start mark carries the request's term, and the group's
+// scrub request done.
 type MirrorLever struct {
 	State                *pb.MirrorState
 	CleanStart           *bool
@@ -198,8 +199,8 @@ type DiskCounts struct {
 // row OK save the rows the fake derives, every side ready at once and its
 // fence confirmed at once, every answer at once and from a new observation.
 type Object struct {
-	// Status and Details apply to every row of the object, under the
-	// default entry's and over the derived base; Rows overrides single rows
+	// Status and Details apply to every row of the object, over the
+	// default entry's and the derived base; Rows overrides single rows
 	// by "<row>" or "<map_field>.<id>" key, applied in the order a row's
 	// keys are given.
 	Status  *pb.ResStatus
@@ -221,11 +222,11 @@ type Object struct {
 	// applied".
 	ChunkIdList *[]ChunkId
 
-	// Hang holds the object's Check rounds and its unary Get* calls while it
-	// is set; HangRounds holds the next that many of its rounds, each until
-	// its stream ends; HangSyncup holds its Syncup* while it is set, until
-	// the caller's deadline; DelayRounds answers each round that late; and
-	// DropStream closes its Check stream with an error.
+	// Hang holds the object's Check rounds and its unary Get* and InspectGrp
+	// calls while it is set; HangRounds holds the next that many of its
+	// rounds, each until its stream ends; HangSyncup holds its Syncup* while
+	// it is set, until the caller's deadline; DelayRounds answers each round
+	// that late; and DropStream closes its Check stream with an error.
 	Hang        bool
 	HangRounds  uint32
 	HangSyncup  bool
@@ -248,9 +249,9 @@ type Object struct {
 	// with ReplyCodeStarting, no observation and Starting as the agent's
 	// start time, refuses every Syncup* and push with the same code before
 	// any other gate, a Syncup* with only its code and its stamp, and fails
-	// a bitmap read with the gRPC status Unavailable, as an agent whose
-	// startup pass still runs does (dnagent.md SH33). The start stays the
-	// agent's once the lever is cleared.
+	// a bitmap read and an InspectGrp with the gRPC status Unavailable, as an
+	// agent whose startup pass still runs does (dnagent.md SH33). The start
+	// stays the agent's once the lever is cleared.
 	Starting time.Time
 	// DataPlaneRestarted, on the dn or the cn alone, plays a restart of the
 	// node's dnv_tgt: while it is set, every reply about the node or one of

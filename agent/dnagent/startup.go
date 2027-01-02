@@ -17,8 +17,9 @@ import (
 //
 // Prepare begins the starting state before the gRPC listener opens. The
 // startup pass first waits for a dnv_tgt it accepts: one that answers
-// dnv_tgt_get_info with the API version the client is built for, whose bdev
-// and nvmf settings are the DN role's (agent.CheckDataPlane); until then every
+// dnv_tgt_get_info with the API version the client is built for, an instance
+// and a build the agent runs on, and whose bdev and nvmf settings are the DN
+// role's (agent.CheckDataPlane); until then every
 // reply says that the agent is starting, and its details name what it waits
 // for. It then compares the process's instance with the one its local store
 // saved (tgt-dn): another instance means the data plane restarted, which every
@@ -27,7 +28,7 @@ import (
 // the sides whose pointers their disk node does not list, and names every
 // orphan without removing it, since the stored lists may be older than the
 // node. It saves the instance once that converge has ended under it, ends the
-// starting state and starts the data plane loop.
+// starting state and starts the data plane loop and the store test loop.
 //
 // The agent reads the instance again at the start of every converge and every
 // background read. Another instance, of a process it accepts, is a restart of

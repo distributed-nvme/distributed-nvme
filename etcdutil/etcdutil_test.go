@@ -178,13 +178,12 @@ func startEtcdOnce(bin string) (string, *os.Process, func(), error) {
 		// --max-txn-ops=EtcdMaxTxnOps of every etcd it runs against; the
 		// server's own default is below the compare counts CreateStoragePool's
 		// maximum shape, which is what SIZES the requirement (gateway.md,
-		// Constants this document owns), the sp drain's maximum-shape D2 batch
-		// (SPD13), one created-flip transaction (RW19, MaxFlipCreatedPerTxn)
-		// and a clone flip over every clone of the SP (MD6) reach;
-		// gateway/txnbudget_test.go derives the counts, and
-		// TestCreateStoragePoolAtTheCeiling, TestDrainSpSliceAtTheCeiling,
-		// TestFlipCreatedAtTheTdCeiling and
-		// TestFlipCloneProvisionedAtTheCloneCeiling commit them.
+		// Constants this document owns), the sp drain's maximum-shape D2 and
+		// repair batches (SPD13, SPD15) and one created-flip transaction
+		// (RW19, MaxFlipCreatedPerTxn) reach; gateway/txnbudget_test.go
+		// derives the counts, and TestCreateStoragePoolAtTheCeiling,
+		// TestDrainSpSliceAtTheCeiling, TestDrainSpRepairsAtTheCeiling and
+		// TestFlipCreatedAtTheTdCeiling commit them.
 		"--max-txn-ops", strconv.Itoa(common.EtcdMaxTxnOps),
 		// dnv also requires --max-request-bytes=EtcdMaxRequestBytes of every
 		// etcd it runs against (dnv-worker.md, Constants this document

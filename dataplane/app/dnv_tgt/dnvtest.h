@@ -2,8 +2,8 @@
  * Copyright (c) 2026 dnv authors
  *
  * dnvtest: test-only RPCs of dnv_tgt that run IO on the app thread and check
- * data (TEST_PLAN.md 4, 5: "the data checker never reports a lost
- * acknowledged write or a read going back in time").
+ * data (TEST_PLAN.md 4, 5 and 8; its section 7: "the data checker never
+ * reports a lost acknowledged write or a read going back in time").
  *
  * Block pattern (one 4096-byte block written by dnvtest):
  *   bytes  0-7     "DNVTSTBK"
@@ -40,14 +40,15 @@
  *            successful read; seed 0 zero, -1 garbage), or
  *            {"status":"timeout"} after timeout_ms (the IO keeps running;
  *            its completion is dropped). "errno" is set when the bdev layer
- *            refused the submission.
+ *            refused the submission, or (ENOMEM) when dnvtest had no
+ *            memory for a read's result.
  *    async: {"id":n} at once.
  *  dnvtest_io_status {id} -> {"done":false} or the sync result with
  *    "done":true; a finished result is returned once, then forgotten.
  *  dnvtest_close {bdev} -> true: closes dnvtest's cached descriptor of that
- *    bdev (after its IO ends). A write descriptor held by dnvtest blocks a
- *    read-many-write-one claim, so close a bdev before a mirror takes it as
- *    a leg.
+ *    bdev (after its IO ends); false when it holds none. A write descriptor
+ *    held by dnvtest blocks a read-many-write-one claim, so close a bdev
+ *    before a mirror takes it as a leg.
  *
  *  dnvtest_read_raw {bdev, offset_blocks, num_blocks (1..16),
  *              timeout_ms (60000; 0 = none)}
@@ -76,10 +77,11 @@
  *  dnvtest_load_status {name} -> stats
  *  dnvtest_load_stop {name, timeout_ms (60000; 0 = wait forever)} -> stats
  *    after the IO in flight ended, or after timeout_ms with "stuck":true.
- *    stats: {"name","state","ios","writes","write_zeroes","unmaps","reads",
- *            "write_failures","read_failures","submit_failures","inflight",
- *            "last_seed","violations","violation_samples":[sample, ...]
- *            (first 100),"journal_errors"[,"open_errno"][,"stuck"]}
+ *    stats: {"name","bdev","state","ios","writes","write_zeroes","unmaps",
+ *            "reads","write_failures","read_failures","submit_failures",
+ *            "inflight","last_seed","violations","violation_samples":
+ *            [sample, ...] (first 100),"journal_errors"[,"open_errno"]
+ *            [,"stuck"]}
  *    "writes" counts every write-class IO that ended ("write_zeroes" and
  *    "unmaps" are parts of it); "write_failures" any of them that failed.
  *    sample: {"lba","kind","seed" (the value read),"acked","last_read"

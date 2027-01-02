@@ -32,7 +32,8 @@ var exampleArgs = []string{
 
 // cm2Flags is the CM2 flag set, verbatim, with the --version every program
 // answers (architecture.md, Components: invocation reference). There is
-// deliberately no --etcd-op-timeout (EU5) and no default gRPC port (CM2).
+// deliberately no --etcd-op-timeout (dnv-worker.md EU5) and no default gRPC
+// port (CM2).
 var cm2Flags = []string{
 	"config",
 	"etcd-endpoints",
@@ -86,7 +87,8 @@ func TestRootCommandHasNoSubcommands(t *testing.T) {
 }
 
 // TestFlagSetIsExactlyCM2 fails both ways: a missing flag and an undocumented
-// extra one. It also pins the two deliberate absences of CM2 and EU5.
+// extra one. It also pins the two deliberate absences of CM2 and
+// dnv-worker.md EU5.
 func TestFlagSetIsExactlyCM2(t *testing.T) {
 	root := newRootCmd()
 	got := longFlagNames(root.Flags().FlagUsages())
@@ -238,9 +240,9 @@ func TestValidationRejections(t *testing.T) {
 	}
 }
 
-// TestEtcdDialTimeoutFlagIsGone: the flag --etcd-dial-timeout is gone, since
-// the etcd client does not wait for its first connection and a dial timeout
-// bounds nothing; the program refuses the flag as unknown.
+// TestEtcdDialTimeoutFlagIsGone: the program has no flag --etcd-dial-timeout,
+// since the etcd client does not wait for its first connection and a dial
+// timeout would bound nothing; the program refuses the flag as unknown.
 func TestEtcdDialTimeoutFlagIsGone(t *testing.T) {
 	cmd := newRootCmd()
 	err := cmd.ParseFlags([]string{"--etcd-dial-timeout", "5"})

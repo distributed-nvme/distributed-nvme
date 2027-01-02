@@ -365,8 +365,8 @@ soak_settled() {
 	local i
 	for i in "${!MANY_NAME[@]}"; do
 		soak_in "$i" sp_all_listed || return 1
-		# One primary, or the roles cannot be read yet: a failover between
-		# its two transactions shows none (sp_read_roles' header).
+		# One primary, or the poll goes on: sp_read_roles, next, dies on a
+		# reply with none or two (its header).
 		[ "$(jq_of "$CTL_OUT" '[.cntlr_list[] | select(.primary)] | length')" = 1 ] ||
 			return 1
 		SP_JSON=$CTL_OUT
@@ -571,9 +571,8 @@ soak_ops() { # <cycle>
 # and holds the worker's records of the window to the fault's stated
 # outcome (e2e_integtest.md, The cases, soak). The agent's faults go on the
 # controller node of setup's pool's primary, the throttle on the disk node of
-# its data group's first leg, the loss on every disk node's listeners (a leg
-# connection carries no controller node's address on the lane: the suite's
-# rules can tell the legs from each other only by the disk node's port).
+# its data group's first leg, the loss on every disk node's listeners (a rule
+# per disk node machine, on its address and its agents' ports).
 # The CPU cut's outcome is measured, not bounded.
 
 # soak_duty_on <v> <stop ms> <period ms>: the stop/continue cycle of cn<v>'s

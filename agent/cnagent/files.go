@@ -36,9 +36,10 @@ import (
 //     under completely (agent.SeeInstance, agent.KeepInstance).
 
 // loadStore loads the files the startup listing found (cnagent.md CN2;
-// dnagent.md SH6): the CN files, the cntlr files of the CNs that loaded (a
-// cntlr file whose CN file did not load leaves the revision floor of its
-// cntlr), the term and made files, and the clone chunks of the cntlrs held. A
+// dnagent.md SH6): the CN files, the cntlr files their CNs' requests name (a
+// cntlr file whose CN file did not load, or whose CN's request does not name
+// it, leaves the revision floor of its cntlr), the term and made files, and
+// the clone chunks of the cntlrs held; then it removes the probe files. A
 // file that does not load is logged and skipped; the worker's next syncup
 // brings what it lacks. The caller holds the node write lock.
 func (s *CnAgentServer) loadStore(ctx context.Context,
@@ -335,8 +336,9 @@ func (m *madeFile) AddSnapshot(ctx context.Context, tdId, term uint64) error {
 	return m.save(ctx, next)
 }
 
-// DropVolume forgets the volume's lvols and its snapshot take, once the
-// request no longer names the volume and its lvols are gone.
+// DropVolume forgets the volume's lvols and its snapshot take. No pass calls
+// it, so a volume's entries stay until the file goes (cnagent.md, Known
+// limits).
 func (m *madeFile) DropVolume(ctx context.Context, tdId uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -786,9 +786,9 @@ func testRevisionIdleWithoutClusterConf(t *testing.T) {
 // whose stored conf the gateway could not have written. The loop never leaves
 // the gate — no stream, no syncup, no health write — because the alternative is
 // worse than idling: what such a conf is missing is geometry, the bin ladder
-// MD4 keys capacity by and the extent_size the dn agent formats every disk
-// header with (architecture.md, Disk node), so a round computed from guessed
-// values would commit the cluster to numbers nobody else holds.
+// MD4 keys capacity by and the extent_size the dn agent makes every DN
+// store's cluster of (architecture.md, Disk node), so a round computed from
+// guessed values would commit the cluster to numbers nobody else holds.
 //
 // The bad conf is installed BEFORE the worker starts, so what this test pins
 // is that the gate sits ahead of round(): the worker never dials, never opens

@@ -1,7 +1,8 @@
 // Package gateway is dnv-gateway's control-plane API server (gateway.md):
 // every RPC of `service Gateway`, implemented directly on etcd through
 // etcdutil's STM machinery, plus the agent calls of gateway.md, Agent calls,
-// that reach a dn or cn agent for a size, an *Info or a bitmap.
+// that reach a dn or cn agent for a size, an *Info, a group's superblocks
+// (InspectGrp), the desired state a cn agent holds (GetCnStore) or a bitmap.
 //
 // It is stateless and active-active (GW1): no leader election, no
 // registration key, no shard split and no instance-count limit. Any instance
@@ -49,10 +50,12 @@ type Config struct {
 }
 
 // Server implements pb.GatewayServer (GW1). It holds exactly one piece of
-// state, the etcd client: handlers keep nothing in process, take no locks and
-// impose no concurrency limit — all coordination is etcd's, so two requests
-// racing inside one instance and two racing across two instances are the same
-// case by construction.
+// state, the etcd client: handlers keep nothing in process, take no lock and
+// impose no concurrency limit that another request shares — the status
+// read's locks and bounds on its own agent calls are the request's own
+// (GW20) — and all coordination is etcd's, so two requests racing inside one
+// instance and two racing across two instances are the same case by
+// construction.
 //
 // pb.UnimplementedGatewayServer is embedded because the generated code
 // requires it (mustEmbedUnimplementedGatewayServer); it is an empty struct and
@@ -99,8 +102,9 @@ func serverOptions() []grpc.ServerOption {
 // agent.Serve it has no prepare step, no reconcile, no handshake bound and
 // no bounded stop. Shutdown is GracefulStop and nothing else:
 // in-flight handlers finish (each bounded by its client deadline and the
-// 10 s per-STM budget of EU5), new requests are refused, and there is nothing
-// to drain — no registry key to delete, no background loop to stop (GW3).
+// 10 s per-STM budget of dnv-worker.md EU5), new requests are refused, and
+// there is nothing to drain — no registry key to delete, no background loop
+// to stop (GW3).
 //
 // Run closes cli as the last step of its drain, so cmd/dnv-gateway does not
 // (CM3). Startup never fails because etcd is unreachable: etcdutil.New dials

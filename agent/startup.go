@@ -24,8 +24,10 @@ type Startup struct {
 	starting  bool
 }
 
-// Begin marks the agent starting from at, after a restart of its data plane
-// when restarted (SeeInstance), before its gRPC listener opens (Serve).
+// Begin marks the agent starting from at, its data plane restarted when
+// restarted, before its gRPC listener opens (Serve). Both roles pass false:
+// the reconcile reads the instance later (SeeInstance) and marks a restart
+// with MarkRestarted.
 func (s *Startup) Begin(at time.Time, restarted bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -81,8 +83,9 @@ const (
 
 // SeeInstance is Store.ReadInstance with its record: at Info, whether the
 // agent's data plane restarted; at Warn, with the error, when the instance
-// is empty. It returns the answer Startup.Begin takes and the instance
-// KeepInstance saves once the start ends.
+// is empty. It returns whether the data plane restarted, which the caller
+// marks with Startup.MarkRestarted, and the instance KeepInstance saves once
+// the first complete converge under it ends.
 func SeeInstance(
 	ctx context.Context,
 	store *Store,
@@ -102,8 +105,9 @@ func SeeInstance(
 	return restarted, save
 }
 
-// KeepInstance saves the instance SeeInstance returned, once the first
-// complete converge after the start ends; a save that fails is logged at
+// KeepInstance saves the instance SeeInstance returned, or the one of a
+// restart the agent saw while it runs, once the first complete converge
+// under it ends (dataplane.md DP20); a save that fails is logged at
 // Warn, and the next start compares with the older instance again
 // (dnagent.md SH33).
 func KeepInstance(ctx context.Context, store *Store, name, instance string) {

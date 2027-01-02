@@ -30,7 +30,7 @@ documents each own a part:
 - `log.md` — the JSON logging and the trace id every binary shares.
 - `grpc.md` — the gRPC interceptors every dnv connection and server chains, the message limit every one sets, and the keepalive of the worker's agent connections.
 - `osclient.md` — the `OsClient`, the one path to the operating system.
-- `dataplane.md` — the contract between the Go programs and `dnv_tgt`, the SPDK process of a node's data plane: the process model, its unit, start-up configs and node preparation, its two builds, the client `agent/tgt` and its error classes, the checks an agent makes at connect, the names of the SPDK objects, the failover timers, and the fake `dnv_tgt`, the conformance suite, the lane harness and the data plane's lab, the agents' suite on the full stack; it points into `dataplane/` for what runs inside `dnv_tgt`.
+- `dataplane.md` — the contract between the Go programs and `dnv_tgt`, the SPDK process of a node's data plane: the process model, its unit, start-up configs and node preparation, its two builds, the client `agent/tgt` and its error classes, the checks an agent makes at connect, the probe RPC, the names of the SPDK objects, the failover timers, and the fake `dnv_tgt`, the conformance suite, the lane harness and the data plane's lab, the agents' suite on the full stack; it points into `dataplane/` for what runs inside `dnv_tgt`.
 - `layout.md` — the directory tree, the dependency rules, protobuf generation, and where the documents live.
 - `dependencies.md` — the direct module dependencies and why each is allowed.
 - `csi.md` — dnv-csi, the CSI driver for Kubernetes, and its suite.

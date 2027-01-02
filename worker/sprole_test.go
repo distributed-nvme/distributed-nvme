@@ -39,7 +39,7 @@ const (
 	spDnD = "spdn3:9520"
 
 	// Three CNs: the primary, a standby and a DISABLED standby, which keeps
-	// its standby shape (RW15).
+	// its standby shape (RW16).
 	spCnA = "spcn0:9620"
 	spCnB = "spcn1:9620"
 	spCnC = "spcn2:9620"
@@ -1523,10 +1523,10 @@ func settleWrites(hw *fakeHealthWriter) []healthWrite {
 // revision half is load-bearing: a clean reply at the previous revision
 // describes the standby shape the promotion's failed SyncupCntlr left
 // behind. So is the built half (primaryShapeBuilt): a clean reply whose
-// stores are still PROVISIONING, or probed MISSING after a failed build,
-// describes a build still to come. The memo follows every plan the child
-// takes, both ways: a plan that says settling re-arms it, one that does not
-// clears it.
+// stores are still being built (PENDING or PROVISIONING), or read MISSING
+// with no reason, describes a build still to come. The memo follows every
+// plan the child takes, both ways: a plan that says settling re-arms it, one
+// that does not clears it.
 func TestSpCntlrSettle(t *testing.T) {
 	ctx := context.Background()
 
@@ -1592,12 +1592,13 @@ func TestSpCntlrSettle(t *testing.T) {
 	})
 
 	t.Run("stack not built yet", func(t *testing.T) {
-		// A new SP's primary reports its stores PROVISIONING until its
-		// sides are ready: clean, at the driven revision, and no proof of
-		// the build still to come (primaryShapeBuilt). Leg rows do not
-		// count: a repair's new leg that is still being made reads
+		// A new SP's primary reports its stores PENDING until its sides
+		// are ready, and the gate reads the PROVISIONING played here
+		// alike: clean, at the driven revision, and no proof of the build
+		// still to come (primaryShapeBuilt). Leg rows do not count: a
+		// repair's new leg whose side is not provisioned yet reads
 		// PROVISIONING there. Nor do mirror rows: a grow's group reads
-		// PROVISIONING beside a serving store.
+		// PENDING beside a serving store.
 		driver, hw, logs := settleDriver(t, settlePlan(true, true))
 		provisioning := &pb.ResInfo{
 			ResName: "mirror", Status: pb.ResStatus_RES_STATUS_PROVISIONING,
@@ -1615,8 +1616,8 @@ func TestSpCntlrSettle(t *testing.T) {
 		if got := len(logs.withMsg(msgCntlrSettled)); got != 0 {
 			t.Fatalf("%d cntlr settled records before the build", got)
 		}
-		// A build that fails partway: one group ERROR while its slice's pool
-		// is still PROVISIONING. HL2 judges the ERROR row all the same.
+		// A build that fails partway: one group ERROR while its slice's
+		// store is still being built. HL2 judges the ERROR row all the same.
 		driver.storeInfo(&pb.CntlrInfo{
 			GrpIdToMirror:  map[uint64]*pb.ResInfo{1: resErr("mirror", "boom")},
 			SliceIdToStore: map[uint64]*pb.ResInfo{1: provisioning},
@@ -1629,8 +1630,8 @@ func TestSpCntlrSettle(t *testing.T) {
 		if got := len(logs.withMsg(msgCntlrSettled)); got != 0 {
 			t.Fatalf("%d cntlr settled records on a failed build", got)
 		}
-		// Built, with a grow's group and a new leg's leg row still
-		// PROVISIONING: settles, with the recovery in the same write.
+		// Built, with a grow's group's mirror row and a new leg's leg row
+		// still not built: settles, with the recovery in the same write.
 		driver.storeInfo(&pb.CntlrInfo{
 			GrpIdToMirror: map[uint64]*pb.ResInfo{
 				1: resOk("mirror"),
@@ -1656,15 +1657,14 @@ func TestSpCntlrSettle(t *testing.T) {
 	})
 
 	t.Run("stack probed missing after a failed build", func(t *testing.T) {
-		// A td-less primary whose converge at the driven revision found its
-		// members not available: the SyncupCntlr reply reads its groups and
-		// pool ERROR, and a background read after that converge, before the
-		// re-send that builds the stack, probes the devices absent and reads
-		// them MISSING "" — clean, at the driven revision, and no proof of
-		// the build a later converge still has to do (primaryShapeBuilt). The rounds answer from
-		// that read's observation and probe nothing themselves. A row the
-		// sp_level suppresses reads MISSING with the level's reason and holds
-		// nothing; the text "sp_level" alone, with no reason, holds.
+		// A td-less primary whose converge at the driven revision failed:
+		// the SyncupCntlr reply reads its group, concat and store ERROR.
+		// A later reply that reads them MISSING with no reason, as a read
+		// reads an object the node does not list whose last converge's row
+		// read OK, is clean, at the driven revision, and no proof of the
+		// build a later converge still has to do (primaryShapeBuilt). A row
+		// the sp_level suppresses reads MISSING with the level's reason and
+		// holds nothing; the text "sp_level" alone, with no reason, holds.
 		driver, hw, logs := settleDriver(t, settlePlan(true, true))
 		driver.storeInfo(&pb.CntlrInfo{
 			GrpIdToMirror: map[uint64]*pb.ResInfo{
@@ -3018,12 +3018,11 @@ func spRefusedFanOut(
 }
 
 // TestSpFanOutRefusesAnInvalidSpConf checks the gate in front of RW14
-// (architecture.md, Common validation). The SP's stored bdev_conf is what every
-// side and cntlr request is built from, and some of its members are barely
-// read on this side at all: the stripe unit on no worker path whatsoever, and
-// the mirror's region size only inside model.GrowSlice's geometry, which
-// re-reads the SP conf from the store in its own STM. Otherwise they just
-// travel through the verbatim bdev_conf the cntlr request forwards. So the fan-out is the one place the worker can refuse to hand the
+// (architecture.md, Common validation). The SP's stored bdev_conf travels
+// verbatim in every cntlr request, and some of its members are read on this
+// side by that validation alone: the stripe unit, and the mirror's region
+// size, which model.GrowSlice validates again from the store in its own STM.
+// So the fan-out is the one place the worker can refuse to hand the
 // cn agent a geometry nobody chose, and it refuses the whole plan rather than
 // part of it.
 //
@@ -5497,7 +5496,7 @@ func TestSidesFirstHoldAfterADemotionTakesTheNewestPlans(t *testing.T) {
 // cntlr's child still drives the standby plan, and the child's info is a
 // standby's report, which holds no mirror row. Inside the
 // hold the pass must read no primary info, so AR8's gate holds the create
-// (grp_row_absent), while the old primary's child, still on the primary
+// (mirror_absent), while the old primary's child, still on the primary
 // plan, holds a report of the group running; once the release has handed
 // the child the primary plan and the promotion's reply reports the group's
 // mirror running, the pass reads its info again and the repair is created.
@@ -5694,11 +5693,12 @@ func TestReportProvisionedReadsTheBytes(t *testing.T) {
 }
 
 // TestSpCreatedFlipFromACheckRound is RW19 end to end over the Check stream,
-// on the path a deferred slice takes. Every round asks for NO info at all
-// (RW4 step 2 sends show_info = false); it is the agent that attaches the
-// CntlrInfo whenever a resource changed status (architecture.md, Check
-// streams), and an lvol row moving PROVISIONING → OK as the last deferred slice
-// clears ([D15]) is such a change. So the flip has to run off exactly this
+// on the path of a slice whose store waits for its legs. Every round asks for
+// NO info at all (RW4 step 2 sends show_info = false); it is the agent that
+// attaches the CntlrInfo whenever a resource changed status (architecture.md,
+// Check streams), and an lvol row moving to OK as the last such slice's store
+// comes up (PENDING before, [D15]; the stub plays PROVISIONING, which RW19
+// reads alike) is such a change. So the flip has to run off exactly this
 // reply: a worker that waited for a show_info round would leave the td
 // uncreated — and every snapshot of it refused — until some unrelated resource
 // happened to move.
@@ -5921,8 +5921,8 @@ const orphanAge = 30
 // recorded: the test takes a recorded write as proof that the state holds it,
 // and another observer's stamp laid between the two would be overwritten by a
 // write the test had already seen. A write the fake fails lands nowhere. The
-// writes on a clone meta group are the embedded fakeHealthWriter's, recorded
-// and landing nowhere: no test that installs this writer plants such a group.
+// writes of a node, and of a repair's or a migration's new leg and its side,
+// are the embedded fakeHealthWriter's, recorded and landing nowhere.
 type spStateHealthWriter struct {
 	*fakeHealthWriter
 	ops *fakeSpOps
@@ -6389,9 +6389,9 @@ func testOrphanedEpoch(t *testing.T, threshold uint32, age uint64) {
 			reply := &pb.CheckCntlrReply{Revision: req.GetRevision()}
 			if addr == spCnA {
 				primaryChecks.Add(1)
-				// The primary's probe of the meta leg and its HEALTHY
-				// slot in the meta group's running mirror, which HL2
-				// records on the leg and leaves out of the cntlr's own
+				// The primary's controller row of the meta leg and its
+				// HEALTHY slot in the meta group's running mirror, which
+				// HL2 records on the leg and leaves out of the cntlr's own
 				// health.
 				reply.CntlrInfo = &pb.CntlrInfo{
 					LegIdToLeg: map[uint64]*pb.ResInfo{
@@ -6599,16 +6599,17 @@ const (
 	pingPongNs             = uint64(800)
 )
 
-// lostVolumeInfo is what a cn agent reports as the primary of the fixture SP
+// lostVolumeInfo is what the stubs report as the primary of the fixture SP
 // once the store of spSliceB no longer holds the created td's lvol: with
 // converge, the observation its converge stores, which the SyncupCntlr reply
 // carries, and otherwise the observation of a background read, which the
 // rounds after that read answer from (dnagent.md SH29). The converge finds
 // the lvol gone, so its row carries the reason VOLUME_LOST, and the stripe
 // over the td's lvols cannot be built, nor the gate of its namespace over
-// the stripe. The read's probes find the lvol absent — MISSING, with no
-// reason — and the stripe and the gate failing as before. A standby builds
-// none of it.
+// the stripe. The read's report plays the lvol MISSING, with no reason, and
+// the stripe and the gate failing as before: rows no reason names, where a
+// cn agent's read, reading.volume (agent/cnagent/rows.go), gives the lvol
+// VOLUME_LOST as its converge does. A standby builds none of it.
 func lostVolumeInfo(converge bool) *pb.CntlrInfo {
 	lvol := &pb.ResInfo{
 		ResName: "lvol-b",
@@ -6646,9 +6647,10 @@ func lostVolumeInfo(converge bool) *pb.CntlrInfo {
 // a live coordinator with the fake clock. The store of one slice has lost a
 // created td's lvol, so whichever cntlr is primary reports the td's lvol, its
 // stripe and the gate of its namespace failing — its converge's
-// SyncupCntlr reply carrying the lost volume's reason on the lvol's row, a
-// background read's report reading the volume MISSING with no reason — and a
-// standby reports none of it. A real cn agent's first round after a SyncupCntlr
+// SyncupCntlr reply carrying the lost volume's reason on the lvol's row, the
+// stub's background read's report reading the volume MISSING with no reason
+// (lostVolumeInfo) — and a standby reports none of it. A real cn agent's
+// first round after a SyncupCntlr
 // answers from the converge's observation, and the read that round starts
 // brings the read's report one round later (dnagent.md SH28, SH29); the stub
 // answers every round after a SyncupCntlr with the read's report at once. Like
@@ -6660,14 +6662,16 @@ func lostVolumeInfo(converge bool) *pb.CntlrInfo {
 // from then on, since the stub's rounds after it repeat the read's report the
 // stream last sent and so carry none, and its lvol row is no row the old
 // primary failed on, so only HL2's shared-state class, which reads the row's
-// reason, keeps the role where it is (the first refusal). There the stub
-// differs from a real agent, whose round after the re-sync carries the
-// converge's report and whose next round carries the read's again, so the
-// report held would go back to the read's and the second refusal would hold the
-// role instead. Without the two refusals the promoted primary, never settling,
-// would hand the role back once per cntlr_unhealthy to the peer whose standby
-// report had cleared its err_epoch, and host paths would move every window for
-// as long as the td stayed lost. Across three windows there is that one
+// reason, keeps the role where it is (the first refusal). A real agent's read
+// gives the lost lvol that reason too, TestTbVolumeLost
+// (agent/cnagent/cn-tests-b_volumes_test.go), so on a real agent the first
+// refusal holds the role on every report and no failover comes
+// (dnv-worker.md, Known limits): the stub's read stands for rows no reason
+// names, which the second refusal bounds. Without the two refusals the
+// promoted primary, never settling, would hand the role back once per
+// cntlr_unhealthy to the peer whose standby report had cleared its
+// err_epoch, and host paths would move every window for as long as the td
+// stayed lost. Across three windows there is that one
 // failover, the primary's err_epoch stays set, and the passes past its
 // threshold say why nothing moves, by the second refusal before the bump and by
 // the first after it.
@@ -6695,12 +6699,14 @@ func testASharedErrorDoesNotPingPongTheRole(t *testing.T) {
 	// the converge's report on a SyncupCntlr, a background read's on a Check
 	// round at the revision of the last request accepted, left out when
 	// unchanged since the stream last sent it, the lost td's rows only while
-	// the request says primary and enabled. They differ in one place: the cn
-	// agent's first round after a SyncupCntlr answers from the converge's
-	// observation, and the read that round starts brings the read's report
-	// one round later (dnagent.md SH28, SH29), while the stub answers every
-	// round after a SyncupCntlr with the read's report at once. A Check
-	// before any SyncupCntlr answers revision 0, which re-syncs (RW4 step 5).
+	// the request says primary and enabled. They differ from it in three
+	// places: the cn agent's first round after a SyncupCntlr answers from
+	// the converge's observation, and the read that round starts brings the
+	// read's report one round later (dnagent.md SH28, SH29), while the stub
+	// answers every round after a SyncupCntlr with the read's report at once;
+	// the cn agent's read carries the lost volume's reason too; and the cn
+	// agent reads no disabled flag. A Check before any SyncupCntlr answers
+	// revision 0, which re-syncs (RW4 step 5).
 	actsPrimary := func(req *pb.SyncupCntlrRequest) bool {
 		return req.GetCntlr().GetPrimary() && !req.GetCntlr().GetDisabled()
 	}
@@ -6783,9 +6789,9 @@ func testASharedErrorDoesNotPingPongTheRole(t *testing.T) {
 				h.clk.nowUnix() >= end
 		})
 		if sharedBefore < 0 && refusals("same_error") > 0 {
-			// The second refusal holds the role on the new primary's probe:
-			// a bump re-syncs it, and its converge's report is held from
-			// then on.
+			// The second refusal holds the role on the new primary's read's
+			// report: a bump re-syncs it, and its converge's report is held
+			// from then on.
 			sharedBefore = refusals("shared_state")
 			w.update(desiredState{
 				revision: h.ops.commitBump(),
@@ -6837,20 +6843,23 @@ func testASharedErrorDoesNotPingPongTheRole(t *testing.T) {
 // the refusal it would be replaced once its err_epoch is cntlr_unhealthy old,
 // and again on every pass after, though a replacement reads the same rows from
 // the same store. The refusal reads the held report, the primary's latest
-// (AR1), which carries the lost volume's reason only when it is a converge's:
-// here the stub answers as a cn agent does once its stream has already sent a background
-// read's report — its first Check, one revision behind as after an agent
-// restart while the SP moved on, reads the volume MISSING, the re-sync's
-// converge carries the reason, and every later Check repeats the read's report,
-// unchanged, so it carries no CntlrInfo (omitUnchangedInfo) — so the converge's
-// report stays the one held. A real agent's first round after the re-sync would
-// answer from the converge's observation and its next from the read that round
-// started, which carries the read's report again; the stub leaves that read
-// out. Across three windows of cntlr_unhealthy the primary is not replaced, its
-// err_epoch stays set, and a pass says why. An own row beside the lost td's
-// still gets it replaced, at cntlr_unhealthy and not before; so does a read's
-// report held instead (TestReactionSharedStateErrorIsNotReplaced), after which
-// AR7's second refusal holds the replacement
+// (AR1), which with this stub carries the lost volume's reason only when it
+// is a converge's, its read's report reading the volume MISSING with no
+// reason (lostVolumeInfo; a real agent's read carries the reason too): here
+// the stub answers as a cn agent does once its stream has already sent a
+// background read's report — its first Check, one revision behind as after
+// an agent restart while the SP moved on, reads the volume MISSING, the
+// re-sync's converge carries the reason, and every later Check repeats the
+// read's report, unchanged, so it carries no CntlrInfo (omitUnchangedInfo) —
+// so the converge's report stays the one held. A real agent's first round
+// after the re-sync would answer from the converge's observation and its
+// next from the read that round started, whose report carries the reason as
+// well; the stub leaves that read out. Across three windows of
+// cntlr_unhealthy the primary is not replaced, its err_epoch stays set, and
+// a pass says why. An own row beside the lost td's still gets it replaced,
+// at cntlr_unhealthy and not before; so does an lvol row MISSING with no
+// reason held instead (TestReactionSharedStateErrorIsNotReplaced), after
+// which AR7's second refusal holds the replacement
 // (TestASharedErrorDoesNotReplaceTheReplacement).
 func TestASharedErrorDoesNotReplaceTheCntlr(t *testing.T) {
 	// run drives the SP for windows of cntlr_unhealthy past the primary's
@@ -7018,16 +7027,18 @@ const (
 // answerLostVolume makes a cn agent stub answer for every cntlr much as the
 // cn agent does once the store of spSliceB no longer lists the created td's
 // lvol (lostVolumeInfo): a Check for a cntlr it has had no SyncupCntlr for
-// is refused as an unknown object, with no info (checkCntlrRound); a
-// SyncupCntlr is answered with the converge's report, which carries the
-// lost volume's reason; and every Check after it with a background read's, which
-// reads the volume MISSING and carries none, left out when unchanged since
-// the stream last sent it (omitUnchangedInfo). There it differs from the cn
-// agent, whose first round after a SyncupCntlr answers from the converge's
-// observation, the read that round starts bringing the read's report one
-// round later (dnagent.md SH28, SH29). The lost td's rows are reported only
-// while the cntlr's last request says primary. With own, the
-// cntlr also fails a row of its own.
+// is refused as an unknown object, with no info, as checkCntlrRound
+// (agent/cnagent/server.go) does; a SyncupCntlr is answered with the
+// converge's report, which carries the lost volume's reason; and every Check
+// after it with a background read's, which reads the volume MISSING and
+// carries none, left out when unchanged since the stream last sent it
+// (omitUnchangedInfo). There it differs from the cn agent, whose read
+// carries the lost volume's reason as its converge does, and whose first
+// round after a SyncupCntlr answers from the converge's observation, the
+// read that round starts bringing the read's report one round later
+// (dnagent.md SH28, SH29). The lost td's rows are reported only while the
+// cntlr's last request says primary and enabled (the cn agent reads no
+// disabled flag). With own, the cntlr also fails a row of its own.
 func answerLostVolume(stub *stubCntlrAgent, own bool) {
 	report := func(req *pb.SyncupCntlrRequest, converge bool) *pb.CntlrInfo {
 		if !req.GetCntlr().GetPrimary() || req.GetCntlr().GetDisabled() {
@@ -7070,13 +7081,15 @@ func answerLostVolume(stub *stubCntlrAgent, own bool) {
 // TestASharedErrorDoesNotReplaceTheCntlr leaves. The SP has one cntlr, so AR7
 // is what acts on its primary, and the store of one slice has lost a created
 // td's lvol. Every cntlr of the SP answers much as the cn agent does
-// (answerLostVolume): its converge carries the lost volume's reason, and a
-// background read's report carries none. The stub's first Check round after a SyncupCntlr
+// (answerLostVolume): its converge carries the lost volume's reason, and its
+// background read's report carries none, where a real agent's read carries
+// it too. The stub's first Check round after a SyncupCntlr
 // already carries the read's report, where a real agent's answers from the
 // converge's observation and brings the read's report one round later; either
-// way, at cntlr_unhealthy the report the coordinator holds is the read's and
-// AR7's first refusal cannot hold it. The primary is replaced, and the
-// replacement builds over the same store and reads the same rows. The
+// way, at cntlr_unhealthy the report the coordinator holds is the read's,
+// which names no reason here, so AR7's first refusal cannot hold it. The
+// primary is replaced, and the replacement builds over the same store and
+// reads the same rows. The
 // coordinator keeps the rows of the primary it replaced, so the replacement is
 // not replaced in turn once per cntlr_unhealthy for as long as the td stays
 // lost: across three windows of cntlr_unhealthy there is that one replacement,
@@ -7085,9 +7098,11 @@ func answerLostVolume(stub *stubCntlrAgent, own bool) {
 // from then on, the stub's rounds after it repeating the read's report
 // unchanged: its lvol row is no row of the replaced primary's report, so AR7's
 // first refusal, which reads the row's reason, is what keeps the replacement
-// from then on. A real agent's second round after the re-sync would carry the
-// read's report again, and the second refusal would keep the replacement
-// instead. A replacement that fails on a row of its own beside the lost td's is
+// from then on. On a real agent, whose read carries the reason too, the first
+// refusal would hold the primary on every report and no replacement would
+// come (dnv-worker.md, Known limits): the stub's read stands for rows no
+// reason names, which the second refusal bounds. A replacement that fails on
+// a row of its own beside the lost td's is
 // still replaced, not before cntlr_unhealthy, and its own replacement, failing
 // on the lost td's rows alone, is held by that second replacement's record.
 func TestASharedErrorDoesNotReplaceTheReplacement(t *testing.T) {
@@ -7347,7 +7362,7 @@ func TestCheckListedRecords(t *testing.T) {
 	}
 }
 
-// TestSpRunningPoolKeepsItsPlanOnALostRecord is item 51's case on a running
+// TestSpRunningPoolKeepsItsPlanOnALostRecord pins MD3's gate on a running
 // pool: a revision arrives whose load lacks a thin device the pool's list
 // still names. The fan-out refuses it, so no request at that revision — one
 // that would have the primary delete the thin device's data — reaches any
@@ -7548,14 +7563,14 @@ func testSpLoadFailureRetriesOnTick(t *testing.T) {
 // is stored and every WANTED object converged; what is left over is something
 // the desired state does not want, or an enumeration that did not answer, and
 // the agent goes on sweeping either way. Its *Info rows are therefore a full
-// probe of the wanted objects and are read exactly as code 0's, while the code
-// alone re-drives the sweep by forcing a Syncup* every round (RW4 step 5).
+// reading of the wanted objects and are read exactly as code 0's, while the
+// code alone re-drives the sweep by forcing a Syncup* every round
+// (RW4 step 5).
 //
 // A site that read "no verdict" on ANY non-zero code would let one leftover
 // freeze health, bitmap pushes, RW19 td completion and the HL2 leg rows for as
-// long as it survived; a cn teardown leaves one routinely, and a dead remote
-// keeps one for its whole failfast window, which is when those reads matter
-// most.
+// long as it survived; a cn teardown leaves one routinely, and a listing of
+// dnv_tgt that does not answer keeps one for as long as it does not.
 func TestLeftoverCodeIsAccepted(t *testing.T) {
 	// (a) The five observation functions of HL1/HL2 read a leftover reply's
 	// rows exactly as a code 0 reply's — and still return no verdict for the
@@ -7750,7 +7765,7 @@ func (r *replayCntlrStream) Recv() (*pb.CheckCntlrReply, error) {
 
 // TestCntlrInfoRevision pins the revision the cntlr driver keeps beside its
 // latest info, which AR8's gate compares with the pass's snapshot
-// (grpRowHold): the revision of the observation that info reports. A reply
+// (mirrorHold): the revision of the observation that info reports. A reply
 // that carries an info sets it; a round's reply that leaves its info out as
 // unchanged (HL5) moves it to its own revision only while the latest info is
 // the one the stream last carried, and moves it back as well as forward.

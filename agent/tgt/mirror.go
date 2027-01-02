@@ -179,8 +179,10 @@ type MirrorFillStop struct {
 }
 
 // MirrorLease is a mirror's lease of its group and term: Held while the
-// healthy legs were in contact within the lease, Serving while a mirror of
-// the group and term runs; Legs are the healthy legs' times since contact.
+// lease's flag is not lost, which it is for good once the mirror's lease
+// check loses the lease or a freeze by group sets it, Serving while it is
+// held and a mirror of the group and term runs; Legs are the healthy legs'
+// times since contact.
 type MirrorLease struct {
 	Group   string `json:"group"`
 	Term    uint64 `json:"term"`

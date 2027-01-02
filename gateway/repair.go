@@ -41,8 +41,9 @@ import (
 // snapshot: the snapshot resolves the cluster and the SP, checks the token
 // and makes the checks whose codes model cannot give, and the op re-checks
 // everything inside its own STM, the token first (GW6). FinishRepair,
-// ForceStartGroup and ConfirmLegWipe also read the primary's report between
-// their snapshot and their op (AG1).
+// ForceStartGroup and ConfirmLegWipe also read an agent between their
+// snapshot and their op (AG1): the primary's report, and for a forced start
+// the primary's dry run and the other cntlrs' reports.
 
 // repairOpenSp is the planning read of CancelRepair and TryToAbortRepair:
 // openSp — the resolution, the deleting gate and the token check, in that
@@ -69,11 +70,12 @@ func (s *Server) repairOpenSp(
 	return sc, nil
 }
 
-// releaseConfGate is GW11's gate of FinishRepair and CancelRepair, which give
-// a side back to its DN and so move the capacity key the STORED ladder
-// names: a stored ClusterConf that is not concrete is a lost invariant,
-// ABORTED here from the planning read's copy, as newDnLedger refuses it for
-// the gateway's own releases. The op checks the same conf again in its STM,
+// releaseConfGate is GW11's gate of FinishRepair and CancelRepair, and of
+// FinishMigration and CancelMigration (migrOpenChecks), which give a side
+// back to its DN and so move the capacity key the STORED ladder names: a
+// stored ClusterConf that is not concrete is a lost invariant, ABORTED here
+// from the planning read's copy, as newDnLedger refuses it for
+// CreateStoragePool's charges. The op checks the same conf again in its STM,
 // where it could answer only FAILED_PRECONDITION; it is handed this copy, so
 // through the gateway that check never fires.
 func releaseConfGate(sc *spScope) error {
@@ -1087,8 +1089,9 @@ func grpLegChecks(
 // legs' superblocks beside the forced start; and every carried mark must
 // pass its own dry run and the same proof for its group (carriedRefusal),
 // since the write makes it act at the new term. A primary that does not
-// answer the call's own dry run is FAILED_PRECONDITION, as the hydration
-// checks answer one (AG3): its silence proves nothing about the legs.
+// answer the call's own dry run is FAILED_PRECONDITION, as DeleteClone's
+// hydration check answers one (AG3): its silence proves nothing about the
+// legs.
 func checkForcedStartSafe(
 	ctx context.Context,
 	plan forceStartPlan,
@@ -1476,10 +1479,11 @@ func cntlrTarget(
 // non-zero group, leg and forced term. The planning snapshot makes the
 // refusals of architecture.md, Repairs, behind openSp's resolution, deleting
 // gate and token: the group's look-up, the leg — a leg of its leg_list or
-// the new leg of its open repair or migration, NOT_FOUND otherwise — and the
-// primary. Outside any STM the primary's latest report must list the leg held
-// by exactly the record the request names, so a person confirms what the
-// primary reports and nothing else; an agent that does not answer is
+// the new leg of its open repair or migration, NOT_FOUND otherwise, and
+// FAILED_PRECONDITION for the new leg of an ABORTED one (grpLegChecks) — and
+// the primary. Outside any STM the primary's latest report must list the leg
+// held by exactly the record the request names, so a person confirms what
+// the primary reports and nothing else; an agent that does not answer is
 // FAILED_PRECONDITION (AG3). model.ConfirmLegWipe, the deciding STM, makes
 // its own checks again, the token first (GW6), and writes the confirmation
 // with the revision it commits, which the reply names.

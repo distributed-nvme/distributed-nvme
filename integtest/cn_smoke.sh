@@ -772,7 +772,8 @@ want_no_mutation() {
 # The minimal worker
 # ---------------------------------------------------------------------------
 
-# syncup_dn I [SIDE_FLAG...]: SyncupDn of dn agent I at its next revision.
+# syncup_dn I [FLAG...]: SyncupDn of dn agent I at its next revision, with
+# the FLAGs (its sides, --formatted).
 syncup_dn() {
 	local i=$1
 	shift

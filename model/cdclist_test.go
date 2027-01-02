@@ -13,8 +13,9 @@ import (
 // The discovery listing rule's own suite (architecture.md [D18]; model half):
 // a cntlr's transport address is in every CdcEntry of its SP while the cntlr
 // is enabled and either is the primary or has a zero err_epoch, and each of
-// the three writers in this package — the cntlr health write, Failover and
-// ReplaceCntlr — sets the whole list from the cntlrs its transaction reads.
+// the writers in this package — the cntlr health write, Failover, HandOver
+// (through promoteIn, the body it shares with Failover) and ReplaceCntlr —
+// sets the whole list from the cntlrs its transaction reads.
 //
 // The op tests grow the MD6 fixture of ops_test.go: more cntlrs through
 // gainCntlr, more subsystems through addSubsystem, and every CdcEntry they

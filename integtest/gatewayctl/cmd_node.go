@@ -14,12 +14,12 @@
 // helper, so this file declares no package-level name the sibling command
 // files could collide with.
 //
-// Every revision-token flag here is named exactly "rev": race's stale-token
-// retry rewrites the flag by that name (main.go refreshToken), so any other
-// spelling would silently disable that retry protocol (gateway.md,
-// Integration test plan, The driver, `gatewayctl`). Its default of 0
-// is a legal value that deliberately sends a zero token — case B step 4
-// asserts the ABORTED that GW6 answers it with.
+// Every revision-token flag here is named exactly "rev", the name race's
+// stale-token retry rewrites (main.go refreshToken); that retry re-reads a
+// pool's token alone, so it retries none of this file's subcommands
+// (gateway.md, Integration test plan, The driver, `gatewayctl`). Its default
+// of 0 is a legal value that deliberately sends a zero token, which GW6
+// answers with ABORTED — case B step 4 asserts that for a pool's token.
 package main
 
 import (
@@ -35,9 +35,10 @@ import (
 
 // clusterNameOf resolves which cluster a cluster-scoped subcommand names: the
 // global --cluster, unless the subcommand's own --name overrides it. The
-// override exists only for the pagination step of case S (stage 2, GW10),
-// which creates, lists and deletes pg0..pg4 beside the suite's own cluster;
-// every other stage leaves --name empty and works on --cluster.
+// override exists for the pagination step of case S (stage 2, GW10), which
+// creates, lists and deletes pg0..pg4 beside the suite's own cluster, and for
+// the refused creates of case C's validation battery; every other stage
+// leaves --name empty and works on --cluster.
 func clusterNameOf(g *globals, name string) string {
 	if name != "" {
 		return name
@@ -65,10 +66,10 @@ func nodeAddrFlag(fs *flag.FlagSet) *string {
 // gateway then defaults it to the host name the node's agent reports
 // (architecture.md, Disk nodes), so a create-dn that only passes --addr puts
 // the node in its machine's location.
-// The four transport flags default through trConfFlags to the
-// tcp/ipv4/127.0.0.1/4420 the fake agents of the suite's topology listen on,
-// so such a create still sends a whole nvme_tr_conf (gateway.md, Integration
-// test plan, Topology).
+// The four transport flags default through trConfFlags to
+// tcp/ipv4/127.0.0.1/4420, so such a create still sends a whole
+// nvme_tr_conf; no fake agent of the suite's topology listens on it, as the
+// gateway only stores it (gateway.md, Integration test plan, Topology).
 func nodeCreateFlags(fs *flag.FlagSet) (
 	addr *string,
 	location *string,
@@ -94,9 +95,9 @@ func nodeCreateFlags(fs *flag.FlagSet) (
 // verbatim against etcd, GW11), so its knob is --name, for the pg0..pg4
 // clusters of the pagination step. Its two conf flags, --extent-size and
 // --store-cluster-size, send nothing at zero, their default; the faults case
-// sends them only to watch the gateway refuse an extent size that is no
-// power of two in its bounds and a store cluster size over its bound
-// (architecture.md, Common validation).
+// sends them only to watch the gateway refuse an extent size and a store
+// cluster size that are no power of two in their bounds (architecture.md,
+// Common validation).
 func setupCreateCluster(fs *flag.FlagSet) job {
 	name := clusterNameFlag(fs)
 	extentSize := fs.Uint64("extent-size", 0,
@@ -211,7 +212,7 @@ func setupListClusters(fs *flag.FlagSet) job {
 
 // setupAdvanceClusterIds drives AdvanceClusterIds, the id step
 // (architecture.md, Clusters): case S checks every counter it moves against
-// the strides `workerctl constants` prints.
+// the stride `workerctl constants` prints.
 func setupAdvanceClusterIds(fs *flag.FlagSet) job {
 	name := clusterNameFlag(fs)
 	return func(

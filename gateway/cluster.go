@@ -21,8 +21,8 @@ import (
 // derivation) prefixes every other key
 // in the store. That makes this file the two ends of GW5 — `CreateCluster` is
 // the only mutator that does not resolve a cluster (it mints the epoch the
-// resolution would read), and `ListClusters` is the only list that needs no
-// `cluster_id` at all.
+// resolution would read), and `ListClusters` is the only paged list that
+// needs no `cluster_id` at all.
 //
 // Nothing here bumps a revision: `DnRev`/`CnRev`/`SpRev` are per-object keys
 // that do not exist yet at `CreateCluster` and can no longer exist at
@@ -37,7 +37,7 @@ import (
 //
 // The epoch is stamped ONCE, outside the STM (GW8): an internal retry of this
 // attempt re-runs the closure against the same epoch and therefore rewrites
-// exactly the same three keys, which is what makes the retry idempotent. A
+// exactly the same four keys, which is what makes the retry idempotent. A
 // client that retries after a failure stamps a NEW epoch and so targets a
 // different cluster_id — which is precisely why the hash-collision guard below
 // is re-evaluated inside every attempt rather than hoisted out.
@@ -297,10 +297,9 @@ var idStepRanged = func() {}
 // One STM resolves the cluster and moves the next_id of its three globals
 // with advanceNextId. A keys-only range of the cluster's SpConf prefix then
 // lists the pools, outside any STM, and one STM per listed pool moves the
-// pool's next_id with advanceNextId. A
-// pool whose SpConf is gone by its transaction is skipped: nothing is put for
-// it and the reply's sp_cnt does not count it. A pool latched for deletion
-// moves like any other.
+// pool's next_id with advanceNextId. A pool whose SpConf is gone by its
+// transaction is skipped: nothing is put for it and the reply's sp_cnt does
+// not count it. A pool latched for deletion moves like any other.
 //
 // The globals go first, so a pool created while the step runs draws an sp_id
 // above every old one and needs no step of its own. The pool transactions
@@ -537,10 +536,10 @@ func (s *Server) GetClusterCapacity(
 }
 
 // validateCapacityShape refuses a GetClusterCapacity shape no
-// CreateStoragePool takes (architecture.md, Clusters): more legs a group
-// than the allocator places, a cntlr count above MaxCntlrCntPerSp, a slice
-// count above MaxSliceCntPerSp, a max_data_groups above MaxMaxDataGroups. A
-// zero is the default and passes.
+// CreateStoragePool takes (architecture.md, Clusters): a leg count above
+// MaxLegCntPerGrp, a cntlr count above MaxCntlrCntPerSp, a slice count above
+// MaxSliceCntPerSp, a max_data_groups above MaxMaxDataGroups. A zero is the
+// default and passes.
 func validateCapacityShape(req *pb.GetClusterCapacityRequest) error {
 	if legs := req.GetLegCnt(); legs > common.MaxLegCntPerGrp {
 		return errInvalid("leg_cnt %d is outside [1, %d]",

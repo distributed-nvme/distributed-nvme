@@ -51,7 +51,7 @@ names). OK and PROVISIONING (deliberately not built) read ok, MISSING with the r
 (the level suppresses it) ok, MISSING with SOURCE_FAULT pending; a reply code other than 0 adds
 a row: 4 (leftover objects) pending, 6 (starting) pending, others error.
 
-The procedures (B.4's mechanics on the protocol):
+The procedures (the scripted worker's mechanics on the protocol):
 
   sync_dn(w, name)           SyncupDn, then every SyncupSide of the DN, the replies applied;
                              again while they changed the record, at most 3 passes

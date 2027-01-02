@@ -9,9 +9,13 @@ import "sync"
 // call its gates refuse leaves no entry, and one they admit whose save then
 // fails leaves the entry it created (dnagent.md, Concurrency — `locks.go`;
 // SH5). An entry is dropped only while the node write lock is held: by the
-// teardown of an object the agent holds, and by the parent's pointer diff for
-// every pointer that left the list, held or not on a cn; on a dn a held
-// side's entry goes with the side's removal (DN32).
+// teardown of an object the agent holds, which on a cn is the parent's
+// pointer diff for each held cntlr whose pointer left the list, and for no
+// other (dropRemovedCntlrs (agent/cnagent/intake.go)), and on a dn a held
+// side's removal (DN32) and, with a pool's last side, the pool's fence
+// entry; and on a dn by the parent's pointer diff for each pointer that left
+// the list whose side the agent does not hold
+// (dropLeftPointerLocks (agent/dnagent/syncup_dn.go)).
 //
 // Node write lock: the startup reconcile, the node-level syncup and the dn
 // role's rebuild (SH10); a cn's SyncupCn that only adds cntlrs takes the

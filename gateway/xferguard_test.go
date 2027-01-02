@@ -13,13 +13,13 @@ import (
 )
 
 // A namespace a live transfer names is the transfer's origin: every cntlr
-// builds its xfer stack from it, the primary's mapping its thin device where
-// it serves the transfer. So
+// builds its transfer from it, the primary's transfer gate taking the volume
+// of its thin device as its base. So
 // DeleteNamespace and UpdateNamespaceDev of it are refused, and
 // CreateNamespace refuses a place a transfer still names;
 // UpdateNamespaceSuspended is not, since a suspend parks only the origin's own
-// ns-dev and leaves the thin device the primary's xfer stack maps as it is; a
-// namespace no transfer names, the same index in another subsystem
+// namespace and leaves the volume the primary's transfer gate serves as it
+// is; a namespace no transfer names, the same index in another subsystem
 // included, is not touched by the guard, and once the transfer is gone the
 // namespace can be deleted (architecture.md, Transfers).
 func TestANamespaceATransferNamesIsKept(t *testing.T) {

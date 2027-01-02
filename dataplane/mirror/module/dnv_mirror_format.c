@@ -906,8 +906,9 @@ dnv_start_decide(const struct dnv_start_input *in, struct dnv_start_result *res)
 	 * with an equal term a later start could take the left-out leg's
 	 * superblock as S and lose the writes the forced instance acknowledged,
 	 * together with its forced record. (The mirror sees only the given
-	 * legs; the agent must take the term from etcd, which is larger than
-	 * any term ever written.) */
+	 * legs; the agent must take the term its request carries, which the
+	 * control plane keeps in etcd and which is larger than any term ever
+	 * written.) */
 	max_term = 0;
 	j = 0;
 	for (i = 0; i < nlegs; i++) {

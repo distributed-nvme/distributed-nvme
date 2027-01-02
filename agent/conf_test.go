@@ -309,7 +309,8 @@ func TestValidateCntlrNqnsTakesEveryNqnDnvMints(t *testing.T) {
 }
 
 // TestValidateSideFenceTakesOnlyThePoolsCntlrHost holds the dn agent's fence
-// gate to the fence the worker sends (architecture.md, Common validation):
+// gate to the fence the worker sends (architecture.md, Common agent rules,
+// Conf gate):
 // the pool's term and its primary's host NQN of that term. A request with no
 // fence passes, and so does one whose host is a cntlr host NQN of the
 // request's cluster and pool at the fence's term, whatever cntlr it names.

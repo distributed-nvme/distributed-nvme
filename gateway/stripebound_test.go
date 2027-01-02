@@ -59,8 +59,8 @@ func stbEnv(t *testing.T, clusterStripe uint64) *sptEnv {
 
 // TestCreateStoragePoolRefusesANamedStripeOverTheBound pins the refusal of
 // architecture.md, Common validation, and its edge. A named 1 MiB stripe at
-// five slices is a 5 MiB product, which hosts would read in commands the
-// controller node refuses: INVALID_ARGUMENT, before any read, so the same
+// five slices is a 5 MiB product, a row wider than dnv_stripe takes:
+// INVALID_ARGUMENT, before any read, so the same
 // request names a cluster that does not exist and still hears the bound, and
 // nothing is written. The message gives the product, the bound and the
 // largest stripe that fits. A product of exactly the bound is accepted,

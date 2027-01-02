@@ -51,20 +51,20 @@ func loadClone(
 	return clone, nil
 }
 
-// loadLiveClone is loadClone plus CLD1: a clone whose teardown has begun
-// accepts no further changes. DeleteClone is the only RPC allowed to act on
-// one, and it acts as a no-op (gateway.md, Clones) — so every other clone
-// MUTATOR opens with this instead, and the two read paths (GetClone, and
-// DeleteClone's own phase
-// 1) keep using loadClone.
+// loadLiveClone is loadClone plus dnv-worker.md CLD1: a clone whose teardown
+// has begun accepts no further changes. DeleteClone is the only RPC allowed
+// to act on one, and it acts as a no-op (gateway.md, Clones) — so every other
+// clone MUTATOR opens with this instead, and the two read paths (GetClone,
+// and DeleteClone's own phase 1) keep using loadClone.
 //
 // The AppendCloneBitmap half is not cosmetic: without it a racing append could
 // write a chunk key behind the drain, and the final STM's emptiness guard —
 // which rests on "after the latch, no chunk key can ever appear again" — would
-// stop being stable (CLD9).
+// stop being stable (dnv-worker.md CLD9).
 //
 // CreateClone needs no check of its own: the surviving Clone key keeps
-// same-name creation failing ALREADY_EXISTS until the final STM.
+// same-name creation refused until the final STM, ALREADY_EXISTS unless the
+// pool's clone ceiling, checked ahead of the name, answers first.
 func loadLiveClone(
 	stm etcdutil.STM,
 	sc *spScope,
@@ -147,9 +147,10 @@ func cloneCreateChecks(
 
 // CreateClone is the CreateClone of architecture.md, Clones: one Clone record,
 // one name in `clone_name_list`, one SpRev bump. Everything the primary needs
-// to connect the source and hydrate the destination is in that record, so the
-// RPC calls no agent and takes no extent anywhere: the copy lands in the
-// destination volume's own lvols.
+// to connect the source and hydrate the destination is in that record, save
+// the paths to a source that is a transfer of this cluster, which the worker
+// derives from that pool's cntlrs, so the RPC calls no agent and takes no
+// extent anywhere: the copy lands in the destination volume's own lvols.
 //
 // Each round plans from a read-only snapshot opened with openSp, so a stale
 // token is ABORTED before anything else, and that snapshot runs every
@@ -232,9 +233,8 @@ func (s *Server) CreateClone(
 				return err
 			}
 			// A source pool's layout never changes, so the planning read
-			// alone holds the request to it, ahead of the checks that take
-			// the three numbers as typed, so that a mistyped number hears
-			// its own refusal.
+			// alone holds the request to it, ahead of the refusals of
+			// cloneCreateChecks.
 			if err := cloneSrcLayoutCheck(stm, sc.Cid, req); err != nil {
 				return err
 			}
@@ -395,9 +395,9 @@ type clonePhase1 struct {
 	CnId      uint64
 	AddrPort  string
 	CloneId   uint64
-	// Latched is CLD3's short-circuit: the clone was ALREADY being deleted
-	// when phase 1 read it, so the RPC returns OK without the agent call and
-	// without a deciding STM.
+	// Latched is the short-circuit of dnv-worker.md CLD3: the clone was
+	// ALREADY being deleted when phase 1 read it, so the RPC returns OK
+	// without the agent call and without a deciding STM.
 	Latched bool
 }
 
@@ -423,11 +423,11 @@ type clonePhase1 struct {
 // Transfer + clone = cross-SP live migration, has them
 // suspended (created that way, or flipped) before the clone is made, and the
 // clone record is the only thing that remembers why. The resume rides the
-// LATCH (CLD4), not the final STM that removes the clone: clearing `suspended`
-// in the same transaction that sets `deleting` makes it and the deleting flag
-// of CLD5's requests arrive in one SpRev bump, hence one syncup. Deferred to
-// the end of the drain, the namespace would sit ANA-inaccessible for the
-// whole teardown.
+// LATCH (dnv-worker.md CLD4), not the final STM that removes the clone:
+// clearing `suspended` in the same transaction that sets `deleting` makes it
+// and the deleting flag the cntlrs' requests carry (dnv-worker.md CLD5)
+// arrive in one SpRev bump, hence one syncup. Deferred to the end of the
+// drain, the namespace would sit ANA-inaccessible for the whole teardown.
 func (s *Server) DeleteClone(
 	ctx context.Context,
 	req *pb.DeleteCloneRequest,
@@ -451,9 +451,9 @@ func (s *Server) DeleteClone(
 			return err
 		}
 		// GW6 in PHASE 1, not only in the deciding STM: openSpRead skips the
-		// check, and the table order of gateway.md, Clones, puts a stale token
+		// check, and the order of gateway.md, Clones, puts a stale token
 		// ahead of every other answer this RPC can give — including the
-		// `deleting` row, which decides here. AG4 still re-checks in phase 2;
+		// `deleting` answer, which decides here. AG4 still re-checks in phase 2;
 		// this only makes a stale client see ABORTED before the agent call
 		// rather than after it.
 		if _, err := checkSpToken(
@@ -467,16 +467,16 @@ func (s *Server) DeleteClone(
 		}
 		phase1.CloneId = clone.GetCloneId()
 		if clone.GetDeleting() {
-			// CLD3: already latched ⇒ OK here, BEFORE the primary is resolved
-			// and before any agent call. Two reasons, and the first is not an
-			// optimization: a clone latched with force reports no detach
-			// until the primary has detached its volume, which may wait long
-			// on the source or the primary, and once it has, the drain takes
-			// its record, so a hydration check would answer a repeat delete
-			// FAILED_PRECONDITION all that time. The second is SPD3's: a
-			// second bump would only force a pointless re-resolve. The token
-			// check above has already run, so a client that lost the race
-			// sees ABORTED rather than OK.
+			// dnv-worker.md CLD3: already latched ⇒ OK here, BEFORE the
+			// primary is resolved and before any agent call. Two reasons, and
+			// the first is not an optimization: a clone latched with force
+			// reports no detach until the primary has detached its volume,
+			// which may wait long on the source or the primary, and once it
+			// has, the drain takes its record, so a hydration check would
+			// answer a repeat delete FAILED_PRECONDITION all that time. The
+			// second is that of dnv-worker.md SPD3: a second bump would only
+			// force a pointless re-resolve. The token check above has already
+			// run, so a client that lost the race sees ABORTED rather than OK.
 			phase1.Latched = true
 			return nil
 		}
@@ -519,7 +519,7 @@ func (s *Server) DeleteClone(
 		return nil, mapStmErr(err)
 	}
 	if phase1.Latched {
-		// CLD3: no agent call, no deciding STM, no writes.
+		// dnv-worker.md CLD3: no agent call, no deciding STM, no writes.
 		return &pb.DeleteCloneReply{CloneId: phase1.CloneId}, nil
 	}
 	if !req.GetForce() {
@@ -555,24 +555,26 @@ func (s *Server) DeleteClone(
 		}
 		cloneId = clone.GetCloneId()
 		if clone.GetDeleting() {
-			// CLD3, the raced variant: the flag went up between phase 1 and
-			// here. Same no-op — OK, no writes, no bump.
+			// dnv-worker.md CLD3, the raced variant: the flag went up between
+			// phase 1 and here. Same no-op — OK, no writes, no bump.
 			return nil
 		}
-		// CLD4: the latch, and nothing else, through the body the worker's
-		// latch of a whole copy shares (model.LatchClone, CLD13): the
-		// destination's namespaces resumed, the flag, one bump. The Clone
-		// key stays, rewritten with the flag, its chunk keys stay, and the
-		// name stays in clone_name_list: a name whose Clone is gone would
-		// stay listed for ever, since the step that removes a name needs the
-		// Clone it names (CLD9), while model.LoadSp merely skips it.
+		// dnv-worker.md CLD4: the latch, and nothing else, through the body
+		// the worker's latch of a whole copy shares (model.LatchClone;
+		// dnv-worker.md CLD13): the destination's namespaces resumed, the
+		// flag, one bump. The Clone key stays, rewritten with the flag, its
+		// chunk keys stay, and the name stays in clone_name_list: a name
+		// whose Clone is gone would stay listed for ever, since the step that
+		// removes a name needs the Clone it names (dnv-worker.md CLD9), while
+		// model.LoadSp merely skips it.
 		//
-		// CLD6, SPD5's clone twin: no code path in any component writes
-		// `deleting = false` on an existing Clone, so this is one-way across
-		// restarts of every component. CLD9's emptiness argument depends on
-		// it — an un-latch would let a chunk key appear after the scan that
-		// found none — and so do CLD1's refusals. Every refusal of the body
-		// is a lost invariant key or revision key, hence ABORTED
+		// dnv-worker.md CLD6, the clone twin of SPD5 there: no code path in
+		// any component writes `deleting = false` on an existing Clone, so
+		// this is one-way across restarts of every component. The emptiness
+		// argument of dnv-worker.md CLD9 depends on it — an un-latch would
+		// let a chunk key appear after the scan that found none — and so do
+		// the refusals of dnv-worker.md CLD1. Every refusal of the body is a
+		// lost invariant key or revision key, hence ABORTED
 		// (architecture.md, UNEXPECTED_ERROR → `ABORTED`).
 		if err := model.LatchClone(stm, opDeleteClone, sc.Cid, sc.Conf,
 			req.GetCloneName(), clone); err != nil {
@@ -672,12 +674,14 @@ func (s *Server) GetClone(
 	return &pb.GetCloneReply{Clone: clone}, nil
 }
 
-// UpdateCloneTrConf is the UpdateCloneTrConf of architecture.md, Clones: the
-// source SP's cntlrs moved, so the addresses the primary reconnects to are
-// replaced wholesale. The list is a replacement and never a merge — the
-// replacement keeps a later pass from connecting a gone address again — and
-// the bump is what tells the primary to reconnect: its clone source
-// controller takes the new paths, and a path no longer listed goes.
+// UpdateCloneTrConf is the UpdateCloneTrConf of architecture.md, Clones: a
+// source outside this cluster moved, so the addresses the primary reconnects
+// to are replaced wholesale; the paths to a transfer of this cluster are
+// derived from its pool's cntlrs and need no call. The list is a replacement
+// and never a merge — the replacement keeps a later pass from connecting a
+// gone address again — and the bump is what tells the primary to reconnect:
+// its clone source controller takes the new paths, and a path no longer
+// listed goes.
 func (s *Server) UpdateCloneTrConf(
 	ctx context.Context,
 	req *pb.UpdateCloneTrConfRequest,
@@ -886,7 +890,7 @@ func (s *Server) AppendCloneBitmap(
 				bmIdx, common.MaxCloneBmCnt)
 		}
 		// architecture.md, Clones, AppendCloneBitmap's Action: "append the
-		// bytes to CloneBitmap key (src_slice_idx, bm_idx) (create if
+		// bytes to the CloneBitmap key of (src_slice_idx, bm_idx) (created if
 		// absent)". The chunk grows in place; it is never replaced. Callers
 		// page one source slice's bitmap through GetThinDeviceBitmap and hand
 		// each page here, and the pages of one chunk concatenate into exactly

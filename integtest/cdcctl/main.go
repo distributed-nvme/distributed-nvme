@@ -264,7 +264,8 @@ func (l *trConfList) Set(s string) error {
 	return nil
 }
 
-// parseTrConf reads one `--tr tcp,ipv4,<ip2>,14420` (the suite's port<n>).
+// parseTrConf reads one `--tr tcp,ipv4,<ip2>,14420` (the suite's target
+// listener <n>).
 //
 // tr_type is NOT checked against common.DefaultCdcTrType: DS3 skips an element
 // whose tr_type is not tcp and keeps serving the rest of the entry, so a case
@@ -352,12 +353,12 @@ func (g *globals) open() (context.Context, func(), *etcdutil.Client) {
 
 // clusterId returns the cluster id of the invocation. Unlike workerctl's, it
 // reads nothing: the id is fabricated per case (Integration test plan, Cases)
-// — S 0xcdc1 … H 0xcdc5, plus case id + 0x10000 for the cross-cluster entry,
-// the prepended `1` nibble — and no ClusterConf exists to derive it from
-// (Integration test plan, The driver). Zero stands for "not given": no case
-// uses it, and a missing --cluster would otherwise write into a cluster id of
-// 0, where dnv-cdc would happily serve the entry and only the later `del`
-// would fail.
+// — smoke 0xcdc1 … outage 0xcdc8, plus case id + 0x10000 for the
+// cross-cluster entry, the prepended `1` nibble — and no ClusterConf exists
+// to derive it from (Integration test plan, The driver). Zero stands for "not
+// given": no case uses it, and a missing --cluster would otherwise write into
+// a cluster id of 0, where dnv-cdc would happily serve the entry and only the
+// later `del` would fail.
 func (g *globals) clusterId() uint64 {
 	if uint64(g.cluster) == 0 {
 		die("--cluster is required (a nonzero cluster id, e.g. 0xcdc2)")
@@ -519,15 +520,15 @@ func cmdPing(g *globals, args []string) {
 // cmdPut writes one CdcEntry at model.CdcEntryKey (Integration test plan, The
 // driver) — what the gateway does at CreateSubsystem / UpdateSubsystemHosts /
 // CreateCntlr / DeleteCntlr / UpdateCntlrEnabled and the worker at a cntlr's
-// health write, Failover and ReplaceCntlr (cdc.md, Scope and placement),
-// reduced to the one key dnv-cdc reads.
+// health write, Failover, HandOver and ReplaceCntlr (cdc.md, Scope and
+// placement), reduced to the one key dnv-cdc reads.
 //
 // It is ONE plain Put, not a read-modify-write: the stored value is the whole
 // message, and the rewrites of the lowlevel case ("ssE now allows only H2",
-// DS6) and of the stas case's re-point ("port3 → port4"; Integration test
-// plan, Cases) are expressed by re-putting the entry. A driver that merged
-// with what is already stored could not express a REMOVAL at all, and case
-// L's negative — h1 losing ssE — is exactly a removal.
+// DS6) and of the stas case's re-point ("listener 3 → listener 4";
+// Integration test plan, Cases) are expressed by re-putting the entry. A
+// driver that merged with what is already stored could not express a REMOVAL
+// at all, and case L's negative — h1 losing ssE — is exactly a removal.
 func cmdPut(g *globals, args []string) {
 	fs := newFlagSet("put", g)
 	var shard shardFlag
@@ -569,16 +570,17 @@ func cmdPut(g *globals, args []string) {
 }
 
 // cmdDel removes one CdcEntry (Integration test plan, The driver) —
-// DeleteSubsystem as dnv-cdc sees it, the step that makes a host lose a device
-// in the lowlevel and stas cases (DS6; Integration test plan, Cases).
+// DeleteSubsystem as dnv-cdc sees it, the step that makes a host lose a record
+// of its discovery log in the smoke and lowlevel cases and a device in the
+// stas case (DS6; Integration test plan, Cases).
 //
 // It reads the entry first, for two reasons: the reply then reports what was
 // removed, and a key that is not there is refused. A del that names a key no
 // case ever wrote is always a mistyped id here — the per-case reset is `wipe`
-// (Integration test plan, Cases), and every del of the lowlevel and stas cases
-// names an entry the case itself put — so failing loudly, with the key in the
-// message, is the only place that typo is ever visible; skipping it silently
-// would surface minutes later as "the host still has the device".
+// (Integration test plan, Cases), and every del of the smoke, lowlevel and
+// stas cases names an entry the case itself put — so failing loudly, with the
+// key in the message, is the only place that typo is ever visible; skipping it
+// silently would surface minutes later as "the host still has the device".
 func cmdDel(g *globals, args []string) {
 	fs := newFlagSet("del", g)
 	var shard shardFlag
@@ -660,8 +662,7 @@ func cmdWipe(g *globals, args []string) {
 // diagnostics dump of the entries in etcd (Integration test plan, Cleanup).
 // Like wipe it walks the whole prefix and ignores --cluster: DS1 serves every
 // cluster, so a dump that hid one would hide exactly the stray key it is
-// there to find. An empty prefix prints nothing, which is what a post-wipe
-// `wc -l` expects.
+// there to find. An empty prefix prints nothing.
 func cmdList(g *globals, args []string) {
 	fs := newFlagSet("list", g)
 	fs.Parse(args)

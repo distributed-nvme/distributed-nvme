@@ -502,7 +502,7 @@ def _cn_order(w):
 def converge(w, allow=None, dns=None, what='converge', watch=True):
     """One round: every live CN's syncups (primaries first: goagents.push_cn), every reachable
     DN's (dns, default every one: goagents.push_dn, each SyncupSide with its pool's fence), the
-    primaries' SyncupCntlr again when a side's confirmation changed (3.5: the confirmations
+    primaries' SyncupCntlr again when a side's confirmation changed (the confirmations
     relayed), then a check round of each live CN (watch: the agents' own fence watch shows in
     their rows). An error row of the syncups fails unless allow(row); {node: rows}, the check
     rounds' rows with problems under '<cn> watch'."""

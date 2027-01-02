@@ -15,9 +15,11 @@ import (
 // This file is architecture.md, Subsystems, namespaces — subsystems,
 // namespaces and the CdcEntry writes that go with them (gateway.md, Subsystems
 // and namespaces). All eight RPCs are pure etcd:
-// nothing here reaches an agent, so every mutator is the plain
-// resolve → token → precondition → mutate → bump shape of GW5/GW6 in one STM
-// (GW8), and the one read-only RPC is a single Snapshot.
+// nothing here reaches an agent, so every mutator decides in one STM of the
+// plain resolve → token → precondition → mutate → bump shape of GW5/GW6
+// (GW8) — CreateSubsystem's behind a range of the cluster's pool records
+// (sharingPoolNames), UpdateNamespaceDev's behind a plan (GW9) — and the one
+// read-only RPC is a single Snapshot.
 //
 // A namespace is not a key of its own: it lives inside its Subsystem's value,
 // which is why the three namespace updaters all end by writing the Subsystem
@@ -39,10 +41,10 @@ const (
 )
 
 // subsystemByNqn reads one subsystem of the resolved SP, which is what every
-// RPC of this file but CreateSubsystem starts from. An absent key is
-// NOT_FOUND (GW7's "named object absent"): unlike eachCdcEntry's walk, the NQN
-// here comes from the request and not from nqn_list, so a miss is a user error
-// and never a lost invariant.
+// RPC of this file but CreateSubsystem and ListSubsystems starts from. An
+// absent key is NOT_FOUND (GW7's "named object absent"): unlike eachCdcEntry's
+// walk, the NQN here comes from the request and not from nqn_list, so a miss
+// is a user error and never a lost invariant.
 func subsystemByNqn(
 	stm etcdutil.STM,
 	sc *spScope,
@@ -159,14 +161,13 @@ func newDevNguid() (string, error) {
 // records, with their values, outside any transaction, so that
 // CreateSubsystem's transaction reads only those pools again
 // (sharedNqnCheck) and its reads do not grow with the pool count, which the
-// transaction budget bounds (architecture.md, Common validation). A pool
+// transaction budget bounds (architecture.md, Subsystems, namespaces). A pool
 // that takes the NQN after the range is met by the cn agent's own refusal
 // (its subsystem row's RES_REASON_SHARED_NQN). The range comes after a
-// snapshot that
-// opens spName and checks tok (openSp: GW5, GW6), so a stale token is
-// ABORTED and an unknown pool NOT_FOUND before any answer computed from the
-// other pools, as GW6 orders a token-carrying mutator's first read. The
-// range reads every pool's record at each create.
+// snapshot that opens spName and checks tok (openSp: GW5, GW6), so a stale
+// token is ABORTED and an unknown pool NOT_FOUND before any answer computed
+// from the other pools, as GW6 orders a token-carrying mutator's first read.
+// The range reads every pool's record at each create.
 func (s *Server) sharingPoolNames(
 	ctx context.Context,
 	clusterName string,
@@ -213,9 +214,11 @@ func (s *Server) sharingPoolNames(
 // cluster holds a subsystem of is refused FAILED_PRECONDITION, naming that
 // pool, unless the request sets share_nqn, as the destination pool of a
 // move does; with it, a controller node that holds a cntlr of both pools is
-// refused, naming the node, as a node's target holds one subsystem per NQN,
-// no cntlr of such a node changes it, and the pool whose cntlr did not build
-// it is not served there (RES_REASON_SHARED_NQN). others are the
+// refused, naming the node, as a node's target holds one subsystem per NQN:
+// on such a node only the cntlr that owns the subsystem builds and changes
+// it, by nqnOwner (agent/cnagent/converge.go), and the other pool's cntlr
+// builds nothing under it, so that pool is not served there
+// (RES_REASON_SHARED_NQN). others are the
 // pools the range found holding the NQN (sharingPoolNames), at most one, as
 // the caller refuses more; its record is read again in the caller's
 // transaction, and a pool deleted since, or that let the NQN go, is skipped.
@@ -279,9 +282,9 @@ func sharedNqnCheck(
 // Revision keys and the sync fan-out). The CdcEntry
 // is written here and not left to dnv-cdc because the entry IS the desired
 // state: it lists the transports of the cntlrs the listing rule lists
-// (architecture.md [D18]) — the primary and every enabled standby with a zero
-// err_epoch — and a disabled cntlr is deliberately not advertised, its
-// namespaces being ANA inaccessible.
+// (architecture.md [D18]) — every enabled cntlr that is the primary or has a
+// zero err_epoch — and a disabled cntlr is deliberately not advertised: no
+// failover elects it.
 func (s *Server) CreateSubsystem(
 	ctx context.Context,
 	req *pb.CreateSubsystemRequest,
@@ -337,7 +340,7 @@ func (s *Server) CreateSubsystem(
 		// Read before the first write, so a lost cntlr key refuses the RPC
 		// rather than aborting it half-written: an error out of the closure
 		// discards the whole transaction, but the ordering is what makes that
-		// true by construction rather than by trusting EU4.
+		// true by construction rather than by trusting dnv-worker.md EU4.
 		cntlrs, err := loadCntlrs(stm, sc.Cid, conf)
 		if err != nil {
 			return err
@@ -557,12 +560,13 @@ func (s *Server) UpdateSubsystemHosts(
 // namespaces.
 //
 // ns_idx is the NVMe NSID the host will see, so it is the user's to choose and
-// only three things can be wrong with it: 0 and common.NvmeNsidAll, which
-// NVMe reserves and no target makes a namespace of, and a value this
-// subsystem already uses. All three are INVALID_ARGUMENT and not
-// ALREADY_EXISTS — a
-// namespace is not a key, it is a field of the subsystem, and
-// architecture.md, Subsystems, namespaces, spells the code out.
+// only four things can be wrong with it: 0 and common.NvmeNsidAll, which
+// NVMe reserves and no target makes a namespace of, a value above
+// common.MaxNsCntPerSs, an NSID the subsystem a cntlr makes does not hold,
+// and a value this subsystem already uses. All four are INVALID_ARGUMENT and
+// not ALREADY_EXISTS — a namespace is not a key, it is a field of the
+// subsystem, and architecture.md, Subsystems, namespaces, spells the code
+// out.
 //
 // The td is resolved to its td_id here and the id is what is stored: renaming
 // or recreating a thin device must never silently repoint a live namespace,
@@ -779,14 +783,15 @@ func (s *Server) DeleteNamespace(
 // namespaces: it repoints a namespace at another thin device, which is how a
 // snapshot is exposed in place of its origin.
 //
-// The switch is invisible to the host only at one size — every cntlr gives
-// the namespace's own gate the new td's volume as its base, and the
-// namespace keeps the size the host read — so a td of another size than the
-// one the namespace points at is FAILED_PRECONDITION naming both: a smaller
-// one would fail the host's IO past its end. Nothing here touches the subsystem's identity, its
-// allowed hosts or the CdcEntry. A live transfer's origin is refused
-// (nsTransferRef): the primary's xfer stack maps the td it points at where
-// it serves the transfer.
+// The switch is invisible to the host only at one size — the primary gives
+// the namespace's own gate the new td's volume as its base, a standby's gate
+// having none, and the namespace keeps the size the host read — so a td of
+// another size than the one the namespace points at is FAILED_PRECONDITION
+// naming both: a smaller one would fail the host's IO past its end. Nothing
+// here touches the subsystem's identity, its allowed hosts or the CdcEntry.
+// A live transfer's origin is refused (nsTransferRef): the transfer exports
+// the volume of the td its origin points at, by
+// xferOrigin (agent/cnagent/clones.go).
 //
 // The namespace holds only its td's td_id, and no key names a td by id, so
 // the td it points at is found by a walk of td_name_list. That walk is the

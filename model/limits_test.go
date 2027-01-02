@@ -34,7 +34,7 @@ const (
 	nsRowSuffix = 1 + 10
 	// ioErrorKinds and ioErrorKeyLen bound a counter read's failed-IO map:
 	// one entry per failed status a bdev counts (bdev_get_iostat's io_error,
-	// nine statuses), each named by a word of at most 24 characters.
+	// eight statuses), each named by a word of at most 24 characters.
 	ioErrorKinds  = 10
 	ioErrorKeyLen = 24
 	// mismatchRegionsShown is the most mismatching regions a mirror's scrub
@@ -63,15 +63,17 @@ var leftoverReplyMax = len("leftover(18446744073709551615): ") +
 		len(": ")+common.AgentTextMax) +
 	len("; [+18446744073709551615 more failures]")
 
-// leftoverNameMax is the widest name a leftover answer gives an object, a
-// kind and the object: a namespace of a subsystem, "namespace:", the
-// subsystem's NQN, "/" and its nsid, a uint32 in decimal; a bdev name is
-// narrower (common.MaxMirrorNameLength).
+// leftoverNameMax bounds the name a leftover answer gives an object, a kind
+// and the object, by "namespace:", an NQN, "/" and a nsid, a uint32 in
+// decimal; the widest the agents give, "subsystem:" and the subsystem's NQN
+// (agent.LeftoverKindSubsystem), is narrower, and a bdev name narrower
+// still (common.MaxMirrorNameLength).
 var leftoverNameMax = len("namespace:") + common.MaxNqnLength + len("/") + 10
 
-// leftoverWhatMax is the widest text a failure line names what failed with:
-// a clone source's endpoint that has no controller, its NQN, " at ", its
-// tr_addr and ":" and its tr_svc_id.
+// leftoverWhatMax bounds the text a failure line names what failed with by
+// an NQN, " at ", a tr_addr and ":" and a tr_svc_id; the widest such text
+// the cn agent gives, an ANA group of a subsystem ("ana group ", its index,
+// " of " and the NQN), is narrower.
 var leftoverWhatMax = common.MaxNqnLength + len(" at ") + common.MaxStrSize +
 	len(":") + common.MaxTrSvcIdLength
 
@@ -939,8 +941,8 @@ func TestRestoreCheckRepliesFitGrpcMaxMsgSize(t *testing.T) {
 			"CheckControllerNodeRestoreReply.Pool.nqn_list":          common.MaxSsCntPerSp,
 			"CheckControllerNodeRestoreReply.Pool.lost_td_list":      common.MaxTdCntPerSp,
 			"CheckControllerNodeRestoreReply.Pool.returning_td_list": common.MaxTdCntPerSp,
-			// One text per cause the gateway names, at most six
-			// (gateway/restorecheck.go, breakReasons).
+			// One text per cause the gateway names, at most four
+			// (gateway/restorecheck.go, breakReasons); six bounds them.
 			"CheckControllerNodeRestoreReply.Pool.break_reason_list": 6,
 		},
 		strLens: map[protoreflect.FullName]int{

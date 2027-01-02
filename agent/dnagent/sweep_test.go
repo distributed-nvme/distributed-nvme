@@ -14,7 +14,7 @@ import (
 )
 
 // orphanExport exports side n's orphan lvol as its leg's subsystem by
-// hand, as a crash before the side's file leaves it.
+// hand, as a lost side file leaves them (orphanLvol).
 func (h *harness) orphanExport(n int) string {
 	h.t.Helper()
 	h.orphanLvol(n)

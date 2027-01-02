@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 dnv authors
 #
-# Shared build settings: included by the top-level Makefile and by
-# mirror/test/unit/Makefile. The includer sets DNV_ROOT (the dataplane
-# folder, absolute) before including this file.
+# Shared build settings: included by the top-level Makefile, by
+# mirror/test/unit/Makefile and by mk/unit.mk (the other modules' unit
+# tests). The includer sets DNV_ROOT (the dataplane folder, absolute) before
+# including this file.
 #
 # Knobs (command line; VARIANT, BUILD_DIR, DEBUG, SAN, UT and MUTANTS only
 # from the command line: these generic names are often set in the
@@ -279,7 +280,9 @@ DNV_DEP_FLAGS = -MMD -MP -MF $(@:.o=.d)
 DNV_FLOCK := $(shell command -v flock 2>/dev/null)
 DNV_LINK_LOCK = $(if $(DNV_FLOCK),$(DNV_FLOCK) $(BUILD_DIR)/.link.lock)
 
-# True when the goals need no build settings (no file writes at parse time).
+# A prerequisite that is never up to date: a rule that names it (the flag
+# files below, SPDK's makes in mk/fork.mk) runs its recipe every time, and
+# the recipe decides what changed.
 .PHONY: FORCE
 FORCE:
 

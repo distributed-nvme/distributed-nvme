@@ -338,7 +338,8 @@ invocation reference) and `kernel_release` (the running kernel's release).
 A read that failed leaves its attribute empty and adds `error`, and the
 record is then at Warn; the start goes on either way.
 
-As it prepares to serve, an agent logs `agent data plane seen`
+In its startup reconcile, once it accepts its role's `dnv_tgt`, an agent
+logs `agent data plane seen`
 (`agent.MsgInstanceSeen`) with `restarted`, whether the instance of its
 role's `dnv_tgt` differs from the one its local store saved, and
 `instance`; at Warn, with `error` in place of `instance`, when the process
@@ -442,7 +443,7 @@ logs for the same thing.
   clean — an enumeration of `dnv_tgt` that did not answer, a removal that
   failed, and each row that a converge or a background read found absent or
   different where a re-sent `Syncup*` would cure it (`dnagent.md` SH31),
-  rendered "absent" or "differs" with the row's words — each rendered
+  its cause in the row's or the step's own words — each rendered
   "what: error" and joined by "; ".
 * The worker logs `syncup leftover` (`worker/revision.go`) on a `Syncup*`
   reply carrying `ReplyCodeLeftover`, with the object's ids, `revision`

@@ -396,11 +396,12 @@ func (d *dnDriver) resendDue() bool { return false }
 // startEnded holds nothing for the node's record (HL8).
 func (d *dnDriver) startEnded(ctx context.Context) {}
 
-// unreachable folds a broken stream, a missed reply or a reply whose
-// observation is too old (HL7) into the DN's health (HL1). The in-memory info
-// is marked RES_STATUS_UNKNOWN — what the worker records itself while the
-// stream is dead (architecture.md, Live-state reporting) — and never written
-// to etcd.
+// unreachable folds a broken stream, a missed reply, a reply whose
+// observation is too old (HL7), or a starting answer past the start hold or
+// after a data plane restart (HL8) into the DN's health (HL1). The in-memory
+// info is marked RES_STATUS_UNKNOWN — what the worker records itself while
+// the stream is dead (architecture.md, Live-state reporting) — and never
+// written to etcd.
 func (d *dnDriver) unreachable(ctx context.Context) {
 	d.markInfoUnknown()
 	d.health.observe(ctx, healthUnreachable, "")
@@ -461,7 +462,8 @@ func (s *dnCheckStream) closeSend() error {
 // rules), and extent_size is the STORED dn_bin_conf's, validated by the loop's
 // pass gate before this is ever built (architecture.md, Common validation).
 // Nothing here substitutes a default, and it matters more here than anywhere:
-// the dn agent formats every disk header with this number (architecture.md,
+// the dn agent creates the node's DN store with this number as its cluster
+// size, and errs the row of a store of another cluster size (architecture.md,
 // Disk node), so shipping a zero — or a constant this binary happens to carry —
 // would be a geometry the rest of the cluster does not share.
 func dnSyncupRequest(

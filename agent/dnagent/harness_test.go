@@ -335,8 +335,8 @@ func (h *harness) ready(n int, term uint64) *pb.SyncupSideReply {
 	return h.syncupSide(h.sideReq(n, true, 0, term), 0)
 }
 
-// mutations are the methods of the calls that changed something since
-// mark, in order.
+// mutationsSince lists the methods of the calls that changed something
+// since mark, in order.
 func (h *harness) mutationsSince(mark int) []string {
 	calls := h.fake.Calls()
 	var out []string

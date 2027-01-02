@@ -4,7 +4,8 @@ package gateway
 // Controller nodes; gateway.md, Disk nodes and Controller nodes, AG1, AG3,
 // AG4): without force, a delete is refused unless the agent's latest
 // observation of the node proves it clean at the node's stored revision, and
-// on a disk node shows an empty volume table; the deciding STM requires the
+// on a disk node shows a store with every cluster free, the counts of a store
+// that holds no side; the deciding STM requires the
 // node the planning snapshot read; force asks no agent and still refuses a
 // node that hosts a side or a cntlr.
 
@@ -210,8 +211,8 @@ func TestDeleteDiskNodeRefusesAnAgentNotAtTheNodesRevision(t *testing.T) {
 // TestDeleteDiskNodeRefusesUntilTheTableIsEmpty pins the disk node's half of
 // the proof: a clean code at the node's revision proves no empty store, so
 // the counts must be there and show every extent free. Counts that are absent
-// are what an agent sends when its store row is not OK: a store it has not
-// loaded, or a conf it refuses.
+// are what an agent sends when the row of its store (DnInfo.lvstore_info) is
+// not OK: a store it has not loaded, or a conf it refuses.
 func TestDeleteDiskNodeRefusesUntilTheTableIsEmpty(t *testing.T) {
 	s := newTestServer(t)
 	n := ndelMakeDn(t, s, "dncounts")

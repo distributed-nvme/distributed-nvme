@@ -319,7 +319,7 @@ const (
 	// sbOther: a superblock of another array.
 	sbOther
 	// sbUnread: the read failed, did not answer, found a superblock of a
-	// version this agent does not read, or left a slot unread while the
+	// version the mirror does not read, or left a slot unread while the
 	// other holds no superblock of the array: counted as one of the array.
 	sbUnread
 )
@@ -945,8 +945,9 @@ type legDecision struct {
 // legView is what the leg step knows of the legs, for planLegs: each
 // leg's bdev, which are attached, which are reachable (asked only for a leg
 // that needs it), which the test build holds, the leg id of a bdev name of
-// this pool's legs, and whether a leg's fill waits after a stop for want
-// of a readable source (nil: none waits), with the row's text.
+// a leg of this pool the request does not name, and whether a leg's fill
+// waits after a stop for want of a readable source (nil: none waits), with
+// the row's text.
 type legView struct {
 	bdevOf    func(legId uint64) string
 	attached  func(legId uint64) bool

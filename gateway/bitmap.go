@@ -9,24 +9,25 @@ import (
 )
 
 // This file is architecture.md, Bitmap reads / gateway.md, Bitmap reads: the
-// bitmap read a clone pages through before it copies anything.
+// has-data bitmap read whose pages a clone's caller appends to the clone
+// (AppendCloneBitmap), sparing its copy the clusters that hold no data.
 //
 // It is a read-only two-phase RPC (AG1): one `Snapshot` resolves everything
 // the agent requests need at a single store revision, and the agent calls
 // happen strictly outside it (architecture.md, STM discipline). It writes no
 // key, so it takes no revision token and bumps nothing
-// (architecture.md, Revision keys and the sync fan-out) — AG4's "re-run
-// resolution in the deciding STM" has no second STM to apply to here, because
-// there is nothing to decide: the reply is a measurement of the clusters the
-// primary's slice stores hold allocated for the volume, not a change to
-// desired state. A concurrent etcd change therefore cannot corrupt anything;
-// it can only make the answer describe a slightly older world. The time of
-// the read matters for another reason, which architecture.md, Clones and
-// Bitmap reads, states: a bitmap read while the source still takes writes
-// marks clusters written afterwards as skippable, and the reply carries no
-// mark of when it was read. So the read is refused unless the primary
-// reports every namespace on the volume parked and drained
-// (checkVolumeParked).
+// (architecture.md, Revision keys and the sync fan-out) — AG4's "re-runs
+// full resolution and the token check in its deciding STM" has no second STM
+// to apply to here, because there is nothing to decide: the reply is a
+// measurement of the clusters the primary's slice stores hold allocated for
+// the volume, not a change to desired state. A concurrent etcd change
+// therefore cannot corrupt anything; it can only make the answer describe a
+// slightly older world. The time of the read matters for another reason,
+// which architecture.md, Clones and Bitmap reads, states: a bitmap read while
+// the source still takes writes marks clusters written afterwards as
+// skippable, and the reply carries no mark of when it was read. So the read
+// is refused unless the primary reports every namespace on the volume parked
+// and drained (checkVolumeParked).
 //
 // It goes to the PRIMARY cntlr's CN. The primary is the one cntlr that builds
 // the stack of architecture.md, Primary cntlr — the slice stores and the
@@ -54,10 +55,11 @@ type bitmapTarget struct {
 // (architecture.md, Bitmap reads; gateway.md, Bitmap reads).
 //
 // An SP with no primary is FAILED_PRECONDITION rather than NOT_FOUND: the SP
-// and its cntlrs exist, but no node has been promoted yet (the sp-worker
-// elects one, dnv-worker.md AR5), so the bitmap is unavailable *for
-// now* — a caller that retries after promotion succeeds, which is what a
-// precondition means.
+// exists, but no cntlr of it builds the stores the answer is read from. A
+// pool's create makes its first primary, and a failover, a planned handover
+// or a cntlr replacement moves the role and never drops it, so the one pool
+// with none is a pool latched for deletion whose cntlrs the sp drain has
+// removed (dnv-worker.md SPD7).
 //
 // The CnConf is read for its `cn_id` only, exactly as InspectCntlr does
 // (gateway.md, Cntlrs and inspects): the Cntlr stores the addr_port, and the
@@ -95,8 +97,9 @@ func openBitmapTarget(
 }
 
 // GetThinDeviceBitmap is the GetThinDeviceBitmap of architecture.md, Bitmap
-// reads: the mapping bitmap of one thin device's volume in one slice, which a
-// clone pages through and feeds to AppendCloneBitmap on the destination.
+// reads: the has-data bitmap of one thin device's volume in one slice, which
+// a clone's caller pages through and feeds to AppendCloneBitmap on the
+// destination.
 //
 // Phase 1 is a Snapshot and not a RunSTM because the RPC writes nothing: one
 // store revision is enough to make the td, the primary and the CN it names
@@ -107,13 +110,13 @@ func openBitmapTarget(
 // not in validate.go (GW4). It is checked after the td and the primary are
 // resolved, so a caller naming a td that does not exist hears that first.
 //
-// `cluster_cnt == 0` means "to the end of the volume" and is passed through
-// unchanged. A window whose start is not a multiple of 8 clusters, or whose
-// count is not and that ends before the slice's part of the volume does, is
-// INVALID_ARGUMENT, judged in the snapshot against the td's size and the
-// pool's geometry, as the agent sizes the slice's part: such a reply cannot
-// be placed at a byte of a chunk, or would put its pad bits in the middle of
-// one (architecture.md, Bitmap reads).
+// `cluster_cnt == 0` means "to the end of the slice's part of the volume"
+// and is passed through unchanged. A window whose start is not a multiple of
+// 8 clusters, or whose count is not and that ends before the slice's part of
+// the volume does, is INVALID_ARGUMENT, judged in the snapshot against the
+// td's size and the pool's geometry, as the agent sizes the slice's part:
+// such a reply cannot be placed at a byte of a chunk, or would put its pad
+// bits in the middle of one (architecture.md, Bitmap reads).
 //
 // Before the read, no clone may fill the volume, every namespace of the
 // pool on it must be suspended in the desired state (volumeNamespaces) and

@@ -793,8 +793,8 @@ func chargeDn(
 // addressed by the PAIR SrcSliceIdx / BmIdx and holds the bytes at offset
 // bm_idx*CloneBmChunkBytes of that source slice's bitmap, so the same bm_idx
 // on two slices seeds two distinct chunks. A chunk is opaque bytes to
-// everything in dnv above the agent (BM3), so the caller supplies it
-// literally.
+// everything in dnv above the agent (gateway.md GW14; dnv-worker.md BM3), so
+// the caller supplies it literally.
 type CloneBitmapSpec struct {
 	Clone       string
 	SrcSliceIdx uint32

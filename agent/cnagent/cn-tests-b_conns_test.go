@@ -106,9 +106,9 @@ func TestTheNodesConvergeTakesTheConvergesShare(t *testing.T) {
 	}
 }
 
-// The eight slices of the pool of TestAConvergeLeavesConnectionsForAnother-
-// CntlrsRead: the harness slice and seven more, each of a metadata and a
-// data group of two legs of their own.
+// The eight slices of the pool of
+// TestAConvergeLeavesConnectionsForAnotherCntlrsRead: the harness slice and
+// seven more, each of a metadata and a data group of two legs of their own.
 const convSlices = 8
 
 // convSliceIds are the slice, group and leg ids of slice i (from 1) of the

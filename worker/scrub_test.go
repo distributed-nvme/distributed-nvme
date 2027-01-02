@@ -95,9 +95,9 @@ func TestScrubStampsNewGroups(t *testing.T) {
 // TestScrubAsksForOneDueGroup pins AR16's request: of the due groups the
 // one with the earliest time that a scrub suits is asked for, request_epoch
 // now and its time kept; nothing is asked while a request stands; and a
-// group a scrub does not suit — a repair, a mark, the
-// operator's flag, a row not OK, a reading not whole, one leg — is passed
-// over.
+// group a scrub does not suit — a repair, a migration, a forced-start mark,
+// the operator's flag, a row not OK, a leg out of the mirror, one leg — is
+// passed over.
 func TestScrubAsksForOneDueGroup(t *testing.T) {
 	due := func(h *reactHarness, meta, data uint64) {
 		h.metaGrp().Scrub = &pb.ScrubSchedule{NextEpoch: meta}

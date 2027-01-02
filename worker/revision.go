@@ -21,7 +21,9 @@ var errRoundTimeout = errors.New("round timeout")
 
 // errStaleObservation is HL7's cause of a failed round: a reply that came in
 // time but answers from an observation older than ObsMaxAgeIntervals of the
-// object's intervals, or from none at all.
+// object's intervals, its age counted from no earlier than the first round
+// since a pause (staleRound), from none at all that long after that round, or
+// with no answer time to count the age by.
 var errStaleObservation = errors.New("observation too old")
 
 // errStartingPastHold is HL8's cause of a failed round: a reply that says
@@ -79,8 +81,10 @@ type replyState struct {
 	code    uint32
 	details string
 	// infoPresent reports whether this reply carried an *Info at all. A
-	// show_info = false reply carries one only when something changed, so
-	// health is evaluated on the LATEST KNOWN info either way (HL5).
+	// show_info = false reply carries one only when something changed, so a
+	// dn's and a cn's health is evaluated on the LATEST KNOWN info either
+	// way, and a side's and a cntlr's on the reply's own report (ownInfo,
+	// HL5).
 	infoPresent bool
 	// fromRound reports whether the reply answered a Check* round rather
 	// than a Syncup*: AR10's run of unhealthy health verdicts, which AR5's
@@ -223,15 +227,18 @@ type objDriver interface {
 	// observe folds one reply — from a round or from a syncup, which are the
 	// same thing here (HL4) but for the runs of rounds in a row, which count
 	// a round's new observation only (replyState.fromRound, newObs; RW23) —
-	// into health and the kind's own consequences (the flips of RW18/RW19,
-	// the pushes of BM1-BM6). A round whose observation is too old never
-	// reaches it, and neither does one whose observation ended before the
-	// first round after a pause in the loop's rounds, or that has none
-	// (HL7).
+	// into health and the kind's own consequences (a DN's count compare and
+	// formatted flag, an sp child's reports for the flips of RW18/RW19 and
+	// for the coordinator's holds). A round whose observation is too old
+	// never reaches it, and neither does one whose observation ended before
+	// the first round after a pause in the loop's rounds, or that has none
+	// and does not refuse the object as unknown (HL7).
 	observe(ctx context.Context, r *replyState)
 	// unreachable folds a stream that cannot be opened, breaks or misses its
-	// reply, or a reply whose observation is too old (HL7), into health
-	// (HL1/HL2). Only a round reaches it (fail).
+	// reply, a reply whose observation is too old (HL7), a starting answer
+	// past the start hold or after a data plane restart (HL8), and a side's or
+	// a cntlr's unknown-object answer past its bound (unknownPastHold) into
+	// health (HL1/HL2). Only a round reaches it (fail, unknownPastHold).
 	unreachable(ctx context.Context)
 	// starting folds a round whose agent answered that it is starting,
 	// within the start hold (HL8): no verdict on the object; a cntlr ends
@@ -307,11 +314,11 @@ func awaitPredecessor(ctx context.Context, after <-chan struct{}) bool {
 	return ctx.Err() == nil
 }
 
-// revWorker is the generic per-object loop (RW1-RW12), shared by the dn, cn,
-// side and cntlr object kinds. One goroutine owns the object's Check* stream,
-// its in-memory state and every RPC about it, which is what makes the "one
-// Syncup* at a time per object" of architecture.md, Common agent rules, and the
-// "one stream per object" of architecture.md, Check streams, hold by
+// revWorker is the generic per-object loop (RW1-RW12, RW23), shared by the
+// dn, cn, side and cntlr object kinds. One goroutine owns the object's Check*
+// stream, its in-memory state and every RPC about it, which is what makes the
+// "one Syncup* at a time per object" of architecture.md, Common agent rules,
+// and the "one stream per object" of architecture.md, Check streams, hold by
 // construction.
 type revWorker struct {
 	deps   *deps
@@ -623,7 +630,7 @@ func (w *revWorker) round(cc *pb.ClusterConf, interval time.Duration) {
 	// when the agent rejected the request, reported leftovers, or holds
 	// another revision — which is also how the first sync after a shard
 	// handoff, a worker restart or an agent restart happens, with no recovery
-	// step of its own.
+	// step of its own — or a cntlr child's send is due (resendDue; RW2).
 	//
 	// The leftover case is what re-drives a sweep: the observation's code is
 	// written by every converge and every background read of the object
@@ -935,7 +942,8 @@ func (w *revWorker) wait(d time.Duration, cc *pb.ClusterConf) bool {
 // sent, and the next round syncs it once the cluster conf shows up.
 func (w *revWorker) applyDesired(next desiredState, cc *pb.ClusterConf) {
 	if next == w.desired {
-		// RW3: a put that changes neither revision nor handle.
+		// RW3: a put that changes neither revision nor handle, nor, for a
+		// cntlr child, the re-send count (desiredState.resend).
 		return
 	}
 	w.desired = next
@@ -1104,7 +1112,7 @@ func (w *revWorker) recv(
 			// read itself before it waits for its locks, or, while the
 			// agent's latest save failed (agent.Store.SaveFailing), cancels
 			// none and waits behind the reads that hold its locks, which run
-			// bounded commands (dnagent.md SH30).
+			// bounded calls (dnagent.md SH30).
 			// applyDesired's own drop when RW13 moved the object finds no
 			// stream left. The next round opens a fresh one, which the agent
 			// answers with the complete *Info again (architecture.md, Check
@@ -1361,7 +1369,7 @@ func (w *revWorker) logLateObservation(
 // again. common.ReplyCodeSaveFailed means the agent could not save the request to its
 // local store and so refused it: a full or read-only store disk on the node
 // above all, which is an operator event, or a save the agent's soft timeout cut
-// off while every command slot was held (dnagent.md SH4). A rejection neither
+// off while every OsClient slot was held (dnagent.md SH4). A rejection neither
 // sets nor clears a health epoch (HL1, HL2), so this record is where the worker
 // log shows the fault, once for each refused Syncup* (RW4 step 5 says when a
 // round re-sends one). Everything else — an unknown object above all, which
@@ -1392,9 +1400,9 @@ func (w *revWorker) logSyncupRejected(
 // not Error: a leftover is normal while a removal the sweep started is still
 // under way — a leg's or a clone source's controller the cn agent detaches,
 // or a host whose controllers a disk node waits to see gone — so that pass's
-// SyncupCntlr/SyncupCn reply carries the code, and the first round answering
-// from an observation that no longer finds it, with nothing else left,
-// answers code 0 and ends the re-sync.
+// Syncup* reply carries the code, and the first round answering from an
+// observation that no longer finds it, with nothing else left, answers code 0
+// and ends the re-sync.
 // A background read only computes the observation's code and removes nothing
 // (dnagent.md SH29), and the agent registers nothing for a leftover: its
 // background waiters finish only the removals a converge started. So the

@@ -43,10 +43,9 @@ func registerXfer(root *cobra.Command) {
 // Transfers): the xfer subsystem is reached directly and is never advertised
 // through a CdcEntry.
 //
-// --auto-suspend asks the primary cntlr to retire the origin namespace itself
-// while it builds the transfer stack (the namespace parked: ANA inaccessible
-// on every listener, its gate failing every IO), instead of the operator
-// sending a separate
+// --auto-suspend has the cntlrs park the origin namespace themselves while
+// the transfer lives (ANA inaccessible on every listener, its gate failing
+// every IO), instead of the operator sending a separate
 // `ns set-suspended`. CT8: dnvctl does not check that the pair resolves — a
 // wrong one is the gateway's NOT_FOUND.
 func xferCreateCmd() *cobra.Command {
@@ -143,10 +142,13 @@ func xferGetCmd() *cobra.Command {
 	return cmd
 }
 
-// xferSetHostsCmd is UpdateTransferHosts — the RPC for "the destination cntlr
-// moved to another CN". Like every --hosts in dnvctl the value REPLACES the
+// xferSetHostsCmd is UpdateTransferHosts — the RPC an operator calls after a
+// destination in another cluster changed its hosts; a destination of this
+// cluster needs no call. Like every --hosts in dnvctl the value REPLACES the
 // stored `allowed_hosts` rather than adding to it, so an empty --hosts revokes
-// every host (architecture.md, Primary cntlr, step 6).
+// every host the record named; the clone-source hosts the worker adds for
+// the clones of this cluster's pools stay admitted (architecture.md,
+// Primary cntlr, step 7).
 func xferSetHostsCmd() *cobra.Command {
 	cmd := leaf(
 		"set-hosts",

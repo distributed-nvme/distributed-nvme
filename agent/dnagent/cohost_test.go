@@ -25,8 +25,8 @@ func twoAgents(t *testing.T) (a, b *harness) {
 }
 
 // halfBuilt makes, behind the agents' backs, a leg subsystem of leg n with
-// no namespace and the harness's listener alone, as a crash between the
-// export's steps leaves it.
+// no namespace and the harness's listener alone, as the loss of its
+// namespace's lvol leaves it: dnv_tgt takes a namespace out with its bdev.
 func (h *harness) halfBuilt(n int) string {
 	h.t.Helper()
 	ctx := context.Background()
@@ -46,8 +46,8 @@ func (h *harness) halfBuilt(n int) string {
 }
 
 // orphanLvol makes, behind the agents' backs, the side lvol of side n in
-// the harness's store, as a crash before the side's file was written
-// leaves it.
+// the harness's store, as a lost side file leaves it: the file is saved
+// before the lvol is made, and dropped after it goes.
 func (h *harness) orphanLvol(n int) {
 	h.t.Helper()
 	if _, err := h.opts.Tgt.BdevLvolCreate(context.Background(),

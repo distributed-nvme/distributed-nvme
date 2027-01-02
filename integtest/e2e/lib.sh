@@ -595,13 +595,12 @@ host_dev() { # <uuid>
 #    before. (Measured in this lab.)
 #  - DISAPPEARING. An ANA change does NOT take away a head disk that already
 #    exists. `ns set-suspended` and an xfer's --auto-suspend are a PARK, not a
-#    removal: the cn agent keeps the nvmet namespace, points the ns-dev's table
-#    at the td's dm-error and moves the namespace to the inaccessible ANA group
-#    (the comment of nsPlan.suspended: "a **park**, not
-#    a dm suspension … and the device stays live"; buildSubsystems plans it).
+#    removal: the cn agent keeps the namespace, turns its ANA group
+#    inaccessible at its listener and sets its gate to fail every IO with ANA
+#    Inaccessible (parkGates (agent/cnagent/hostside.go); cnagent.md CN41).
 #    The host keeps its node and requeues IO.
 #
-# So wait_dev_gone is for `ns delete`, where the nvmet namespace really goes
+# So wait_dev_gone is for `ns delete`, where the namespace really goes
 # away. After a SUSPEND, assert with host_wait_ana … inaccessible — never with
 # wait_dev_gone, which would simply run out its budget and die.
 host_dev_present() { # <h> <uuid>
@@ -641,10 +640,12 @@ wait_dev_gone() { # <h> <uuid> [secs]
 # <uuid> to common.MaxNvmeTcpCmdBytes (architecture.md, Common validation, the
 # stripe's product, and Clones): queue/optimal_io_size, and
 # queue/max_sectors_kb in bytes, of the namespace's head device and of each
-# of its path devices (the helper's io_sizes). A host lets one request grow
+# of its path devices (the helper's io_sizes), none of which may pass the
+# bound, the widest row of a volume's stripe. A host lets one request grow
 # to the optimal IO size where that is over its own default largest
-# request, and a controller node refuses a command that carries more than
-# the bound, so a number over it here is a read that would fail; the head
+# request, so both are read. The namespace stands over a dnv_gate, which
+# declares no IO-size hint, so a path takes both from the largest IO the
+# target's transport takes. The head
 # takes its sizes from one path, so every path is read too. <paths> is the
 # fewest path devices the namespace must show, so that the check reads the
 # paths the caller knows to be there and cannot pass on none.
@@ -676,26 +677,22 @@ host_io_sizes_check() { # <h> <uuid> <paths> <what>
 }
 
 # ---------------------------------------------------------------------------
-# NVMe paths and ANA state: path_field and ana_state, with
-# three changes
+# NVMe paths and ANA state: path_field and ana_of
 #
-# Change 1: the parsing runs on the DRIVER. cnagent_test.sh's path_field is a
-# GUEST function that pipes `nvme list-subsys -o json` through the guest's jq;
-# this suite asks no guest for a jq (resolve_jq builds one for the driver
-# only), so the json crosses the ssh and "$JQ" reads it here. The filter is
-# that of path_field with two additions: change 2 below, and
-# `.Address // ""` so a path object without an Address is skipped instead of
-# aborting jq.
+# The parsing runs on the DRIVER: this suite asks no guest for a jq
+# (resolve_jq finds or builds one for the driver only), so the json of
+# `nvme list-subsys -o json` crosses the ssh and "$JQ" reads it here. The
+# filter takes `.Address // ""`, so a path object without an Address is
+# skipped instead of aborting jq.
 #
-# Change 2: the selector takes a trsvcid as well as a traddr. On a CN, two
-# paths of one subsystem can share a traddr and differ only in trsvcid — a DN
-# VM runs DNS_PER_VM agents on one IP, each with its own service id
-# (e2e_integtest.md, Topology and parameters) —
-# which cnagent_test.sh, with one agent per VM, never had to separate. Pass ""
-# to accept any trsvcid; that is the host case, where one CN VM runs one cn
-# agent on $CN_TRSVCID.
+# The selector takes a trsvcid as well as a traddr, and "" accepts any
+# trsvcid. Every caller passes "": these are host0's paths, and a controller
+# node runs one cn agent, on $CN_TRSVCID. A controller node's own paths, to
+# its legs, where the disk nodes of one machine share a traddr and differ in
+# trsvcid (e2e_integtest.md, Topology and parameters), are read by
+# cn_path_field.
 #
-# Change 3: ana_of selects the NAMESPACE. See its own comment.
+# ana_of selects the NAMESPACE. See its own comment.
 # ---------------------------------------------------------------------------
 
 # subsys_json_of normalises `nvme list-subsys -o json` into something jq can
@@ -710,7 +707,7 @@ subsys_json_of() { # <raw>
 }
 
 # node_subsys_json is the one listing of a node's NVMe paths, read through
-# the dying ssh form <ssh fn> (ssh_host, ssh_cn): it prints the listing, `[]`
+# the dying ssh form <ssh fn> (ssh_host): it prints the listing, `[]`
 # for a node that holds no controller, and fails, printing nothing, when the
 # read did not answer. The guest prints nvme's own exit status on a line of
 # its own after the listing, and only "rc=0" is an answer: a failed ssh or
@@ -755,7 +752,7 @@ path_field() { # <json> <nqn> <traddr> <trsvcid|""> <field>
 # answer (node_subsys_json), a word no field takes: a poll for "none" or
 # "live" goes round on it, a reader that would take it for an absence
 # (host_path_not_live) and the readers that would take it for a
-# controller's name (the *_ctrl_is_present pair, connect_added_ctrl, the
+# controller's name (host_ctrl_is_present, connect_added_ctrl, the
 # witness check of host_wait_path_not_live, and the captures of ops step 3
 # and react step 12) test for it by name.
 host_path_field() { # <h> <nqn> <traddr> <field>
@@ -831,17 +828,17 @@ cn_path_field() { # <v> <nqn> <traddr> <trsvcid> <field>
 #
 # It is READ only by the diagnostics dump, and written in two ways:
 # host_ana_is sets it from a reading, host_ctrl_is_present CLEARS it (it
-# takes no reading, and a stale value beside their fresh
+# takes no reading, and a stale value beside its fresh
 # ANA_CTRL would be a claim nobody measured), and nothing else touches it — in
 # particular there is no per-stage or per-case reset, which is why the clear
 # has to live in the predicate.
 #
-# The *_ana_is form is `ANA_LAST=$(ana_of …)`: an assignment keeps its value
+# host_ana_is's form is `ANA_LAST=$(ana_of …)`: an assignment keeps its value
 # in the shell that ran
 # it even though the right-hand side is a subshell, and wait_until runs its
 # predicate in the PARENT shell, so the value survives the timeout. That is
-# also why the predicates call ana_of directly rather than through a probe
-# function of their own — every caller would read such a function through $( ),
+# also why the predicate calls ana_of directly rather than through a probe
+# function of its own — every caller would read such a function through $( ),
 # where the assignment would die with the subshell.
 ANA_LAST=""
 
@@ -852,22 +849,24 @@ ANA_LAST=""
 # cdc when the host holds no controller at all. host_wait_ana splits
 # the two waits so each fault gets its own sentence; this global is what the
 # diagnostics dump reads.
-# Filled by the same *_is predicates and under the same rule as ANA_LAST.
+# Filled by host_ana_is and host_ctrl_is_present, under the same rule as
+# ANA_LAST.
 ANA_CTRL=""
 
-# ana_of reads the ANA state of ONE namespace on ONE controller.
+# ana_of reads the ANA state of ONE namespace on ONE controller of a kernel
+# host.
 #
 # It has to come from sysfs: nvme-cli 2.16's `list-subsys -o json` carries no
 # ANA state (only `show-topology` does, and that one is keyed by namespace and
-# needs a device argument), which is why ana_state reads the
-# attribute directly too.
+# needs a device argument).
 #
-# The ADDITION is the namespace selector. cnagent_test.sh takes the first
-# readable /sys/class/nvme/<ctrl>/nvme*n*/ana_state, which is exactly right
+# It selects the NAMESPACE. The first readable
+# /sys/class/nvme/<ctrl>/nvme*n*/ana_state is exactly right
 # with one namespace per controller and wrong the moment there are two — and
 # the copy and react cases put ns idx 1 and ns idx 2 on the same subsystem
-# $NQN_IT:ss0, where a level change, `ns set-suspended` or an xfer's
-# --auto-suspend can leave them in different ANA groups. So one grep brings
+# $NQN_IT:ss0, where `ns set-suspended` or an xfer's --auto-suspend leaves
+# them in different ANA states, each namespace being an ANA group of its own.
+# So one grep brings
 # back the uuid AND the ana_state of every namespace of the controller, and awk
 # picks the directory whose uuid matches.
 #
@@ -875,7 +874,7 @@ ANA_CTRL=""
 # property this tree cannot prove, so the code does not rest on it: when no
 # namespace of the controller exposes a uuid the answer is a named sentinel,
 # never a guess — except for the one unambiguous case, a controller with a
-# single namespace, where it answers exactly what cnagent_test.sh's copy would.
+# single namespace, where it answers that namespace's state.
 #
 # Three answers that are not ANA states, each a distinct fault rather than a
 # guess:
@@ -885,8 +884,8 @@ ANA_CTRL=""
 #                  a coin flip
 #   ambiguous-ns   <uuid> was "" — the caller expects a single namespace — but
 #                  the controller has several
-# Pass an empty <uuid> only where exactly one namespace is certain: a CN's
-# controller to a side, whose nsid is sideNsid, a fixed 1.
+# Pass an empty <uuid> only where exactly one namespace is certain; its one
+# caller, host_ana_is, passes the namespace's.
 ana_of() { # <ssh-wrapper> <idx> <ctrl> <uuid|"">
 	local fn=$1 idx=$2 ctrl=$3 uuid=$4 pat lines
 	if [ "$ctrl" = none ] || [ -z "$ctrl" ]; then
@@ -989,7 +988,7 @@ host_wait_ana() { # <h> <nqn> <traddr> <uuid> <want> [secs]
 }
 
 # ---------------------------------------------------------------------------
-# The write cache a path reads (e2e_integtest.md, The cases, react and copy)
+# The write cache a path reads (e2e_integtest.md, The cases, react)
 #
 # A path takes its write cache setting from what its NVMe target reports for
 # the namespace when its host scans the namespace: at the connect, at a
@@ -1000,14 +999,14 @@ host_wait_ana() { # <h> <nqn> <traddr> <uuid> <want> [secs]
 # volatile write cache present in the identify controller data (vwc bit 0)
 # and not denied for the namespace by the bit "volatile write cache not
 # present" (0x20) of nsfeat in the command set independent identify. A dnv
-# target reports none in the first (vwc 0, architecture.md: no volatile write
-# cache) and leaves the second clear, as SPDK's nvmf does.
+# target reports none in the first (vwc 0; architecture.md, The write cache)
+# and leaves the second clear, as SPDK's nvmf does.
 # ---------------------------------------------------------------------------
 
 # wcache_script is the guest side of wcache_of: it prints "<path>/<target>"
 # for the path device of controller <ctrl> whose namespace has <uuid> (any
-# when the uuid is empty, as on a leg's controller, whose subsystem holds one
-# namespace): the path's queue/write_cache, and "write back" where the target
+# when the uuid is empty):
+# the path's queue/write_cache, and "write back" where the target
 # reports a volatile write cache for the namespace (vwc bit 0 set, nsfeat bit
 # 0x20 clear), "write through" where it reports none. It
 # prints "none" for a controller with no such path device and "unread" for a
@@ -1041,11 +1040,11 @@ wcache_of() { # <ssh-wrapper> <idx> <ctrl> <uuid|"">
 	"$1" "$2" "$(wcache_script "$3" "$4")"
 }
 
-# WCACHE_LAST is the last reading of host_wcache_ok and cn_legs_wcache_ok,
+# WCACHE_LAST is the last reading of host_wcache_ok (react.sh),
 # for the failure report: wait_until's own message names the wait.
 WCACHE_LAST=""
 
-# wait_wcache is wait_until for the write cache predicates above, whose
+# wait_wcache is wait_until for the write cache predicate, whose
 # failure names the last reading: wait_until's names only the wait.
 wait_wcache() { # <secs> <label> <cmd…>
 	local secs=$1 label=$2 deadline saved=$QUIET
@@ -1066,19 +1065,19 @@ wait_wcache() { # <secs> <label> <cmd…>
 }
 
 # ---------------------------------------------------------------------------
-# Host IO, after sha_range and write_range
+# Host IO
 #
-# RULE 1 IS ABSOLUTE HERE: no iflag=, no oflag=, anywhere, ever. The guests
-# ship uutils dd 0.8.0, whose iflag=direct fails with EINVAL on a plain
-# dm-linear and whose oflag=direct can report success while writing ZEROS
-# through a raid0-over-thin stack — a false PASS, which is worse than a false
-# failure. Every write below is buffered plus conv=fsync, and a read that must
-# reach the media follows host_drop_caches.
+# RULE 1 IS ABSOLUTE HERE: no iflag=, no oflag=, anywhere, ever. The lane
+# ships uutils dd, whose direct flags produce false failures and writes that
+# report success while writing ZEROS — a false PASS, which is worse than a
+# false failure. Every write below is buffered plus conv=fsync, and a read
+# that must reach the media follows host_drop_caches.
 #
 # RULE 5 covers these too. host_drop_caches issues a `sync` and every dd here
 # is host IO, so none of them may run between an `ns set-suspended` or an
 # xfer's --auto-suspend and the matching resume. A read that might block anyway
-# is host_sha_probe's job, never host_sha_range's.
+# runs detached and reports through files (rule 5), never through
+# host_sha_range.
 #
 # AND IO NOTHING EXPECTED TO BLOCK CAN STILL BLOCK. React step 3 reads and
 # writes through the new primary over host0's ONLY path; a second AR5 during
@@ -1087,29 +1086,27 @@ wait_wcache() { # <secs> <label> <cmd…>
 # So every foreground read here — host_sha_range (and through it host_sha_is
 # and check_sha0), react_chunk_sha (and through it react_chunks_are) — the
 # cache drop in front of them, and the device writes of host_write_range and
-# react_chunk_write run under ssh_host_watched below. Four host dd's do
-# not: host_sha_probe detaches its own and answers inside its budget,
-# host_make_pattern writes a file on the host's own disk,
-# host_write_probe writes only where dm-flakey fails the bio instead of
-# requeueing it (its header says why that is safe), and the write loop
+# react_chunk_write run under ssh_host_watched below. Three host dd's do
+# not: host_make_pattern writes a file on the host's own disk,
+# host_write_probe is for a device whose writes do not wait: they fail at
+# once, or a namespace that serves takes them (its header, in ops.sh, names
+# both), and the write loop
 # (wloop_start in the host helper) runs detached and reports through files,
-# because its writes are meant to queue: through a failover in the cutoff
-# case, and on md until the primary cuts a migrating leg's path in react's
-# step 10.
+# because its writes are meant to wait: through a failover in the cutoff
+# case, and in react's step 10 until the primary's mirror fails the silent
+# leg.
 # ---------------------------------------------------------------------------
 
 # ssh_host_watched is ssh_host under a watchdog on the DRIVER: WAIT_HOST
-# seconds — the budget host_sha_probe gives a read too — unless the caller
-# passes its own: WAIT_STAMP for one fio, python or file-system step of the
-# stamps and the writers, WAIT_HOST and a second a chunk for
-# react_chunk_write, and two a pool for many_verify_writes, and the stop wait
-# and 30 s more for swrite_stop. Rule 5's point that
+# seconds unless the caller passes its own: WAIT_STAMP for one fio, python
+# or file-system step of the stamps and the writers, WAIT_HOST and a second
+# a chunk for react_chunk_write, and the stop wait and 30 s more for
+# swrite_stop. Rule 5's point that
 # `timeout` cannot bound a wedged read is about a timeout ON THE GUEST, whose
 # child is the reader itself; this timeout's child is the local ssh, an
 # ordinary process that dies on the TERM. Killing it abandons the session and
-# nothing more: the dd or the sync stays wedged on the guest, as a `blocked`
-# host_sha_probe leaves its reader, but the run goes on to die with its
-# diagnostics instead of never ending.
+# nothing more: the dd or the sync stays wedged on the guest, but the run
+# goes on to die with its diagnostics instead of never ending.
 #
 # --foreground keeps ssh in this shell's process group (in timeout's own it
 # would be a background job to the terminal), and stdin is /dev/null because
@@ -1174,8 +1171,9 @@ host_make_pattern() { # <h> <path> <countMiB>
 # host_write_range copies <countMiB> from <src> to <dst> at <seekMiB> MiB. The
 # seek is what the react case's AR6 trigger needs: with react's stripe of
 # REACT_STRIPE_SIZE = 1 MiB a 1 MiB write at every offset
-# k x (SLICE_CNT x REACT_STRIPE_SIZE) lands in slice 0, because dm-striped
-# maps chunk c of a td to slice c mod slice_cnt.
+# k x (SLICE_CNT x REACT_STRIPE_SIZE) lands in slice 0, because the volume's
+# stripe maps chunk c to slice c mod slice_cnt (architecture.md, Has-data
+# bitmap math).
 #
 # It runs under ssh_host_watched: a write over a path that went
 # ANA-inaccessible requeues exactly as a read does (the section header). Every
@@ -1193,13 +1191,14 @@ host_write_range() { # <h> <src> <dst> <countMiB> [seekMiB]
 # host_sha_range digests <countMiB> from <skipMiB> MiB in. Call
 # host_drop_caches first whenever the answer must come from the device.
 #
-# This form is for a read that CANNOT block. If the device might be suspended,
-# parked on a dm-error or ANA-inaccessible, use host_sha_probe: this one would
+# This form is for a read that CANNOT block. If the namespace might be parked
+# or ANA-inaccessible, or its gate hold its IO, this one would
 # wedge its dd on the guest, and a `timeout` there would not save it —
 # timeout's SIGTERM does nothing to a task in D state and timeout then waits
 # for its child. The watchdog it runs under (ssh_host_watched) saves only the
 # RUN: it abandons the session so the run can end with its diagnostics. A
-# read that is expected to block and still has to be answered is the probe's.
+# read that is expected to block and still has to be answered runs detached
+# (rule 5).
 host_sha_range() { # <h> <path> <countMiB> [skipMiB]
 	ssh_host_watched "$1" \
 		"dd if=$2 bs=1M count=$3 skip=${4:-0} status=none | sha256sum | cut -d' ' -f1"
@@ -1422,9 +1421,9 @@ sp_read_roles() {
 
 	# The idle CNs: every --cn guest carrying no cntlr of this sp. cn
 	# placement dedupes by location in FindCnCandidates (model/alloc.go), and
-	# every CN registers its VM's role as its location (setup step 5), so
-	# with one cn agent per VM the CNTLR_CNT cntlrs are on CNTLR_CNT
-	# different VMs and the rest carry none.
+	# every CN registers its role name as its location (setup step 5), so
+	# the CNTLR_CNT cntlrs are on CNTLR_CNT different controller nodes and
+	# the rest carry none.
 	IDLE_CN_LIST=()
 	IDLE_CN=-1
 	for v in "${!CN[@]}"; do
@@ -1825,7 +1824,7 @@ agent_rpcs() { # <log on the lane> [from line] [jq filter]
 # comparison unit: one "<subnqn>|<traddr>|<trsvcid>" line per subsystem
 # record, sorted. The cdc's record of itself, which opens every log (cdc.md
 # DS12), is left out by its SUBNQN, the discovery NQN. Driver-side, like
-# every other parse here — no guest has a jq.
+# every other parse here — no guest is asked for a jq.
 disc_records() { # <discovery json>
 	printf '%s' "$1" | "$JQ" -r --arg d "$DISC_NQN" \
 		'[.records[]? | select(.subnqn != $d) |
@@ -1894,8 +1893,8 @@ disc_want_of_sp() { # <subsystem nqn> → DISC_WANT
 # a fresh `sp get` per poll. The cntlrs that are not are logged when that set
 # changes — a standby whose err_epoch is set is the reading worth seeing
 # early — and the winning poll's reply stays in $CTL_OUT. A reply whose two
-# cntlr lists disagree in length is polled through, for the reason
-# primary_stack_ready's header gives.
+# cntlr lists disagree in length is polled through, as primary_stack_ready
+# polls it through.
 LISTED_LAST=""
 
 sp_all_listed() {
@@ -1996,22 +1995,22 @@ host_disc_is() { # <h>
 #     measurement; the other branch says why the count is what the check
 #     stands on without claiming a reading nobody took.
 #   * what the failure looks like on the wire. `connect-all` walks a discovery
-#     log and reaches a port that may have no subsystem linked to it at all,
+#     log and reaches an address that no subsystem may listen on yet,
 #     which is ECONNREFUSED (see wait_ns_exported). `connect` names ONE address, and
-#     an agent has exactly ONE nvmet port (PortConf, "the one
-#     port per agent") shared by every subsystem that agent exports, while
-#     cn_up starts exactly one cn agent per CN guest — so at host_connect's
-#     sites the port can already be listening for a DIFFERENT subsystem while
+#     a cn agent has exactly ONE listener (its --tr-* address and port),
+#     which every subsystem it exports listens on, while
+#     a controller node runs exactly one cn agent — so at host_connect's
+#     sites the address can already be listening for a DIFFERENT subsystem while
 #     the one being connected does not exist yet, and printing the ECONNREFUSED
 #     hint there would send the reader at the wrong thing.
 connect_verdict() { # <h> <subnqn> <verb> <rc> <ctrl_cnt> <what was offered>
 	local h=$1 sub=$2 verb=$3 rc=$4 cnt=$5 offered=$6 rcsaid mech
 	case "$cnt" in
 	'' | *[!0-9]*)
-		# NOT "the helper is stale": ship_helpers regenerates all four helpers
-		# and scps them to every guest on every invocation, dying on a failed
-		# scp, and main runs it before cleanup_all and before anything is
-		# built — so by the time any connect runs, the helper on that guest is
+		# NOT "the helper is stale": ship_helpers regenerates every role's helper
+		# and copies them to the lane on every invocation, dying on a failed
+		# copy, and preflight_lane runs it before anything is
+		# built — so by the time any connect runs, the helper on the lane is
 		# this run's. report_ctrls always prints a ctrl_cnt= line, and the
 		# helper preamble is `set -uo pipefail` with no -e, so nothing in it
 		# short-circuits before that line either.
@@ -2086,8 +2085,7 @@ connect_verdict() { # <h> <subnqn> <verb> <rc> <ctrl_cnt> <what was offered>
 
 # host_connect_all connects host <h> to everything the cdc offers it, then
 # proves a controller for <subnqn> exists. The cdc endpoint is not a parameter
-# because the cdc is the one discovery controller a host uses (E2E10); the
-# connects E2E10 makes direct go through host_connect.
+# because the cdc is the one discovery controller a host uses (E2E10).
 host_connect_all() { # <h> <subnqn> [extra…]
 	local h=$1 sub=$2 out rc cnt
 	shift 2
@@ -2103,8 +2101,8 @@ host_connect_all() { # <h> <subnqn> [extra…]
 
 # connect_added_ctrl is the PER-ADDRESS half of the verdict, and it exists
 # because connect_verdict's test is "host$h holds at least one controller for
-# this subsystem", which at the two RECONNECT-ONTO-AN-EXISTING-PATH sites is
-# already true before the connect runs. ops stage 03 and react stage 04 both
+# this subsystem", which at the RECONNECT-ONTO-AN-EXISTING-PATH sites is
+# already true before the connect runs. ops stage 03 and react stage 04, for two,
 # connect-all to pick up ONE NEW transport while host0 still holds a live path
 # to the primary — each asserts that path is still `live` two lines later — so
 # there ctrl_cnt is >= 1 whatever the new transport did, connect_verdict cannot
@@ -2112,7 +2110,7 @@ host_connect_all() { # <h> <subnqn> [extra…]
 # host_path_live wait and die WAIT_HOST later naming the path instead of the
 # connect.
 #
-# It is INSTANTANEOUS for the reason the file's header gives: both nvme verbs
+# It is INSTANTANEOUS for the reason the section's header gives: both nvme verbs
 # are synchronous, so when the command returns the controller either exists or
 # does not, and polling here would paper over the race. Whether that controller
 # reaches `live` is the NEXT question and stays a poll at the call sites.
@@ -2137,7 +2135,7 @@ connect_added_ctrl() { # <h> <subnqn> <traddr>
 }
 
 # host_connect is the single-subsystem form, for a namespace reached without
-# the discovery log: the direct connects E2E10 names.
+# the discovery log: one `nvme connect` to the one transport it names.
 host_connect() { # <h> <traddr> <trsvcid> <subnqn> [extra…]
 	local h=$1 a=$2 s=$3 sub=$4 out rc cnt
 	shift 4
@@ -2404,16 +2402,14 @@ standby_shape_ready() {
 # the controller can read empty, which this predicate takes for gone.
 #
 # IT IS NOT THE PREDICATE FOR A `cntlr delete`: after a delete the control
-# plane has carried out correctly (the record gone, and on the CN both
-# /sys/kernel/config/nvmet/subsystems/ and .../ports/1/subsystems/ empty),
-# the host stays on the path in state `connecting`. A controller whose
-# subsystem disappeared has its reconnect refused with DNR
-# only after a PORT UNLINK
-# on a port that goes on carrying OTHER subsystems and therefore goes on
-# LISTENING: the reconnect reaches a target that answers, and a DNR answer is
-# what deletes the controller. Take a port's LAST subsystem away and it does
-# not listen at all — the fact wait_ns_exported's own label states in the build
-# direction, "the port link that makes the port listen" — the reconnect gets
+# plane has carried out correctly (the record gone, and the CN's dnv_tgt
+# listing no subsystem of the pool),
+# the host stays on the path in state `connecting`: a subsystem removed
+# under a live controller leaves the host retrying (e2e_integtest.md,
+# Cleanup, and why the order is what it is). A dnv_tgt listens on an
+# agent's address only while a subsystem has the agent's listener. Take the
+# address's LAST subsystem away and it does
+# not listen at all — the reconnect gets
 # ECONNREFUSED, and ECONNREFUSED is a
 # retry and not a refusal. The controller then stays put until ctrl_loss_tmo,
 # which is a retry budget rather than a deadline and which no connect in this
@@ -2481,7 +2477,7 @@ ops_level_want() { # <level, without the SP_LEVEL_ prefix>
 #
 # With a second argument it is also false until the cntlr's applied_revision
 # has reached that revision, which is how ops_set_level knows the rows it reads
-# are the new level's and not the old one's (the note above ops_level_want).
+# are the new level's and not the old one's (the note in ops_set_level).
 # Without one the rows alone decide, as for the caller that only waits for a
 # fresh primary's READWRITE build.
 cntlr_level_ready() { # <cntlr id> [min applied revision]
@@ -2536,11 +2532,11 @@ ops_set_level() { # <level, without the SP_LEVEL_ prefix>
 	esac
 	ops_level_want "$lvl"
 	LEVEL_LAST=""
-	# WAIT_BUILD, not WAIT_PROVISION: this ladder walks all the way down to
-	# DISABLE and back, and the rungs around it are not incremental at all.
-	# DISABLE suppresses every resource the cn role names, so the CN tears the whole
-	# stack down; the step back up rebuilds all $SLICE_CNT pools and every md
-	# array from nothing, which is the same piece of work setup pays for, at the
+	# WAIT_BUILD, not WAIT_PROVISION: a rung is not always an increment. At
+	# NO_MIRROR the CN keeps the subsystem, the namespaces and the legs alone
+	# (layersOf), so it takes every mirror, concat and store of the pool
+	# down, and a step back up to READWRITE builds what the level before it
+	# did not keep, which is work at the
 	# scale of the WAIT_BUILD comment. One budget for every rung,
 	# because the cheap rungs return as soon as the primary has applied them
 	# and cost nothing more.
@@ -2566,11 +2562,11 @@ ops_set_level() { # <level, without the SP_LEVEL_ prefix>
 # (the rest of this section is in integtest/e2e/copy.sh)
 # ---------------------------------------------------------------------------
 
-# copy_bm_records sets COPY_BM_RECS to the worker's `migration bitmap read`
-# records of migration <migr id>, one compact JSON object per line: the
-# destination side's child read the leg's bitmap from the primary's cn agent
-# and cut it into pieces (the migration bitmap read, Log records). Fatal on a log it
-# cannot read, as copy_flip_records is.
+# copy_bm_records sets COPY_BM_RECS to the records of the worker's log whose
+# msg is `migration bitmap read` and whose migr_id is <migr id>, one compact
+# JSON object per line. No program of the tree writes a record of that msg,
+# so the set stays empty. Fatal on a log it
+# cannot read, as worker_failover_cnt is.
 copy_bm_records() { # <migr id>
 	local lines
 	case "$1" in
@@ -2586,61 +2582,21 @@ copy_bm_records() { # <migr id>
 		die "copy_bm_records: jq failed on the worker's bitmap read records"
 }
 
-# copy_bm_read_logged is true once the worker's log holds a bitmap read of
+# copy_bm_read_logged is true once the worker's log holds such a record of
 # migration <migr id>.
 copy_bm_read_logged() { # <migr id>
 	copy_bm_records "$1"
 	[ -n "$COPY_BM_RECS" ]
 }
 
-# grp_md_clean is "md holds the group's array clean": no copy runs on it and
-# no place of it is degraded.
-#
-# WHAT THE ROW ACTUALLY CARRIES: a read's probeGroup and a converge's group
-# step compose the details of grp_id_to_md_raid from sysfs, not from
-# mdadm's State line (mdStateLine in agent/cnagent/md.go):
-# md/array_state, then "degraded" while md/degraded is non-zero, then the
-# word of a sync that is running with its "(<done> / <total>)" sectors. A
-# running array of the group's own legs is RES_STATUS_OK, however degraded,
-# save the cases the cn role lists in which a running array reads
-# RES_STATUS_ERROR, the cn role's in-sync guard among them. So an array md copies
-# onto a new member is RES_STATUS_OK with a details of "clean, degraded,
-# recovering (32768 / 2093056)" — the status alone proves nothing about the
-# copy, which is why this reads the words.
-#
-# The three words below are mdadm's State-line words, which the composition
-# keeps: `degraded` while a member is missing, failed or still being copied
-# onto (md/degraded counts all three), `recovering` while md copies onto one,
-# `resyncing` while the array re-reads itself. Absence of all three plus
-# RES_STATUS_OK is the array whole.
-#
-# The final non-empty test is not decoration either: an EMPTY details means
-# the row carried no state at all, and "we could not read the state" must
-# never pass for "the copy finished". It is only reachable under raid1,
-# which is the only arm that calls this.
-#
-# THE REVISION ARGUMENT IS WHAT MAKES THIS A WAIT AND NOT A COIN FLIP.
-# A change of the group's legs, such as a repair's finish, changes WHICH legs
-# the group has, not HOW MANY, so in the window between the RPC returning and
-# the CN converging the array the agent last read can be the old pair, which
-# reports "clean". A bare md-state test would pass there and prove nothing.
-# InspectCntlr's applied_revision is the revision of the cntlr's latest
-# observation on the agent (gateway/cntlr.go's InspectCntlr copies the
-# agent's own GetCntlrInfo reply revision): a
-# SyncupCntlr's converge stores its observation, at its request's revision,
-# only as it ends, and no read starts while it runs (dnagent.md SH28, SH30),
-# so a reply at a revision is never one from before or inside the converge
-# of that revision. The worker builds
-# that request with the SP's current SpRev (buildCntlrPlans in
-# worker/sprole.go, handed to the cntlr child by releaseCntlrs). So
-# "applied_revision >= the SpRev the change bumped to" is the proof that the
-# array being read is the NEW one, except after a converge whose call was cut
-# off: it stores no observation, but the agent already holds its request, so
-# the reads after it answer at its revision with the node as it left it
-# (dnagent.md SH28 and Known limits). The group row finds the array by any
-# member it names, so if the cut came before the change reached md, this
-# check reads the old, whole pair at the new revision and passes. It does
-# not guard against that case.
+# grp_md_clean reads group <grp id>'s row of the map grp_id_to_md_raid in
+# cntlr <cntlr id>'s inspect reply: true once the reply's applied_revision
+# has reached <min applied revision>, the row reads RES_STATUS_OK and its
+# details are not empty and hold none of the words degraded, recovering and
+# resyncing. CntlrInfo has no such map (a group's mirror is the row
+# grp_id_to_mirror and the typed grp_id_to_mirror_info), so the row reads
+# absent and the answer is always false. No part calls it: a group's mirror
+# is judged whole from its typed fields, by rx_grp_whole (react.sh).
 grp_md_clean() { # <cntlr id> <grp id> <min applied revision>
 	local st det rev sig
 	if ! ctl_try cntlr inspect --id "$1"; then
@@ -2672,7 +2628,10 @@ grp_md_clean() { # <cntlr id> <grp id> <min applied revision>
 # flag of the root command, so a second occurrence in the argv simply wins
 # (verified against the built binary: the last --trace-id is the one that
 # reaches the trace, and spOf/traceId read through the same viper binding).
-# That is the whole mechanism by which this case addresses a second sp.
+# That is the whole mechanism by which a case addresses a second sp. No part
+# calls these four: the copy case reads its second pool with readers of its
+# own (copy_src_sides_ready, copy_src_td_created and copy_src_ready in
+# copy.sh).
 
 src_sides_provisioned() { # <sp name>
 	local left
@@ -2693,28 +2652,11 @@ src_td_created() { # <sp name> <td name>
 	[ "$(jq_of "$CTL_OUT" ".name_to_td.$2.created")" = true ]
 }
 
-# src_cntlr_ready is cntlr_full_ready for a pool whose shape is known from its
-# arguments rather than from the SP_* globals (which describe sp0 and must not
-# be clobbered while this case is mid-flight).
-#
-# IT IS THE ONE SHAPE TARGET IN THIS SUITE THAT IS STILL A CONSTANT, and that is
-# safe here rather than an oversight. $SP_SRC is built by copy_src_sp_build,
-# with one slice, --redund none and ONE cntlr, and nothing in this suite grows
-# it, repairs it or fails it over:
-#
-#   * a repair needs raid1 — CreateRepair refuses a RedundNone pool
-#     (architecture.md, Repairs) and AR8 only logs a RedundNone group
-#     (dnv-worker.md AR8), so no repair's new leg can appear and the leg
-#     count cannot move;
-#   * AR5 needs a failover candidate and this pool has exactly one cntlr;
-#   * AR6 would need its pool over the low water mark, and this pool holds
-#     one pattern host1 writes, $BASELINE_MIB MiB for the fallback and at most
-#     $COPY_FO_MIN_MIB MiB for copy step 7, with nothing else written into it,
-#     well below the mark of a data group of $INIT_EXT_CNT extent(s);
-#   * and it carries the QUIET threshold set anyway, because the copy case does.
-#
-# A shape that cannot move may be compared against a constant. sp0's can move,
-# which is why it is not.
+# src_cntlr_ready is cntlr_full_ready for a pool whose shape is given by its
+# arguments rather than read from the SP_* globals (which describe sp0 and
+# must not be clobbered while a case is mid-flight): the cntlr's store,
+# mirror and leg rows that read RES_STATUS_OK number <pools>, <grps> and
+# <legs>.
 src_cntlr_ready() { # <sp name> <cntlr id> <pools> <grps> <legs>
 	local pools grps legs sig
 	if ! ctl_try --sp "$1" cntlr inspect --id "$2"; then
@@ -2739,14 +2681,13 @@ src_raid0_ready() { # <sp name> <cntlr id> <count>
 }
 
 # ---------------------------------------------------------------------------
-# The CN host NQNs (e2e_integtest.md, Topology and parameters)
-# (the rest of this section is in integtest/e2e/copy.sh)
+# The primary's controller node id (e2e_integtest.md, Topology and parameters)
 # ---------------------------------------------------------------------------
 
-# copy_primary_cn_id re-reads just the primary's cn_id. It exists as its own
-# call because SideToCnNqn is keyed on (cluster, sp, LEG, cn) — a stale cn_id
-# would name a subsystem that CN does not export, and the wait built on it
-# would time out against a name nothing serves.
+# copy_primary_cn_id re-reads just the primary's cn_id, into PRIMARY_CN_ID:
+# the names of the objects on its controller node carry it (cn_leg_name), so
+# a stale cn_id would name an object that node does not hold. No part calls
+# it: the cases read a cn_id with ca_cn_id (ops.sh).
 copy_primary_cn_id() {
 	ctl_ok cn get --addr "$PRIMARY_ADDR"
 	PRIMARY_CN_ID=$(jq_of "$CTL_OUT" '.cn_conf.cn_id')
@@ -2893,17 +2834,19 @@ host_swrite_remove() {
 }
 
 # ---------------------------------------------------------------------------
-# Copy step 5 — an operator's repair of a leg whose disk node died (raid1 only)
+# Copy step 5 — an operator's repair of a leg whose disk node died (mirrors
+# of two legs or more)
 # (the rest of this section is in integtest/e2e/copy.sh)
 # ---------------------------------------------------------------------------
 
-# copy_rep_leg_epoch is the steps' wait on a leg's health epoch in `sp get`:
+# copy_rep_leg_epoch is a wait on a leg's health epoch in `sp get`:
 # true once the leg at <position> of the group's leg_list, which must still
-# be <leg id>, reads healthy (zero) or dead (set). The primary's probe of the
-# leg sets it once the leg's disk node is gone
+# be <leg id>, reads healthy (zero) or dead (set). The worker sets it once
+# the primary's report reads the leg failed
 # (dnv-worker.md HL2). The leg's and its side's epochs are logged as they
 # change; uint64 fields render as decimal strings, "0" while healthy
-# (dnvctl.md CT4).
+# (dnvctl.md CT4). No part calls it: copy step 5 waits with
+# copy_leg_out (copy.sh).
 copy_rep_leg_epoch() { # <position> <leg id> <healthy|dead>
 	local id epoch sig
 	if ! ctl_try sp get; then
@@ -2933,8 +2876,7 @@ copy_rep_leg_epoch() { # <position> <leg id> <healthy|dead>
 }
 
 # kv_of prints the value of <key> in a line of space-separated key=value
-# words, as md_sync_read prints one, or nothing when the line has no such
-# word.
+# words, or nothing when the line has no such word.
 kv_of() { # <line> <key>
 	local w
 	for w in $1; do
@@ -2948,13 +2890,13 @@ kv_of() { # <line> <key>
 	return 0
 }
 
-# copy_rep_copying is "md copies onto leg <leg id> on the primary", read on
-# the primary itself: the leg's md member holds a place in the array (a slot
-# number) and its state is neither in_sync nor faulty, and the array's copy
-# runs: md/sync_action reads recover and md/sync_completed has sectors left
-# (md_sync_read, on the array that holds the member of the leg that stays).
-# The member and the array are logged as they change, the write count left
-# out.
+# copy_rep_copying asks the primary's role helper for two verbs,
+# md_member_read of leg <leg id>'s controller name and md_sync_read of
+# $COPY_REP_STAY_NAME, and answers true for a member with a slot number whose
+# state is neither in_sync nor faulty while the other reading's action is
+# recover with sectors left. A node's helper has neither verb, so both
+# readings fail and the answer is always false. No part calls it: a repair's
+# copy is read from the primary's verdict, by copy_rep_whole (copy.sh).
 copy_rep_copying() { # <leg id>
 	local name mrd sync state slot rest action prog left total sig
 	name=$(cn_leg_name "$PRIMARY_CN_ID" "$SP_ID" "$1")
@@ -2987,13 +2929,15 @@ copy_rep_copying() { # <leg id>
 	[ "$left" -lt "$total" ]
 }
 
-# copy_rep_dropped is "the cntlr holds every leg and not the retired one": the
-# primary's whole stack (cntlr_full_ready) or a standby's legs
-# (cntlr_legs_full_ready), every row OK, and no row of <leg id> at all, as no
-# cntlr connects a retired leg (architecture.md, Repair). The row is needed as
+# copy_rep_dropped is "the cntlr holds every leg and not the bad one": the
+# cntlr's whole stack (cntlr_full_ready) or its leg rows alone
+# (cntlr_legs_full_ready), every row OK, and no row of <leg id> at all, as a
+# repair's finish takes its bad leg out of the group and frees its side
+# (architecture.md, Repair). The row is needed as
 # well as the count: an observation from before the finish holds the new
-# leg's OK row in place of the retired leg's failing one, so the count alone
+# leg's OK row beside the bad leg's failing one, so the count alone
 # reads full against the post-finish want until the finish reaches the cntlr.
+# No part calls it.
 copy_rep_dropped() { # <full|legs> <cntlr id> <leg id>
 	if [ "$1" = full ]; then
 		cntlr_full_ready "$2" || return 1
@@ -3004,15 +2948,15 @@ copy_rep_dropped() { # <full|legs> <cntlr id> <leg id>
 }
 
 # ---------------------------------------------------------------------------
-# Copy step 6 — the new leg's disk node dies during md's copy, and an
-# operator's repair takes the retired leg back (raid1 only)
-# (the rest of this section is in integtest/e2e/copy.sh)
+# A wait on `retired-leg list`, a command dnvctl does not have
 # ---------------------------------------------------------------------------
 
-# copy_ret_side_healthy is the wait on retired leg <leg id>'s side once its
-# disk node is back: `retired-leg list` holds the leg and its side's health
+# copy_ret_side_healthy reads leg <leg id> out of `dnvctl retired-leg list`:
+# true once the list holds the leg and its side's health
 # epoch reads zero. The epoch and the side's provisioned flag are logged as
-# they change.
+# they change. dnvctl has no `retired-leg` command (a repair's finish frees
+# its bad leg's side: architecture.md, Repair), so the call fails and the
+# answer is always false. No part calls it.
 copy_ret_side_healthy() { # <leg id>
 	local epoch prov sig
 	if ! ctl_try retired-leg list; then
@@ -3032,11 +2976,14 @@ copy_ret_side_healthy() { # <leg id>
 }
 
 # ---------------------------------------------------------------------------
-# The thin-pool status line — AR6's own numbers
-# (the rest of this section is in integtest/e2e/react.sh)
+# A word of a "thin-pool" status line
 # ---------------------------------------------------------------------------
 
-react_pool_frac() { # <raw dmsetup status details> <2 = meta, 3 = data>
+# react_pool_frac prints the word <offset> words after the word "thin-pool"
+# in <details>, or "none" when the text holds no such word. No row of a cntlr
+# carries such a line: AR6's own numbers are the slice store's typed fields,
+# which rx_store_read (react.sh) reads. No part calls it.
+react_pool_frac() { # <details> <offset>
 	local out
 	out=$(printf '%s\n' "$1" | awk -v off="$2" '
 		{
@@ -3052,7 +2999,7 @@ react_pool_frac() { # <raw dmsetup status details> <2 = meta, 3 = data>
 
 # ---------------------------------------------------------------------------
 # Predicates
-# (the rest of this section is in integtest/e2e/react.sh)
+# (the rest of this section is in integtest/e2e/cutoff.sh)
 # ---------------------------------------------------------------------------
 
 # worker_failover_cnt prints how many failovers the worker has applied so far:
@@ -3172,8 +3119,8 @@ react_primary_moved() { # <old cntlr id>
 # follows the role, plus the one thing this case cannot do with a move, plus
 # the worker's own word that the promotion completed.
 #
-# WHY IT IS NOT cntlr_full_ready. The rebuild is a whole stack on a node that had
-# only legs — the WAIT_BUILD comment's piece of work — and a CN doing that
+# WHY IT IS NOT cntlr_full_ready. The rebuild is a whole stack on a node that
+# held none of it — the WAIT_BUILD comment's piece of work — and a CN doing that
 # work holds the reads of its cntlr off behind its converge, so the
 # observation its rounds answer from grows older than the worker's bound and
 # its err_epoch gets stamped (dnv-worker.md HL7). The
@@ -3185,7 +3132,7 @@ react_primary_moved() { # <old cntlr id>
 # CN with err_epoch 0, which is all failoverEligible (worker/reaction.go)
 # asks for, so AR5 has a candidate again and can move the
 # role off the cntlr it just elected. Pinned to that cntlr, the wait would then
-# be comparing a STANDBY against $SLICE_CNT pools and $SP_GRP_TOTAL groups —
+# be comparing a STANDBY against $SLICE_CNT stores and $SP_GRP_TOTAL mirrors —
 # rows the cn role says a standby never has — and would spend its whole
 # WAIT_BUILD before dying about a node doing exactly what a standby should.
 #
@@ -3195,7 +3142,7 @@ react_primary_moved() { # <old cntlr id>
 # — it resolves the replacement as "the cntlr that is neither this one nor the
 # dead one" and asserts the replacement is a standby — and after a second AR5
 # neither sentence is true of the tree's correct behaviour. So the run stops
-# here, in seconds, naming what happened, instead of timing out in twenty minutes
+# here, in seconds, naming what happened, instead of timing out after WAIT_BUILD
 # and then failing step 4 on an assertion that has become a false statement.
 #
 # WHY IT ALSO WAITS FOR settling false. A built stack is the
@@ -3239,19 +3186,17 @@ react_new_primary_ready() { # <the cntlr AR5 elected>
 	[ "$settling" = false ]
 }
 
-# react_leg_alone is the disk-node rule of react steps 5 to 9 and of copy
-# step 5, read from $SP_JSON: leg <i> of slice 0's first data group's leg_list
+# react_leg_alone is the disk-node rule of react steps 5 to 10 and of the
+# legs3 case, read from $SP_JSON: leg <i> of slice 0's first data group's leg_list
 # has exactly one side, and that side's disk node carries no other side of
 # the sp's legs (SP_SIDE_PATH). Killing that disk node then takes down
-# exactly the one leg the step names. `sp get` leaves out two kinds of side:
-# a repair's new leg, which every cntlr connects, and a retired leg's side,
-# which no cntlr connects (architecture.md, Repair). The react steps first
+# exactly the one leg the step names. The groups of `sp get` leave out the
+# side of a repair's new leg, which the primary attaches and whose record is
+# the repair's until its finish (architecture.md, Repair). The react steps first
 # wait until the pool holds no repair (react_wait_no_repair) and apply the
 # rule only while it holds none, before the worker's repair a step makes or
-# once it is finished, so only retired sides are left out, and
-# a retired side on the node moves nothing a step asserts; react_leg_repair
-# says what a second side there would do, and copy_repair why its pool has
-# no side `sp get` leaves out.
+# once it is finished, so no repair's side is left out where the rule is
+# applied; rx_pick_alone (react.sh) says what a second side there would do.
 react_leg_alone() { # <i>
 	local saddr hits
 	if [ "$(sp_field "$COPY_GRP0.leg_list[$1].side_list | length")" != 1 ]; then
@@ -3313,32 +3258,25 @@ rep_finish_try() { # <rep name>
 	die "repair finish --name $1: ${CTL_ERR:-dnvctl exit code $CTL_RC}"
 }
 
-# react_kill_dn takes one dn instance down on both planes, which is what a
-# dead DN VM looks like (see the header): the agent first, by its pid file
-# (E2E8), then the instance's nvmet port, which is what takes the DATA path
-# away — nvmet objects outlive their agent, so without it the primary's leg
-# probe would keep succeeding and Leg.err_epoch would stay 0. The agent goes
-# first, as a live agent puts its port back at its next converge,
-# which is what react_return_dn relies on. React steps 5, 7, 8
-# and 9 and copy steps 5 and 6 call it; react step 6 calls its two halves,
-# react_stop_dn_agent and react_drop_dn_port, each over all of its disk nodes
-# in turn (see step 6's header).
+# react_kill_dn is react_stop_dn_agent and then react_drop_dn_port of one dn
+# agent. No part calls it or its halves: a case takes a disk node down on
+# both planes with rx_dn_down (react.sh), its agent killed and its listener
+# cut, as the leg subsystems of a dead agent stay exported by its machine's
+# dnv_tgt.
 react_kill_dn() { # <v> <k>
 	react_stop_dn_agent "$1" "$2"
 	react_drop_dn_port "$1" "$2"
 }
 
-# react_stop_dn_agent stops one dn instance's agent by its pid file (E2E8)
-# and checks that it is gone. [secs] is how long kill_pidfile waits after
-# SIGTERM before it sends SIGKILL, stop_dn_instance's own default when it is
-# left out. A SIGTERM alone does not make the worker's rounds fail at once:
+# react_stop_dn_agent stops one dn agent through its role's launcher (E2E8;
+# stop_dn_instance: SIGTERM, then SIGKILL) and asks the machine's helper
+# whether it is gone. A SIGTERM alone does not make the worker's rounds fail at once:
 # the agent's gRPC server drains (Serve (agent/agent.go)) and answers the
 # worker's open check streams from its last observation for at most
 # common.AgentStopGrace, about a second, and then ends every stream and exits
 # (dnagent.md, Bootstrap and lifecycle). A SIGKILL breaks the streams, and
-# with them the rounds, the moment it lands. SIGCONT and SIGTERM still go
-# first whatever [secs] is (kill_pidfile).
-react_stop_dn_agent() { # <v> <k> [secs]
+# with them the rounds, the moment it lands.
+react_stop_dn_agent() { # <v> <k>
 	local out
 	out=$(stop_dn_instance "$@") ||
 		die "dn$1 instance $2: kill_pidfile failed"
@@ -3353,9 +3291,11 @@ react_stop_dn_agent() { # <v> <k> [secs]
 	assert_eq "$out" dead "dn$1 instance $2's agent after the kill"
 }
 
-# react_drop_dn_port removes one dn instance's nvmet port, whose agent
-# react_stop_dn_agent has stopped, and checks that the port was removed with
-# nothing refused or stuck.
+# react_drop_dn_port asks the machine's helper for the verb port_drop of one
+# dn agent's port id (dn_port_id) and checks the answer for a removal with
+# nothing refused or stuck. The helper has no such verb and the suite no
+# dn_port_id: a disk node's data path is cut at its listener, in the suite's
+# nftables table (rx_dn_down).
 react_drop_dn_port() { # <v> <k>
 	local out hits
 	out=$(helper_dn "$1" port_drop "$(dn_port_id "$2")") ||
@@ -3369,11 +3309,11 @@ react_drop_dn_port() { # <v> <k>
 		"port_drop removed the nvmet port of the instance it was told to"
 }
 
-# react_return_dn brings back a dn instance react_kill_dn, or its two halves,
-# took down.
-# start_dn_instance reuses the backing file and its loop device, so the data
-# is still there, and the agent recreates its own nvmet port, which is checked
-# by the port's id.
+# react_return_dn starts a dn agent again and waits for its node rows
+# (dn_node_ready). start_dn_instance reuses the agent's image file, so the
+# data is still there. Its last check compares a port_info of DnInfo, which
+# has no such field, with dn_port_id, which the suite does not have. No part
+# calls it: rx_dn_up (react.sh) brings a disk node back.
 react_return_dn() { # <v> <k>
 	start_dn_instance "$1" "$2"
 	wait_until "$WAIT_PROVISION" \
@@ -3403,9 +3343,9 @@ worker_reaction_kind_cnt() { # <mark> <kind>
 }
 
 # react_mc_path_is is true once cn<v>'s path to <traddr>:<trsvcid> of the
-# leg subsystem <nqn> reads the controller state <want>, as path_field reads
-# it: live, connecting, or none for no such path. The state is logged as it
-# changes.
+# leg subsystem <nqn> reads the controller state <want>, as cn_path_field
+# reads it: live for an enabled controller, the controller's own state word
+# otherwise, or none for no such path. The state is logged as it changes.
 react_mc_path_is() { # <v> <nqn> <traddr> <trsvcid> <want>
 	local st sig
 	st=$(cn_path_field "$1" "$2" "$3" "$4" State)
@@ -3457,11 +3397,12 @@ obs_fresh_reset() { # <key>
 }
 
 # react_gcut_reading <pool line> <fresh yes|no> [<status> <details>]... prints
-# what one reading of the primary says of a cut: "needs_check" for a pool
-# that reads needs_check, in any reading; "back" for a reading made after the
-# writer ended (fresh) whose groups all read clean (status_array_fault, the
-# whole flag taken as true) and none write-pending, as md then still holds a
-# write back until its superblocks are written; "wait" otherwise.
+# "needs_check" for a <pool line> that holds that word, in any reading;
+# "back" for a fresh reading in which status_array_fault names no fault of
+# any <status> and <details> and no details start with write-pending;
+# "wait" otherwise. The suite has no status_array_fault, and no row of a
+# cntlr carries either word. No part calls it: react's group cuts are judged
+# by rx_gcut_whole and rx_gcut_no_failure (react.sh).
 react_gcut_reading() {
 	local pool=$1 fresh=$2 st det
 	shift 2
@@ -3492,8 +3433,9 @@ react_gcut_reading() {
 	echo back
 }
 
-# react_guest_rebooted is the new boot: the guest answers ssh, and its boot
-# id is not the one power_reset printed.
+# react_guest_rebooted is true once the lane answers ssh and its boot id is
+# not <old boot id>. No part calls it: the lane is never rebooted, and a
+# node's reset is the kill of its role's processes (ls_node_kill).
 react_guest_rebooted() { # <v> <old boot id>
 	local boot
 	boot=$(ssh_cn "$1" "cat /proc/sys/kernel/random/boot_id") || return 1

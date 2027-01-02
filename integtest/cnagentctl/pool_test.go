@@ -102,8 +102,10 @@ func TestPoolReqTakesTheGeometryOfTheModel(t *testing.T) {
 	}
 }
 
-// agentValidate is the cn agent's conf gate as far as a record without a
-// cntlr reaches it: the bdev conf.
+// agentValidate is the bdev conf part of the cn agent's conf gate,
+// validateCntlrConf (agent/cnagent/intake.go), by model.ValidateBdevConf,
+// whose rules agent.ValidateBdevConf copies; it leaves the gate's NQN
+// check out.
 func agentValidate(req *pb.SyncupCntlrRequest) error {
 	return model.ValidateBdevConf(req.GetBdevConf())
 }

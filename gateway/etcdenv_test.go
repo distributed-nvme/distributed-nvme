@@ -190,17 +190,18 @@ func startEtcdOnce(bin string) (string, func(), error) {
 		// The deployment requirement of gateway.md, Constants this
 		// document owns, not a tuning knob: CreateStoragePool's maximum
 		// shape — the transaction the number is SIZED by — the sp drain's
-		// D2 batch (SPD13), a created-flip transaction of
-		// MaxFlipCreatedPerTxn tds (RW19) and a clone flip over every clone
-		// of the SP (MD6) all exceed etcd's default cap
+		// D2 batch (SPD13) and repair batch (SPD15), a created-flip
+		// transaction of MaxFlipCreatedPerTxn tds (RW19) and the cntlr
+		// transactions that bump the pools linked to theirs (GW21) all
+		// exceed etcd's default cap
 		// (gateway/txnbudget_test.go derives their compare counts), so a
 		// test etcd without the flag would fail transactions the deployment
-		// runs fine; the clone drain's batches and the cntlr replacement fit
-		// the default. All four are COMMITTED against a real etcd: the create
-		// in this package's TestCreateStoragePoolAtTheCeiling, the sp batch
-		// in model's TestDrainSpSliceAtTheCeiling, the created flip in
-		// model's TestFlipCreatedAtTheTdCeiling and the clone flip in
-		// model's TestFlipCloneProvisionedAtTheCloneCeiling.
+		// runs fine; the clone drain's batches fit the default. COMMITTED
+		// against a real etcd are the create, in this package's
+		// TestCreateStoragePoolAtTheCeiling, the sp batches, in model's
+		// TestDrainSpSliceAtTheCeiling and TestDrainSpRepairsAtTheCeiling,
+		// the created flip, in model's TestFlipCreatedAtTheTdCeiling, and the
+		// cntlr replacement, in model's TestReplaceCntlrAtTheCeiling.
 		"--max-txn-ops", strconv.Itoa(common.EtcdMaxTxnOps),
 		// The request-size requirement of dnv-worker.md, Constants this
 		// document owns, passed for the same reason: the server's own
@@ -358,8 +359,8 @@ func pidRuns(pid int) bool {
 var testSockDir string
 
 func TestMain(m *testing.M) {
-	// The gateway emits an LG2 record per RPC and etcdutil one per call
-	// (log.md, etcd). The tests assert behavior, not logs, so the records go
+	// The interceptor chains log every RPC and etcdutil every call (LG1;
+	// log.md, etcd). The tests assert behavior, not logs, so the records go
 	// nowhere and keep the test output readable.
 	slog.SetDefault(slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	if os.Getenv(etcdChildEnv) == "1" {
@@ -486,8 +487,8 @@ type fakeAgent struct {
 	// can check which cntlr the gateway asked about.
 	cntlrInfoReqs []*pb.GetCntlrInfoRequest
 	// cntlrReply is the AgentReply every GetCntlrInfo reply carries, nil for
-	// none, which reads as code OK: the UnknownObject refusal of an agent
-	// that does not hold the cntlr is one a test installs.
+	// none, which reads as code OK: the ReplyCodeUnknownObject refusal of an
+	// agent that does not hold the cntlr is one a test installs.
 	cntlrReply *pb.AgentReply
 	// cntlrRevision is the revision every GetCntlrInfo reply carries,
 	// fakeAgentRevision while zero.
@@ -907,7 +908,8 @@ const fakeAgentObsAge = 1500 * time.Millisecond
 // fakeAgentStamp is the ObsStamp a fake answers with until a test sets
 // another: an observation fakeAgentObsAge old when the agent answers, made
 // under a trace id of its own while a converge of the object is in flight,
-// so every field of it is set and a handler that dropped one is caught.
+// so every field of the observation is set and a handler that dropped one
+// is caught; the agent's start time and data plane restart mark stay unset.
 func fakeAgentStamp() *pb.ObsStamp {
 	obsTime := time.Date(2026, 1, 2, 3, 4, 5, 6000, time.UTC)
 	return &pb.ObsStamp{
@@ -1047,8 +1049,8 @@ func fakeAgentOf(t *testing.T, addrPort string) *fakeAgent {
 
 // plantCleanDn makes the fake at addrPort answer a disk node delete's proof
 // (architecture.md, Disk nodes): code OK, an observation, the node's stored
-// revision as GetDiskNode reads it, and the counts of an empty volume table
-// over the node's own total_ext_cnt.
+// revision as GetDiskNode reads it, and the counts of an empty store over
+// the node's own total_ext_cnt.
 func plantCleanDn(t *testing.T, s *Server, cluster string, addrPort string) {
 	t.Helper()
 	reply, err := s.GetDiskNode(context.Background(),
@@ -1126,10 +1128,13 @@ func mustCluster(t *testing.T, s *Server, name string) uint64 {
 // the allocation unit every ext_cnt is counted in (architecture.md, Size →
 // extents), and the store cluster every group's data size is a whole number
 // of (model.SliceGeometryOf). Everything else is the concrete value the
-// handler would have resolved (model.ResolveBdevConf). A caller with no
-// opinion passes common.DefaultDnExtSize and common.DefaultStoreClusterSize
-// — there is no "unset" rung left on this side of the write, so a zero would
-// be a bad conf rather than a request for the default.
+// handler would have resolved (model.ResolveBdevConf), but for scrub_conf
+// and start_hold_conf, which the fixture leaves out: their absence reads as
+// no scrub and as the default hold (architecture.md, Common validation),
+// not as corruption. A caller with no opinion passes common.DefaultDnExtSize
+// and common.DefaultStoreClusterSize — there is no "unset" rung left on this
+// side of the write, so a zero would be a bad conf rather than a request for
+// the default.
 func testStoredClusterConf(
 	epoch uint64,
 	extentSize uint64,
@@ -1232,9 +1237,10 @@ func formatDn(
 }
 
 // mustCn is mustDn for a controller node. size is the budget the fake reports
-// to GetCnSize, which cnCapBudget floors at MinCnCap and caps at MaxCnCap
-// before architecture.md, Size → extents, divides it — so a caller that wants
-// a predictable total_ext_cnt passes something inside that window.
+// to GetCnSize, which cnCapBudget replaces with DefaultCnCap below MinCnCap
+// and caps at MaxCnCap before architecture.md, Size → extents, divides it —
+// so a caller that wants a predictable total_ext_cnt passes something inside
+// that window.
 func mustCn(
 	t *testing.T,
 	s *Server,

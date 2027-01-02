@@ -275,8 +275,8 @@ var levers struct {
 	connectHost func(f *Fake, subnqn string, h HostConn) (uint16, error)
 	// disconnectHost ends one host controller of subnqn (nvmf).
 	disconnectHost func(f *Fake, subnqn string, cntlid uint16) error
-	// drainHosts lets every sticky controller of a host no longer allowed
-	// finish and leave (nvmf).
+	// drainHosts lets every controller a disconnect waits for and every
+	// sticky controller of a host no longer allowed finish and leave (nvmf).
 	drainHosts func(f *Fake) error
 	// controllerState puts a bdev_nvme controller in a state of
 	// bdev_nvme_get_controllers (tgt.NvmeCtrlr*), its namespace bdevs'

@@ -78,10 +78,10 @@ func setupDeleteTd(fs *flag.FlagSet) job {
 	}
 }
 
-// setupListTds drives ListThinDevices, the read the smoke case's checks poll
-// for `created`: the gateway always writes it false and only the sp-worker
-// flips it, so this is how the script learns an origin may be snapshotted. It
-// never bumps, hence no --rev.
+// setupListTds drives ListThinDevices, a read-back the smoke case checks
+// `created` on: the gateway always writes it false and only the sp-worker
+// flips it, which the suite plays with workerctl's set-created before it
+// snapshots an origin. It never bumps, hence no --rev.
 func setupListTds(fs *flag.FlagSet) job {
 	spName := fs.String("sp", "", "sp_name whose thin devices are listed")
 	return func(
@@ -200,8 +200,8 @@ func setupSetSsHosts(fs *flag.FlagSet) job {
 // --uuid and --nguid stay empty by default because an empty dev_uuid /
 // dev_nguid is the documented "mint one" request (CreateNamespace's Defaults,
 // architecture.md, Subsystems, namespaces) and the smoke case's check asserts
-// the generated forms; passing them explicitly is how the cross-SP cases give
-// two SPs' namespaces the SAME identity.
+// the generated forms; passing them explicitly is how a cross-SP live
+// migration gives two SPs' namespaces the SAME identity.
 //
 // --suspended creates the namespace already retired. It is a bool, written
 // --suspended or --suspended=false; parseArgs refuses `--suspended false`.
@@ -332,12 +332,13 @@ func setupSetNsSuspended(fs *flag.FlagSet) job {
 // transaction, so a wrong pair is NOT_FOUND rather than a stored dangling
 // pointer.
 //
-// --hosts is allowed_hosts, which here carries the DESTINATION cntlrs' host
-// NQNs — the xfer subsystem is reached directly and never advertised through a
-// CdcEntry.
+// --hosts is allowed_hosts, which here carries the hosts of a DESTINATION in
+// another cluster (the worker adds the clone-source host NQNs of a
+// destination pool of this cluster itself) — the xfer subsystem is reached
+// directly and never advertised through a CdcEntry.
 //
-// --auto-suspend asks the primary cntlr to retire the origin namespace itself
-// as it builds the transfer stack, instead of the operator sending a separate
+// --auto-suspend asks every cntlr to retire the origin namespace itself as it
+// builds the transfer, instead of the operator sending a separate
 // set-ns-suspended.
 func setupCreateXfer(fs *flag.FlagSet) job {
 	spName := fs.String("sp", "", "sp_name that owns the transfer")

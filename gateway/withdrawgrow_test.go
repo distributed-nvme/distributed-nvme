@@ -35,7 +35,7 @@ func wgGrow(
 }
 
 // wgReady marks every side of the group grpId of the slice provisioned, as
-// the worker's flip does once each disk node has zeroed its side.
+// the worker's flip does once each disk node reports its side's lvol ready.
 func wgReady(env *sptEnv, spId, sliceId, grpId uint64) {
 	env.t.Helper()
 	slice := env.slice(spId, sliceId)
@@ -53,9 +53,9 @@ func wgReady(env *sptEnv, spId, sliceId, grpId uint64) {
 }
 
 // sptReady marks every side of every slice of a pool provisioned, as the
-// worker's flips do once the disk nodes have zeroed them: a test that grows
-// a slice by hand twice in a row calls it between the grows, since a grow
-// over a grown group that is not ready is refused (GrowSlice).
+// worker's flips do once the disk nodes report their lvols ready: a test that
+// grows a slice by hand twice in a row calls it between the grows, since a
+// grow over a grown group that is not ready is refused (GrowSlice).
 func sptReady(env *sptEnv, spName string) {
 	env.t.Helper()
 	conf := env.spConf(spName)

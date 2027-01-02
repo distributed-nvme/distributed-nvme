@@ -170,7 +170,7 @@ class Timers(unittest.TestCase):
         self.assertRegex(src, r'storeUnloadTries\s*=\s*%d\b' % fo.UNLOAD_TRIES)
         self.assertRegex(src, r'MaxGateSuspendMs\s*=\s*%d\b' % fo.HOLD_DEADLINE_MS)
         self.assertRegex(src, r'DefaultMarginMs\s*=\s*%d\b' % pbconv.MARGIN_MS)
-        # the planned handover's bounds of 3.5: the term-served wait, the product's wait for
+        # the planned handover's bounds (decision row 153): the term-served wait, the product's wait for
         # the release the lab logs a longer release against, and a takeover's demotion hold
         self.assertRegex(src, r'FenceRoundIntervals\s*=\s*%d\b' % fo.FENCE_ROUND_INTERVALS)
         self.assertRegex(src, r'DefaultHealthCheckInterval\s*=\s*%d\b' % fo.CNTLR_INTERVAL_S)
@@ -772,7 +772,7 @@ class Expectations(unittest.TestCase):
         others = [x for x in checks if x[0] != 'failover.py']
         self.assertEqual({x[2] for x in others}, {"'wait'"}, others)
         # takeover() waits unless told otherwise; only the hazard case may tell it, and the
-        # handover's fallback for an unserved primary (3.5 step 1), which judges by the mirrors
+        # handover's fallback for an unserved primary (decision row 151), which judges by the mirrors
         # (the old primary may or may not have started them under its unserved term)
         self.assertEqual(inspect.signature(fo.takeover).parameters['expect'].default, 'wait')
         told = {(m, f, ast.unparse(e)) for m, f, what, e in self.calls()
@@ -1121,7 +1121,7 @@ class TypedReads(unittest.TestCase):
 
 class Steps(unittest.TestCase):
     """The order of the worker's failover steps, over stand-ins of the agents' calls: a planned
-    handover holds, then flips (A1 first; the HOLD at the new term, the demotion hold for
+    handover holds, then flips (the term served first; the HOLD at the new term, the demotion hold for
     released, the fence round, the new primary served, the FLIP until the old gates have no
     base); a takeover fences every side first and waits for the new primary's term served."""
 
@@ -1227,7 +1227,7 @@ class Steps(unittest.TestCase):
         res = self.run_with(patches, lambda: fo.handover(
             w, p, after_release=lambda: seen.append(len(calls)) or 'checked'))
         self.assertEqual(calls, [
-            ('served', 'cn_a', 1),                      # A1: the old primary serves its term
+            ('served', 'cn_a', 1),                      # row 151: the old primary serves its term
             ('sync_cntlr', 'cn_a', 'hold', 2),          # HOLD at the new term
             ('released', 'cn_a', 2),                    # the demotion hold
             ('fence', 2, pbconv.cntlr_host_nqn(w.record.cluster, p.id,
@@ -1246,8 +1246,8 @@ class Steps(unittest.TestCase):
                           'flipped'])
 
     def test_handover_bounds(self):
-        """A1 within FenceRoundIntervals x cntlr_interval (10 s), released within the release
-        deadline + 2 s (B.4), the FLIP within what is left of the HOLD's 20 s deadline."""
+        """The term served within FenceRoundIntervals x cntlr_interval (10 s), released within the
+        release deadline + 2 s, the FLIP within what is left of the HOLD's 20 s deadline."""
         w, p = self.world()
         _calls, patches = self.stand_ins(w, p)
         res = self.run_with(patches, lambda: fo.handover(w, p))
@@ -1270,7 +1270,7 @@ class Steps(unittest.TestCase):
         self.assertEqual(calls[-1], ('sync_dns',))
 
     def test_unserved_primary(self):
-        """3.5 step 1: a primary that does not serve its term within the bound is not handed
+        """Decision row 151: a primary that does not serve its term within the bound is not handed
         over: the case fails, or (unserved 'takeover') the pool is taken over without HOLD or
         FLIP and the old primary gets its standby syncup."""
         w, p = self.world()

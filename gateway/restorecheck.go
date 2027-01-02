@@ -224,9 +224,10 @@ type restoredNs struct {
 
 // nsParked is the effective-suspend rule of architecture.md, Namespace
 // suspend semantics, on the records of a pool, the rule of the parked list
-// the cn agent's GetCnStore answers (agent/cnagent nsParked): suspended iff
-// its flag says so or an auto_suspend transfer names it, unless an
-// auto_resume clone fills its volume. clones are the ones not latched: the
+// the cn agent's GetCnStore answers, its own
+// nsParked (agent/cnagent/hostside.go): suspended iff its flag says so or an
+// auto_suspend transfer names it, unless an auto_resume clone fills its
+// volume. clones are the ones not latched: the
 // worker sends a cntlr a latched clone too, flagged (dnv-worker.md CLD5), but
 // a deleting clone unparks nothing, the latch having cleared its
 // destination's suspended flags already. The rule takes every auto_resume
@@ -506,14 +507,13 @@ func (s *Server) judgeHeldCntlr(
 // each cause (architecture.md, Controller nodes,
 // CheckControllerNodeRestore): the set of sides differs; and two changes
 // that keep the set of sides: a primary role that differs, which the first
-// worker
-// hands out with no demotion first; and a namespace the restored state has
-// and serves that the agent holds parked, or does not hold, deleted since
-// the backup as at the end of a move to a pool of another etcd, so that
-// hosts can reach two serving copies of its volume. A held summary from an
-// agent without ns_id_list, which lists no namespace, reads every restored
-// namespace as deleted: cautious. One text per cause, the migrations and
-// the namespaces of a cause named in it, each cut to the row text cap
+// worker hands out with no demotion first; and a namespace the restored
+// state has and serves that the agent holds parked, or does not hold,
+// deleted since the backup as at the end of a move to a pool of another
+// etcd, so that hosts can reach two serving copies of its volume. A held
+// summary from an agent without ns_id_list, which lists no namespace, reads
+// every restored namespace as deleted: cautious. One text per cause, the
+// namespaces of a cause named in it, each cut to the row text cap
 // (common.CutRowText), so the reply stays within its bound (model's limits
 // test).
 func breakReasons(

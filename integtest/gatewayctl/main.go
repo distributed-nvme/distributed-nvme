@@ -165,9 +165,9 @@ func (o *overrideList) Set(s string) error {
 }
 
 // optUint32 is a uint32 flag whose presence reaches the request: ptr stays nil
-// unless the flag was given, so a given 0 is a real value. The two append
-// drivers send a page's position through it only when the suite names one
-// (architecture.md, Clones and Migrations).
+// unless the flag was given, so a given 0 is a real value. The append
+// driver, append-clone-bm, sends a page's position through it only when the
+// suite names one (architecture.md, Clones).
 type optUint32 struct{ ptr *uint32 }
 
 func (o *optUint32) String() string {
@@ -455,7 +455,7 @@ func codeName(code codes.Code) string {
 // construction as the command line, with the flags fed from a JSON object
 // instead of argv.
 // The result is normally the reply message; a subcommand whose reply needs
-// reshaping for the script — the two bitmap reads, which print hex rather
+// reshaping for the script — the bitmap read, which prints hex rather
 // than protojson's base64 — returns a plain map instead (resultToAny).
 type job func(
 	ctx context.Context,

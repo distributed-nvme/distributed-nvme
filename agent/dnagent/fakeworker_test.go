@@ -12,8 +12,8 @@ import (
 	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
-// A fake worker drives the agent over gRPC as the sp worker does: whole
-// requests, the sides of a disk node sent in parallel, check rounds.
+// A fake worker drives the agent over gRPC as the dn and sp workers do:
+// whole requests, the sides of a disk node sent in parallel, check rounds.
 
 // fullPools are the three pools, four sides each.
 var fullPools = []uint64{0x51, 0x52, 0x53}

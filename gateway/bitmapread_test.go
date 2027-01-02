@@ -18,14 +18,14 @@ import (
 
 // bmReadEnv is a volEnv whose primary cntlr runs on a fake agent, so the
 // read's agent calls are observable, with the volume "src", td 900, of
-// clusters per slice of the fixture's one slice: its size over the pool's
-// store cluster.
+// blocks clusters per slice of the fixture's one slice: its size over the
+// pool's store cluster.
 func bmReadEnv(t *testing.T, blocks uint64) (*volEnv, *fakeAgent) {
 	return bmReadEnvSlices(t, blocks, 1)
 }
 
 // bmReadEnvSlices is bmReadEnv over a pool of slices slices: the volume's
-// size is clusters per slice times that many.
+// size is blocks clusters per slice times that many.
 func bmReadEnvSlices(
 	t *testing.T,
 	blocks uint64,

@@ -187,7 +187,7 @@ up_h1_optimized() { # <nqn> <uuid> <traddr>
 # host0 connects through the cdc, host1 through its discovery service at
 # the cdc, or by hand through each cntlr's listener. The namespace's NGUID
 # is its uuid's 16 bytes: an SPDK host gives a namespace's bdev the NGUID
-# as its uuid where it has one (nvme_disk_create, SPDK's
+# as its uuid where it has one (nbdev_create, SPDK's
 # module/bdev/nvme/bdev_nvme.c), and the gateway would mint a random one,
 # so host1 finds its bdev by the uuid only so.
 up_pool_export() { # <sp> <td> <uuid> <h>

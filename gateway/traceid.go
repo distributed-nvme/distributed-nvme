@@ -18,8 +18,8 @@ import (
 //
 // The mint lives here, gateway-local, and not in common/interceptor.go
 // because the shared interceptors never mint (grpc.md T4).
-// Run installs it FIRST in both chains (server.go
-// serverOptions), so it is upstream of the shared chain and the shared
+// Run installs it FIRST in both chains, through serverOptions
+// (gateway/server.go), so it is upstream of the shared chain and the shared
 // chain's own request/reply records carry the id.
 
 // ensureTraceIdCtx returns ctx whose INCOMING metadata carries a trace_id,

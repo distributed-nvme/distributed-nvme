@@ -66,7 +66,7 @@ type plantedEntry struct {
 	msg   *pb.CdcEntry
 }
 
-// key is the entry's etcd key in the test's cluster (MD2).
+// key is the entry's etcd key in the test's cluster (dnv-worker.md MD2).
 func (e *plantEnv) key(p plantedEntry) string {
 	return model.CdcEntryKey(e.cid, p.shard, p.spId, p.ssId)
 }

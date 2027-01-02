@@ -98,10 +98,10 @@ not have; a block of the CSI tutorial with no marker, since in the CSI part
 a block runs only when its marker lets it; and a tutorial that no longer
 names an identity by which the cleanup finds what the tutorials leave on
 the lane (Topology): the all-in-one tutorial's host NQN and subsystem, the
-CSI driver's subsystem prefix, the cdc's address and the folders of the two
-`dnv_tgt` sockets. Reason: the cleanup acts on those identities alone, so a
-tutorial that moved one away would leave what the cleanup can no longer
-find.
+CSI driver's subsystem prefix, the cdc's address, the folders of the two
+`dnv_tgt` sockets and the path of k3s's uninstall script. Reason: the
+cleanup acts on those identities alone, so a tutorial that moved one away
+would leave what the cleanup can no longer find.
 
 ## Topology
 

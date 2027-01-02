@@ -146,8 +146,9 @@ var readsByName = map[string]bool{
 // framework_get_config, nvmf_subsystem_get_controllers,
 // bdev_lvol_get_lvstores, dnv_tgt_get_info, dnv_mirror_get, ...), and the
 // three reads named otherwise, dnv_tgt_probe_bdev, dnv_mirror_read_superblock
-// and dnvtest_read_raw. A read's record is at Debug, a mutating call's at
-// Info (log.md R6), and a fake's list of mutations is every method IsRead
+// and dnvtest_read_raw. A read's record is at Debug unless it failed other
+// than not found, a mutating call's at Info (callLevel; log.md R6), and a
+// fake's list of mutations is every method IsRead
 // refuses, but a dnv_mirror_start with dry_run, which decides only.
 func IsRead(method string) bool {
 	if readsByName[method] {

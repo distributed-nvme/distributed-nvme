@@ -155,7 +155,7 @@ func TestCtaStoreLoadBeforeCreate(t *testing.T) {
 }
 
 // A slice never created whose metadata legs carry what a deleted pool left
-// on reused extents (another array's superblock, and a data region with the
+// on reused extents (another array's superblock, and a data area with the
 // image of a store whose name the node has loaded): the metadata mirror is
 // created with wipe, and its create zeroes the start of its data area, so
 // the first load of the concat answers "no valid store" and the store is

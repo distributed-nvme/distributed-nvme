@@ -29,20 +29,21 @@ import (
 
 // SH27 "Background tasks and process exit": the role server tracks its background
 // goroutines in a WaitGroup and `agent.Serve` waits for them before returning,
-// so **no orphan child of one ever outlives the agent**. `reconcile` may
-// already have started those goroutines, so the guarantee has to hold on the
-// *early* return paths too — a `net.Listen` failure (a stale unix socket, a
-// duplicate instance, an interface that is not up yet at boot) and a
-// `reconcile` failure both return after they are already running.
+// so **no orphan child of one ever outlives the agent**. The cancel-then-join
+// pair is deferred, so the guarantee holds on the *early* return paths too —
+// a `net.Listen` failure (a stale unix socket, a duplicate instance, an
+// interface that is not up yet at boot) and a `reconcile` failure — though
+// the agents have armed nothing yet on either (SH27): the test arms a
+// goroutine before each, so a Serve that skipped the join there would fail.
 // Cancelling `runCtx` alone does not kill a child: the
 // `exec.CommandContext` watchdog that turns cancellation into SIGTERM/SIGKILL
 // (osclient.md, RunCommand) lives in *this* process and dies with it, so the
 // child would be reparented to init.
 //
 // The fake background goroutine below is the shape that matters: rooted at the
-// ctx handed to `reconcile`, reaped only by cancellation. So a Serve that skips
-// the join fails on the closed-channel check, and a Serve that joins *before*
-// cancelling deadlocks and fails on the deadline.
+// ctx Serve hands to prepare and to `reconcile`, reaped only by cancellation.
+// So a Serve that skips the join fails on the closed-channel check, and a
+// Serve that joins *before* cancelling deadlocks and fails on the deadline.
 func TestServeJoinsBackgroundOnEveryReturnPath(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -50,11 +51,11 @@ func TestServeJoinsBackgroundOnEveryReturnPath(t *testing.T) {
 		reconcileErr error
 	}{
 		// An unusable listen address: net.Listen fails after prepare has
-		// handed the role server its ctx, on which background work may
-		// already hang.
+		// handed the role server its ctx, on which the test's prepare has
+		// armed a goroutine.
 		{"listener failure", "127.0.0.1:999999", nil},
-		// reconcile itself fails after starting some of them: a converge
-		// arms a goroutine before the loop's later error.
+		// reconcile itself fails after arming one more; the agents'
+		// reconcile fails only at its listing, before any (SH3).
 		{"reconcile failure", "127.0.0.1:0", errors.New("reconcile failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -753,7 +754,7 @@ func TestStoreListRefusesAPlainFilePrefix(t *testing.T) {
 
 // TestStoreCallsCarryTheSoftTimeout: every call the store makes — SH6's
 // listing, SH7's `rm` and SH4's proto read and write — reaches the OsClient
-// on a ctx carrying the soft timeout (architecture.md, Common validation).
+// on a ctx carrying the soft timeout (SH15).
 // The caller owns that deadline and the LimitedOsClient adds none
 // (osclient.md, RunCommand), so without the wrap a listing waiting for an
 // OsClient slot would hold the startup reconcile, node lock and all, until

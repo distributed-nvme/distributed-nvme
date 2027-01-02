@@ -519,9 +519,10 @@ else:
 	return 0
 }
 
-# plant <image file> <offset bytes> <pattern file>: the pattern written into
-# a fresh image file at <offset>, before its agent starts (setup step 11's
-# planted pattern); the file is made sparse at <size> first when absent.
+# plant <image file> <size bytes> <offset bytes> <pattern file>: the pattern
+# written into a fresh image file at <offset>, before its agent starts (setup
+# step 11's planted pattern); the file is made sparse at <size> first when
+# absent.
 plant() { # <image file> <size bytes> <offset bytes> <pattern file>
 	[ -e "$1" ] || truncate -s "$2" "$1" || return 1
 	dd if="$4" of="$1" bs=4096 seek=$(($3 / 4096)) conv=notrunc,fsync \
@@ -955,10 +956,10 @@ DBUS_EOF
 	return 0
 }
 
-# stas_start is non-zero on any failure, like the agents' dn_up and cn_up, so
-# the driver can die with a message. It refuses while the lane's own units
-# run or start (preflight should have stopped the run before it) and while a
-# daemon of host0's runs already.
+# stas_start is non-zero on any failure, so the driver can die with a
+# message. It refuses while the lane's own units run or start (preflight
+# should have stopped the run before it) and while a daemon of host0's runs
+# already.
 stas_start() { # <cdc traddr> <cdc trsvcid>
 	local f stafd stacd bus
 	if ! { stafd=$(command -v stafd) && stacd=$(command -v stacd); }; then
@@ -1071,19 +1072,20 @@ stas_journal() {
 
 # --- the write loop and the kernel-log witness --------------------------------
 #
-# The loop is the second host process this suite leaves running detached, and
-# like host_sha_probe's reader it reports through files, because its writes
+# The loop is one of the host processes this suite leaves running detached
+# (E2E7), and like the others it reports through files, because its writes
 # are MEANT to block: through the stall between the old primary's path going
 # and the new primary's namespace turning optimized, a write is queued in the
-# kernel, not failed. The react case's migrating-leg step (react_migr_cut)
-# runs it too, one loop at a time on host0, where a write waits on md until
-# the primary cuts the leg's path. Each write is ONE 4 KiB dd with
-# conv=fsync and no direct flag (rule 1), copied from slot <i mod slots> of a
-# pattern file to the same slot of the device, whose range the case filled
-# with that pattern before the start, so the range digests to the pattern at
-# the end — a write that landed zeros or in the wrong place shows there. Each
-# finished write appends one line, `ok <i> <slot> <t0> <t1>` or `fail …
-# rc=<status>`, its times bash's EPOCHREALTIME in microseconds.
+# kernel, not failed. The ops case's hold and the react case's group cuts run
+# it too, and so does react's migrating-leg step (react_migr_cut), where a
+# write waits in the primary's mirror until the mirror fails the silent leg;
+# one loop at a time on host0. Each write is ONE 4 KiB dd with conv=fsync and
+# no direct flag (rule 1), copied from slot <i mod slots> of a pattern file to
+# the same slot of the device, whose range the case filled with that pattern
+# before the start, so the range digests to the pattern at the end — a write
+# that landed zeros or in the wrong place shows there. Each finished write
+# appends one line, `ok <i> <slot> <t0> <t1>` or `fail … rc=<status>`, its
+# times bash's EPOCHREALTIME in microseconds.
 #
 # THREE GUARDS keep it from writing anywhere else. First, it writes only to
 # the kernel name the by-id link resolved to at its start. Its dd never
@@ -1094,10 +1096,10 @@ stas_journal() {
 # skips a head reborn under that name for another namespace. The check and
 # dd's open are two steps, so a head reborn in the instant between them could
 # still take one write; a head goes only when host0 loses its last path to
-# the namespace, which this case never expects. Second, it stops when its stop
-# file appears or its directory goes, which host_cleanup's `rm -rf $WORK`
-# does. Third, it stops by itself after <secs>, so a failed run left in place
-# does not write for ever.
+# the namespace, which no case that runs it expects. Second, it stops when
+# its stop file appears or its directory goes, which a new wloop_start
+# removes. Third, it stops by itself after <secs>, so a failed run left in
+# place does not write for ever.
 WLOOP_DIR="$WORK/wloop"
 
 wloop_start() { # <uuid> <pattern file> <slots> <secs>
@@ -1138,9 +1140,9 @@ wloop_start() { # <uuid> <pattern file> <slots> <secs>
 	return 0
 }
 
-# wloop_run is the loop itself, started DETACHED by wloop_start: its own
-# argument list carries $WLOOP_DIR, which is what qualifies wloop_stop's
-# fallback sweep.
+# wloop_run is the loop itself, started DETACHED by wloop_start under the
+# launcher's name wloop, the mark by which wloop_stop's fallback sweep
+# (kill_named) finds it.
 wloop_run() { # <dir> <node> <uuid> <pattern file> <slots> <secs>
 	local dir=$1 node=$2 uuid=$3 src=$4 slots=$5 secs=$6
 	local name=${2##*/} i=0 slot t0 t1 rc cur end
@@ -1213,8 +1215,9 @@ wloop_stat() {
 # wloop_stop asks the loop to stop and waits for it, and kills it when the
 # wait runs out: a write queued in the kernel holds the loop until the device
 # serves IO again, and the dd itself may then stay behind in D state (E2E7)
-# whatever is done to the loop. The fallback sweep reaches a loop whose pid
-# file is gone; its pattern is bracketed and qualified by $WLOOP_DIR (rule 3).
+# whatever is done to the loop. The fallback sweep (kill_named) reaches a
+# loop whose pid file is gone, by the suite's mark, never by a pattern
+# (rule 3).
 wloop_stop() { # [secs]
 	local secs=${1:-30} pid="" i
 	if [ ! -d "$WLOOP_DIR" ]; then
@@ -1251,19 +1254,19 @@ wloop_stop() { # [secs]
 	return 0
 }
 
-# --- the cutoff case's fence writer, on host1 ---------------------------------
+# --- a fence writer of fio on host0, which no case starts ---------------------
 #
-# fio writes one thin device in order through the one primary host1 is
-# connected to: one 4 KiB write in flight, each opened O_DIRECT and O_SYNC,
-# so a write returns only once it is durable — one operation, with no
-# separate flush whose failure would leave a written block in doubt — at a
-# fixed rate, with fio's own verify (crc32c over each block, stamped with its
-# offset) and its verify state saved when the job stops, at a write error
-# too. fwrite_verify then reads back, through another primary, every block
-# that saved state says completed, the first failed write's own block as
-# zeros or that write's own bytes, and the rest of the range after it as
-# zeros. Everything lives in $FWRITE_DIR, which
-# host_cleanup's fwrite_stop removes.
+# fio writes one thin device in order: one 4 KiB write in flight, each opened
+# O_DIRECT and O_SYNC, so a write returns only once it is durable — one
+# operation, with no separate flush whose failure would leave a written block
+# in doubt — at a fixed rate, with fio's own verify (crc32c over each block,
+# stamped with its offset) and its verify state saved when the job stops, at
+# a write error too. fwrite_verify then reads back every block that saved
+# state says completed, the first failed write's own block as zeros or that
+# write's own bytes, and the rest of the range after it as zeros. Everything
+# lives in $FWRITE_DIR, which host_cleanup's fwrite_stop removes. The cutoff
+# case's fence writer is host1's dnvtest_io, so no verb here but fwrite_stop
+# is called.
 FWRITE_DIR="$WORK/fwrite"
 
 # fwrite_start starts fio DETACHED (fwrite_run) on the device of <uuid> and
@@ -1333,7 +1336,7 @@ fwrite_stat() {
 	return 0
 }
 
-# fwrite_verify reads back, through whatever path host1 now holds, every
+# fwrite_verify reads back, through whatever path host0 now holds, every
 # write the writer saw succeed — the bytes before <failed offset> — with
 # fio's verify (verify_only, and the saved state, verify_state_load); reads
 # the failed write's own 4 KiB block, which may hold zeros or, as a write an
@@ -1404,8 +1407,8 @@ fwrite_verify() { # <uuid> <range bytes> <failed offset>
 # fwrite_verify_range reads back, with fio's verify and the writer's saved
 # state, the first <bytes> of a range the writer wrote whole, as fwrite_verify
 # reads the part before a failed write: `verify_rc=<n> verified_bytes=<n>`,
-# then the tail of the verify's errors. The upgrade case's writer ends at the
-# end of its range with no failed write.
+# then the tail of the verify's errors. No case calls it: the upgrade case's
+# writer is host1's verified load.
 fwrite_verify_range() { # <uuid> <bytes>
 	local node vrc=0 bytes
 	node=$(readlink -f "/dev/disk/by-id/nvme-uuid.$1" 2>/dev/null) || node=""
@@ -1448,7 +1451,7 @@ fwrite_stop() {
 	return 0
 }
 
-# --- the copy case's stamps, written on host0, read back on both hosts -------
+# --- fio stamps on host0, which no case writes ------------------------------
 #
 # A stamp is data fio writes with its own verify headers: crc32c over every
 # 4 KiB, each 4 KiB stamped with its own offset, so a later read through any
@@ -1462,7 +1465,8 @@ fwrite_stop() {
 # offset, so it checks only a stamp written from the device's start, as the
 # verify header of each block carries its offset. Both run in $STAMP_DIR,
 # which each verb removes when fio is done and host_cleanup's stamp_stop
-# removes too.
+# removes too. The copy case's stamps are host1's (ca_h1_stamp, ops.sh), so
+# no verb here but stamp_stop is called.
 STAMP_DIR="$WORK/stamp"
 
 # stamp_fio <write|verify> <node> <size bytes> <bs bytes> [offset bytes]
@@ -1769,8 +1773,9 @@ swrite_stop() {
 	return 0
 }
 
-# swrite_halt asks the runner to start no more passes and returns at once,
-# a failed run's exit's stop: `swrite=halted|absent`.
+# swrite_halt asks the runner to start no more passes and returns at once:
+# `swrite=halted|absent`. No part calls it (host_cleanup's swrite_kill ends
+# the writer).
 swrite_halt() {
 	if [ -d "$SWRITE_DIR" ]; then
 		touch "$SWRITE_DIR/stop"
@@ -1854,14 +1859,14 @@ swrite_kill() {
 # <errno>", after which the job stops, as fio's would. fsync_judge then reads
 # each logged block back and tells which writes' fsyncs had completed before
 # the fault, which write or fsync was in flight then, and which came after:
-# for the react case's reset by the span the reset lies in, which
-# fsync_watch_run times on this host, and for the group cut from the log
+# for the react case's kill of the primary's node and the cutoff case's cut
+# from the disk nodes by the span the fault lies in, which the driver reads
+# on the lane's clock, this host's, and for the group cut from the log
 # alone, by the stall the cut made. Everything lives in $FSYNC_DIR, which
 # host_cleanup's fsync_kill removes.
 FSYNC_DIR="$WORK/fsync"
-# How long the watch of the reset guest runs at most, and how many of its
-# tries in a row must go unanswered to end it: it is started right before
-# the reset is sent (fsync_watch_run).
+# How long fsync_watch_run's watch runs at most, and how many of its tries in
+# a row must go unanswered to end it (no case starts the watch).
 FSYNC_WATCH_SECS=60
 FSYNC_WATCH_MISSES=4
 
@@ -1973,13 +1978,13 @@ fsync_progress() {
 	return 0
 }
 
-# fsync_watch_start <ip> starts the watch of the guest the react case resets,
-# DETACHED (fsync_watch_run), and answers once one of its tries was
-# answered: `watch=started pid=<pid>`. It goes after fsync_start, whose
-# fsync_kill would end it, and right before the reset is sent. The reset's
-# own verb (power_reset in the node helper) returns a second before the
-# reset, so the suite cannot time the reset by its return; the watch times
-# it on this host, on the clock of the writer's log.
+# fsync_watch_start <ip> starts a watch of <ip>'s ssh port, DETACHED
+# (fsync_watch_run), and answers once one of its tries was answered:
+# `watch=started pid=<pid>`. It goes after fsync_start, whose fsync_kill
+# would end it. No case starts it: the react case's kill of the primary's
+# node kills the role's processes, which leaves the lane's ssh port
+# answering, and its span is the lane clock read before the kill and the
+# kill's own instant (react_power_loss).
 fsync_watch_start() { # <ip>
 	local pid i
 	if [ ! -d "$FSYNC_DIR" ]; then
@@ -2005,13 +2010,12 @@ fsync_watch_start() { # <ip>
 # fsync_watch_run is the watch itself: a TCP connect to <ip>'s ssh port every
 # 50 ms, each bounded by 0.3 s, logged in watch.log as "<start> <end> ok|no"
 # on this host's clock, until <misses> tries in a row are not answered or
-# <secs> have passed. A live guest on the lab's own network answers a
-# connect at once, so the reset lies after the start of the last try
-# answered and before the end of the try that ends the watch
-# (fsync_watch_span). Several unanswered tries in a row end it, so that a
-# lost try or two do not end it, or the span, while the guest still runs;
-# the span stays far shorter than the failover, which no write the judge
-# asserts can outrun.
+# <secs> have passed. A live machine answers a connect at once, so the loss
+# of the machine <ip> names lies after the start of the last try answered
+# and before the end of the try that ends the watch (fsync_watch_span).
+# Several unanswered tries in a row end it, so that a lost try or two do not
+# end it, or the span, while the machine still runs; the span stays far
+# shorter than the failover, which no write the judge asserts can outrun.
 fsync_watch_run() { # <dir> <ip> <secs> <misses>
 	python3 - fsyncwatch "$@" >"$1/watch.log" 2>>"$1/watch.err" <<'PYEOF'
 import socket, sys, time
@@ -2035,11 +2039,12 @@ PYEOF
 }
 
 # fsync_watch_span <secs> waits up to <secs> for the watch to end and answers
-# the span the reset lies in, on this host's clock: `span=seen lo=<the start
-# of the last try answered before the unanswered ones that ended the watch>
-# hi=<the end of the last of them> tries=<n>`, or `span=unseen reason=<why>
-# tries=<n>` when the watch did not end on FSYNC_WATCH_MISSES unanswered
-# tries in a row or had none answered before them.
+# the span the machine's loss lies in, on this host's clock (no part calls
+# it): `span=seen lo=<the start of the last try answered before the
+# unanswered ones that ended the watch> hi=<the end of the last of them>
+# tries=<n>`, or `span=unseen reason=<why> tries=<n>` when the watch did not
+# end on FSYNC_WATCH_MISSES unanswered tries in a row or had none answered
+# before them.
 fsync_watch_span() { # <secs>
 	local i
 	for ((i = 0; i < $1 * 10; i++)); do
@@ -2070,7 +2075,7 @@ PYEOF
 }
 
 # fsync_judge <uuid> <stall ms> [<span lo> <span hi>] reads every block the
-# writer logged back and judges it against the log. Given the span the reset
+# writer logged back and judges it against the log. Given the span the fault
 # lies in, as seconds on this host's clock, each write and its fsync is
 # judged by it alone: one that ended before it came before, one that began
 # after it came after, and one that overlaps it was in flight, as an fsync in
@@ -2078,7 +2083,7 @@ PYEOF
 # completed or may have, and as a write in flight otherwise. A job met the
 # fault when its first operation that did not end before the span was in
 # flight in it, failed, or waited over <stall ms>, as a job between two
-# writes at the reset waits out the failover in its next one; a job whose
+# writes at the fault waits out the failover in its next one; a job whose
 # write or fsync failed before the span did not meet it. With no span,
 # in each job the first operation that waited
 # over <stall ms> is the fault's stall: a write that waited is the write in
@@ -2327,7 +2332,7 @@ kmsg_mark() { # <tag>
 
 # kmsg_errors is the second witness of the cutoff case's "no failed write",
 # because dd's own status alone proves less than it seems (the ops case's
-# READONLY rung says why), and the only one of the copy and react cases' "no
+# READONLY rung says why), and the only one of the react and legs3 cases' "no
 # IO error while a leg is repaired": the count of kernel lines after the last <tag> that
 # report a failed IO — the block layer's `<kind> error, dev …`, a buffered
 # write's `Buffer I/O error … lost async page write`, and multipath's `no
@@ -2565,18 +2570,19 @@ connect() { # <traddr> <trsvcid> <subnqn> <hostnqn> <hostid> [extra…]
 	return 0
 }
 
-# host_cleanup is a holder-first sweep of its own. The write loop (the cutoff
-# case's, or the react case's migrating-leg step's), the cutoff case's fence
-# writer, a fio stamp, the stamped writer, the writer to new blocks and the
-# many-pools case's writers and path sampler go first, so nothing writes into
-# a device while the sweep takes its paths away, and the ops case's file
-# system is unmounted, so no mount holds a device whose paths go; then the
-# case's nvme-stas, so no stacd reconnects what `wipe` drops and no stafd
-# re-creates the discovery controller, and the autoconnect rule override it
-# wrote put back as its record has it; then the connections, and the
-# autoconnector's masks put back. The role's folder stays: its launcher runs
-# there until the run's end, whose release removes the run folder. A run that
-# never reached those steps finds none of them and moves on.
+# host_cleanup is a holder-first sweep of its own. The write loop, the fence
+# writer of fio, a fio stamp, the stamped writer and the writer to new blocks
+# go first, so none of them writes into a device while the sweep takes its
+# paths away (the many-pools case's writers and path sampler, which the
+# role's launcher started as processes of their own, are not stopped here),
+# and the ops case's file system is unmounted, so no mount holds a device
+# whose paths go; then the case's nvme-stas, so no stacd reconnects what
+# `wipe` drops and no stafd re-creates the discovery controller, and the
+# autoconnect rule override it wrote put back as its record has it; then the
+# connections, and the autoconnector's masks put back. The role's folder
+# stays: its launcher runs there until the role's reset between cases
+# (role_reset) or the run's end, whose release removes the run folder. A run
+# that never reached those steps finds none of them and moves on.
 #
 # An nvme-stas daemon that does not stop, or an override that cannot be put
 # back, ends the sweep non-zero WITHOUT its sentinel and with a line saying
@@ -2666,10 +2672,10 @@ diag() {
 			"$(cat "$n/uuid" 2>/dev/null)" \
 			"$(cat "$n/ana_state" 2>/dev/null)"
 	done
-	# BOTH units, because the run now depends on both: preflight_host and
-	# setup_infra assert the `mask` verb's answer, and that verb fails on
-	# either one being unmasked. Dumping only the service would show the unit
-	# that is fine and say nothing about the one that failed.
+	# BOTH units, because the run depends on both: setup_infra asserts the
+	# `mask` verb's answer, and that verb fails on either one being unmasked.
+	# Dumping only the service would show the unit that is fine and say
+	# nothing about the one that failed.
 	echo "--- nvmf-connect mask ---"
 	systemctl is-enabled nvmf-connect@.service 2>&1 || true
 	systemctl is-enabled nvmf-connect.target 2>&1 || true
@@ -2677,9 +2683,8 @@ diag() {
 	stas_state
 	# The cutoff case's own nvme-stas on this host: its processes, whether
 	# the autoconnect rule override's record is still there (the case did not
-	# get to put it back), its settings and its logs; then the write loop's
-	# summary and logs, the cutoff case's loop or the react case's
-	# migrating-leg step's.
+	# get to put it back), its settings and its logs; then the summary and
+	# logs of the case's last write loop.
 	stas_procs
 	echo "--- stas record kept: $([ -d "$STAS_STATE" ] && echo yes || echo no) ---"
 	stas_journal
@@ -2807,10 +2812,11 @@ preflight_driver() {
 }
 
 # build_lane_programs builds every Go program the lane runs, static, before
-# the lane is taken (no build while the lane is held): the test
-# build of the agent (dnvtest tag: its fault hooks) and the product one, the
-# gateway, the worker, the cdc and dnvctl; and adds the pinned etcd and
-# etcdctl and the planted pattern. lanesuite.sh copies them to LS_BIN.
+# the lane is taken (no build while the lane is held): the test build of the
+# agent (dnvtest tag: it runs on the test build of dnv_tgt too,
+# TakesTestBuild) and the product one, the gateway, the worker, the cdc and
+# dnvctl; and adds the pinned etcd and etcdctl and the planted pattern.
+# lanesuite.sh copies them to LS_BIN.
 build_lane_programs() {
 	STAGE="preflight (programs)"
 	ls_build_go dnv-agent-test ./cmd/dnv-agent dnvtest || die "dnv-agent-test does not build"
@@ -2857,8 +2863,9 @@ ETCD_NAME=dnv-e2e-it
 # start_etcd. --max-txn-ops and --max-request-bytes are deployment
 # requirements of every etcd serving dnv (read_constants). etcd binds cp0's
 # address: every client of it runs on the lane. The cutoff case's outage
-# stage calls it once more on the same data directory: a member already
-# initialized there ignores the --initial-* flags.
+# stage starts it once more on the same data directory, by its last request
+# (ls_restart): a member already initialized there ignores the --initial-*
+# flags.
 start_etcd() {
 	[ -n "$ETCD_MAX_TXN_OPS" ] ||
 		die "start_etcd before read_constants: --max-txn-ops would be empty"
@@ -2953,9 +2960,11 @@ stop_cp_daemons() {
 
 # node_builds selects the builds the nodes of case <case> start with: the
 # product dnv_tgt and the product dnv-agent for the smoke case (the suite's
-# run on the product builds: smoke needs no test hook), the
-# test builds for every other case, whose faults use the test build's error
-# and delay bdevs, its dnvtest RPCs and the agent's test hooks.
+# run on the product builds, where setup step 11 skips its raw read of the
+# sides), the test builds for every other case, for that read's
+# dnvtest_read_raw (the product agent refuses a test-build dnv_tgt:
+# BuildRefusal (agent/dataplane.go)). No case uses a fault bdev on a node or
+# an agent's test hook.
 node_builds() { # <case name>
 	case "$1" in
 	smoke)
@@ -3132,7 +3141,7 @@ run_has_case() { # <case>
 # the tools host0's own nvme-stas needs (stas_check), and neither of the
 # lane's own units running or starting (E2E10), as the case runs host0's
 # daemons itself: units that run are stopped for the run (stas_units_hold)
-# and started again by the exit's host_cleanup.
+# and started again at the run's exit (stas_units_restore).
 preflight_stas() {
 	local out missing
 	out=$(helper_host 0 stas_check) || die "host0: the stas_check verb failed"
@@ -3517,8 +3526,8 @@ diagnostics() {
 # ---------------------------------------------------------------------------
 #
 # Step 1 — the lane taken, what an earlier run of the suite left swept, and
-# the lane's preflight — is main's (preflight_lane, preflight_guests).
-# Everything from step 2 on is here, in two phases:
+# the lane's preflight — is main's (preflight_lane, preflight_guests), but
+# for its stage 01 in setup_infra. The rest is here, in two phases:
 #
 #   setup_infra   steps 1-3. The PROCESSES: host0's autoconnector masked, the
 #                 four control-plane daemons, each controller node's dnv_tgt
@@ -3799,7 +3808,8 @@ setup_register_nodes() {
 	# E2E4: every agent of disk node machine v registers --location dn<v>, so
 	# that a group's legs land on different machines (a scan returns at most
 	# one candidate per location). The four --tr-* values are the agent's
-	# own listener: the cntlrs dial DnConf.nvme_tr_conf.
+	# own listener (DnConf.nvme_tr_conf), where the primary attaches its leg
+	# controllers.
 	for v in "${!DN[@]}"; do
 		for ((k = 0; k < DNS_PER_VM; k++)); do
 			addr=$(dn_addr "$v" "$k")
@@ -3827,8 +3837,8 @@ setup_register_nodes() {
 	log "  $CN_CNT controller nodes registered"
 
 	# Readiness from the typed rows: each disk node's disk, listener, local
-	# store and store (formatted: dnv-{c}-{dn} on its image file, the extent
-	# as its cluster), and its dnv_tgt read; each controller node's listener
+	# store and store (made: dnv-{c}-{dn} on its image file, the extent as
+	# its cluster), and its dnv_tgt read; each controller node's listener
 	# and local store and its dnv_tgt read.
 	for v in "${!DN[@]}"; do
 		for ((k = 0; k < DNS_PER_VM; k++)); do
@@ -4118,9 +4128,9 @@ sp_fill_rate_want() {
 # ---------------------------------------------------------------------------
 
 # setup_assert_standby holds a standby's reply to doc/llm/cnagent.md, The
-# standby, the release and the deposed primary: a CntlrInfo, no stack left by its sweep, and no
-# leg, mirror, concat, store or volume of the pool — its gates have no base
-# and it connects legs only at takeover.
+# standby, the release and the deposed primary: a CntlrInfo, no stack left by
+# its sweep, and no leg, mirror, concat, store or volume of the pool — its
+# gates have no base and it attaches legs only once it takes the role over.
 setup_assert_standby() { # <the standby's cntlr inspect reply>
 	local doc=$1
 	assert_field "$doc" '.cntlr_info | type' object \
@@ -4290,7 +4300,9 @@ setup_export_ns() {
 	esac
 
 	# Both hosts are allowed: host0 consumes the pool's namespace, host1 (the
-	# SPDK host process) the cases' transfer and fence namespaces.
+	# SPDK host process) the namespaces the cases add here for its loads and
+	# writes (the transfer and the cutoff case's fence have subsystems of
+	# their own).
 	ctl_ok ss set-hosts --nqn "$SS0" --hosts "${HOST_NQN[0]},${HOST_NQN[1]}"
 
 	ctl_ok ns create --nqn "$SS0" --idx 1 --td "$TD0" --uuid "$UUID1"
@@ -5175,8 +5187,9 @@ status_pool_faults() {
 		  + ": \(.kind) \(.object) \(.reason // ""): \(.text // "")"'
 }
 
-# status_mirror_fault <MirrorInfo json> <legs> prints why one group's mirror
-# is not whole and clean on the primary, or nothing for one that is.
+# status_mirror_fault <MirrorInfo json> <legs> <term> prints why one group's
+# mirror is not whole and clean on the primary at the pool's term <term>, or
+# nothing for one that is.
 status_mirror_fault() { # <mirror info json> <legs> <term>
 	printf '%s' "$1" | "$JQ" -r --argjson legs "$2" --arg term "$3" '
 		if . == null then "the primary reports no typed status of its mirror"
@@ -5197,8 +5210,9 @@ status_mirror_fault() { # <mirror info json> <legs> <term>
 # pool filter must name a saved REPORT, SPACE, ROW, GROUP and MORE row of the
 # pool, allow one STATUS_ALLOW names, and pass a row of another pool and a
 # HEALTH row; the mirror filter must name a filling, a resyncing, a stopped,
-# a leaseless, a short and an unhealthy mirror and pass a whole one. A
-# filter that stopped matching would otherwise pass every case.
+# a leaseless, a short, an unhealthy and a stale mirror (another term) and
+# pass a whole one. A filter that stopped matching would otherwise pass every
+# case.
 STATUS_SAMPLE='{"cluster_name":"e2e","row_list":[{"sp_name":"sp0","kind":"STATUS_KIND_REPORT","object":"pool sp0","status":"RES_STATUS_UNKNOWN","text":"the primary sends no report"},{"sp_name":"sp0","kind":"STATUS_KIND_SPACE","object":"slice 3 store","status":"RES_STATUS_OK","reason":"RES_REASON_NO_SPACE","text":"out of data clusters","slice_id":"3"},{"sp_name":"sp0","kind":"STATUS_KIND_ROW","object":"group 9 mirror","status":"RES_STATUS_ERROR","reason":"RES_REASON_LEASE_LOST","text":"the lease is not held","grp_id":"9"},{"sp_name":"sp0","kind":"STATUS_KIND_GROUP","object":"group 7 (slice 3)","text":"the mirror is not whole","slice_id":"3","grp_id":"7"},{"sp_name":"sp0","kind":"STATUS_KIND_MORE","object":"pool sp0","text":"4 more rows"},{"sp_name":"sp1","kind":"STATUS_KIND_ROW","object":"group 2 mirror","status":"RES_STATUS_ERROR","grp_id":"2"},{"sp_name":"sp0","kind":"STATUS_KIND_HEALTH","object":"cntlr 4","text":"err_epoch set"}],"sp_cnt":2}'
 STATUS_SAMPLE_MIRROR='{"state":"MIRROR_STATE_RUNNING","term":"5","lease":{"held":true,"serving":true},"resync":{"active":false},"slot_list":[{"slot":0,"leg_id":"11","state":"MIRROR_SLOT_STATE_HEALTHY"},{"slot":1,"leg_id":"12","state":"MIRROR_SLOT_STATE_HEALTHY"}]}'
 status_check_samples() {

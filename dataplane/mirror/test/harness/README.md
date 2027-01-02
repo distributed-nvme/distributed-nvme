@@ -42,10 +42,10 @@ that live elsewhere in a stage, and win over both layouts. The VM-side
 wrapper that `scripts/vm-run.sh` goes through sets them when it runs the
 harness from a stage.
 
-`<root>` is the repository folder (the one with the top-level `README.md`),
+`<root>` is the data plane's folder, `dataplane/` (the one with its own `README.md`),
 `<stage>` a stage directory on the VM.
 
-| Piece | Repository layout | Stage layout | Override |
+| Piece | Folder layout | Stage layout | Override |
 |---|---|---|---|
 | harness | `<root>/mirror/test/harness/` | `<stage>/dnv/mirror/test/harness/` | - |
 | dnv root | `<root>` | `<stage>/dnv` | - |

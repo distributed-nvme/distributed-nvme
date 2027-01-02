@@ -221,7 +221,7 @@ func scSparseSpConf(conf *pb.SpConf, zero func(conf *pb.SpConf)) *pb.SpConf {
 // refusal, not which gate produced it; that the first one runs before the
 // merged geometry is judged is TestCreateStoragePoolJudgesTheMergedConf's to
 // pin. CreateMigration is in the same position: the same predicate runs in
-// pickDns in its plan and in newDnLedger in its STM.
+// pickDns in its plan and in model.CreateMigration's STM.
 //
 // The four release cases come FIRST in the list, because scReplay runs the
 // cases in order against the repaired conf: an allocating case replayed
@@ -554,10 +554,11 @@ func TestStoredClusterConfRefusalNamesTheZeroedMember(t *testing.T) {
 // device of it, whose geometry CreateThinDevice judged.
 //
 // Two members are planted in turn. `stripe_conf.unit` is the fixture's, and
-// it is also the member that makes the gate's placement visible:
-// CreateThinDevice's own next check is `unit == 0`, so without the gate a
-// zero stripe would come back as the SP "has no slice" instead of as the
-// conf fault it is. `redund_mirror.region_size` is the member nobody named —
+// it is also the member that makes the gate's placement visible: the volume
+// unit is the slice count times the larger of the stripe unit and the store
+// cluster (spVolumeUnit), so without the gate a zero stripe would pass
+// CreateThinDevice's size rule instead of coming back as the conf fault it
+// is. `redund_mirror.region_size` is the member nobody named —
 // sptDefaultSpec's request names the leg count and nothing else, so the
 // stored region came from the constant alone (architecture.md, Common
 // validation; its write side is TestCreateStoragePoolResolvesTheMergedBdevConf)

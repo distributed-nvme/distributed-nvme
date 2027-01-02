@@ -68,8 +68,9 @@ T3. Propagation is transitive end to end by construction: dnvctl sets an id
     the stream's. The round itself runs no OS command and reads no file —
     it answers from the agent's latest observation of the object
     (`dnagent.md` SH25) — but the background read it starts runs under the
-    round's id (`dnagent.md` SH29), so that read's `os command` and file
-    records carry it; the round's messages and that read's records are at
+    round's id (`dnagent.md` SH29), so that read's `tgt rpc` records of its
+    calls to `dnv_tgt`, and its `os command` and file records, carry it;
+    the round's messages and that read's records are at
     Debug while they succeed (L1, `log.md` R9), so they show at
     `--log-level debug`. The reply's stamp carries the trace id of the
     converge or read that made the observation it answers from (`dnagent.md`

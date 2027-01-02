@@ -900,8 +900,9 @@ func RepairWaitReason(info *pb.CntlrInfo, rep *pb.Repair) string {
 // It takes a pool at any level that is not being deleted
 // (loadSpConfAnyLevel), since it only follows the primary's report and an
 // operator may need to finish a repair at a level where reactions stop. It
-// writes the Repair and bumps SpRev, since the cn agent acts on the stage.
-// It takes no expected revision: the worker converges on what etcd holds.
+// writes the Repair and bumps SpRev, every cntlr's request carrying the
+// record. It takes no expected revision: the worker converges on what etcd
+// holds.
 func SetRepairStage(
 	ctx context.Context,
 	cli *etcdutil.Client,

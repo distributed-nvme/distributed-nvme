@@ -135,9 +135,9 @@ type globals struct {
 }
 
 // bind registers the global flags on a subcommand's flag set, so they may
-// be given in any order after the subcommand name. The poller (wait-ready)
-// binds with withTimeout = false and spends --timeout on its own polling
-// budget instead.
+// be given in any order after the subcommand name. The pollers (wait-ready,
+// wait-export) bind with withTimeout = false and spend --timeout on their own
+// polling budget instead.
 func (g *globals) bind(fs *flag.FlagSet, withTimeout bool) {
 	fs.StringVar(&g.addr, "addr", "", "agent gRPC endpoint ip:port (required)")
 	g.cluster = 1
@@ -319,8 +319,9 @@ func sidePointerOf(sp, leg, side *hexUint) *pb.SidePointer {
 	}
 }
 
-// cmdGetDnSize doubles as the agent liveness probe: GetDnSize takes no lock,
-// so --wait retries it until the freshly started agent answers. The gRPC
+// cmdGetDnSize doubles as the agent liveness probe: GetDnSize takes no lock
+// on an aio disk (a pcie disk's read takes the node read lock), so --wait
+// retries it until the freshly started agent answers. The gRPC
 // listener opens before the startup pass (dnagent.md SH33), so --wait then
 // also waits, within the same deadline, until GetDnInfo no longer answers
 // that the agent is starting: a check that goes on reads the agent as its
@@ -387,8 +388,8 @@ func waitStarted(g *globals, client pb.DiskNodeAgentClient, deadline time.Time) 
 
 // cmdSyncupDn sends the DN's whole request: the extent size (the DN store's
 // cluster size), the listener the agent's leg subsystems listen at, the
-// store's formatted mark (DnConf.formatted: only a formatted DN's agent may
-// create its store) and the full side list.
+// store's formatted mark (DnConf.formatted: the DN reported its store once;
+// the agent creates a store only while it is unset) and the full side list.
 func cmdSyncupDn(args []string) {
 	var g globals
 	fs := newFlagSet("syncup-dn", &g)
@@ -926,9 +927,9 @@ func cntlrHostNqn(clusterId, spId, cntlrId, term uint64) (string, error) {
 }
 
 // cmdHostId prints the deterministic NVMe host id of a hostnqn. Every
-// `nvme connect` a script issues by hand for an emulated host identity must
-// pass it: the kernel allows one hostnqn per hostid, and a machine that plays
-// several identities would otherwise have them all collide on the
+// `nvme connect` an agent smoke issues by hand for a host identity it plays
+// must pass it: the kernel allows one hostnqn per hostid, and a machine that
+// plays several identities would otherwise have them all collide on the
 // node-wide /etc/nvme/hostid (common.NvmeHostId).
 func cmdHostId(args []string) {
 	var g globals

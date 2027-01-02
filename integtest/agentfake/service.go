@@ -47,10 +47,10 @@ type answer struct {
 	revision uint64
 	info     proto.Message
 	stamp    *pb.ObsStamp
-	// noObs marks a round that answers from no observation (Object.ObsNone):
-	// its stream's change-only rule passes it by, as an agent's stream
-	// compares the *Info it carries against the last one it sent
-	// (dnagent.md SH26).
+	// noObs marks a round that answers from no observation (Object.ObsNone,
+	// Object.Starting): its stream's change-only rule passes it by, as an
+	// agent's stream compares the *Info it carries against the last one it
+	// sent (dnagent.md SH26).
 	noObs bool
 }
 

@@ -221,7 +221,7 @@ func codeName(code codes.Code) string {
 }
 
 // parseCode accepts the UPPER_SNAKE spelling (CT5), case-insensitively and
-// with surrounding space trimmed (the fakeagent parseResStatus recipe). An
+// with surrounding space trimmed (the agentfake parseResStatus recipe). An
 // unknown spelling is an error, which makes the whole file malformed: a
 // silently misspelled code would otherwise fail a test far from its cause.
 func parseCode(name string) (codes.Code, error) {
@@ -728,8 +728,8 @@ func serve[RepT proto.Message](
 }
 
 // ---------------------------------------------------------------------------
-// The Gateway methods, in pb.Gateway_ServiceDesc order (Integration test
-// plan, The fake gateway)
+// The Gateway methods, in pb.Gateway_ServiceDesc order but for GrowSlice,
+// which follows WithdrawGrow here (Integration test plan, The fake gateway)
 // ---------------------------------------------------------------------------
 //
 // Every one of them is the same one-liner: the fake models no cluster state

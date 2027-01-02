@@ -17,10 +17,9 @@ import (
 // fields your test needs; unset fields succeed with zero values. An unset
 // ReadDirFn answers an empty listing, so a test that expects a listing to
 // fail, or its directory to be missing, sets it and checks that it ran. An
-// unset ReadMtimeFn is one exception: it fails, with an error that is not
-// fs.ErrNotExist, since the zero time reads as older than any age a caller
-// judges by, and a missing path reads as gone. An unset StartDetachedFn is
-// the other: it fails, since no child stands behind a handle it could give.
+// unset ReadMtimeFn is the one exception: it fails, with an error that is
+// not fs.ErrNotExist, since the zero time reads as older than any age a
+// caller judges by, and a missing path reads as gone.
 //
 // It is exported (not a _test.go file) so that tests in other packages can
 // reuse it (osclient.md, Test double — `common/osclient_fake.go`).
@@ -124,7 +123,8 @@ func (f *FakeOsClient) BindTcp(ctx context.Context, host string) error {
 	return nil
 }
 
-// errStartDetachedUnset is what an unset StartDetachedFn answers.
+// errStartDetachedUnset is answered by no method: FakeOsClient has no
+// StartDetachedFn.
 var errStartDetachedUnset = errors.New(
 	"FakeOsClient: StartDetachedFn is not set")
 

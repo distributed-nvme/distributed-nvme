@@ -299,8 +299,9 @@ func (nf *NameFmt) CntlrHostNqn(
 
 // CloneSrcHostNqn is the host NQN by which a cntlr reads the transfer
 // subsystems its pool's clones copy from. It carries no term: a transfer
-// subsystem serves reads of a snapshot alone and is never fenced, so the
-// name stays valid across failovers of the clone's pool.
+// subsystem serves reads alone, through a read-only gate over its origin's
+// volume, and is never fenced, so the name stays valid across failovers of
+// the clone's pool.
 func (nf *NameFmt) CloneSrcHostNqn(
 	clusterId uint64,
 	spId uint64,
@@ -559,14 +560,14 @@ func nsIdentity(text string) (uuid string, nguid string) {
 // DnNsIdentity derives the namespace identity of a leg's subsystem: 16
 // bytes of sha256("dnv-ns:{cluster:%016x}:{sp:%016x}:{leg:%016x}"), rendered
 // as an RFC-4122-shaped uuid string and a 32-hex-digit nguid. It is keyed by
-// the leg, never by its side, so a leg that moves keeps it.
+// the leg, as the leg's subsystem (LegNqn) is.
 func DnNsIdentity(clusterId, spId, legId uint64) (uuid string, nguid string) {
 	return nsIdentity(fmt.Sprintf("dnv-ns:%016x:%016x:%016x", clusterId,
 		spId, legId))
 }
 
-// XferNsIdentity derives the namespace identity a transfer with
-// own_identity exports: 16 bytes of
+// XferNsIdentity derives the namespace identity every transfer subsystem
+// exports: 16 bytes of
 // sha256("dnv-xfer-ns:{cluster:%016x}:{sp:%016x}:{xfer:%016x}"), rendered as
 // DnNsIdentity renders a leg's. Every cntlr of the source pool derives the
 // same, and neither the uuid nor the nguid is the origin namespace's, which

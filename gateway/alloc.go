@@ -42,7 +42,9 @@ func isRedundant(bdev *pb.BdevConf) bool {
 // scan of architecture.md, Per-operation allocation, keeps out. ExcludeLocs
 // is empty for the DN scans that section leaves on the plain scan
 // (GrowSlice's, and CreateStoragePool's second try), and holds the first
-// primary's location for CreateStoragePool's preferred scans (pickSpDns).
+// primary's location for CreateStoragePool's preferred scans (pickSpDns)
+// and the locations of the group's DNs for the new leg of CreateRepair and
+// of CreateMigration (grpDnLocations).
 type dnPickPlan struct {
 	ExtCnt      uint64
 	Legs        int
@@ -199,21 +201,21 @@ type dnLedger struct {
 // dn_bin_conf as stored. A capacity key embeds the bin index it was written
 // under, and that index comes from the ladder: computed from a conf
 // CreateCluster could not have written, it is a different index, so the key a
-// release means to delete survives — still indexing a free count the node no
+// charge means to delete survives — still indexing a free count the node no
 // longer has — and the one it writes lands under a bin its free count does not
 // belong to. There is no right index to compute from such a conf, and guessing
 // one is the resolve-at-read this rule removed (architecture.md, Common
 // validation), so the ledger refuses with the same errAborted the allocating
 // paths already give (architecture.md, UNEXPECTED_ERROR → `ABORTED`).
 //
-// Two handlers build a ledger — CreateStoragePool and CreateMigration — and
-// each builds it before staging its first write, so a refusal here returns
-// having written nothing rather than relying on the transaction being
-// abandoned (EU4). FinishMigration and CancelMigration write through model,
-// which gates the conf the same way. DeleteStoragePool builds none: it
-// latches, and the worker's drain returns the extents (dnv-worker.md, The sp
-// drain). Each of the two reaches a conf gate before this one anyway
-// (CreateStoragePool's own, CreateMigration's in its plan, through pickDns).
+// One handler builds a ledger — CreateStoragePool — and it builds it before
+// staging its first write, so a refusal here returns having written nothing
+// rather than relying on the transaction being abandoned (dnv-worker.md
+// EU4). CreateMigration, FinishMigration and CancelMigration write through
+// model, which gates the conf the same way. DeleteStoragePool builds none:
+// it latches, and the worker's drain returns the extents (dnv-worker.md, The
+// sp drain). CreateStoragePool reaches a conf gate of its own before this
+// one anyway.
 func newDnLedger(
 	s etcdutil.STM,
 	cid uint64,
@@ -233,9 +235,9 @@ func newDnLedger(
 }
 
 // tryGet reads one DN, caching both the record as stored and the copy being
-// mutated, and reports whether it exists. Callers that address a DN through a
-// stored Side use get, which turns absence into ABORTED; verifyPick uses
-// this form, because for a PICK absence is not an error at all — it is a
+// mutated, and reports whether it exists. charge, which follows a pick's
+// verifyPick, reads through get, which turns absence into ABORTED; verifyPick
+// uses this form, because for a PICK absence is not an error at all — it is a
 // candidate that moved (GW9).
 func (l *dnLedger) tryGet(addrPort string) (*pb.DnConf, bool) {
 	if cur, ok := l.cur[addrPort]; ok {
@@ -252,14 +254,16 @@ func (l *dnLedger) tryGet(addrPort string) (*pb.DnConf, bool) {
 }
 
 // get is tryGet with absence made an error. Every addr_port it is asked about
-// comes out of a stored Side, so its record must exist; a missing one is a
-// broken invariant, not a race.
+// is a pick's that verifyPick has read in this transaction (charge is its one
+// caller), so its record must exist; a missing one is a broken invariant, not
+// a race.
 func (l *dnLedger) get(addrPort string) (*pb.DnConf, error) {
 	dn, found := l.tryGet(addrPort)
 	if !found {
-		// GW7: NOT_FOUND is for an object the REQUEST named; a DN named only
-		// by a stored Side is a lost invariant key — ABORTED (architecture.md,
-		// UNEXPECTED_ERROR → `ABORTED`).
+		// GW7: NOT_FOUND is for an object the REQUEST named; a DN the
+		// allocator picked is not one, and its record missing here is a lost
+		// invariant key — ABORTED (architecture.md, UNEXPECTED_ERROR →
+		// `ABORTED`).
 		return nil, errAborted("dn_conf for %q is missing", addrPort)
 	}
 	return dn, nil

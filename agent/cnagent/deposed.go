@@ -34,9 +34,11 @@ import (
 
 // termStep (cnagent.md CN35) is steps 1 and 3: the term gate again; a
 // primary's term deposed when the node shows the lease of the request's term
-// lost (termLeaseLost); the old stack of the pool (built under a lower term,
-// with no term file, or a mirror at another term, frozen or with its lease
-// lost) torn down by the deposed teardown before anything is built, or, under
+// lost (termLeaseLost); the old stack of the pool (oldStack: any of it on a
+// standby; on a primary, a term deposed on the node, a stack built under a
+// lower term or with no term file, a mirror at another term, frozen or with
+// its lease lost, or a gate of a lower term not released) torn down by the
+// deposed teardown before anything is built, or, under
 // a request in HOLD, the HOLD release of the served term's stack; then the
 // term file written at the request's term under the current instance. It
 // answers whether the build under the request's term may run in this pass.
@@ -201,9 +203,10 @@ func (p *pass) raiseTerm(tf *pb.StackTerm) bool {
 }
 
 // oldStack is why the pool's stack on this node is not of the request's term,
-// nil when it is or when there is none: a standby holds any of it; a primary
-// has no term file, or its stack was built under a lower term, or a mirror runs
-// at another term, is frozen, or does not hold its lease. A stripe a gate kept
+// nil when it is or when there is none: a standby holds any of it; a
+// primary's term is deposed on this node, or it has no term file, or its stack
+// was built under a lower term, or a mirror runs at another term, is frozen, or
+// does not hold its lease. A stripe a gate kept
 // at a deposed teardown counts: the bring-up never adopts it, so it keeps the
 // stack old until a teardown releases its gate and deletes it. A clone
 // source's controller a teardown keeps for another pool's reader does not
@@ -362,7 +365,9 @@ type stackEnd struct {
 // teardownStack ends the pool's stack below its gates, top down: stripes
 // deleted, stores unloaded, the clones' views and source controllers torn down,
 // concats deleted, mirrors ended, leg controllers detached, the data-bitmap
-// responders stopped. A layer stays while one above it could not go. A clone
+// responders stopped. A layer stays while one above it could not go, but for
+// a stripe that stays when how is not strict: the stores under it are
+// unloaded all the same. A clone
 // source's controller that another pool's lvol or view reads stays, counted as
 // ended (endCtrlr). Its events are stripes_deleted, unloaded, mirrors_stopped
 // or mirrors_deleted, detaching and detached. It reports whether nothing of

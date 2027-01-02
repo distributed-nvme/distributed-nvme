@@ -25,8 +25,9 @@ import (
 // absent, an error bdev (bdev_error_create, named EE_<alias>) or a delay bdev
 // of every latency 0 (bdev_delay_create, named dnv-{c}-{dn}-dl-{sp}-{side}),
 // and exports the wrapper instead; before the side's lvol is deleted, its
-// wrapper is. The disk's error bdev goes between the disk and the store: the
-// store is looked for, loaded and made on EE_<disk bdev>. A wrapper over a side
+// wrapper is. The disk's error bdev goes over the store base, the disk bdev
+// or under --blk4k its adapter: the store is looked for, loaded and made on
+// EE_<store base>. A wrapper over a side
 // is made again after a restart of dnv_tgt, once the store is loaded; the test
 // drives its faults with the test build's own calls (bdev_error_inject_error,
 // bdev_delay_update_latency). The product build has none of this

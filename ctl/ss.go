@@ -9,9 +9,10 @@
 // because ListSubsystems is unpaginated.
 //
 // A namespace is a field of its subsystem rather than a key of its own, so
-// `ss list` is also the only gateway read that shows namespaces at all — the
-// `ns` group (dnvctl.md, `ns` — `ctl/ns.go`) can create and update them but
-// never read one back.
+// `ss list` is also the only gateway read of a namespace's configuration —
+// `cntlr inspect` shows a cntlr's namespaces only as its agent last observed
+// them, and the `ns` group (dnvctl.md, `ns` — `ctl/ns.go`) can create and
+// update them but never read one back.
 package ctl
 
 import (
@@ -101,8 +102,9 @@ func ssDeleteCmd() *cobra.Command {
 }
 
 // ssListCmd is ListSubsystems: the read-back that carries each subsystem's
-// namespaces with it, and the only place a namespace is visible from the
-// gateway. The request is nothing but the two scope global flags — no token,
+// namespaces with it, and the only place a namespace's configuration is
+// visible from the gateway. The request is nothing but the two scope global
+// flags — no token,
 // and no page flags because the RPC is unpaginated.
 func ssListCmd() *cobra.Command {
 	return leaf(

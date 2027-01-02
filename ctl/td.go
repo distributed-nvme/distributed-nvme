@@ -74,8 +74,9 @@ func tdCreateCmd() *cobra.Command {
 	return cmd
 }
 
-// tdDeleteCmd is DeleteThinDevice. The gateway refuses a device that still has
-// a namespace or a snapshot on it; dnvctl knows none of that and asks.
+// tdDeleteCmd is DeleteThinDevice. The gateway refuses a device that backs a
+// namespace, is the destination of a clone not being deleted, or has a
+// snapshot not yet created; dnvctl knows none of that and asks.
 func tdDeleteCmd() *cobra.Command {
 	cmd := leaf(
 		"delete", "delete a thin device (DeleteThinDevice)",
@@ -103,9 +104,10 @@ func tdDeleteCmd() *cobra.Command {
 
 // tdListCmd is ListThinDevices — the `created` poll, the client's wait
 // primitive of architecture.md, Thin devices. The gateway always writes
-// `created` false and only the sp-worker flips it, so this command is how an
-// operator learns a device is materialized, the first condition for
-// snapshotting it; CT4's EmitUnpopulated is what keeps the false visible in
+// `created` false and only the sp-worker flips it, once the primary reports
+// the device's lvol in every slice, so this command is how an operator
+// learns a device is created, the first condition for snapshotting it;
+// CT4's EmitUnpopulated is what keeps the false visible in
 // the JSON rather than eliding it as a proto3 default.
 //
 // The request is nothing but the two scope global flags: ListThinDevices is

@@ -114,7 +114,8 @@ func TestRootCommandHasNoSubcommands(t *testing.T) {
 	}
 }
 
-// CM1: exactly the flags of CM1, and no --etcd-op-timeout (EU5).
+// CM1: exactly the flags of CM1, and no --etcd-op-timeout (dnv-worker.md
+// EU5).
 func TestFlagSetIsExactlyCM1(t *testing.T) {
 	root := newRootCmd()
 	got := longFlagNames(root.Flags().FlagUsages())
@@ -468,9 +469,9 @@ func TestEndpointAcceptances(t *testing.T) {
 	}
 }
 
-// The flag --etcd-dial-timeout is gone: the etcd client does not wait for
-// its first connection, so a dial timeout bounds nothing, and the program
-// refuses the flag as unknown.
+// The program has no flag --etcd-dial-timeout: the etcd client does not wait
+// for its first connection, so a dial timeout would bound nothing, and the
+// program refuses the flag as unknown.
 func TestEtcdDialTimeoutFlagIsGone(t *testing.T) {
 	cmd := newRootCmd()
 	err := cmd.ParseFlags([]string{"--etcd-dial-timeout", "5"})
@@ -486,7 +487,8 @@ func TestEtcdDialTimeoutFlagIsGone(t *testing.T) {
 
 // CM2/CM3: the example invocation parses, every value arrives through viper,
 // and the options become exactly the cdc.Config of the CM1 flags — the
-// endpoints travel along for the `cdc starting` record (LG, CM4).
+// endpoints travel along for the `cdc starting` record (cdc.md, Log records;
+// CM4).
 func TestExampleInvocationBuildsCdcConfig(t *testing.T) {
 	opts := mustOptions(t, exampleArgs)
 	got := cdc.Config{

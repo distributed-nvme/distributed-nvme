@@ -315,8 +315,8 @@ func adrfamOf(fam string) string {
 }
 
 // sameListener compares two listen addresses as SPDK does: the type, the
-// family and the service id by their spelling in any case, the address as
-// written.
+// address and the service id by their spelling in any case, and the family
+// so too when both name one.
 func sameListener(a, b tgt.ListenAddress) bool {
 	return strings.EqualFold(a.Trtype, b.Trtype) &&
 		(a.Adrfam == "" || b.Adrfam == "" ||

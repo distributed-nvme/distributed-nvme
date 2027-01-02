@@ -18,11 +18,10 @@ import (
 // ClusterConf, `CreateStoragePool` for an SP's bdev_conf — and never again: a
 // conf read back out of etcd already carries its values, so no reader
 // substitutes a member of one. Readers use the Validate* helpers further down
-// instead, which refuse a zero rather than guessing around it. (The two
-// deliberate exemptions of architecture.md, Common validation, are stored as
-// sent and resolved elsewhere:
-// event_threshold in ops.go, and a migration's DmCloneConf in worker/sprole.go
-// — neither is geometry.)
+// instead, which refuse a zero rather than guessing around it. (The one
+// deliberate exemption of architecture.md, Common validation, is stored as
+// sent and resolved elsewhere: event_threshold, by ResolveEventThreshold in
+// ops.go — it is no geometry.)
 //
 // Two things resolve-at-read would cost, and this is why they live here: a
 // consumer that forgets to resolve silently computes with zeros, and
@@ -338,8 +337,7 @@ func ResolveStartHoldSeconds(cc *pb.ClusterConf) uint32 {
 // is how a storage pool ends up formatted one way and addressed another.
 //
 // The error text always begins "invalid stored conf: " and names the proto
-// field; that prefix is what an operator and the acceptance checklist grep
-// for.
+// field; that prefix is what an operator greps for.
 
 // invalidConf builds the one error shape both validators use.
 func invalidConf(format string, args ...any) error {
@@ -652,8 +650,8 @@ func CnCapacityValue(cn *pb.CnConf) *pb.CnCapacity {
 //
 // The call is idempotent and safe when nothing moved: when both records imply
 // the same key only the put is issued, so an unchanged DN produces no spurious
-// delete record in the log. It is called by every op that changes an input of the rule, and whenever a
-// node's used units change, in that op's STM, and never bumps a revision
+// delete record in the log. It is called by every op that changes an input
+// of the rule, in that op's STM, and never bumps a revision
 // (architecture.md, Revision keys and the sync fan-out).
 func MaintainDnCapacity(
 	s etcdutil.STM,

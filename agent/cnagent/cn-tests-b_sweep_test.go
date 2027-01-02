@@ -53,7 +53,7 @@ func TestTbDroppedCntlrSweptByName(t *testing.T) {
 	}
 }
 
-// tbOrphanGate makes a gate of this CN and cluster for a pool no request
+// orphanGate makes a gate of this CN and cluster for a pool no request
 // names.
 func (w *tbWorld) orphanGate(sp, ns uint64) string {
 	w.t.Helper()
@@ -65,7 +65,7 @@ func (w *tbWorld) orphanGate(sp, ns uint64) string {
 	return name
 }
 
-// tbHasBdev reports whether the CN node lists a bdev of name.
+// hasBdev reports whether the CN node lists a bdev of name.
 func (w *tbWorld) hasBdev(name string) bool {
 	b, _ := w.probe().Bdev(name)
 	return b != nil

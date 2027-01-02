@@ -6,8 +6,9 @@ RecordingClient(sock, node, log) is a dnv_rpc.Client (so it has the dnv_mirror_*
 dnv_concat_* calls) whose call() records every request in the node's RpcLog: one JSON line per
 call in <case>/rpc-<node>.jsonl, with the time, the node, the actor (who issued it: the
 worker, a check, a process start-up), the method, the params (bitmaps elided), the result or
-the error, and the duration. The agents' RPC sequences and the takeover timings are read from
-these files.
+the error, and the duration. These files hold the lab's own calls; the agents' calls, from which
+their RPC sequences and the takeover timings are read, are the "tgt rpc" records of the agents'
+logs.
 
 Read-only mode. READ_METHODS are the methods that change nothing. In a client's read-only
 mode (`with client.reads_only(): ...`) any other method is refused before it is sent: the call

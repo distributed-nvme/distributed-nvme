@@ -17,11 +17,11 @@ import (
 )
 
 // Serve runs the shared agent lifecycle (SH1-SH3, SH33): prepare the role
-// server with the process's ctx, listen and serve, then reconcile the OS to
-// the local store while the agent answers that it is starting, and serve
-// until ctx is canceled (the first SIGTERM or SIGINT, through signalContext
-// and watchSignals in cmd/dnv-agent; a second signal exits 1 at once,
-// skipping the join below, dnagent.md CM4, SH27). A listen that fails
+// server with the process's ctx, listen and serve, then reconcile the node's
+// dnv_tgt to the local store while the agent answers that it is starting, and
+// serve until ctx is canceled (the first SIGTERM or SIGINT, through
+// signalContext and watchSignals in cmd/dnv-agent; a second signal exits 1 at
+// once, skipping the join below, dnagent.md CM4, SH27). A listen that fails
 // touches nothing of the node, so a second agent on the same gRPC address
 // stops before its reconcile.
 //
@@ -45,7 +45,8 @@ import (
 // then SIGKILL (osclient.md, RunCommand) lives in this process and dies with
 // it, so the child would be reparented to init. A failed listen returns
 // before reconcile, and a failed reconcile from its listing of the local
-// store, its first step (SH3), so neither has armed anything.
+// store (SH3), which each role makes before it starts any background work,
+// so neither has armed anything.
 func Serve(
 	ctx context.Context,
 	network string,

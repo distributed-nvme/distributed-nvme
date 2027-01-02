@@ -1,8 +1,8 @@
 // Command dnv-gateway is the control-plane API server
 // (gateway.md, cmd/dnv-gateway): one cobra root command without subcommands
 // that parses the CM2 flags through viper, builds the process's single
-// etcdutil client (EU1) and hands off to gateway.Run, which serves every
-// method of `service Gateway`.
+// etcdutil client (dnv-worker.md EU1) and hands off to gateway.Run, which
+// serves every method of `service Gateway`.
 //
 // It is the only dnv binary that needs both flag families — the gRPC-server
 // pair of cmd/dnv-agent and the etcd pair of cmd/dnv-worker (CM1).
@@ -87,7 +87,7 @@ func addVersionFlag(root *cobra.Command) {
 //
 // There is deliberately no --etcd-op-timeout — every plain etcd operation, and
 // every STM transaction as a whole with its conflict retries, is bounded by
-// common.DefaultEtcdOpTimeout (EU5) — and no default gRPC port:
+// common.DefaultEtcdOpTimeout (dnv-worker.md EU5) — and no default gRPC port:
 // --grpc-address is required exactly as the agent's is, and no default-port
 // constant exists (CM2).
 func addFlags(cmd *cobra.Command) {

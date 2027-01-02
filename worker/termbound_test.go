@@ -153,7 +153,7 @@ func TestTermNotServedNeedsTwoReportsPastTheBound(t *testing.T) {
 			t.Fatalf("the record %v does not name %q", last,
 				resTermNotServed)
 		}
-		// Statement 14: the term served clears the verdict and the epoch.
+		// HL10: the term served clears the verdict and the epoch.
 		d.storeInfo(&pb.CntlrInfo{
 			GrpIdToMirror: map[uint64]*pb.ResInfo{1: resOk("mirror")},
 			TermServed:    7,

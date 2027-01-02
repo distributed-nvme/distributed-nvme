@@ -43,9 +43,10 @@ import (
 // bdevs, or an lvol of the node, of any pool, whose external snapshot is
 // such a bdev, stands: cloneSourceInUse), and subsystems whose gates are
 // idle. The cntlr's sweep (sweepCntlr) judges its pool's objects; the
-// node's (sweepNode) the objects of pools no held cntlr names and the
-// host-facing subsystems no held request names, and it forgets the term and
-// made files of a pool with nothing left.
+// node's (sweepNode) the objects of pools no held cntlr names and the CN's
+// request does not list, and, while the agent holds every cntlr that
+// request lists, the host-facing subsystems no held request names, and it
+// forgets the term and made files of a pool with nothing left.
 
 // sweepSet are the candidates of one sweep by kind: present, attributed to
 // the sweep's scope, and not wanted.
@@ -63,8 +64,8 @@ type sweepHow struct {
 	serving, served, remove, keepStack bool
 }
 
-// sweepCntlr is step 15 for the pool of the pass: what the request does
-// not want of the pool's objects on the node (by name), removed top down
+// sweepCntlr is step 15 for the pool of the pass: what no held request of
+// the CN wants of the pool's objects on the node (by name), removed top down
 // (gates, stripes, lvols, stores, views, concats, mirrors, controllers,
 // subsystems) once past the grace or named in the prompt set
 // (CnAgentServer.pastGrace); a store unloaded clean only when the cntlr
@@ -698,10 +699,11 @@ func (p *pass) removeSubsystem(nqn string) bool {
 }
 
 // sweepNode (cnagent.md CN21) is the node sweep of a CN: the objects of pools
-// no held cntlr of the CN names and the host-facing subsystems no held request
-// names (model dnv, a 16-hex-digit serial), removed as sweepCntlr removes; the
-// term and made files of such a pool forgotten once nothing of it is left.
-// With remove false it only judges.
+// no held cntlr of the CN names and the CN's request does not list, and,
+// while the agent holds every cntlr that request lists, the host-facing
+// subsystems no held request names (model dnv, a 16-hex-digit serial),
+// removed as sweepCntlr removes; the term and made files of such a pool
+// forgotten once nothing of it is left. With remove false it only judges.
 func (np *nodePass) sweepNode(remove bool) {
 	c, cn := np.req.GetClusterId(), np.req.GetCnId()
 	fails := np.probe.Failures()
@@ -740,9 +742,10 @@ func (np *nodePass) sweepNode(remove bool) {
 	}
 }
 
-// orphans are the objects of this CN's pools that no held cntlr names, by
-// pool: the in-memory objects by their names and the slice stores of the
-// cluster (lvols go with their store's unload).
+// orphans are the objects of this CN's pools that kept does not name (the
+// pools the CN's request lists or a held cntlr names), by pool: the
+// in-memory objects by their names, the slice stores of the cluster (lvols
+// go with their store's unload) and the transfer subsystems of the cluster.
 func (np *nodePass) orphans(c, cn uint64, kept map[uint64]bool) map[uint64]*sweepSet {
 	out := map[uint64]*sweepSet{}
 	set := func(sp uint64) *sweepSet {

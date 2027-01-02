@@ -3,17 +3,20 @@
 // which builds each cntlr's stack on the node's CN-role dnv_tgt over its
 // JSON-RPC socket (agent/tgt) and reports it.
 //
-// The package holds the server and its lock mapping (server.go), the
-// agent's state and its start (agent.go), the intake of the syncups with
+// The package holds the RPC handlers, the check streams and the background
+// reads (server.go), the server, its lock mapping, its state, its start and
+// its loops (agent.go), the intake of the syncups with
 // their gates (intake.go), the local store files of the role (files.go),
 // the reading of dnv_tgt one pass makes (probe.go), the pass and its driver,
 // which runs the steps of a cntlr's converge in their order (converge.go),
 // the rows and typed fields of the replies (rows.go), and one file per
-// group of steps: the host side, the gates, the legs, the mirrors, the
-// store, the volumes, the snapshots, the clones, the serving, the release,
-// the deposed teardown and the fence watch, the levels, the sweep and the
-// other RPCs. The mechanism both roles share (serve, local store, revision
-// gate, locks, observations, rows, sweep verdicts) is package agent's.
+// group of steps: the host side, the gates, the gate watch, the legs, the
+// mirrors, the store, the volumes, the snapshots, the clones, the serving,
+// the release, the deposed teardown and the fence watch, the hold on
+// no-space, the levels, the sweep and the other RPCs, beside the re-drive
+// rule, the dial memo and the test hooks. The mechanism both roles share
+// (serve, local store, revision gate, locks, observations, rows, sweep
+// verdicts) is package agent's.
 package cnagent
 
 import (
@@ -73,9 +76,12 @@ type Options struct {
 //
 // Locks (cnagent.md CN1; dnagent.md SH10 to SH13): the node write lock around
 // the startup pass and a SyncupCn that may remove a cntlr; the node read lock
-// and a cntlr's object lock around a SyncupCntlr, a cntlr's background read, a
-// background waiter's commit and the fence watch of the cntlr; the node read
-// lock alone around a CN's background read. mu is a leaf: it guards the maps
+// and the CN's object lock around a newer SyncupCn that only adds cntlrs
+// (addsCntlrsOnly); the node read lock and a cntlr's object lock around a
+// SyncupCntlr, a PushCloneBitmap, a GetThinDeviceBm, the locked half of an
+// InspectGrp (rpcPass), a cntlr's background read, a background waiter's
+// commit and the fence watch of the cntlr; the node read lock alone around a
+// CN's background read. mu is a leaf: it guards the maps
 // of this struct and the observations, and is never held across a call to
 // dnv_tgt or the OsClient. cloneSrcMu and selfPathMu are node-scoped and held
 // across calls to dnv_tgt, inside a pass's locks (their comments).
@@ -101,8 +107,8 @@ type CnAgentServer struct {
 	cntlrs map[string]*cntlrState
 	// cntlrFloors are, by cntlr key, the revisions of the cntlr files the
 	// startup pass decoded but did not hold, because the cntlr's cn file did
-	// not load: the floor of the revision gate of such a cntlr until a
-	// request of it is accepted.
+	// not load or does not name it: the floor of the revision gate of such a
+	// cntlr until a request of it is accepted.
 	cntlrFloors map[string]uint64
 	// terms are the term files by cntlr key (files.go), held whether or not
 	// the agent holds the cntlr's request, so that the term gate holds for a
@@ -129,9 +135,9 @@ type CnAgentServer struct {
 	reads sync.WaitGroup
 
 	// bg holds the agent's background tasks by name: the waiters of
-	// converge.go, the data-bitmap responders, the hydrators, the fence
-	// watch and its teardown tasks, the store test and the data-plane loop;
-	// WaitBackground joins them.
+	// converge.go, the data-bitmap responders, the hydrators, the scrub
+	// watches, the fence watch and its teardown tasks, the store test and
+	// the data-plane loop; WaitBackground joins them.
 	bg *bgTasks
 	// fenceTeardowns holds a place for each teardown of the fence watch's
 	// tasks that runs, at most fenceTeardownWidth (fenceTeardownTask); a
@@ -187,7 +193,8 @@ type CnAgentServer struct {
 // ValidateOptions refuses options no controller node runs with (cnagent.md
 // CN-CM2): a client of its dnv_tgt, a host-facing listener of the one
 // transport dnv's dnv_tgt serves (tcp) at an ipv4 or ipv6 address and a
-// port, and a leg source address that is no IP address.
+// port, and a leg source address that is no IP address or is the
+// unspecified address.
 func ValidateOptions(opts Options) error {
 	tr := opts.TrConf
 	switch {
@@ -346,7 +353,8 @@ type cntlrState struct {
 	// the clone-bm- files at the start and kept as PushCloneBitmap saves
 	// them (rpcs.go); the files stay the truth of the applied set.
 	chunks map[uint64]*agent.CloneChunkSet
-	// lastInfo is the info of the cntlr's last converge, which a background
+	// lastInfo is the info of the cntlr's last converge or fence watch
+	// teardown (noteInfo), which a background
 	// read reports for an object it finds absent (rows.go); lastFailed the
 	// keys of its rows a step's failed call wrote (rowRef.Failed), which
 	// such a read names in its verdict again; lastWaits the waits its steps
@@ -507,7 +515,8 @@ func (s *CnAgentServer) Prepare(ctx context.Context) {
 // Reconcile is the startup pass (cnagent.md CN2; dnagent.md SH3, SH33). It
 // lists the local store, waits until every term and made file loads
 // (waitSafetyFiles), waits until the node's dnv_tgt answers and is accepted
-// (its API version and its CN role's settings, checkDataPlane), each refusal
+// (its API version, its instance, its build and its CN role's settings,
+// checkDataPlane), each refusal
 // kept as the reason the agent answers "starting" with, loads the held
 // requests, term, made and clone chunk files, and converges every CN and every
 // cntlr under the node write lock, the cntlrs several at once. When every
@@ -616,8 +625,9 @@ func (s *CnAgentServer) setStartBlock(reason string) {
 }
 
 // WaitBackground joins the agent's background tasks once the process's ctx
-// is cancelled: the waiters, responders, hydrators, the fence watch and its
-// teardown tasks, the store test and the data-plane loop, the background
+// is cancelled: the waiters, responders, hydrators, scrub watches, the fence
+// watch and its teardown tasks, the store test and the data-plane loop, the
+// background
 // reads, and the dials of the dial memo (reach.go).
 func (s *CnAgentServer) WaitBackground() {
 	s.bg.stopAll()
@@ -752,10 +762,12 @@ const msgDataPlaneRefused = "cn agent data plane refused"
 
 // checkDataPlane reads the node's dnv_tgt and accepts it or says why not
 // (cnagent.md CN38) (agent.CheckDataPlane for the CN role): dnv_tgt_get_info
-// answers an API version this agent was built for and an instance, and
-// framework_get_config shows the CN role's settings (zero_on_allocate on,
-// which refuses a DN-role dnv_tgt, the bdev_nvme options, the duplicate-host
-// policy restrict_per_listener, a TCP transport).
+// answers an API version this agent was built for, an instance and a build
+// this agent runs on (agent.BuildRefusal), and framework_get_config shows
+// the CN role's settings (zero_on_allocate on, which refuses a DN-role
+// dnv_tgt, bdev_auto_examine off, the bdev_nvme options, the duplicate-host
+// policy restrict_per_listener, a TCP transport with the role's queue
+// settings).
 func (s *CnAgentServer) checkDataPlane(ctx context.Context) (*tgt.TgtInfo, error) {
 	sock := s.tgt.SocketPath()
 	info, refusal, err := agent.CheckDataPlane(ctx, s.tgt, agent.DataPlaneCn)

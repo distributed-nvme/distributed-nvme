@@ -17,7 +17,7 @@ import (
 // fence watch of a deposed primary, a restart of the node's dnv_tgt and a
 // restart of the agent.
 
-// tbMirrorEnds are the mirror stops and deletes the CN fake received since
+// mirrorEnds are the mirror stops and deletes the CN fake received since
 // the last reset.
 func (w *tbWorld) mirrorEnds() (stops, deletes int) {
 	return len(w.calls(tgt.MethodDnvMirrorStop)),

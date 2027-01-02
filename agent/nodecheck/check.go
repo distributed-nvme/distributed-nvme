@@ -81,7 +81,8 @@ func (opts CheckOptions) withDefaults() CheckOptions {
 	return opts
 }
 
-// checkTgtTimeout bounds each call the node check makes to dnv_tgt.
+// checkTgtTimeout bounds each call the node check makes to dnv_tgt, but the
+// probe of a drive's namespace, which takes tgt.ProbeTimeout of its own.
 const checkTgtTimeout = 10 * time.Second
 
 // The threads of a controller node's dnv_tgt that do IO through one

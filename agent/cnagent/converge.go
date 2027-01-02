@@ -26,10 +26,12 @@ import (
 // fence watch of one cntlr: what every step of converge.go's order reads and
 // writes. A pass runs under the node read lock and the cntlr's object lock (or
 // the node write lock at the start), so its steps write the cntlr's state
-// (cntlrState) freely; the slices of a pool may build at once (buildSlices),
-// so the probe, the rows, the made file and the slice records are safe for
-// concurrent use, and every other field is written before the slices build or
-// after.
+// (cntlrState) freely; a fence watch round's screen (screenPass), which runs
+// no step, holds the node read lock alone, and the node sweep's pass over a
+// pool no held cntlr names (poolPass) has a cntlrState of its own. The slices
+// of a pool may build at once (buildSlices), so the probe, the rows, the made
+// file and the slice records are safe for concurrent use, and every other
+// field is written before the slices build or after.
 type pass struct {
 	s   *CnAgentServer
 	tgt *tgt.Client
@@ -211,7 +213,7 @@ type nsRef struct {
 	ns  *pb.Namespace
 }
 
-// gate is the namespace's gate name on this node.
+// gateOf is the namespace's gate name on this node.
 func (p *pass) gateOf(r nsRef) string {
 	return p.nf.GateName(p.ids.c, p.ids.cn, p.ids.sp, r.ns.GetNsId())
 }
@@ -451,7 +453,7 @@ func (p *pass) failListings() {
 	}
 }
 
-// defer adds a deferred action of the pass (pass.after).
+// deferAction adds a deferred action of the pass (pass.after).
 func (p *pass) deferAction(f func()) { p.after = append(p.after, f) }
 
 // parkedReady are the ready namespaces the pass parks (parkedNs), as its
@@ -1181,8 +1183,8 @@ func (s *CnAgentServer) waiting(cntlr, key string) bool {
 
 // commitWait is a waiter's settle under the cntlr's locks; it answers
 // whether the waiter tries again: dnv_tgt did not answer or is refused, or
-// settle asks for it. A cntlr dropped or lost, or a cancelled waiter, ends
-// it.
+// settle asks for it. A cntlr dropped, lost or deposed, or a cancelled
+// waiter, ends it.
 func (s *CnAgentServer) commitWait(ctx context.Context, job waitJob,
 	done bool) bool {
 	s.locks.Node().RLock()

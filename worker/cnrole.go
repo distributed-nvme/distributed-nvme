@@ -177,8 +177,9 @@ func (d *cnDriver) resendDue() bool { return false }
 // startEnded holds nothing for the node's record (HL8).
 func (d *cnDriver) startEnded(ctx context.Context) {}
 
-// unreachable folds a broken stream, a missed reply or a reply whose
-// observation is too old (HL7) into the CN's health (HL1; architecture.md,
+// unreachable folds a broken stream, a missed reply, a reply whose
+// observation is too old (HL7), or a starting answer past the start hold or
+// after a data plane restart (HL8) into the CN's health (HL1; architecture.md,
 // Live-state reporting).
 func (d *cnDriver) unreachable(ctx context.Context) {
 	d.markInfoUnknown()

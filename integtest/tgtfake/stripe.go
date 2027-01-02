@@ -201,7 +201,7 @@ func (m *stripeMember) closed() {
 	}
 }
 
-// register registers s's bdev with uuid (empty: a random one).
+// stripeRegister registers s's bdev with uuid (empty: a random one).
 func (f *Fake) stripeRegister(s *stripe, uuid string) error {
 	io := ioTypesWith("read", "write", "unmap", "write_zeroes")
 	if s.kind == stripeKindView {

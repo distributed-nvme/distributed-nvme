@@ -115,12 +115,13 @@ carries the same `qos_ratio`), which takes the node read lock and the CN's
 own object lock, so that two of one CN run one at a time and none waits for
 the converges in flight. `SyncupCntlr`, `PushCloneBitmap`, a cntlr's
 background read, a waiter's commit (CN36), the fence watch of a cntlr
-(CN34) and the locked half of `GetThinDeviceBm` and `InspectGrp` take the
+(CN34), `GetThinDeviceBm` and the locked half of `InspectGrp` take the
 node read lock and the cntlr's object lock; a CN's background read the node
 read lock alone. `GetCnSize`, `GetCnStore`, the info reads, the check
 rounds and the counters of `GetCntlrInfo` (CN23) take none, and neither do
 the hydrators, the data-bitmap responders and the scrub watches, which make
-calls to `dnv_tgt` only. Cntlrs of different pools converge at once under
+calls to `dnv_tgt` only, a hydrator's reset of a silent source aside
+(CN53). Cntlrs of different pools converge at once under
 the node read lock, the startup pass `startupWidth` at a time; within one
 pass the slices of a pool build at once, `passWidth` at a time, unless a
 slice is stacked again in place (CN45). The fence watch takes a cntlr's
@@ -216,7 +217,8 @@ must reach (CN8), until a request of it is accepted. The pass then converges
 every CN, then every cntlr, each cntlr's confirmations timed from that
 moment (CN40), and stores every observation. It saves the instance only when
 every converge of the pass ran completely: the probe and every listing
-answered, the process is accepted and no cntlr is lost (`keepInstance`);
+answered, the process is accepted, no cntlr is lost and the conf gate
+refuses no stored request (CN8; `keepInstance`);
 otherwise the first complete converge after the start saves it
 (`convergedUnder`). It then ends the start and starts the fence watch (CN34),
 the data-plane loop (CN38) and the store test loop, which writes at the probe
@@ -268,10 +270,10 @@ file holds under another `dnv_tgt` instance finds the stack of that term
 gone with its process: the cntlr is lost (`pass.lost`). It keeps the
 standby shape (CN54) and builds nothing; it reports the rows of its host
 side and of the lost stack's mirrors, concats, stores, volumes and clones'
-sources (no leg row: a leg's row is the leg's health, HL2), every one
-`RES_STATUS_ERROR` with `RES_REASON_DATA_PLANE_RESTARTED`, so that a pool
-with no host-facing subsystem shows the loss too, and its info carries no
-typed field, so its pool fails over (`dnv-worker.md` AR5); its
+sources (no leg row: a leg's row is the leg's health, `dnv-worker.md` HL2),
+every one `RES_STATUS_ERROR` with `RES_REASON_DATA_PLANE_RESTARTED`, so that
+a pool with no host-facing subsystem shows the loss too, and its info
+carries no typed field, so its pool fails over (`dnv-worker.md` AR5); its
 term file stays as it is, and its converges are not complete (CN2). A
 request at a higher term ends it: the term step enters that term under the
 current instance (CN35). A standby builds no stack under any term, so it is
@@ -410,10 +412,11 @@ listing that did not answer is never read as empty: a lookup in it answers
 "not known", a step writes an error row naming it and builds nothing over
 it, and a sweep removes nothing in that pass (`dataplane.md` DP16), but
 for a gate step 4 removed before the listing was read (CN21). At the
-pass's end the reading (`readRows`) writes, from the node as the pass leaves
-it, every row no step wrote and every typed field (CN60), so a converge and
-a read report alike: a step writes only the conditions it finds — an error,
-a wait, a difference — and the reasons its decisions establish.
+pass's end a converge reads every listing again (`Refresh`), and the
+reading (`readRows`) writes, from the node as the pass leaves it, every row
+no step wrote and every typed field (CN60), so a converge and a read report
+alike: a step writes only the conditions it finds — an error, a wait, a
+difference — and the reasons its decisions establish.
 
 CN29. **Error capture** (`architecture.md`, Common agent rules, Error
 capture). A call that fails marks its object's row `RES_STATUS_ERROR`, or
@@ -441,7 +444,7 @@ it is served. The step, before anything is built:
   not answer builds nothing and does not raise the term, since whether an
   old stack stands is not known;
 * under a request in HOLD, runs the release of the served term's stack
-  (CN55) in place of what follows;
+  (CN55) in place of the teardown below;
 * otherwise tears down an old stack by the deposed teardown (CN57): any
   stack object on a standby, but a clone source's controller a teardown
   keeps for another pool's reader (CN55); on a primary, a stack with no
@@ -512,12 +515,11 @@ the subsystem through the agent's own listener (`nsChange`). A namespace
 change makes the target send each controller of the subsystem a
 namespace-change notice, and SPDK's host answers it with a Get Log Page that
 it waits for by polling its admin queue on the reactor, up to its admin
-timeout of 30 s (SPDK v26.09 `lib/nvme/nvme_ctrlr.c:3638`,
-`lib/nvme/nvme_internal.h:190`; the path that reads no changed-namespace
-list waits the same way, `lib/nvme/nvme_ctrlr.c:2774`): a host of this
-process waits there for its own target, which runs on that reactor and never
-answers, so the node does nothing for that time and loses the lease of every
-term it serves (`dataplane/docs/upstream/`, draft 26). A path counts only
+timeout of 30 s, as does the path that reads no changed-namespace list: a
+host of this process waits there for its own target, which runs on that
+reactor and never answers, so the node does nothing for that time and loses
+the lease of every term it serves (`dataplane/docs/upstream/`, draft 26,
+which names the code of SPDK v26.09). A path counts only
 while it can be connected (`selfPathsOpen`, on the subsystem read afresh):
 the subsystem has the agent's listener, and admits the path's host or lists
 a controller of it; a path into a subsystem with no such listener, as a
@@ -560,16 +562,18 @@ only once its one namespace stands, so that no controller, of this node or
 another, is connected when that namespace is added, its namespace never
 goes alone, and the subsystem goes whole (CN17). A subsystem's delete raises
 no such notice: SPDK disconnects every controller of a subsystem before it
-drops its namespaces (SPDK v26.09 `lib/nvmf/subsystem.c:564-577`). An ANA change
-raises another notice, which bdev_nvme answers by reading the ANA log page
-itself, without waiting (`module/bdev/nvme/bdev_nvme.c:7012`, `:5742-5757`).
+drops its namespaces. An ANA change raises another notice, which bdev_nvme
+answers by reading the ANA log page itself, without waiting (the same draft
+names the code of both).
 
 CN33. **A host taken off a list** (`ensureHosts`; `architecture.md`,
 Primary cntlr). A host the request no longer allows is removed only once
 every gate of the subsystem's namespaces is idle — no queue, no transition,
-and a gate that holds IO only in mode fail_all (`gateIdle`) — since a
-removal pauses the subsystem for its namespaces' IO; until then the row is
-pending, naming the gates. The removal (`nvmf_subsystem_remove_host`, its
+and a gate that holds IO only in mode fail_all (`gateIdle`) — since the
+target ends a removed host's controllers only once the IO on their queue
+pairs has ended (`dataplane/mirror/design/CONTRACTS.md`), and IO a gate
+holds ends only with its hold; until then the row is pending, naming the
+gates. The removal (`nvmf_subsystem_remove_host`, its
 wait `common.RemoveHostTimeoutMs`) takes the host off the list and its
 controllers with it: an answer that the controllers outlived the wait means
 the host is off the list, and the agent polls its controllers until none is
@@ -636,9 +640,11 @@ sides' reports). A leg whose side is not provisioned reads
 attached. A confirmed leg gets a controller (`bdev_nvme_attach_controller`,
 `LegCtrlrName`) to its leg subsystem at its side's listener, under the host
 NQN of the term, with the options `legCtrlrLossTimeoutSec`,
-`legReconnectDelaySec` and `legFastIoFailTimeoutSec`, so that a lost path
-fails its IO at once and the mirror's leg deadline judges the leg; the legs
-attach `passWidth` at a time, within the converges' share of the
+`legReconnectDelaySec` and `legFastIoFailTimeoutSec`: a lost path is
+reconnected until the loss timeout gives its controller up, and its IO
+fails at once meanwhile, as the process's initiator retries no IO
+(`dataplane.md` DP7), so that the mirror's leg deadline judges the leg; the
+legs attach `passWidth` at a time, within the converges' share of the
 connections (CN64). Each attach also carries its own Fabrics
 Connect bound, the pool's leg deadline (`connectTimeoutUs`), which ends a
 Connect of the admin queue or of an IO queue pair that the target does not
@@ -813,8 +819,8 @@ first, then members, then leaving legs, then the slots no leg names:
   (`dnv_mirror_readd_leg`), else it waits; a member being replaced is the
   joining leg's;
 * a joining leg in no slot whose old leg is healthy is put in its place by
-  the mirror's replace (`dnv_mirror_replace_leg`, wipe, no deadline:
-  `replaceDeadlineS` 0, so that the mirror never drops a new leg whose
+  the mirror's replace (`dnv_mirror_replace_leg`, wipe, no deadline, as
+  `replaceDeadlineS` asks, so that the mirror never drops a new leg whose
   copy goes on and no pass starts that copy again, however long it takes;
   a copy that stops ends by the mirror's leg rules, which drop a new leg
   that fails, or by the cancel or abort that makes it a leaving leg);
@@ -883,8 +889,9 @@ from the message's text.
 A joining leg is never wiped while its superblock cannot be read (a slot
 not read included) or carries the array's superblock naming itself a
 healthy member, a copy an earlier
-primary completed (`wipeGuard`): it waits, and the repair's or migration's
-verdict says why (CN60). Such a superblock older than the running mirror (by
+primary completed (`wipeGuard`): it waits, its row pending with why, which
+a repair's verdict says too (CN60). Such a superblock older than the
+running mirror (by
 term, then generation), whose leg holds no slot of the mirror and is not the
 joining leg's (the slot UUID the record holds for it), is a leftover of a
 leg the array dropped, removed while it could not be reached, at the head of
@@ -899,9 +906,11 @@ which holds it with no record; a held leg is left alone, its row pending with
 `held_leg_list`; otherwise the leg is removed and added again with wipe, the
 add left to the next pass when the mirror has not freed the slot. A hold is
 forgotten once the leg's re-add or remove-and-add runs, its slot is healthy
-or filling, or the group no longer names it. A refused add or replace, or
-the wipe guard, is the record's refusal. In the test build a leg whose hold
-is set is attached and left alone, pending.
+or filling, or the group no longer names it. A refused add, replace, re-add
+or remove that leaves an error row, a joining leg that finds no slot free,
+or the wipe guard, is the refusal the agent keeps for the leg's record,
+which a repair's verdict reports (CN60). In the test build a leg whose
+hold is set is attached and left alone, pending.
 
 CN44. **The fill rate and the scrub** (step 7c). The pool's fill cap
 (`fill_rate_mib_s`, zero for none) is set on each running mirror whose
@@ -924,9 +933,10 @@ running mirrors end to end, the metadata mirror member 0, with the alignment
 of the pool's store cluster and mirror region: made (`dnv_concat_create`)
 over the metadata mirror and at least one data mirror, or appended to
 (`dnv_concat_append`) by the running mirrors it does not hold; it waits,
-pending, for the mirrors a created store spans, and one whose members are
-not a prefix of the slice's mirrors is an error row. The store
-(`SliceStoreName`) is never made over what may be one:
+pending, for every mirror of a slice whose store is not created, since a
+new store spans every group, and for the mirrors a created store spans,
+and one whose members are not a prefix of the slice's mirrors is an error
+row. The store (`SliceStoreName`) is never made over what may be one:
 
 * a store the node lists on the concat under the slice's name is adopted,
   whatever the record says, and entered in the made file when neither the
@@ -1090,12 +1100,12 @@ parent again: a slice's lvol with no external snapshot is a detached slice,
 empty or not, adopted as such when the volume is not created yet, and an
 lvol of it not listed is lost (`RES_REASON_VOLUME_LOST`). A clone latched
 for deletion makes no esnap clone: its listed lvol that is no esnap clone is
-adopted only as `volAdopt` adopts, and its absent lvol is created plain. A
-clone's lvol that waits on its source
-not ready (not attached, its bdev not there, or opened degraded) is pending
-with `RES_REASON_SOURCE_FAULT` (`volSourceWait`); when every lvol that keeps
-a volume's base waits so, the rows built over the base say the same (CN18),
-and over several slices a stripe the node does not list reads
+adopted only as `volAdopt` adopts, or as a detached slice when its copy
+started, and its absent lvol is created plain. A clone's lvol that waits on
+its source not ready (not attached, its bdev not there, or opened degraded)
+is pending with `RES_REASON_SOURCE_FAULT` (`volSourceWait`); when every lvol
+that keeps a volume's base waits so, the rows built over the base say the
+same (CN18), and over several slices a stripe the node does not list reads
 `RES_STATUS_MISSING` with the reason; a stripe the node lists (the volume
 made before its clone) reads as the listing gives it, as when the base
 waits on anything else. A volume's base, which its gates attach to, is its
@@ -1145,7 +1155,7 @@ or is suspended with nothing that resumes it but this agent
 (`snapTakeBlockers`); a read of the origin that fails or does not answer
 makes the take's rows a failed step's (CN30), and a wait that can clear is
 named under the re-drive rule once a read sees it cleared (CN63). The take
-is a barrier: every gate of the origin on the
+is a barrier: every active gate of the origin on the
 node — its namespaces' and any other whose base is the origin's lvol or
 stripe, a transfer's or a dropped namespace's — suspends with
 `snapDeadlineMs` and the action resume, held meanwhile in the cntlr's
@@ -1174,8 +1184,9 @@ hidden snapshots (`snapGcStore`) deletes, to a fixed point, every hidden
 lvol with at most one clone — with none its clusters are freed, with one the
 clone takes them — but the hidden lvol of a snapshot volume not yet created
 (the take or the torn rule owns it) and of a created volume whose own lvol
-is missing (it may be the only copy). It runs after the sweep deleted a
-volume's lvol.
+is missing (it may be the only copy). It runs in step 11b of each converge
+that finds every slice's store up, after the torn deletes and before the
+takes, and again after the sweep deleted a volume's lvol.
 
 ### The gates and the serving
 
@@ -1196,9 +1207,10 @@ pass makes the gate once that bdev is gone. When that bdev is the gate of
 a namespace the request dropped (`droppedGate`, CN16), whose identity the
 request gives to the new namespace, the row is pending instead
 (`uuidHeld`), a wait of CN63: the sweep removes the dropped gate, a
-leftover of the verdict while it stays. A lease the gate reads lost is
-an error row: the gate fails IO, the build ends there, and the pass deposes the term
-and tears the stack down (CN34, `deposeInBuild`). At
+leftover of the verdict while it stays. A lease the gate reads lost ends
+the build there: the gate fails IO, and the pass deposes the term and tears
+the stack down, its rows those of a pass at a deposed term, which drop the
+error row the step wrote for the gate (CN34, `deposeInBuild`). At
 the gate step each ready gate is attached to its volume's base: attached
 when it has none (`dnv_gate_attach`), resumed when suspended (onto the base
 when its closed base is another) or held on that base (`dnv_gate_resume`),
@@ -1457,14 +1469,17 @@ record of the clone's start: a clone whose request does not carry
 `Clone.parented` reports `CloneInfo.parented` (CN60) and waits, its source
 row saying so, with no verdict entry, since the worker's write of the
 record brings the next request. Then the converge stops the hydrator and
-runs the final check: every slice's lvol read whole, every has-data cluster
-mapped, no lvol degraded (`cloneFinalCheck`; the detach trusts its caller,
-and an early one loses data silently). Then, under a suspend of every gate
-that reads the clone's lvols (`cloneGatesReading`; `cloneDetachDeadlineMs`,
-action resume), each slice's lvol that still lists an external snapshot is
-detached from its source (`bdev_lvol_detach_parent_bdev`, naming the parent
-it expects), and the gates resumed; a gate whose suspend reached its
-deadline stops the detach before the next slice. A slice that lists no
+runs the final check: every slice's lvol read whole and, for each that
+still lists an external snapshot, every has-data cluster mapped and the
+lvol not degraded (`cloneFinalCheck`; the detach trusts its caller, and an
+early one loses data silently; a slice detached already is not checked,
+as a host's discard since its detach may have unmapped a cluster of it).
+Then, under a suspend of every gate that reads the clone's lvols
+(`cloneGatesReading`; `cloneDetachDeadlineMs`, action resume), each slice's
+lvol that still lists an external snapshot is detached from its source
+(`bdev_lvol_detach_parent_bdev`, naming the parent it expects), and the
+gates resumed; a gate whose suspend reached its deadline stops the detach
+before the next slice. A slice that lists no
 external snapshot — a detach cut short, or one whose metadata writes failed
 and left it detached in memory alone — gets one call with no parent,
 outside the suspend, unless its detach answered in this process
@@ -1528,7 +1543,7 @@ detach" and its typed state keeps the hydrated count its hydrator last
 read.
 
 CN53. **A silent source** (`resetSourceConns`). SPDK's initiator acts on no
-missed keep-alive and a clone source sends no command timeout, so the
+missed keep-alive and a clone source sets no command timeout, so the
 hydrate calls are the probe of the source's paths. A call with no answer
 within `hydrateCallTimeout` may still run in `dnv_tgt`, which holds the
 lvol's operation lock meanwhile and answers the reading of its allocated
@@ -1759,8 +1774,8 @@ these hold:
 * d. the pool's lease is held: at least one of its mirrors runs at the term
   with its lease held, none is frozen, and none at the term has lost it, so
   that a replay never meets a lease flag that reads not serving;
-* e. no slice is to be stacked again (a concat that lost a member is the
-  converge's re-stack, CN45);
+* e. no slice's concat lost a member (`storeGoneMembers`; a concat that
+  lost one is the converge's re-stack, CN45);
 * f. the gate is a namespace's of an NQN this cntlr builds, not parked,
   wanting the level's mode, or a transfer's, wanting fail_writes. The
   screen takes the park by the records alone (`nsParked`), since the
@@ -1907,8 +1922,8 @@ paths; `dnagent.md` SH4 to SH7). Each is a protobuf message written by an
 atomic replace:
 
 * `LocalCnPath`, the held `SyncupCnRequest`, and `LocalCntlrPath`, the held
-  `SyncupCntlrRequest`, saved at intake (CN7, CN40) and removed with their
-  object;
+  `SyncupCntlrRequest`, saved at intake (CN7, CN40); a cntlr's is removed
+  when its pointer leaves the CN's list (CN7), and nothing removes a CN's;
 * `LocalCloneBmPath`, one has-data chunk of a clone's source, the
   `PushCloneBitmapRequest` that brought it (CN22), removed with its clone or
   its cntlr;
@@ -1972,10 +1987,11 @@ for a primary that is not lost:
   worker writes the record's flag from it, which the detach needs (CN52);
   a refused clone (CN14) never sets it, nor does a clone latched for
   deletion, whose forced detach needs no record (CN52);
-* per repair and migration whose group's mirror runs, the verdict
-  (`RepairInfo`): started while the new leg holds a slot, whole once it is
+* per repair whose group's mirror runs, the verdict (`RepairInfo`): started
+  while the new leg holds a slot, filling or healthy, whole once it is
   healthy and the bad leg holds none, and the refusal the leg step keeps
-  (CN43);
+  (CN43); a migration has no verdict of its own: the mirror's reading shows
+  its legs' slots;
 * `held_leg_list`, the legs the lineage rule holds (CN43);
 * `grp_id_to_forced_term`, per group of the request, the largest term at
   which the made file records the node's forced start of the group's mirror
@@ -1984,7 +2000,8 @@ for a primary that is not lost:
   a group's forced-start mark and raises its forced term from it;
 * `term_served`, the request's term once the term file names it served
   under the instance and the listener is optimized for every namespace whose
-  gate has its base and that is not parked.
+  gate has its base and that is not parked; a deposed primary reports none,
+  though its term file still names the term served.
 
 For every cntlr that is not lost, `released` is the request's term for a
 request in HOLD whose term the term file holds, which the release writes
@@ -2224,26 +2241,29 @@ reads). On the primary, for one volume and one slice (`slice_idx`), a window
 of the clusters of the slice's lvol of the volume, the volume's size over
 the slice count in the pool's store clusters, from `start_cluster` for
 `cluster_cnt` clusters, a zero count reading to the part's end; the window
-is checked before the node, and one past the part is InvalidArgument, the
-count compared with what is left. The read takes the node read lock and the
-cntlr's object lock, and is refused while anything of the pool on the node
-may still write the volume (`volumeQuiet`): a namespace of the request over
+is checked after the pass's probe and before the volume's state on the node
+is judged, and one past the part is InvalidArgument, the count compared with
+what is left. The read takes the node read lock and the cntlr's object
+lock, and is refused while anything of the pool on the node may still
+write the volume (`volumeQuiet`): a namespace of the request over
 the volume that is not parked and drained under the held request, a clone
-that still copies into the volume, or a gate of the pool whose base, open or
-closed by a suspend, is the volume's lvol or stripe, opened for writes, that
-is no parked and drained namespace's gate; a listing that did not answer
-refuses it too. It reads every page of the lvol's allocated clusters
-(`bdev_lvol_get_allocated_clusters`), a page refused EBUSY asked again
-`thinBmBusyTries` times, and refuses an lvol whose chain ends in an external
-snapshot, whose unlisted clusters may hold data there. The reply carries no
-code, so a refusal is a gRPC status: NotFound for a cntlr, volume or slice
-the agent does not hold, FailedPrecondition for a cntlr that is not the
-primary, a held request the conf gate refuses, and a read the volume's state
-refuses, Unavailable for a `dnv_tgt` that does not answer, is refused or
-stays busy, Internal for another refusal of `dnv_tgt`. The sense of the
-reply's bits is `architecture.md`'s (Has-data bitmap math): the read sets
-every bit of the window and clears the bit of each cluster the allocated
-clusters list, so that a bit is set only where the lvol holds no data.
+that still copies into the volume, or a gate of the pool whose base, open,
+closed by a suspend or drained by a resume, is the volume's lvol or stripe,
+opened for writes, and that is no parked and drained namespace's gate; a
+listing that did not answer refuses it too. It reads the pages of the
+lvol's allocated clusters that cover the window
+(`bdev_lvol_get_allocated_clusters`), a page refused EBUSY asked
+`thinBmBusyTries` times in all, and refuses an lvol whose chain ends in an
+external snapshot, whose unlisted clusters may hold data there. The reply
+carries no code, so a refusal is a gRPC status: NotFound for a cntlr,
+volume or slice the agent does not hold, FailedPrecondition for a cntlr that
+is not the primary, or is lost or deposed (CN39, CN34), a held request the
+conf gate refuses, and a read the volume's state refuses, Unavailable for a
+`dnv_tgt` that does not answer, is refused or stays busy, Internal for
+another refusal of `dnv_tgt`. The sense of the reply's bits is
+`architecture.md`'s (Has-data bitmap math): the read sets every bit of the
+window and clears the bit of each cluster the allocated clusters list, so
+that a bit is set only where the lvol holds no data.
 
 CN31. **`InspectGrp`** (`inspectGrp`; `architecture.md`, Repairs,
 `InspectGroup`). On the primary, for one group: its mirror on the node and,
@@ -2254,11 +2274,12 @@ the place of — whether it is attached and its decoded superblock
 mirror's leg too; the valid slot with the larger key). A member that is not
 read says why in `read_error`, as does a read that failed or found a newer
 version; a slot that could not be read is named there too, the superblock
-then the other slot's. The call holds the node read lock and the cntlr's object lock only
-while it reads the request, the node's mirror and which legs are attached;
-the superblock reads and the dry run run after the locks, in a goroutine the
-call waits for until its own ctx ends, since a read of a leg whose disk node
-stalls may last until its controller is given up; a read that outlives the
+then the other slot's. The call holds the node read lock and the cntlr's
+object lock only while it reads the request, the node's mirror and which
+legs are attached; the superblock reads and the dry run run after the locks,
+in a goroutine the call waits for until its own ctx ends, since a read of a
+leg whose disk node stalls ends only at the deadline the mirror gives each
+slot's read (`dataplane/mirror/design/DESIGN.md`); a read that outlives the
 call ends on its own. With a leg, the dry run of a forced start from it and
 the further legs (`dryRun`) makes the primary's checks, then asks the
 mirror's dry run of the start (`dnv_mirror_start` with `dry_run`, which
@@ -2279,15 +2300,17 @@ its refusal list holds `COPY_TARGET` for a given leg that is a repair's or
 migration's new leg, and `OLDER_LEG` for each member left out that holds a
 superblock of the array newer than every given leg's (in the slot read, when
 its other slot could not be read), or whose superblock is not read (a slot
-of it not read too) and that a given leg's superblock of the array, the
-node's mirror or the cntlr's last report shows healthy while a given leg is
-out (with no
-given leg's superblock of the array, every left-out member holding one is
-newer), or that the cntlr's earlier converges and fence watch passes showed
-healthy while a given leg was out, filling or failing (`behind`, kept in
-memory by `noteInfo`: a leg seen healthy again leaves it), unless a given
-leg's superblock of the array was written after that was last seen; each
-refusal is marked overridden when the request's overrides name its kind. It writes nothing and starts nothing; its refusals are gRPC
+of it not read, or neither slot valid, too) and that a given leg's
+superblock of the array shows healthy while a given leg is out, or that the
+node's mirror or the info of the cntlr's last converge or fence watch pass
+(`cntlrState.lastInfo`) shows healthy while a given leg is out, filling or
+failing (with no given leg's superblock of the array, every left-out member
+holding one is newer), or that the cntlr's earlier converges and fence watch
+passes showed healthy while a given leg was out, filling or failing
+(`behind`, kept in memory by `noteInfo`: a leg seen healthy again leaves
+it), unless a given leg's superblock of the array was written after that was
+last seen; each refusal is marked overridden when the request's overrides
+name its kind. It writes nothing and starts nothing; its refusals are gRPC
 statuses as `GetThinDeviceBm`'s are (CN26).
 
 CN32. **`GetCnStore`** (`getCnStore`; `architecture.md`, Controller nodes,
@@ -2353,7 +2376,8 @@ host connecting through both cntlrs, one namespace with two paths, one
 optimized and one inaccessible (CN16, CN51), and a verified fio load
 running throughout; a planned handover with HOLD and FLIP, with no fio pass
 failing and no sample of the host showing every path inaccessible, the new
-primary skipping its lease wait on clean starts (CN55, CN56, CN50); a
+primary skipping its lease wait on clean starts or waiting it, which the
+smoke logs and does not judge (CN55, CN56, CN50); a
 takeover after the new primary's `dnv_tgt` is killed, the old one serving
 only after the whole lease plus margin, and the killed node's agent
 reporting the restart and taking its standby request when its process comes
@@ -2460,15 +2484,15 @@ with no base.
   with no override** (CN31). The dry run, which is `ForceStartGroup`'s
   loss guard, lists `OLDER_LEG` for a left-out leg whose superblock it
   cannot read only when a given leg's superblock, the node's mirror, the
-  cntlr's last report of it or the legs seen lagging (`behind`) show that
-  leg healthy while a given leg is out. A given leg that went out before
+  info the cntlr last kept of it or the legs seen lagging (`behind`) show
+  that leg healthy while a given leg is out. A given leg that went out before
   any superblock of its own said so still calls every leg healthy and
   shows nothing, so with the leg of the newest data on a disk node that
   cannot be reached, a forced start from a stale leg passes with no
   override, and the writes only the unread leg held are lost with no
   error. A new primary after a failover holds no reading of the group's
   mirror and no `behind`, and a restarted agent has forgotten both (the
-  item above), so either makes the case likelier.
+  item on an agent restart, above), so either makes the case likelier.
 * **A forced start's dry run cannot see everything the start meets**
   (CN31). It reads the legs read-only with no claim, so a leg another
   writer on the node has claimed reads all the same and the start then
@@ -2661,8 +2685,8 @@ with no base.
   limits). The wipe guard (CN43, `wipeGuard`) keeps a joining leg out with
   no clock either, while its superblock cannot be read or names it a
   healthy member of the array, a copy an earlier primary completed: each
-  pass leaves its row pending and gives the guard's text as the repair's
-  or the migration's refusal (CN60), and the worker waits as well, until a
+  pass leaves its row pending with the guard's text, which is a repair's
+  refusal too (CN60), and the worker waits as well, until a
   pass reads a superblock the guard lets through or a cancel or an abort
   makes the new leg a leaving leg.
 * **A fill whose last source cannot read a region gets no further**
@@ -2681,19 +2705,21 @@ with no base.
   with the pool's term files once nothing of the pool is left (CN21).
 * **Every pass over a cntlr lists the whole `dnv_tgt`** (CN28). A converge
   and a check read of a cntlr each begin with the probe's listings of every
-  object kind of the node's process, with no filter, and every cntlr of
+  object kind of the node's process, with no filter, a converge makes them
+  again at its end, and every cntlr of
   the node shares that process, so the work of one check round over the
   node grows with its cntlrs times the objects of the process. Nothing
   shares or caches a listing between passes, since a pass's creates and
   removals rest on listings of its own. The cost is read from the code,
   not measured.
-* **Every primary pass asks once more for each hidden snapshot** (CN48).
+* **Every primary converge asks once more for each hidden snapshot** (CN48).
   The collection of hidden snapshots (`snapGcStore`) runs in every primary
-  pass over each slice store that holds one, a takeover's too, and reads
-  each hidden snapshot lvol's bdev with its own `bdev_get_bdevs` to count
-  its clones (`snapClonesOf`), under the cntlr's lock and before the gates'
-  step: a pool of many snapshots over many slices pays that many calls in
-  each pass before its gates take their bases.
+  converge that finds every slice's store up, over each slice store that
+  holds one, a takeover's too, and reads each hidden snapshot lvol's bdev
+  with its own `bdev_get_bdevs` to count its clones (`snapClonesOf`), under
+  the cntlr's lock and before the gates' step: a pool of many snapshots
+  over many slices pays that many calls in each converge before its gates
+  take their bases. A check read runs no collection.
 * **A leg source address bounds the node's connections.** SPDK binds a
   connection's source address before it connects and asks the kernel for a
   local port at the bind, so with a leg source address (CN-CM1) each leg
@@ -2755,11 +2781,11 @@ with no base.
   the mirror's resync stays over every region, or its scrub runs over the
   bitmap it held (CN44). It needs a bitmap past one call: a group above
   about 9 TiB at the default region.
-* **A resync after a crash with one healthy leg walks every region at the
-  fill rate** (CN44). After an unclean start of a group with one healthy
-  leg every data region is still marked for the compare and walked, though
-  the walk reads nothing, there being no second copy, and the walk is
-  charged the pool's fill rate: with a rate set it lasts the group's data
-  over the rate, and until it passes a region a first read there waits for
-  that region's barrier (`dataplane/mirror/design/DESIGN.md`). With no rate
-  set it ends at once.
+* **A resync after a crash with one healthy leg walks every region at the fill
+  rate** (CN44). After an unclean start of a group with one healthy leg every
+  region that holds data is still marked for the compare and walked, though
+  the walk reads nothing, there being no second copy, and the walk is charged
+  the pool's fill rate: with a rate set it lasts the group's data over the
+  rate, and until it passes a region a first read there waits for that
+  region's barrier (`dataplane/mirror/design/DESIGN.md`). With no rate set it
+  ends at once.

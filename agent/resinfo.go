@@ -90,7 +90,7 @@ func (t *ResTracker) cut() bool {
 }
 
 // Set records an outcome for the resource identified by key (a stable
-// logical key, e.g. "export/{leg_id}") and returns the ResInfo to embed in
+// logical key, e.g. "leg.{leg_id}") and returns the ResInfo to embed in
 // the reply. resName is the user-visible name of the resource (a bdev or an
 // lvol name, an NQN, a path). The row's reason is RES_REASON_NONE. A pass that is
 // cut off records nothing (ResTracker).

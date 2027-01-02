@@ -1433,7 +1433,7 @@ func TestIdStepAtItsLastValue(t *testing.T) {
 // hold. For the cluster's disk node counter (mintClusterId) and for a pool's
 // counter (the per-SP minter's commit), the create there gets that id and
 // leaves next_id at the largest value, and the create after it is
-// FAILED_PRECONDITION and writes nothing. A create that takes two ids,
+// FAILED_PRECONDITION and writes nothing. A create that takes three ids,
 // CreateMigration's migration id, its new leg's and its new side's, is
 // refused the same way while one id is left.
 func TestIdCounterAtItsLastValueIsNotReused(t *testing.T) {

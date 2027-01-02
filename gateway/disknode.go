@@ -181,9 +181,10 @@ func (s *Server) CreateDiskNode(
 			HostName: storedHostName(hostName),
 		}
 		stm.Put(confKey, newDn)
-		// The capacity key is written iff the new node is allocatable, so a
-		// node created with disabled = true is invisible to the allocator
-		// from its first instant (architecture.md, Capacity index keys).
+		// This writes no capacity key: the new node is not formatted, so it
+		// is not allocatable (model.DnAllocatable), disabled or not, until
+		// the dn role marks it formatted and writes the key
+		// (model.SetDnFormatted; architecture.md, Capacity index keys).
 		model.MaintainDnCapacity(stm, cid, req.GetAddrPort(), cc, nil, newDn)
 		// The DnRev key appearing is what makes the owning dn-worker start
 		// syncing and health-checking the node (architecture.md, Revision keys
@@ -416,8 +417,8 @@ func (p *nodePlan) sameNode(
 // the node and reads nothing of it (architecture.md, Live-state reporting),
 // with no read_io_stats. The answer proves the node clean, or the delete is
 // refused (nodeObsRefusal, then the disk counts). An agent that does not
-// answer is FAILED_PRECONDITION, as the hydration checks answer one (AG3):
-// its silence proves nothing about what the node still holds.
+// answer is FAILED_PRECONDITION, as DeleteClone's hydration check answers one
+// (AG3): its silence proves nothing about what the node still holds.
 func checkDnClean(ctx context.Context, addrPort string, plan *nodePlan) error {
 	var reply *pb.GetDnInfoReply
 	callErr := withDnAgent(ctx, addrPort,
@@ -444,9 +445,9 @@ func checkDnClean(ctx context.Context, addrPort string, plan *nodePlan) error {
 // nodeObsRefusal judges an agent's answer about its node (GetDnInfo,
 // GetCnInfo) for a node delete: the observation's code must be zero, an
 // observation must exist, and it must be of the plan's revision. A non-zero
-// code is a leftover the node's latest sweep or read names, a failure, a
-// refused conf, an unknown node or an agent that still starts (dnagent.md
-// SH33), and its details pass on cut to the row text cap
+// code is a leftover or a failure the node's latest sweep or read names, an
+// unknown node or an agent that still starts (dnagent.md SH33), and its
+// details pass on cut to the row text cap
 // (common.CutRowText; architecture.md, Live-state reporting). A revision
 // below the stored one is a node whose latest desired state the agent has
 // not applied, so the sweep that removes what the state no longer names may
@@ -484,12 +485,13 @@ func nodeObsRefusal(
 }
 
 // dnCountsRefusal is the disk node's half of the proof: a store that holds
-// no side. The clean code alone proves no such store: while an export of a
-// pool reads young, the agent's sweep keeps a dropped side's lvol and names
-// neither. So the counts must be there, which the agent sends only beside an
-// OK row of the node's store (DnInfo.lvstore_info), and they must show every
-// cluster of the store free: a side is a thick lvol, so a store whose free
-// clusters are fewer than its total still holds one.
+// no side. The clean code alone proves no such store: while the node's store
+// is one the agent's converge did not accept, its sweep removes no side lvol
+// and names none (dnagent.md DN30). So the counts must be there, which the
+// agent sends only beside an OK row of the node's store
+// (DnInfo.lvstore_info), and they must show every cluster of the store free:
+// a side is a thick lvol, so a store whose free clusters are fewer than its
+// total still holds one.
 func dnCountsRefusal(addrPort string, counts *pb.DnInfo_DiskCounts) error {
 	switch {
 	case counts == nil:

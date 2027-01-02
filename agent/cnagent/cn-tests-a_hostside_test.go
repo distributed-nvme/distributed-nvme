@@ -606,10 +606,10 @@ func TestCtaHostsFollowTheRequest(t *testing.T) {
 
 // A host-facing NQN two pools' cntlrs of the node name is built by one of
 // them alone, the one whose serial the subsystem carries (else the first
-// by pool and cntlr); the other's subsystem row reads SHARED_NQN and it
-// adds nothing to the subsystem. When the builder's cntlr leaves the node,
-// the other builds: the subsystem, which carries the leaver's serial, is
-// made again with its own.
+// by pool and cntlr); the other's subsystem row reads ERROR with
+// RES_REASON_SHARED_NQN and it adds nothing to the subsystem. When the
+// builder's cntlr leaves the node, the other builds: the subsystem, which
+// carries the leaver's serial, is made again with its own.
 func TestCtaSharedNqn(t *testing.T) {
 	h := ctaHarness(t)
 	a := cntlrReq(2, 5, false)
@@ -725,7 +725,7 @@ func TestCtaFailedAnaMoveIsRetried(t *testing.T) {
 
 // Every row of a serving primary names its object (res_name): the
 // subsystem by its NQN, the namespace by NQN and nsid, the gate, the leg's
-// controller, the mirror, the concat and the store by their bdev names, the
+// controller, the mirror, the concat and the store by their names, the
 // lvol by its alias; each reads OK, and the typed fields are given.
 func TestCtaRowNames(t *testing.T) {
 	const term = 5

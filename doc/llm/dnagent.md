@@ -24,7 +24,7 @@ push protocol.
 | package | path | role |
 |---|---|---|
 | `agent` | `agent/` | shared dn/cn **mechanism**: bootstrap, local store, revision and conf gates, locks, `ResInfo` tracking, the bounded OS calls, the clone bitmap-chunk store, check-stream rules, observations, the check of the node's `dnv_tgt` (SH36) |
-| `dnagent` | `agent/dnagent/` | the dn role: the `DiskNodeAgent` service (DN20 to DN49) |
+| `dnagent` | `agent/dnagent/` | the dn role: the `DiskNodeAgent` service (DN20 to DN51) |
 | `nodecheck` | `agent/nodecheck/` | the node check and the gather (CM5, CM6): one-shot reads of the node, never a server |
 | `main` | `cmd/dnv-agent/` | the cobra command tree (CM1), viper flags |
 
@@ -210,7 +210,7 @@ waits for, the process it does not accept and why, where it knows (SH36).
 Every reply's stamp carries the start time (`ObsStamp.agent_start_time`), by
 the node's clock, during the start and after it (`Startup.Stamped`).
 
-The startup reconcile first waits for a `dnv_tgt` of the agent's role that
+The startup reconcile waits for a `dnv_tgt` of the agent's role that
 it accepts (`dataplane.md` DP19), then reads that process's instance and
 compares it with the one its role's store file (`StoreFileTgtDn`,
 `StoreFileTgtCn`) holds (`SeeInstance`, `Store.ReadInstance`), before it
@@ -337,8 +337,8 @@ signal returns with `rootCtx` still live, so it needs both; cancellation
 alone does not reap a child — the watchdog that turns it into SIGTERM and
 then SIGKILL lives in this process and dies with it, so the child would be
 reparented to init. A failed listen returns before the reconcile, and a
-failed reconcile from the listing of the local store, its first step (SH3),
-so neither has armed anything. Cancel first, then join, in that order: the
+failed reconcile at or before the listing of the local store (SH3), so
+neither has armed anything. Cancel first, then join, in that order: the
 background goroutines only unwind on cancellation, so joining first would
 hang shutdown for ever. `CheckRoundCtx` is SH24's helper: the stream's ctx
 re-keyed to the trace id a round's request carries, or the stream's own
@@ -442,7 +442,8 @@ for the cn — and the role's instance file (`StoreFileTgtDn`,
 of it left is removed with the others. No kind is a prefix of another, nor
 of a fixed file name, so a listing by kind never takes one kind's file for
 another's. The probe file is never loaded: the startup pass deletes it
-before anything is loaded, since nothing reads it and it holds room the
+before it converges anything, the dn's before it loads a file and the cn's
+once its files are loaded, since nothing reads it and it holds room the
 store may need; a failed delete is logged (`MsgProbeRemoveFailed`), and the
 next startup tries again. File names are used only for discovery; the ids
 come from the decoded protos. The committed file is the only truth
@@ -493,11 +494,13 @@ SH7. When an object's pointer leaves its parent's list, the parent's
 converge ends the object in that same pass, and no file is kept as a list
 of removals owed. The cn role drops the object's state **at that moment**,
 before anything of it is removed from the node: its request file and its
-chunk and record files are deleted with one `rm -f` under the same bound as
+chunk files are deleted with one `rm -f` under the same bound as
 SH6's listing (`Store.Remove`), its memory entry and object lock go, and its
 goroutines are stopped; its resources are found afterwards **by name**, by
 the sweep that runs later in the same pass (`architecture.md`, Teardown by
-sweep). The dn role removes the side's two objects first, the leg subsystem
+sweep), and its record files stay until nothing of its pool is left on the
+node (`cnagent.md` CN7). The dn role removes the side's two objects first,
+the leg subsystem
 and the lvol its held request names exactly, and drops the side's file, its
 memory entry and its lock entry only once both are gone; a removal that
 fails keeps all of them, and the node's reply names the side until a pass
@@ -508,8 +511,10 @@ The exception is a file no memory entry names — one the startup reload
 skipped, or the one a `SyncupSide` or `SyncupCntlr` for an object the agent
 does not hold left behind when it was refused for a save whose rename held
 and whose directory sync failed (SH5): it is not deleted when its object's
-pointer leaves the list, and a later restart that decodes the file finds the
-pointer absent and ends the object then. A pool's fence record on a dn goes
+pointer leaves the list. A later restart that decodes the file finds the
+pointer absent: the dn removes the side then (DN23), and the cn neither
+loads nor deletes the file, whose revision stays the cntlr's floor
+(`cnagent.md` CN2). A pool's fence record on a dn goes
 once nothing of the pool is left on the node (DN34).
 
 SH35. **The store row, its probe and its test.** Each node's report carries
@@ -636,7 +641,8 @@ which holds the node read lock too.
 
 SH11. Node **read** lock + the object's lock: every object-scoped RPC but a
 check round and an info read (SH12) — `SyncupSide`/`SyncupCntlr`,
-`PushCloneBitmap`, the cn's `GetThinDeviceBm` — the background read of a
+`PushCloneBitmap`, the cn's `GetThinDeviceBm` and the locked half of its
+`InspectGrp` (`cnagent.md` CN1) — the background read of a
 side or a cntlr (SH29), and every background attempt that converges an
 object or writes its result (SH27), but the dn role's fence waiter, which
 writes a pool's fence and takes the node read lock and that pool's fence
@@ -737,7 +743,7 @@ role calls `Cmd.ListDir`: the local store lists its directory through the
 
 SH15. Every OS call of an agent, of the node check and of the gather
 carries a deadline of `CmdSoftTimeout` (the soft/hard timeout contract of
-`architecture.md`, Common validation; `osclient.md`, RunCommand, sends
+`architecture.md`, Common agent rules; `osclient.md`, RunCommand, sends
 SIGTERM and then SIGKILL): `Cmd`, the local store (SH4) and the host-name
 read (SH34) wrap their ctx in it themselves, and a package that calls the
 `OsClient` directly takes the same bound from the exported `agent.CmdCtx`.
@@ -781,9 +787,10 @@ the disk's directory once it has followed the number's link to the
 partition's own; a path cleaned as text would drop that step and read
 nothing. The two reads stand apart: one that fails leaves its size zero and
 keeps the other's answer, and the error names every read that failed; a
-failure is never a size. Reason for the reads in process: every read of a
-DN takes its disk's sizes, and a read in the agent's own process costs far
-less than a child process. `Cmd.WriteCache` reads the same number, then
+failure is never a size. `GetDnSize`, the converge that makes an `aio` disk
+bdev and the node check's block size row take the sizes (DN26, DN28, CM5).
+Reason for the reads in process: a read in the agent's own process costs
+far less than a child process. `Cmd.WriteCache` reads the same number, then
 the write cache file of the same `queue/` directory, through `..` for a
 partition, and answers one of the kernel's two texts, `WriteCacheBack` or
 `WriteCacheThrough`; a missing file, another text or a read that failed is
@@ -971,8 +978,10 @@ go on and off with no fault on the node (`dnv-worker.md` HL7).
 
 A node-level syncup that marks its object marks the node too
 (`ConvergeMarks.BeginNodeLocked`), save one at the revision the agent holds
-for its DN or CN and one that arrives while the store's latest save failed
-(below). The node's mark keeps every read from starting until the syncup
+for its DN or CN, a `SyncupCn` that only adds cntlrs, which cancels its CN's
+read alone (`cnagent.md` CN4), and one that arrives while the store's latest
+save failed (below). The node's mark keeps every read from starting until
+the syncup
 ends, and the syncup cancels every read of the agent, each of which holds
 the node read lock its write lock waits for. A node-level syncup at the held
 revision is the re-send the worker issues on every round while the DN's or
@@ -1019,10 +1028,12 @@ syncup cancels a read rather than wait for all of its probes, and waits for
 it no longer than its current call, save the side or cntlr reads a
 node-level syncup at the held revision waits for and the reads a syncup
 waits for while the store's latest save failed (above); the other lock
-holders it may wait for are the converges, the `PushCloneBitmap` calls and
-the cn's bitmap reads. Marking before the cancel keeps a round in between
-from starting a read the lock might be handed to first. A
-`PushCloneBitmap` and the cn's bitmap reads cancel nothing: they wait for a
+holders it may wait for are the converges, the `PushCloneBitmap` calls, the
+cn's bitmap reads and the locked half of its `InspectGrp`, and on a dn a
+`GetDnSize` of a `pcie` disk and the end of a fence's wait (SH12, DN42).
+Marking before the cancel keeps a round in between from starting a read the
+lock might be handed to first. A `PushCloneBitmap`, the cn's bitmap reads
+and the locked half of its `InspectGrp` cancel nothing: they wait for a
 read as they wait for a converge.
 
 SH31. **What a pass names for a re-send.** The worker re-sends a `Syncup*`
@@ -1048,8 +1059,8 @@ ends it — and no state a converge does not cure; a pending row whose wait
 only a converge ends is named (`architecture.md`, Live-state reporting;
 DN42). What a verdict adds is rendered as an enumeration that did not answer
 is (`SweepResult.Fail`): "enumeration failed" with the object's name, then
-"absent" or "differs", with the row's or the probe's words after it where it
-has some. A piece that can never be built is re-sent on each round where the
+the cause, in the row's or the step's own words where it has some. A piece
+that can never be built is re-sent on each round where the
 converge names it too, as a side's and a cntlr's rows; a DN's or a CN's
 piece, which only the read names, at most every second round
 (`dnv-worker.md` RW4); each attempt is logged. Reason: without the name in
@@ -1562,7 +1573,7 @@ reads alone; the disk (DN28), whose step probes the disk in a read (DN50);
 the store (DN29); and, in a converge, the removal of dropped sides (DN32),
 the sweep (DN33) and the end of fence records (DN34). A failed step stops only what depends on it. A stored
 request whose extent size is zero, which only a file written by hand
-carries, errs the store row and converges and sweeps nothing of the disk
+carries, errs the DN store row and converges and sweeps nothing of the disk
 node (`architecture.md`, Common agent rules, Conf gate).
 
 DN28. **The disk** (`architecture.md`, Disk node). An absent disk bdev
@@ -1608,7 +1619,7 @@ and sizes the metadata by a ratio of pages per hundred clusters
 the store can hold (`MaxSideCntPerDn` at most, never more than its
 clusters), for its extent pages and for its masks, so that the metadata
 fits in the disk's first extent, which holds no side (`architecture.md`,
-Size → extents), and a dirty load reads few pages. The store row
+Size → extents), and a dirty load reads few pages. The DN store row
 (`lvstore_info`) says what the step did; an accepted store's row is OK,
 beside the store's typed reading (`lvstore`, a `StoreInfo` whose metadata
 region size is zero, a DN store having no region of its own) and the
@@ -1924,7 +1935,7 @@ within its timeout, no such bdev, a refused parameter, no such method in a
 errno of the open or the submit (DP28). A stored failure makes the
 `disk_info` row `RES_STATUS_ERROR`, its text `probe: `, the probe's error
 and the disk's own text, in reads and converges alike, until a probe
-succeeds; the row is written once in a pass. The store row, the counts, the
+succeeds; the row is written once in a pass. The DN store row, the counts, the
 lvols, the removals and the sweep are judged as before: the probe's errors
 are verdicts of the disk row alone and license no create and no removal
 (`architecture.md`, Common agent rules). The worker's rule for a disk node's
@@ -2016,7 +2027,7 @@ admitting the stored host alone and the kernel host reads the data back
 (DN25, DN43); the log level's signals (`log.md` R13); the third agent's
 disk probe, whose image cut below one block fails the read of its first
 block while SPDK's aio module keeps the bdev, so that the disk row reads an
-error from the probe while the store row stays OK and the agent sends no
+error from the probe while the DN store row stays OK and the agent sends no
 mutating call, and reads OK again once the image is grown back with its
 content, each change of the verdict a record (DN50); and a teardown by a
 `SyncupDn` with no side that removes every subsystem, lvol, side file and

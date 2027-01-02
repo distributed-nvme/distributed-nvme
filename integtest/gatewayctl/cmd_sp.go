@@ -1,5 +1,5 @@
 // The storage pool and controller subcommands of gatewayctl (gateway.md,
-// Integration test plan, The driver, `gatewayctl`): the eight SP-scoped RPCs
+// Integration test plan, The driver, `gatewayctl`): the nine SP-scoped RPCs
 // of gateway.md, Storage pools and GrowSlice, including GrowSlice
 // (architecture.md, GrowSlice), and the six RPCs of gateway.md, Cntlrs and
 // inspects, including the three inspects.
@@ -202,8 +202,9 @@ func setupCreateSp(fs *flag.FlagSet) job {
 // setupDeleteSp drives DeleteStoragePool
 // (gateway.md, Storage pools and GrowSlice), the one SP-scoped mutator the
 // `deleting` gate does not apply to. It refuses an SP that still owns a td,
-// nqn, clone, xfer or migr, which is the case C precondition the suite
-// asserts, so the script always tears those down first.
+// nqn, clone or xfer, which is the case C precondition the suite asserts, so
+// the script tears those down first; a migration does not block it, since
+// the drain deletes it with the pool.
 func setupDeleteSp(fs *flag.FlagSet) job {
 	spName := fs.String("sp", "", "sp_name of the storage pool to delete")
 	var rev hexUint
@@ -266,8 +267,8 @@ func setupListSps(fs *flag.FlagSet) job {
 
 // setupSetCntlidSlots drives UpdateStoragePoolCntlidSlotList (gateway.md,
 // Storage pools and GrowSlice). Unlike create-sp's --slots, an empty list
-// here is a refusal the gateway owns (an SP with no slot can produce no
-// side), so the flag is sent exactly as given.
+// here is a refusal the gateway owns (an SP with no slot can take no
+// cntlr), so the flag is sent exactly as given.
 func setupSetCntlidSlots(fs *flag.FlagSet) job {
 	spName := fs.String("sp", "", "sp_name of the storage pool")
 	var rev hexUint

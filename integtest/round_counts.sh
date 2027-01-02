@@ -7,7 +7,7 @@
 #
 # It reads the worker's JSON-lines log files it is given; a directory stands
 # for every worker.log below it, such as the tree `e2e_test.sh --keep-logs DIR`
-# copies out (DIR/<case>/cp-<ip>/worker/worker.log). One stage of one suite
+# copies out (DIR/<case>/cp0/worker.log). One stage of one suite
 # runs it: the e2e suite's many-pools case, which logs what it prints over
 # the worker's records of its build (many_round_report). Otherwise it is a
 # tool for reading a run's logs afterwards — the copy case at 32 slices, say

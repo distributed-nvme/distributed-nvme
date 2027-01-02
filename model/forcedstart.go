@@ -63,10 +63,11 @@ const ReasonCopyTarget = "leg is a copy target"
 const ReasonNoPrimary = "pool has no primary"
 
 // ReasonPrimaryDisabled is the Reason ForceStartGroup carries for a pool
-// whose primary is disabled, the operator's hands-off signal: AR5 fails such
-// a primary over at once, to a term past the mark's, at which the mark never
-// acts. The operator enables the cntlr again, or lets the failover run,
-// before the forced start.
+// whose primary is disabled, the operator's hands-off signal: AR5 moves the
+// role off such a primary with no threshold wait, a healthy one by a planned
+// handover once its term is served, to a term past the mark's, at which the
+// mark never acts. The operator enables the cntlr again, or lets the role
+// move, before the forced start.
 const ReasonPrimaryDisabled = "pool's primary is disabled"
 
 // ForceStartGroup writes the forced-start mark on the group grpId of the

@@ -20,7 +20,8 @@ import (
 // driver runs no worker, so nothing else refreshes an observation: a stage
 // that must see the node as it is now sends rounds of its own until one
 // carries an observation read after the command began. That is the fresh mode
-// of check-cn and check-cntlr, and the first sample of wait-hydrated.
+// of check-cn and check-cntlr, and the first sample of wait-hydrated and of
+// wait-cntlr.
 
 // freshPeriod is the gap between two rounds of a fresh command.
 const freshPeriod = 100 * time.Millisecond
@@ -154,8 +155,7 @@ func obsAgeText(stamp *pb.ObsStamp) string {
 }
 
 // noteStamp prints a reply's observation age as one human line on stderr:
-// stdout stays exactly one protojson line, which callers parse with jq and
-// the restart case diffs.
+// stdout stays exactly one protojson line, which callers parse with jq.
 func noteStamp(name string, stamp *pb.ObsStamp) {
 	fmt.Fprintf(os.Stderr, "cnagentctl: %s: %s\n", name, obsAgeText(stamp))
 }

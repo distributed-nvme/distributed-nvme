@@ -815,9 +815,12 @@ func (c *controller) ControllerUnpublishVolume(
 
 // awaitCut is a detach's or an attach's wait for the primary's cut (csi.md
 // CSI10): it polls until a report of the pool's primary
-// cntlr reads the subsystem's row OK at the wait's revision, which an agent
-// that cuts answers once its last listing shows no host off the list
-// connected. A detach's revision is the one its write made, and a
+// cntlr reads the subsystem's row OK at the wait's revision, which the
+// primary's agent answers once every host off the list is removed and no
+// waiter for their controllers runs: as a rule once none of their
+// controllers is left, though a waiter that ends at its bound leaves the row
+// OK while a controller may still stand (cnagent.md CN33). A detach's
+// revision is the one its write made, and a
 // report at a later one counts too, since the worker sends the primary the
 // latest revision alone (dnv-worker.md RW3); a detach that wrote nothing
 // takes the pool's revision its first poll reads, after the subsystem read,

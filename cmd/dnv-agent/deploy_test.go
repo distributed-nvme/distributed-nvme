@@ -133,9 +133,9 @@ func unitSettings(t *testing.T, path string) map[string][]string {
 // --local-store, which the unit sets, since a flag wins over the file; each
 // example alone gives its role every value it requires and passes its
 // role's checks of the values, those of the role's options among them
-// (dnagent.md CM3, DN20; cnagent.md CN-CM1); and the socket an example
-// offers is its role's default, the one the role's dnv_tgt unit gives the
-// process.
+// (dnagent.md CM3, DN20; cnagent.md CN-CM1, CN-CM2); and the socket an
+// example offers is its role's default, the one the role's dnv_tgt unit
+// gives the process.
 func TestShippedConfigsMatchFlags(t *testing.T) {
 	for _, tc := range []struct {
 		shippedAgent

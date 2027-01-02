@@ -6,8 +6,8 @@
 # single-node etcd, a real four-instance dnv-cdc fleet, a test-build dnv_tgt
 # as the stand-in target and two host identities of the lane's kernel
 # NVMe/TCP host, every one of them processes on the lane, driven from this
-# machine over ssh, with integtest/cdcctl (the gateway's write path for
-# CdcEntry keys) run there too.
+# machine over ssh, with integtest/cdcctl (the gateway's and the worker's
+# write path for CdcEntry keys) run there too.
 #
 #   bash integtest/cdc_test.sh --lane [--only <case>] [--outage-secs N] \
 #       [--cleanup-only] <lane> <lane> <lane> <lane>
@@ -109,22 +109,23 @@ WORKERCTL_BIN="$BIN_DIR/workerctl"
 # Several transactions in dnv are above etcd's default cap of 128 with a size
 # that named constants bound. The one that SIZES the requirement is
 # CreateStoragePool at its widest shape (architecture.md, Storage pools); the
-# sp drain's D2 batch (dnv-worker.md SPD10), a created-flip transaction of
-# MaxFlipCreatedPerTxn tds (dnv-worker.md RW19) and a clone flip over
-# MaxCloneCntPerSp clones (dnv-worker.md MD6) are three more, and their
+# sp drain's D2 batch (dnv-worker.md SPD10) and a created-flip transaction of
+# MaxFlipCreatedPerTxn tds (dnv-worker.md RW19) are two more, and their
 # compare counts are asserted from the named constants in
 # gateway/txnbudget_test.go, not restated here. The cdc suite creates no
-# storage pool, so none of these four runs and the flag changes nothing it
+# storage pool, so none of these three runs and the flag changes nothing it
 # observes; it is passed anyway so that every etcd this tree starts — in the
 # shell suites that start one and in the Go test launchers of etcdutil,
-# model, worker and gateway — gets the flag from the same constant.
+# model, worker, gateway, cdc and integtest/plant — gets the flag from the
+# same constant.
 ETCD_MAX_TXN_OPS=
 # common.EtcdMaxRequestBytes — the --max-request-bytes every etcd serving dnv
 # MUST run with (dnv-worker.md, Constants this document owns), read by
 # read_constants() like ETCD_MAX_TXN_OPS. The request that SIZES it, the
-# provisioned flip over every slice of a pool at the widest shape, never
-# happens here, so this flag too changes nothing the suite observes and is
-# passed for the same reason.
+# write of the flag that a group's mirror was created over every slice of a
+# pool at the widest shape, as wide as the provisioned flip over every slice,
+# never happens here, so this flag too changes nothing the suite observes and
+# is passed for the same reason.
 ETCD_MAX_REQUEST_BYTES=
 # common.CdcMaxPendingConnCnt and common.DefaultCdcPendingTmoMs, the pending
 # cap and the pre-Connect deadline of cdc.md NP1 and NP10, read the same way:
@@ -1088,7 +1089,8 @@ ss_dev() { # <ss>
 # read_block is the smoke case's data-path check (Integration test plan,
 # Cases): a 4 KiB read off the namespace returns 4 KiB. A bdev_null read
 # leaves the transport's buffer as it finds it, so the bytes are not
-# compared. dd is invoked WITHOUT iflag=: the lab's uutils dd mishandles it.
+# compared. dd is invoked WITHOUT iflag=: Ubuntu 26.04's uutils dd mishandles
+# it.
 read_block() { # <h1|h2> <ss>
 	local dev n
 	dev=$(ss_dev "$2") || fail "$1: no block device of $2"
@@ -1099,7 +1101,7 @@ read_block() { # <h1|h2> <ss>
 }
 
 # ---------------------------------------------------------------------------
-# Uevent capture (Integration test plan, The host helper)
+# Uevent capture (Integration test plan, The lane helper)
 # ---------------------------------------------------------------------------
 
 # uevents_start starts the capture of an identity's role for this case, a
@@ -1155,7 +1157,7 @@ assert_aen_count() { # <h1|h2> <nvmeN> <want> <label>
 }
 
 # ---------------------------------------------------------------------------
-# nvme-stas (Integration test plan, The host helper; header, Two host
+# nvme-stas (Integration test plan, The lane helper; header, Two host
 # identities on one kernel)
 # ---------------------------------------------------------------------------
 
@@ -1232,7 +1234,7 @@ no_test_subsystems() { # <h1|h2>
 }
 
 # ---------------------------------------------------------------------------
-# The lane-side helper (Integration test plan, The host helper)
+# The lane-side helper (Integration test plan, The lane helper)
 # ---------------------------------------------------------------------------
 #
 # Generated here and copied into the run folder rather than kept as a file of
@@ -1245,7 +1247,7 @@ write_lane_helper() { # <path>
 #!/usr/bin/env bash
 #
 # cdc_lane.sh — the lane side of the dnv-cdc integration suite (cdc.md,
-# Integration test plan, The host helper), run as root in the suite's run
+# Integration test plan, The lane helper), run as root in the suite's run
 # folder: bash cdc_lane.sh <verb> <arg>... Verbs:
 #
 #   ctrls PREFIX           every NVMe/TCP controller whose host NQN starts
@@ -1728,7 +1730,7 @@ HELPER_EOF
 }
 
 # ---------------------------------------------------------------------------
-# The stand-in target (Integration test plan, The target helper)
+# The stand-in target (Integration test plan, The stand-in target)
 # ---------------------------------------------------------------------------
 
 # tgt_rpc is one call to the target's dnv_tgt; a refused call fails the run.
@@ -3343,10 +3345,10 @@ ss_repointed() { # <h1|h2> <ss> <trsvcid…>
 # writes 4 KiB with fsync to a device every second and keeps "<writes that
 # worked> <writes that failed>" in writer.stat, until it is stopped or its
 # own time limit ends it, so a run that dies leaves no writer for long. dd
-# runs without oflag=, which the lab's uutils dd mishandles, and with nocreat,
-# so a write after the device went fails instead of making a plain file at
-# the device's path. $1 is the device, $2 the limit in seconds, $3 the role's
-# folder.
+# runs without oflag=, which Ubuntu 26.04's uutils dd mishandles, and with
+# nocreat, so a write after the device went fails instead of making a plain
+# file at the device's path. $1 is the device, $2 the limit in seconds, $3 the
+# role's folder.
 WRITER_SH='ok=0
 failed=0
 end=$((SECONDS + $2))

@@ -239,7 +239,8 @@ func TestSweepGraceAndUnansweredListing(t *testing.T) {
 	h.srv.grace = time.Hour
 	clock := time.Now()
 	h.srv.now = func() time.Time { return clock }
-	// The side's file goes, as a crash between a removal's steps leaves it.
+	// The side's file goes, its lvol and export staying, as a lost file
+	// leaves them: a removal drops the file last.
 	h.shutdown()
 	for _, name := range h.storeFiles() {
 		if strings.HasPrefix(name, "side-") {
@@ -376,7 +377,8 @@ func TestBlockSizeRule(t *testing.T) {
 
 // The reads: a check round answers from the latest observation and starts
 // a background read, which judges without changing anything and stores what
-// it found; a starting agent's rounds answer the starting code.
+// it found; a round of a side the agent does not hold answers the unknown
+// code.
 func TestReadsChangeNothing(t *testing.T) {
 	h := newHarness(t, harnessOpts{})
 	h.ready(1, 1)

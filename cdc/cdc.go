@@ -5,10 +5,10 @@
 // record of the cdc itself (DS12).
 //
 // It reads etcd through etcdutil and NEVER writes it (WV6), serves and dials
-// no dnv-internal gRPC (grpc.md, Wiring), and never touches the local
-// kernel's nvmet: a discovery controller built on kernel referrals cannot
-// filter per host, which is the whole reason this package exists
-// (cdc.md, Scope and placement).
+// no dnv-internal gRPC (grpc.md, Wiring), and never calls a dnv_tgt: it is
+// dnv's own discovery controller, served straight from etcd, which gives each
+// host a log filtered for that host, where a hub of referrals to the
+// controller nodes could only redirect (cdc.md, Scope and placement).
 package cdc
 
 import (

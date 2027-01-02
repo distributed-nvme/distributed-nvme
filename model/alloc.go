@@ -190,8 +190,8 @@ func FindDnCandidates(
 // freeRun is one run of FindDnCandidates' walk: the keys of one bin that carry
 // one free count, which lie next to each other in the bin's descending order
 // (architecture.md, Finding DN candidates). Per location not taken before the
-// run it holds the DNs of that count the lists and the unit floor let
-// through, and it keeps the locations in the order the walk met them.
+// run it holds the DNs of that count the lists let through, and it keeps
+// the locations in the order the walk met them.
 type freeRun struct {
 	freeExt uint64
 	locs    []string
@@ -240,7 +240,7 @@ func (r *freeRun) take(
 // location exclusion and its candidates are merged behind tier 1's. The
 // bool reports whether tier 2 was used.
 //
-// The trigger is requiredCnt and never candCnt: candCnt is RequiredCnt ×
+// The trigger is requiredCnt and never candCnt: candCnt is requiredCnt ×
 // dn_batch_size (architecture.md, Per-operation allocation), and one scan
 // returns at most one candidate per
 // location, so a cluster with fewer distinct domains than one batch could
@@ -510,9 +510,9 @@ func FindCnCandidatesAntiAffine(
 // PickRandom draws n distinct candidates uniformly at random (MD5;
 // architecture.md, Per-operation allocation). The scan hands back the
 // emptiest-first order of the
-// index; picking randomly out of a batch candCnt times larger than what is
-// needed is what keeps concurrent allocations from all landing on the same few
-// nodes.
+// index; picking randomly out of a batch of candCnt candidates, the cluster's
+// batch size times what is needed, is what keeps concurrent allocations from
+// all landing on the same few nodes.
 //
 // It never mutates cands, returns at most len(cands) entries, and returns
 // nothing for n <= 0.

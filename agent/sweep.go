@@ -14,18 +14,19 @@ import (
 // The principle (architecture.md, Teardown by sweep): an agent decides what to
 // REMOVE by comparing the desired state with the ACTUAL state of the node, and
 // remembers nothing about past failures. Each pass enumerates what exists,
-// subtracts what the desired state wants, removes the rest top-down, verifies
-// every removal with a probe that cannot block on a dead remote, and
-// recomputes "something is left" from scratch.
+// subtracts what the desired state wants, removes the rest top-down, takes an
+// object as gone only from an answer that says so or a fresh listing, never
+// from a call that did not answer, and recomputes "something is left" from
+// scratch.
 //
 // SweepResult is the verdict of one such pass. It is a value that lives for
 // the length of the pass and is then thrown away: nothing about it is stored,
 // which is the whole point — a stored "pending" flag is memory of failure,
 // and a teardown that remembers failure forgets an object that would not go.
 
-// LeftoverKind labels a leftover in the reply's details and in the agent log
-// by the kind of dnv_tgt object it is, so an operator reading either can
-// tell what is left and which listing found it:
+// The LeftoverKind constants label a leftover in the reply's details and in
+// the agent log by the kind of dnv_tgt object it is, so an operator reading
+// either can tell what is left and which listing found it:
 //   - LeftoverKindGate: a namespace gate or a transfer gate (dnv_gate_get);
 //   - LeftoverKindStripe: a stripe over several slices, a bdev_get_bdevs
 //     entry of the dnv_stripe product;

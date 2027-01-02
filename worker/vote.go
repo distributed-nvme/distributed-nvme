@@ -579,7 +579,7 @@ func (v *voteWorker) putReg(inc *incarnation, role string) error {
 // the third only within the vote interval.
 const heartbeatPutTries = 3
 
-// onHeartbeat applies the self-fence checks of VW8 (a) and (b), which VW8
+// onHeartbeat applies the self-fence checks of VW8 (a), (b) and (e), which VW8
 // requires on every tick, and only THEN folds the tick's outcome into the
 // incarnation.
 //
@@ -949,9 +949,9 @@ func (v *voteWorker) onTimer(msg timerMsg) {
 
 // observed records one OBSERVED transition of a registration (VW3's log
 // record) and applies the grace rule of VW5: cancel the registration's pending
-// timer and start a new one of --vote-grace-time with the target this
-// transition implies — member when the registration is now observed live,
-// nonmember otherwise.
+// timer and start a new one with the target this transition implies — member,
+// for --vote-grace-time, when the registration is now observed live, and
+// nonmember, for --vote-leave-grace-time, otherwise.
 //
 // VW5 mandates arming the grace timer on EVERY observed
 // transition — even when target already equals effective(k) — and VW7 relies
@@ -1007,11 +1007,11 @@ func (v *voteWorker) observed(
 // lease — and drop the tracking entry entirely, so a later put creates a fresh
 // entry with an appear transition. Ownership is recomputed afterwards (VW9).
 //
-// It is idempotent, because VW7 arms a timer for targets that are already the
+// It is idempotent, because VW5 arms a timer for targets that are already the
 // committed state (see observed): such a commit is "a no-op except for the VW6
-// garbage collection". It therefore neither logs "membership committed" nor
-// recomputes ownership — nothing about the membership changed, and the unit
-// tests keep VW5's promise that a flapping key never commits — while the
+// garbage collection" (VW7). It therefore neither logs "membership committed"
+// nor recomputes ownership — nothing about the membership changed, and the
+// unit tests keep VW5's promise that a flapping key never commits — while the
 // collection of a nonmember target still runs.
 //
 // The ONE registration it never collects is this worker's own: that key's owner
@@ -1174,10 +1174,10 @@ func (v *voteWorker) checkHeartbeatStall(
 	return true
 }
 
-// checkFence applies VW8 (a) and then (b), after retrying a fence a failed seed
-// mint had deferred. It is called on every heartbeat tick and on every own-key
-// watch event; (c) is applied where the delete arrives, and (d) in
-// fenceSelfStale, reached before this worker's own registration would be
+// checkFence applies VW8 (a), then (b), then (e), after retrying a fence a
+// failed seed mint had deferred. It is called on every heartbeat tick and on
+// every own-key watch event; (c) is applied where the delete arrives, and (d)
+// in fenceSelfStale, reached before this worker's own registration would be
 // collected, which names its reason against the dead threshold. It reports
 // whether the worker fenced, after which the caller must not touch the old
 // incarnation any more.
@@ -1329,10 +1329,12 @@ func (v *voteWorker) sitOut() bool {
 //  3. The deletes come before the join: the join waits out the shard
 //     workers' in-flight calls (RW11, the revision worker's graceful stop),
 //     which can take the syncup timeout of deps
-//     (common.DefaultWorkerSyncupTimeout in production), and a delete issued
-//     only after it would let the peers see this seed go only when the join
-//     ends or the dead threshold passes, whichever comes first — the old
-//     shards undriven that much longer than the grace window.
+//     (common.DefaultWorkerSyncupTimeout in production) plus the push timeout
+//     of deps (common.DefaultWorkerPushTimeout) for a cntlr's push in flight
+//     (CM5), and a delete issued only after it would let the peers see this
+//     seed go only when the join ends or the dead threshold passes, whichever
+//     comes first — the old shards undriven that much longer than the grace
+//     window.
 //  4. The join runs last, so every "shard released" of this seed is logged
 //     before the caller goes on.
 //
@@ -1407,7 +1409,8 @@ func (v *voteWorker) cancelManagers(inc *incarnation) {
 // stopManagers stops every role's shard workers gracefully and IN PARALLEL
 // (VW8, CM5): each may take up to the syncup timeout of deps
 // (common.DefaultWorkerSyncupTimeout in production) to let an in-flight
-// syncup finish (RW11).
+// syncup finish (RW11), and the push timeout of deps more for a cntlr's push
+// in flight.
 func (v *voteWorker) stopManagers(inc *incarnation) {
 	var wg sync.WaitGroup
 	for _, rs := range inc.roles {
@@ -1475,9 +1478,9 @@ func (v *voteWorker) armTimer(
 
 // shardManager applies one role's owned-shard set on its own goroutine, so
 // that a graceful handoff (SW5 -> RW11, up to the syncup timeout of deps,
-// common.DefaultWorkerSyncupTimeout in production) never stalls the vote
-// loop's heartbeat and watch handling — which would fence the worker for no
-// reason.
+// common.DefaultWorkerSyncupTimeout in production, plus the push timeout of
+// deps for a cntlr's push in flight) never stalls the vote loop's heartbeat
+// and watch handling — which would fence the worker for no reason.
 type shardManager struct {
 	deps *deps
 	kind revKind
@@ -1576,7 +1579,7 @@ func (m *shardManager) apply(owned map[uint32]bool) {
 	m.stopShards(gone)
 }
 
-// shardList returns every running shard, ascending.
+// shardList returns every running shard, in map order; stopShards sorts them.
 func (m *shardManager) shardList() []uint32 {
 	shards := make([]uint32, 0, len(m.running))
 	for shard := range m.running {

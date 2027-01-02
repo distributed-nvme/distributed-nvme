@@ -24,20 +24,20 @@ import (
 	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
-// The shared fixtures of the unit tests: a fake clock for every timer, a
-// fake etcd store for the watcher, a log-record capture for the assertions
-// on cdc.md, Log records, and — the one that matters — an in-process fake
-// NVMe/TCP host that speaks NP2/NP3 over a loopback socket. TestMain, which
-// starts the package's real etcd, is etcdenv_test.go's.
+// The shared fixtures of the unit tests: a fake clock for every timer of the
+// package clock, a fake etcd store for the watcher, a log-record capture for
+// the assertions on cdc.md, Log records, and — the one that matters — an
+// in-process fake NVMe/TCP host that speaks NP2/NP3 over a loopback socket.
+// TestMain, which starts the package's real etcd, is etcdenv_test.go's.
 
 // ---------------------------------------------------------------------------
 // Fake clock
 // ---------------------------------------------------------------------------
 
 // fakeClock is the test implementation of the package clock. Every pre-Connect
-// and keep-alive deadline (NP10), every rescan retry (WV5) and the one-minute
-// timer of CM4's first-scan wait go through it, so advancing this drives them
-// without a single real sleep.
+// and keep-alive deadline (NP10), every rescan retry (WV5), every full-read
+// interval (WV7) and the one-minute timer of CM4's first-scan wait go through
+// it, so advancing this drives them without a single real sleep.
 type fakeClock struct {
 	mu      sync.Mutex
 	current time.Time
@@ -137,7 +137,7 @@ func (c *fakeClock) advance(d time.Duration) {
 }
 
 // ---------------------------------------------------------------------------
-// Fake etcd store (EU2, EU3)
+// Fake etcd store (dnv-worker.md EU2, EU3)
 // ---------------------------------------------------------------------------
 
 // fakeWatch is one generation of WatchTyped: the channels the watcher is
@@ -168,8 +168,8 @@ func (w *fakeWatch) del(key string) {
 	}
 }
 
-// fail ends the generation the way EU3 does: the error is reported once and
-// BOTH channels close.
+// fail ends the generation the way dnv-worker.md EU3 does: the error is
+// reported once and BOTH channels close.
 func (w *fakeWatch) fail(err error) {
 	w.once.Do(func() {
 		if err != nil {
@@ -538,7 +538,7 @@ func (ts *testServer) stop() {
 }
 
 // startServer starts a listener-only instance: no watcher, so the tests drive
-// the registry directly. ranges is used only to build the deps. Like
+// the registry directly, and nothing reads the range its deps name. Like
 // startInstance's, its cleanup waits a bounded time.
 func startServer(t *testing.T) *testServer {
 	t.Helper()

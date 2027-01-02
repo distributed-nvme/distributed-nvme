@@ -113,9 +113,10 @@ func TestShippedFilterUnitLoadsAndRemovesDnvsTableAlone(t *testing.T) {
 }
 
 // TestShippedKitHasNoKernelDataPlaneFile: the data plane runs in dnv_tgt, so
-// the kit ships no udev rule and loads no kernel module for an agent; its one
-// module list is the host's, deploy/modules-load.d/dnv-host.conf, for the
-// NVMe/TCP initiator of a host (architecture.md, Components: invocation
+// the kit ships no udev rule and no module list for an agent's machine (the
+// node preparation loads vfio-pci itself where a pcie drive needs it); its
+// one module list is the host's, deploy/modules-load.d/dnv-host.conf, for
+// the NVMe/TCP initiator of a host (architecture.md, Components: invocation
 // reference).
 func TestShippedKitHasNoKernelDataPlaneFile(t *testing.T) {
 	if _, err := os.Stat(filepath.Join("..", "deploy", "udev")); !os.IsNotExist(err) {

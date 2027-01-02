@@ -25,8 +25,8 @@ import (
 
 // This file is the handler tests (gateway.md GW5 to GW12) for the volume half
 // of the API, in architecture.md: Thin devices; Subsystems, namespaces; Clones;
-// Transfers; and Migrations. The repair calls are repair_test.go's, on the
-// same fixture.
+// and Transfers. The migration and repair calls are migration_test.go's and
+// repair_test.go's, on the same fixture.
 //
 // Every test drives a real Server over the shared etcd of etcdenv_test.go and
 // then asserts the EXACT store state — keys, ids, name lists, capacity keys
@@ -35,8 +35,8 @@ import (
 // writes the wrong key set is exactly the bug these tests are there to catch.
 // Refusals are asserted the other way round: the code AND the fact that nothing
 // moved, which is the "an error out of the closure aborts the transaction
-// uncommitted" contract (EU4) every precondition of architecture.md,
-// `service Gateway` — RPC specifications, rests on.
+// uncommitted" contract (dnv-worker.md EU4) every precondition of
+// architecture.md, `service Gateway` — RPC specifications, rests on.
 //
 // The fixture is written with plain puts instead of the create RPCs on
 // purpose. CreateDiskNode / CreateControllerNode reach an agent (AG1) and
@@ -59,8 +59,9 @@ const (
 	volSlotAlt = uint32(4)
 
 	// A host-facing subsystem NQN lies outside the dnv namespace
-	// (architecture.md, Common validation); a
-	// host NQN and a clone's src_nqn need not, so the other four keep it.
+	// (architecture.md, Common validation); a host NQN need not, so the
+	// three hosts keep it, and a clone's src_nqn lies in it only as a
+	// transfer NQN, so volSrcNqn stays out of it.
 	volNqn    = "nqn.2024-01.io.example:vol-a"
 	volNqnB   = "nqn.2024-01.io.example:vol-b"
 	volSrcNqn = "nqn.2024-01.io.dnv-it:src"
@@ -606,8 +607,8 @@ func volWantTrConfs(
 
 // wantUntouched is the "a refusal writes nothing" assertion of the handler
 // pattern: an error returned from an STM closure aborts the transaction
-// uncommitted (EU4), so neither the SP's revision nor any counter or name list
-// of its SpConf may have moved.
+// uncommitted (dnv-worker.md EU4), so neither the SP's revision nor any
+// counter or name list of its SpConf may have moved.
 func (e *volEnv) wantUntouched(before *pb.SpConf, beforeRev uint64) {
 	e.t.Helper()
 	if got := e.spRev(); got != beforeRev {
@@ -694,9 +695,9 @@ func volGrpOf(t *testing.T, slice *pb.Slice, grpId uint64) *pb.Group {
 
 // volDnSelector pins the allocator to one disk node. Every allocating RPC of
 // this file scans the DN capacity index outside its transaction (GW9) and then
-// PickRandoms from what it found, so a test that wants an EXACT destination
-// has to leave exactly one candidate — which is what a white list does
-// (architecture.md, Finding DN candidates).
+// draws with PickRandom from what it found, so a test that wants an EXACT
+// destination has to leave exactly one candidate — which is what a white list
+// does (architecture.md, Finding DN candidates).
 func volDnSelector(addrPort string) *pb.NodeSelector {
 	return &pb.NodeSelector{WhiteList: []string{addrPort}}
 }
@@ -760,7 +761,7 @@ const volDnCFree = volDnFree * 2
 // back first.
 //
 // The default dn_batch_size (16) is left alone on purpose: the tier-2 trigger
-// is RequiredCnt — one DN for CreateMigration and for CreateRepair's fresh new
+// is requiredCnt — one DN for CreateMigration and for CreateRepair's fresh new
 // leg alike — and not the oversampled candCnt, so tier 1 finding its single
 // candidate is enough to settle the placement. That single candidate is also
 // what makes the assertion exact: dn-a and dn-b are black-listed, dn-c shares
@@ -1309,11 +1310,11 @@ func TestCreateThinDeviceCeiling(t *testing.T) {
 // TestDeleteThinDeviceReferenceGuards pins the three FAILED_PRECONDITION
 // guards of architecture.md, Thin devices, each with nothing written: a td that
 // backs a namespace, a td that is
-// the destination of a clone, and a td with a snapshot the sp-worker has not
-// materialized yet. All three are decided INSIDE the deleting transaction —
-// the third on the snapshots its plan found, verified by the pool's identity
-// and revision — which is what makes a concurrent create conflict rather than
-// slip through.
+// the destination of a clone, and a td with a snapshot whose created flag the
+// sp-worker has not set yet. All three are decided INSIDE the deleting
+// transaction — the third on the snapshots its plan found, verified by the
+// pool's identity and revision — which is what makes a concurrent create
+// conflict rather than slip through.
 func TestDeleteThinDeviceReferenceGuards(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -1528,8 +1529,8 @@ func setTdDeletePlanned(t *testing.T, hook func()) {
 // the deciding STM, and only then does the deciding STM run on that plan. That
 // STM does not walk td_name_list, so none of its reads names the snapshot as a
 // blocker and the pool revision is the one thing that can notice. A deciding
-// STM that trusted its plan would delete an origin whose snapshot the primary
-// has not materialized yet — the loss the guard exists to prevent.
+// STM that trusted its plan would delete an origin whose snapshot is not
+// created yet — the loss the guard exists to prevent.
 //
 // The two cases are GW6's two modes, and they end differently. A token-less
 // delete reaches the revision compare, answers candidate-changed and plans
@@ -2094,9 +2095,9 @@ func TestCreateSubsystemChecksTheTokenFirst(t *testing.T) {
 // makes the CdcEntry more than a copy of the cntlr list: a cntlr is advertised
 // while it is enabled and either is the primary or has a zero err_epoch — the
 // primary and every standby the failover of dnv-worker.md AR5 may elect — in
-// cntlr_id_list order. Neither a disabled cntlr, whose namespaces are ANA
-// inaccessible, nor a standby with an err_epoch is such a candidate, so a host
-// that discovered either would hold a path no failover makes serve; a primary
+// cntlr_id_list order. Neither a disabled cntlr nor a standby with an
+// err_epoch is such a candidate, so a host that discovered either would hold
+// a path no failover makes serve; a primary
 // with an err_epoch keeps its path, because a serving primary is never taken
 // away from hosts.
 //
@@ -3099,8 +3100,8 @@ func volCreateTransfer(env *volEnv, name string) *pb.CreateTransferReply {
 // Transfers: the Transfer row is a pointer into the SP's own subsystem table,
 // so the origin is resolved inside the transaction and stored as (ori_nqn,
 // ori_ns_idx) verbatim, and nothing touches a CdcEntry — an xfer subsystem is
-// never discovery-advertised. Every new transfer carries own_identity, so its
-// namespace exports an identity of its own.
+// never discovery-advertised. The record holds no identity: every cntlr
+// derives the transfer namespace's own from the ids (common.XferNsIdentity).
 func TestCreateTransferWritesRecord(t *testing.T) {
 	env := newVolEnv(t)
 	env.putSubsystem(volNqn, 501, []*pb.Namespace{{
@@ -3212,10 +3213,10 @@ func TestCreateTransferRefusals(t *testing.T) {
 // fields its dnv-namespace rule covers: CreateSubsystem's nqn and
 // CreateTransfer's ori_nqn. The agents attribute a subsystem by parsing its
 // NQN, so a user NQN inside the dnv namespace would read as one dnv minted —
-// a kind-2 name as a disk node's export, never swept once the subsystem is
+// a kind-5 name as a leg's subsystem, never swept once the subsystem is
 // deleted, a kind-4 name as another SP's transfer, swept as that SP's while a
-// host uses it — and a subsystem's NQN names a configfs directory, so "/",
-// ".." and whitespace are refused too. Each case is INVALID_ARGUMENT with
+// host uses it — and the NQN rule refuses "/", ".." and whitespace too. Each
+// case is INVALID_ARGUMENT with
 // nothing written. The transfer half stores a subsystem under the bad NQN
 // first, the shape a record written before the rule has: the request is what
 // is invalid, and the refusal must not depend on the origin being absent.
@@ -3756,8 +3757,8 @@ func TestDeleteTransferReplansAroundALateClone(t *testing.T) {
 }
 
 // TestGetAndUpdateTransferHosts pins the read and the host rewrite: the list is
-// replaced wholesale (an operator calls it after a destination cntlr moved to
-// another CN and so presents a different CnHostNqn) and the SP is bumped
+// replaced wholesale (an operator calls it after a destination in another
+// cluster changed its hosts) and the SP is bumped
 // unconditionally, because a caller that resends the same list still wants the
 // cntlrs to re-apply it.
 func TestGetAndUpdateTransferHosts(t *testing.T) {
@@ -3941,8 +3942,8 @@ func TestCreateCloneRefusesASecondCloneOnOneTd(t *testing.T) {
 
 // TestCreateCloneRefusesASourceNsIdxOfNoNamespace pins the src_ns_idx rule of
 // architecture.md, Clones: 0 and 0xFFFFFFFF name no one namespace of the
-// source, so the primary would copy whichever namespace the source lists
-// first, or wait for ever for one. Both are INVALID_ARGUMENT before any read,
+// source, so the primary, which reads the source namespace by its nsid,
+// would wait for ever for one. Both are INVALID_ARGUMENT before any read,
 // so a pool that does not exist still hears it, and nothing is written.
 func TestCreateCloneRefusesASourceNsIdxOfNoNamespace(t *testing.T) {
 	env := newVolEnv(t)
@@ -3970,8 +3971,8 @@ func TestCreateCloneRefusesASourceNsIdxOfNoNamespace(t *testing.T) {
 // TestCloneRefusesASourceOfAnotherTransport pins the transport rule of
 // architecture.md, Common validation, on the two clone calls that carry a
 // source's transport list: an entry whose tr_type is not tcp is
-// INVALID_ARGUMENT naming src_tr_conf, since the primary hands it to the
-// kernel, which knows tcp only in lower case.
+// INVALID_ARGUMENT naming src_tr_conf, since the primary hands each entry to
+// its dnv_tgt's NVMe/TCP initiator, and dnv serves NVMe/TCP only.
 func TestCloneRefusesASourceOfAnotherTransport(t *testing.T) {
 	env := newVolEnv(t)
 	env.putTd("dst", 900, 0, true)
@@ -4258,8 +4259,8 @@ func TestAppendCloneBitmapRepeatAtTheCeiling(t *testing.T) {
 
 // TestAppendBitmapWithoutPositionAppendsAgain pins the other half of the
 // position rule (architecture.md, Clones, Known limits): a page sent again
-// WITHOUT its position is appended again, as the call did before the field
-// existed, so only a caller that names the place is protected.
+// WITHOUT its position is appended again, so only a caller that names the
+// place is protected.
 func TestAppendBitmapWithoutPositionAppendsAgain(t *testing.T) {
 	env := newVolEnv(t)
 	env.putTd("dst", 900, 0, true)
@@ -4411,11 +4412,11 @@ func TestAppendCloneBitmapRefusals(t *testing.T) {
 //
 // The test is arranged around the one of those four with its own timing: the
 // namespace resume rides the LATCH, in the same SpRev bump as the clone's
-// deleting flag (CLD4), while the keys go asynchronously. Deferred to the
-// final STM instead, the cn agent's auto_resume override, which a deleting
-// clone does not give, would vanish at the latch while etcd still said
-// suspended, and the destination namespace would go dark for the whole
-// drain.
+// deleting flag (dnv-worker.md CLD4), while the keys go asynchronously.
+// Deferred to the final STM instead, the cn agent's auto_resume override,
+// which a deleting clone does not give, would vanish at the latch while etcd
+// still said suspended, and the destination namespace would go dark for the
+// whole drain.
 //
 // The chunks are written on TWO different source slices, so a drain that
 // walked bm_idx alone would leave one slice's chunks behind, and sparsely, so
@@ -4513,10 +4514,10 @@ func TestDeleteCloneDropsChunksAndResumesNs(t *testing.T) {
 }
 
 // TestDeleteCloneWithoutPrimaryCntlr pins the one force == false refusal that
-// never leaves etcd: with no primary cntlr there is nobody whose
-// clone_id_to_dm_clone row could prove the copy finished, and architecture.md,
-// Clones, makes unproven hydration FAILED_PRECONDITION rather than the usual
-// AG3 ABORTED.
+// never leaves etcd: with no primary cntlr there is nobody whose report of the
+// clone (CntlrInfo.clone_id_to_clone_info) could show it detached, the proof
+// that the copy finished, and architecture.md, Clones, makes unproven
+// hydration FAILED_PRECONDITION rather than the usual AG3 ABORTED.
 func TestDeleteCloneWithoutPrimaryCntlr(t *testing.T) {
 	env := newVolEnv(t)
 	env.putTd("dst", 900, 0, true)
@@ -4742,9 +4743,9 @@ func volRecordKey(rec slog.Record) string {
 // directly rather than through the RPCs, so that the SP's revision is still 1
 // when the first case runs and every case's token arithmetic starts from the
 // same number. Sharing ONE seeded environment across all of them is a luxury
-// only the refusal test below has: a refused mutator writes nothing (EU4),
-// whereas a mutator whose revision check was skipped runs and mutates, which is
-// why the bypass test seeds a fresh environment per case.
+// only the refusal test below has: a refused mutator writes nothing
+// (dnv-worker.md EU4), whereas a mutator whose revision check was skipped runs
+// and mutates, which is why the bypass test seeds a fresh environment per case.
 func volSeedTokenFixture(env *volEnv) {
 	env.t.Helper()
 	env.putTd("vol", 900, 0, true)
@@ -4815,7 +4816,7 @@ type volTokenCase struct {
 	// name is the RPC, and the subtest's name in both tests.
 	name string
 	// call issues the RPC with rev as its sp_rev field. A nil rev is a
-	// request that carries NO token message — the case GW6 now lets
+	// request that carries NO token message — the case GW6 lets
 	// through — and not a token whose revision happens to be 0.
 	call func(env *volEnv, rev *pb.SpRev) error
 	// bypassCode is what the RPC returns against volSeedTokenFixture once
@@ -5220,9 +5221,9 @@ func volTokenCases() []volTokenCase {
 // The check runs immediately after resolution and before every other state
 // check, so none of these cases may see a NOT_FOUND or a FAILED_PRECONDITION
 // computed against state the client has not read — which is also why all of
-// them can share one environment: a refused mutator writes nothing (EU4), so
-// the closing assertion is that the whole fixture, revision included, is
-// exactly as volSeedTokenFixture left it.
+// them can share one environment: a refused mutator writes nothing
+// (dnv-worker.md EU4), so the closing assertion is that the whole fixture,
+// revision included, is exactly as volSeedTokenFixture left it.
 func TestVolumeMutatorsRefuseAPresentStaleToken(t *testing.T) {
 	env := newVolEnv(t)
 	volSeedTokenFixture(env)
@@ -5266,10 +5267,10 @@ func TestVolumeMutatorsRefuseAPresentStaleToken(t *testing.T) {
 // (architecture.md, `service Gateway` — RPC specifications): a clean run and a
 // single bump (architecture.md, Revision keys and the sync fan-out) for the
 // twenty-one the fixture satisfies, and that mutator's OWN code and sentence
-// for the six it does not. What may
-// never come back is ABORTED "stale revision"; FinishMigration's case shows why
-// the message and not only the code has to be compared, since its precondition
-// speaks ABORTED too.
+// for the five it does not. What may
+// never come back is ABORTED "stale revision"; the message and not only the
+// code has to be compared, since a mutator's own precondition may speak
+// ABORTED too, as FinishMigration's does.
 //
 // Each case gets a FRESH environment, which is the price of a bypass: these
 // calls MUTATE. Sharing one fixture the way the refusal test above does would
@@ -5312,9 +5313,9 @@ func TestVolumeMutatorsWithoutATokenSkipTheCheck(t *testing.T) {
 			if msg := volWantCode(t, err, tc.bypassCode); msg != tc.bypassMsg {
 				t.Errorf("message: got %q, want %q", msg, tc.bypassMsg)
 			}
-			// The mutator's own refusal is still a refusal: EU4 rolls the
-			// transaction back whole, so nothing moved and — unlike the
-			// successes above — the revision did not bump either.
+			// The mutator's own refusal is still a refusal: dnv-worker.md EU4
+			// rolls the transaction back whole, so nothing moved and — unlike
+			// the successes above — the revision did not bump either.
 			env.wantUntouched(before, beforeRev)
 		})
 	}
@@ -5390,7 +5391,7 @@ func TestCreateCloneChecksATransferSourcesLayout(t *testing.T) {
 	}
 }
 
-// TestAppendCloneBitmapByStartBlock pins a page placed by the first block
+// TestAppendCloneBitmapByStartBlock pins a page placed by the first cluster
 // the bitmap read named: the gateway works out the chunk and the offset
 // (byte start/8 of the slice's bitmap, chunks of CloneBmChunkBytes), so a
 // page whose start lies in the second chunk lands there; a start that is
@@ -5424,7 +5425,7 @@ func TestAppendCloneBitmapByStartBlock(t *testing.T) {
 			got)
 		return got.GetBitmap()
 	}
-	// The second chunk's first two pages, by their first blocks.
+	// The second chunk's first two pages, by their first clusters.
 	if err := appendAt(chunk*8, []byte{0x01, 0x02}, nil); err != nil {
 		t.Fatalf("page at the second chunk's start: %v", err)
 	}

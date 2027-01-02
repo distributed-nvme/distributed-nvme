@@ -367,9 +367,9 @@ func TestShortGraceTimeWarnsButIsAccepted(t *testing.T) {
 	}
 }
 
-// The flag --etcd-dial-timeout is gone: the etcd client does not wait for
-// its first connection, so a dial timeout bounds nothing, and the program
-// refuses the flag as unknown.
+// The program has no flag --etcd-dial-timeout: the etcd client does not wait
+// for its first connection, so a dial timeout would bound nothing, and the
+// program refuses the flag as unknown.
 func TestEtcdDialTimeoutFlagIsGone(t *testing.T) {
 	cmd := newRootCmd()
 	err := cmd.ParseFlags([]string{"--etcd-dial-timeout", "5"})

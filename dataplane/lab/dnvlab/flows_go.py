@@ -83,11 +83,11 @@ over what may exist.
   volume_lost           a created volume's lvol deleted by hand: VOLUME_LOST on the primary and
                         after a takeover, never made again, the other volume served; the volume
                         deleted by the worker clears it
-  handover_waits_served (open_questions.md A1) a planned handover asked while the primary's term is
+  handover_waits_served (decision row 151) a planned handover asked while the primary's term is
                         not served yet waits for it (the HOLD only after its lease wait ended); a
                         primary that cannot serve within the bound (a lease longer than it) is taken
                         over instead, with no HOLD and no FLIP
-  release_unserved      (open_questions.md A1) a HOLD sent to a primary whose term is not served:
+  release_unserved      (decision row 151) a HOLD sent to a primary whose term is not served:
                         its mirrors deleted, none stopped in order; the next primary's start is
                         unclean and waits a lease
   forced_start_once     a forced start refused before any write (the leg it names cannot be read)
@@ -192,7 +192,7 @@ STALE_SB_OFFSET = 64            # non_destructive_create (e): the byte corrupted
 STALE_SB_READS = 2              # (e): the reads corrupted: the superblock read's slot A, slot B
 SB_SIGNATURE = b'SPDKBLOB'      # the blobstore super block's first bytes
 DN_SIGNATURE_BYTES = 8
-HANDOVER_LONG_LEASE_MS = 12000  # handover_waits_served (b): a lease longer than the A1 bound
+HANDOVER_LONG_LEASE_MS = 12000  # handover_waits_served (b): a lease above fo.HANDOVER_SERVED_S
 CLONE_RESTART_SHARE = 4         # clone_agent_restart: the kill after a quarter is hydrated
 PARTITION_BYTES = 1024 * MiB    # dn_partition: the loop device's image
 REASON_DPR = 'RES_REASON_DATA_PLANE_RESTARTED'
@@ -1360,8 +1360,8 @@ class AnaSampler(threading.Thread):
 
 
 def _checked_handover(c, what):
-    """One planned handover of p1 from its primary to its standby (fo.handover: A1, HOLD,
-    released, the fence round, the new primary served with its lease wait skipped, FLIP) with
+    """One planned handover of p1 from its primary to its standby (fo.handover: the term served,
+    HOLD, released, the fence round, the new primary served with its lease wait skipped, FLIP) with
     the ANA sampler and the checks of hold_flip_handover; its figures."""
     w, r, p = c.w, c.r, c.p
     old, new = c.A, c.B
@@ -1985,7 +1985,7 @@ def unpin_side(w, dname, clones):
 
 
 def dn_side_held(w):
-    """A claimed side lvol during a teardown (module docstring)."""
+    """A side lvol held by hand during a teardown (module docstring)."""
     c = setup(w, 'dn_side_held', export=False)
     r, p = c.r, c.p
     out = c.out
@@ -2336,7 +2336,7 @@ def volume_lost(w):
     return out
 
 
-# -- handover_waits_served, release_unserved (A1) --------------------------------------------------
+# -- handover_waits_served, release_unserved (decision row 151) ------------------------------------
 
 def handover_waits_served(w):
     """A planned handover waits for the primary's term served; one that cannot be served in
@@ -2365,7 +2365,7 @@ def handover_waits_served(w):
                 'release_s': res.release_s}
     c.pause('(a) the handover after its A1 wait', res.total_s, served_wait_s=res.served_wait_s)
     out['a']['load'] = end_load(c, ld, '(a) a handover asked early', failures=True)
-    # (b) a pool whose lease is longer than the A1 bound: its primary cannot serve in time
+    # (b) a pool whose lease is above fo.HANDOVER_SERVED_S: its primary cannot serve in time
     record_pool(w, POOL2, lease_ms=HANDOVER_LONG_LEASE_MS)
     out['b_build_s'] = build_pool(w, POOL2)
     p2 = r.pool(POOL2)

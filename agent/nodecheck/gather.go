@@ -122,7 +122,8 @@ func (g *gatherer) note(read string, outcome string) {
 // built in memory, through the OsClient: the versions; the node's memory
 // and settings files of dnv_tgt; the kernel log; the JSON dumps of each
 // dnv_tgt (tgtDumps); the tail of the agent's log and of each dnv_tgt
-// journal; last the local store's file names, sizes and times. The archive
+// journal; the local store's file names, sizes and times; last the read
+// list. The archive
 // is its owner's alone (writeArchive). Its error is one that leaves no
 // archive.
 func Gather(ctx context.Context, env Env, opts GatherOptions) (*Gathered,

@@ -147,8 +147,8 @@ LEG_HOLD_TEXT = "the leg's hold is set"     # the CN agent's PENDING row of a he
 
 SETTLE_S = 120.0            # a converge's rows to settle (sync_dns, sync_cns): the agents' own
                             # waits after a reply (a fence's poll, a leg's attach, the lease)
-SETTLE_EVERY_S = 1.0        # the syncups' rounds while they settle (B.4's converge_until)
-SERVED_S = 120.0            # a primary's term to be served (the lease wait, 3.4)
+SETTLE_EVERY_S = 1.0        # the syncups' rounds while they settle (settle)
+SERVED_S = 120.0            # a primary's term to be served (the lease wait, decision row 150)
 NO_QUEUE_MS = 5000          # a no-space answer slower than this was held (no_space's hold is
                             # NO_SPACE_HOLD_MS)
 NO_SPACE_HOLD_MS = 15000    # no_space's pool's gate hold: it outlasts a grow (about 6 s)
@@ -676,7 +676,7 @@ def converge_dn(w, name):
 
 def wait_served(w, pool, cntlr=None, timeout=SERVED_S):
     """The pool's primary (or cntlr) reports its term served (goagents.wait_term_served: check
-    rounds, the asynchronous lease wait of 3.4); the seconds waited."""
+    rounds, the asynchronous lease wait of decision row 150); the seconds waited."""
     t0 = time.monotonic()
     try:
         goagents.wait_term_served(w, pool, cntlr, timeout=timeout)
@@ -868,7 +868,7 @@ def create_pool(w, name=DEFAULT_POOL, legs=None, data_mib=None, dns=None, max_da
                 ratio=None, slot_base=0, low_water_mark_pct=None, hold_ms=None):
     """A pool of `slices` slices (default --slices), each with its metadata group and data
     group 0 (legs on the first `legs` DNs of dns), a cntlr on each CN of cns (default every
-    CN), the first primary at term 1 (B.4's pool create on the protocol).
+    CN), the first primary at term 1 (the scripted worker's pool create on the protocol).
     The DNs' syncups make the sides, which the scripted worker reads back provisioned, and
     the sides confirm the fence of term 1 (prefill(w, pool) runs before they are provisioned,
     its result in .seeds); then the CNs' syncups: the primary attaches the confirmed legs and
@@ -2232,7 +2232,7 @@ def _check_dn_sweep(w, dname, grace_s=SWEEP_GRACE_S):
     for nqn in [orphan_nqn] + foreign_subs:
         tc.nvmf_create_subsystem(nqn, serial_number='labsweep', allow_any_host=False)
     # a leg subsystem with no namespace is the DN's only when its one listener is the DN's
-    # own (3.2's attribution: it may be another DN agent's of the same dnv_tgt otherwise)
+    # own (dnagent's ownLeg: it may be another DN agent's of the same dnv_tgt otherwise)
     dn = r.dn(dname)
     tc.nvmf_subsystem_add_listener(orphan_nqn, dn.addr, dn.port)
     tc.bdev_lvol_create(orphan_lvol, 1, lvs_name=own, thin_provision=False)

@@ -126,7 +126,7 @@ func runCn(cmd *cobra.Command, _ []string) error {
 		viper.GetString("grpc-network"), viper.GetString("grpc-address"),
 		srv.Prepare, srv.Reconcile, srv.Register,
 		// The join of the agent's background work: its reads, its
-		// waiters, responders and hydrators, the fence watch's teardown
-		// tasks, and its loops.
+		// waiters, responders, hydrators and scrub watches, the fence
+		// watch's teardown tasks, its loops and the dials of its dial memo.
 		srv.WaitBackground)
 }

@@ -774,10 +774,10 @@ MANY_TIMER_SLACK=300
 
 # The namespaces' uuids: MANY_UUID_BASE and the pool's index as four hex
 # digits, so a host finds each by its uuid. Each namespace's NGUID is given
-# the same 16 bytes: an SPDK host names a bdev by the namespace's NGUID where
-# it has one (spdk-26.09 module/bdev/nvme/bdev_nvme.c, nvme_disk_create), and
-# the gateway would mint a random one, so host1's bdev of a namespace carries
-# its uuid only so.
+# the same 16 bytes: an SPDK host gives a bdev the namespace's NGUID as its
+# uuid where it has one (spdk-26.09 module/bdev/nvme/bdev_nvme.c,
+# nbdev_create), and the gateway would mint a random one, so host1's bdev of
+# a namespace carries its uuid only so.
 MANY_UUID_BASE=2b6f0cc9-04d2-4f1a-9c3e-1d0a5e7d
 
 # Per pool i, 0 for setup's: its name, ids, subsystem, namespace index and

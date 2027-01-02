@@ -17,9 +17,8 @@ import (
 // ---------------------------------------------------------------------------
 
 // CntlrFlags names the flags SetCntlr rewrites: a nil one is left as stored,
-// so "not given" differs from "false" — the worker suite's case C7 flips the
-// primary role with two calls and case D10 disables a standby without
-// touching its role.
+// so "not given" differs from "false" — the worker suite's case D10 disables
+// a standby without touching its role.
 type CntlrFlags struct {
 	Primary  *bool
 	Disabled *bool
@@ -543,10 +542,12 @@ func setMigrObjEpoch(
 // verification)
 // ---------------------------------------------------------------------------
 //
-// These, with the drains below, are the ONLY writes the gateway integration
-// suite performs through workerctl (gateway.md, Integration test plan, The
-// etcd verification). They exist because gateway preconditions are gated on
-// flags only a worker ever moves — CreateThinDevice's snapshot gate on
+// These, with a leg's health epoch (SetLegEpoch), the repair stage moves
+// (SetRepairStage) and the drains below, are the ONLY worker-role writes the
+// gateway integration suite performs through workerctl; its one other write
+// there is the lost record DelRev plants (gateway.md, Integration test plan,
+// The etcd verification). They exist because gateway preconditions are gated
+// on flags only a worker ever moves — CreateThinDevice's snapshot gate on
 // ThinDevice.created (architecture.md, Thin devices), FinishMigration's gate
 // on Migration.state WHOLE (architecture.md, Migrations), WithdrawGrow's on
 // a group no mirror was created from, and the allocator's on
@@ -556,8 +557,8 @@ func setMigrObjEpoch(
 // produced, including the single SpRev bump each owes.
 
 // SetCreated flips ThinDevice.created through model.FlipCreated: the
-// materialization the sp-worker performs once a cntlr has reported the td's
-// thin volume RES_STATUS_OK in every slice (architecture.md, sp role;
+// created flip the sp worker performs once a cntlr has reported the td's
+// lvol RES_STATUS_OK in every slice (architecture.md, sp role;
 // dnv-worker.md RW19). It returns the td's id, whether the flip applied and
 // the pool's revision after it.
 //

@@ -253,13 +253,13 @@ on_exit() {
 	# SIGTERM, SIGINT or SIGHUP stops before this handler exits non-zero and
 	# logs no PASS; the removals below are best effort, as a signal while
 	# they run, a dead terminal or tee or a full disk can end them early;
-	# after a stopped or failed run, run the suite's --cleanup-only, as every
-	# lab chain does. The lines below take the handler as far as they can: a
-	# SIGTERM ends it at once, a Ctrl-C does nothing to this shell itself, a
-	# SIGHUP and a SIGPIPE are ignored, output already gone goes to
-	# /dev/null, and log loses a line it cannot write rather than end the
-	# handler under set -e. rc keeps the code the run was
-	# ending with, and the run exits with it but on a SIGTERM.
+	# after a stopped or failed run, run the suite's --cleanup-only, as the
+	# runner does after a failed run. The lines below take the handler as far
+	# as they can: a SIGTERM ends it at once, a Ctrl-C does nothing to this
+	# shell itself, a SIGHUP and a SIGPIPE are ignored, output already gone
+	# goes to /dev/null, and log loses a line it cannot write rather than end
+	# the handler under set -e. rc keeps the code the run was ending with, and
+	# the run exits with it but on a SIGTERM.
 	trap - TERM
 	trap : INT
 	trap '' HUP
@@ -576,7 +576,8 @@ ctl_fail_msg() { # <UPPER_SNAKE code> <message> <args…>
 # ctl_usage is the CT5 exit-2 wrapper. The "no RPC was issued" half is what
 # matters and it is proved, not asserted: the caller names the RPC the command
 # would have driven and the fake's own counter must not have moved across the
-# call (CT3, CT5, CT8; the errors case's stages 5-7).
+# call (CT3, CT5, CT8; the errors case's stages 5-9, the behavior case's
+# stages 9 and 10).
 ctl_usage() { # <Rpc the command would drive> <args…>
 	local rpc=$1
 	shift
@@ -1032,7 +1033,7 @@ sweep_step() { # <nn> <Rpc> <want json> <argv…>
 }
 
 case_sweep() {
-	# The two reply injections the sweep's goldens need. Everything else in
+	# The three reply injections the sweep's goldens need. Everything else in
 	# the sweep answers with the canned EMPTY reply, which is what makes
 	# step 03's golden a statement about dnvctl's rendering alone.
 	stage inject "inject the sweep's golden replies (sp get, the bitmap)"
@@ -1768,7 +1769,7 @@ EOF
 	stage 8 "a number with a leading zero is exit 2 and issues NO RPC"
 	# -------------------------------------------------------------------
 	# A number is decimal or hex after 0x (Conventions, Value types). A
-	# padded hex id copied from a device name without its 0x would read as
+	# padded hex id copied from an object name without its 0x would read as
 	# octal, 0000000000000011 as 9 where the id is 17, so it is refused,
 	# on an id flag and on a pflag number alike; typed with its 0x, the
 	# same padded id goes out as 17.

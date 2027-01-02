@@ -11,14 +11,15 @@
 // integtest/worker_test.sh, whose fake gateway it is (dnv-worker.md,
 // Integration test plan, The driver), and integtest/gateway_test.sh, which
 // reads etcd back through it as ground truth and writes through the
-// worker-role stand-ins — set-created, set-grp-created, set-store-created,
-// set-formatted, set-provisioned, set-migr-state, set-epoch,
-// set-repair-stage, drain-sp and drain-clone — of gateway.md, Integration
-// test plan, The etcd verification.
+// worker-role stand-ins — set-created, set-formatted, set-provisioned,
+// set-migr-state, set-epoch, set-repair-stage, drain-sp and drain-clone —
+// and del-rev, which plants the lost record its status read lists, of
+// gateway.md, Integration test plan, The etcd verification.
 // It never dials an agent and never sleeps: it is the gateway's write path
 // with explicit placement (dnv-worker.md, Integration test plan, The driver).
-// Every mutation is one etcdutil.RunSTM of the library, so the state it
-// leaves behind is exactly the state a real gateway STM would have produced.
+// Every mutation is one etcdutil.RunSTM of the library, a drain one per step,
+// so the state it leaves behind is exactly the state a real gateway STM would
+// have produced.
 // Of the operator's repair calls, create-repair, finish-repair and
 // cancel-repair do not go through the library: each runs the model
 // operation the gateway's handler runs (architecture.md, Repairs), with no
@@ -636,7 +637,8 @@ func parseOverride(spec string) (pb.ForcedStartOverride, error) {
 
 // parseHexBitmap reads the `--hex` payload of put-bitmap: an even number of
 // hex digits, optionally 0x-prefixed. A bitmap chunk is opaque bytes to
-// everything in dnv above the agent (BM3), so the test supplies it literally.
+// everything in dnv above the agent (`gateway.md` GW14; BM3), so the test
+// supplies it literally.
 func parseHexBitmap(spec string) ([]byte, error) {
 	trimmed := strings.TrimSpace(spec)
 	trimmed = strings.TrimPrefix(trimmed, "0x")
@@ -657,9 +659,9 @@ func parseHexBitmap(spec string) ([]byte, error) {
 }
 
 // parseSpLevel reads `--level`: either the number the suite's steps use
-// (`set-level sp0 48`) or the enum name. Any other number is refused — an
-// undefined level would be stored and then read back as a level no rule of
-// architecture.md, Common validation, knows.
+// (`set-level --sp sp0 --level 48`) or the enum name. Any other number is
+// refused — an undefined level would be stored and then read back as a level
+// no rule of architecture.md, Common validation, knows.
 func parseSpLevel(spec string) (pb.SpLevel, error) {
 	trimmed := strings.TrimSpace(spec)
 	if trimmed == "" {
@@ -904,8 +906,8 @@ func (g *globals) loadCluster(
 }
 
 // resolveSp turns a `--sp` value, the SP NAME (SpConf is name-keyed) or the
-// sp_id (the suite's steps use both, e.g. `set-lwm sp0` and
-// `set-cntlr --sp 1`), into the library's reference (plant.ResolveSp).
+// sp_id, into the library's reference (plant.ResolveSp); the suites' steps
+// pass the name, e.g. `set-lwm --sp sp0`.
 func resolveSp(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -2406,11 +2408,13 @@ func plantedEpoch(
 //
 // set-created, set-grp-created, set-store-created, set-formatted,
 // set-provisioned, set-migr-state, set-epoch and set-repair-stage, with the
-// drains below, are the ONLY writes the gateway integration suite performs
-// through workerctl (gateway.md, Integration test plan, The etcd
-// verification). Each is a library call that goes through the very model op
-// the worker calls, except set-epoch, whose raw write (cmdSetEpoch) stands in
-// for the sp worker's health monitor.
+// drains below, play the worker's writes. Each is a library call that goes
+// through the very model op the worker calls, except set-epoch, whose raw
+// write (cmdSetEpoch) stands in for the sp worker's health monitor. The
+// gateway integration suite writes through all of them but set-grp-created
+// and set-store-created, and through del-rev, which plants the lost record
+// its status read lists; it makes no other write through workerctl
+// (gateway.md, Integration test plan, The etcd verification).
 
 // cmdSetCreated flips ThinDevice.created through plant.SetCreated
 // (dnv-worker.md RW19).
@@ -2503,8 +2507,8 @@ func cmdSetStoreCreated(g *globals, args []string) {
 
 // cmdSetFormatted sets DnConf.formatted of the disk node --id through
 // plant.SetDnFormatted, which runs model.SetDnFormatted, the op the dn
-// worker runs once the node's agent reports its disk formatted. It prints
-// whether the call wrote, false for a node formatted already.
+// role runs once the node's agent reports its store (DnInfo.lvstore_info
+// OK). It prints whether the call wrote, false for a node formatted already.
 func cmdSetFormatted(g *globals, args []string) {
 	fs := newFlagSet("set-formatted", g)
 	var id hexUint
@@ -2656,8 +2660,9 @@ func cmdDrainSp(g *globals, args []string) {
 	// needs a PARTIALLY drained SP — to prove a restarted coordinator resumes
 	// one (SPD8) — asks for exactly as many steps as it wants. Running out is
 	// therefore reported in `sp_deleted`, never fatal; 4096 is above any shape
-	// the ceilings of architecture.md, Cardinality limits, allow
-	// (1 + MaxSliceCntPerSp x batches + 1).
+	// the ceilings of architecture.md, Cardinality limits, allow (D1, the
+	// repair batches, the migration batch, MaxSliceCntPerSp x batches and D3:
+	// SPD8).
 	maxSteps := fs.Int("max-steps", 4096,
 		"run at most this many drain steps")
 	parseFlags(fs, args)

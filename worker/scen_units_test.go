@@ -8,7 +8,7 @@ import (
 	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
-// Unit cases of change-6 rules a whole worker cannot reach on cue, over the
+// Unit cases of rules a whole worker cannot reach on cue, over the
 // package's fake model surface (reactHarness): the refusal of a grow from
 // inside its transaction (AR2), and the sp drain's last step under the stop
 // of the pool's coordinator that its own commit brings (SPD12).

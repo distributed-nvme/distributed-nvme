@@ -24,17 +24,16 @@ hosts (`architecture.md`, System overview and dnv-cdc): it watches the
 answers the well-known discovery subsystem NQN, `NvmeDiscoveryNqn`, over
 NVMe/TCP, and sends Discovery Log Page Change AENs to exactly the hosts a
 change impacts. It never writes etcd, never serves or dials dnv-internal
-gRPC, so it chains no interceptor (`grpc.md`, Wiring), and never touches the
-local kernel's nvmet.
+gRPC, so it chains no interceptor (`grpc.md`, Wiring), and never calls a
+`dnv_tgt`.
 
-The discovery controller is implemented in userspace and served straight
-from etcd, with no kernel state to converge, rather than built as a hub of
-kernel nvmet referrals. A referral hub built from a local nvmet port cannot
-filter per host, because referrals are served to every connecting host; it
-can only redirect, so each host would still need a persistent discovery
-connection per controller node, defeating centralization; it needs an
-anchor subsystem just to listen, because a referral-only nvmet port never
-comes up; and its AENs cannot carry per-host meaning.
+The discovery controller is dnv's own program, served straight from etcd,
+with no state in a `dnv_tgt` to converge, rather than built as a hub of
+referrals to the controller nodes. A referral can only redirect, so each
+host would still need a persistent discovery connection per controller
+node, defeating centralization, and the per-host log and its AENs would be
+each node's to serve, not the hub's; `dnv-cdc` renders no referral (DS3,
+DS12).
 
 The gateway and the worker maintain the entries, every writer by the
 listing rule of `architecture.md` [D18]. `dnv-cdc`, the only process that
@@ -870,11 +869,11 @@ connections end at their deadline, and a new discover is answered once they
 are gone; the flood and its waits are sized by `CdcMaxPendingConnCnt` and
 `DefaultCdcPendingTmoMs`, read from the same `workerctl`. The stas case
 re-points a subsystem by adding its new listener first and removing the old
-one last. In the ha and outage cases each identity runs nvme-stas: a stafd
-and a stacd of its own, on a private bus, each in a mount namespace whose
-nvme-stas configuration directory holds the identity's configuration, since
-both daemons read the host NQN and the host id from a fixed path, each with a
-runtime directory of its own, all processes of the identity's role; the
+one last. In the stas, ha and outage cases each identity runs nvme-stas:
+a stafd and a stacd of its own, on a private bus, each in a mount namespace
+whose nvme-stas configuration directory holds the identity's configuration,
+since both daemons read the host NQN and the host id from a fixed path, each
+with a runtime directory of its own, all processes of the identity's role; the
 lane's own nvme-stas units are left as they run, since a private bus takes
 no name of the system bus, the suite's configuration names no other fleet,
 and nvme-stas adopts no controller of another host NQN. The ha case kills

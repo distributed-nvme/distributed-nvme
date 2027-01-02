@@ -45,15 +45,17 @@ import (
 // check, and the detach under the suspend of every gate that reads the
 // clone's lvols; the views and the source go after the detach, or after
 // the stores in a teardown. Each clone's typed state (CloneInfo: hydrated,
-// total, detached, degraded) is kept in cntlrState.cloneInfo.
+// total, detached, degraded, parented) is kept in cntlrState.cloneInfo.
 
 // The clones' constants.
 const (
 	// A clone source's controller options: it stays registered through an
 	// outage of the source (its bdev, the external snapshot of the clone's
-	// lvols, does not go), reconnects every second, and fails IO after a
-	// second without a path, so that a hydrate call ends and is tried
-	// again while the destination's gates hold the host's reads.
+	// lvols, does not go) and reconnects every second; its IO fails at once
+	// without a path, whatever its fast IO fail timeout of a second, since
+	// the process's initiator retries no IO (bdev_retry_count 0,
+	// dataplane.md DP7), so that a hydrate call ends and is tried again
+	// while the destination's gates hold the host's reads.
 	cloneSrcCtrlrLossSec  = -1
 	cloneSrcReconnectSec  = 1
 	cloneSrcFastIoFailSec = 1
@@ -1874,7 +1876,8 @@ func (g cloneGeom) clusters() uint64 {
 }
 
 // mappable reports whether the geometry maps a source bit onto a cluster;
-// with an unknown term every cluster counts as has-data.
+// with a cluster size, or a stripe unit it needs, unknown (zero) every
+// cluster counts as has-data (want).
 func (g cloneGeom) mappable() bool {
 	return g.cl > 0 && g.srcCl > 0 && (g.n == 1 || g.unit > 0) &&
 		(g.srcN == 1 || g.srcUnit > 0)

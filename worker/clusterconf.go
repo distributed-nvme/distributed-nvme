@@ -17,18 +17,19 @@ import (
 // Range(ClusterConfPrefix()) followed by one WatchTyped from rev + 1, feeding
 // a map keyed by cluster_id.
 //
-// The key of a ClusterConf is its cluster NAME (the only name-keyed message,
-// MD2) while everything else in the worker addresses clusters by id, so the
-// cache derives model.ClusterId(name, value.creation_epoch) on every put and
-// remembers the name -> id mapping, which is what lets a delete — whose event
-// carries no value — find the entry to drop.
+// The key of a ClusterConf is its cluster NAME (the only key that names a
+// cluster by name, MD2) while everything else in the worker addresses clusters
+// by id, so the cache derives model.ClusterId(name, value.creation_epoch) on
+// every put and remembers the name -> id mapping, which is what lets a delete
+// — whose event carries no value — find the entry to drop.
 //
 // Readers get the conf EXACTLY AS STORED, in an immutable per-decode message
 // they may hold for as long as they like. The cache resolves nothing: the
 // gateway made every defaultable member concrete when it wrote the key, so a
-// reader that finds a zero has found corruption, and it refuses that object's
-// pass with one Error record rather than guessing a value the rest of the
-// cluster may not agree with (model.ValidateClusterConf).
+// reader that finds a zero has found corruption — save in scrub_conf and
+// start_hold_conf, whose zero turns the scrub or the start hold off — and it
+// refuses that object's pass with one Error record rather than guessing a
+// value the rest of the cluster may not agree with (model.ValidateClusterConf).
 //
 // An INVALID conf is still cached, deliberately. Dropping it here would make a
 // cluster whose conf went bad indistinguishable from a deleted one, and send
@@ -56,9 +57,9 @@ func newConfCache(d *deps) *confCache {
 // message is never mutated by the cache, so callers may hold it for as long as
 // they like — and they validate it before use, because the cache does not:
 // each of the five readers has a different way to refuse (idle the loop, keep
-// the tick cadence, skip the pass, fail the health write, fail the clone
-// drain's final step, whose model op validates it), and a validating get()
-// would either hide that or log it five times.
+// the tick cadence, skip the pass, fail the health write, fail the formatted
+// write, whose model op validates it), and a validating get() would either
+// hide that or log it five times.
 func (c *confCache) get(cid uint64) (*pb.ClusterConf, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

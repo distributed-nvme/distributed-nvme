@@ -26,9 +26,9 @@ import (
 // errors.As. An op that raises it has written nothing at all: the staged
 // writes of the aborted attempt never reach etcd.
 //
-// It is not a failure. The worker logs `reaction skipped` (LG) and
-// re-evaluates on its next pass (AR2); nothing sleeps and nothing retries
-// here.
+// It is not a failure. The worker logs `reaction skipped` (dnv-worker.md,
+// Log records) and re-evaluates on its next pass (AR2); nothing sleeps and
+// nothing retries here.
 type ErrPrecondition struct {
 	Op     string
 	Reason string
@@ -74,9 +74,9 @@ const (
 // unit (architecture.md, Storage pools, CreateStoragePool step 2).
 //
 // It is exported for the same reason ReasonStaleRevision is: the gateway calls
-// GrowSlice and CreateRepair from inside its own candidate unit (gateway.md
-// GW9) and must tell "rescan and retry" apart from every other
-// ErrPrecondition, which is a FAILED_PRECONDITION for the client.
+// GrowSlice, CreateRepair and CreateMigration from inside its own candidate
+// unit (gateway.md GW9) and must tell "rescan and retry" apart from every
+// other ErrPrecondition, which is a FAILED_PRECONDITION for the client.
 const ReasonCandidateChanged = "candidate changed"
 
 // ReasonGrowPending is the Reason a GrowSlice carries when the AR6 pending
@@ -103,14 +103,14 @@ const ReasonGrpListFull = "grp_list_full"
 // store never counts.
 const ReasonGrowNotReady = "newest_grp_not_ready"
 
-// ReasonStaleRevision is the Reason the ops the gateway shares with the
-// worker — GrowSlice, WithdrawGrowAsked, the repair operations CreateRepair,
-// FinishRepair, CancelRepair and SetRepairAbort, and the migration
-// operations (dnv-worker.md MD6) —
-// carry when their
+// ReasonStaleRevision is the Reason the ops a gateway call runs —
+// GrowSlice, WithdrawGrowAsked, the repair operations CreateRepair,
+// FinishRepair, CancelRepair and SetRepairAbort, the migration operations,
+// ForceStartGroup, ConfirmLegWipe and SetGrpOperatorInCharge (dnv-worker.md
+// MD6) — carry when their
 // expectRev argument does not match the stored SpRev.revision (gateway.md
 // GW6). The gateway maps exactly this reason to ABORTED "stale
-// revision" (GW7); every other ErrPrecondition reason is a
+// revision" (gateway.md GW7); every other ErrPrecondition reason is a
 // FAILED_PRECONDITION, so the two must be distinguishable by string.
 const ReasonStaleRevision = "stale revision"
 
@@ -187,12 +187,13 @@ func TakeSpIds(conf *pb.SpConf, op string, n uint64) (uint64, error) {
 }
 
 // ---------------------------------------------------------------------------
-// Cluster-scoped shard buckets (GW12; architecture.md, Globals: id
+// Cluster-scoped shard buckets (gateway.md GW12; architecture.md, Globals: id
 // allocation + shard buckets)
 // ---------------------------------------------------------------------------
 
-// ReleaseShard is the deletion half of GW12: the deleted object's shard bucket
-// is decremented and its id is never reused. A zero bucket is left alone rather
+// ReleaseShard is the deletion half of gateway.md GW12: the deleted object's
+// shard bucket is decremented and its id is never reused. A zero bucket is
+// left alone rather
 // than wrapped around, and a bucket of the wrong length — a global whose
 // bucket length differs from ShardBucketSize, or a hand-edited one — is
 // normalized rather than trusted, exactly as the mint half normalizes it.
@@ -273,10 +274,12 @@ func thresholdReached(now uint64, errEpoch uint64, threshold uint64) bool {
 // Shared STM helpers
 // ---------------------------------------------------------------------------
 
-// loadSpConfForOp reads an SP's configuration and applies the three checks
-// every SP mutation of MD6 shares (AR3): the SP exists and is the one the
-// caller addressed, it is not being deleted, and its sp_level has not reached
-// SP_LEVEL_NO_STORE — the disaster-recovery levels where reactions stop.
+// loadSpConfForOp reads an SP's configuration and applies MD6's three
+// reaction checks (AR3), which Failover, HandOver, RepromotePrimary,
+// GrowSlice, WithdrawGrow and ReplaceCntlr make: the SP exists and is the one
+// the caller addressed, it is not being deleted, and its sp_level has not
+// reached SP_LEVEL_NO_STORE — the disaster-recovery levels where reactions
+// stop.
 //
 // The sp_id check exists because the SpConf is name-keyed: an SP deleted and
 // re-created under the same name between the caller's snapshot and this STM
@@ -305,21 +308,24 @@ func loadSpConfForOp(
 	return conf, nil
 }
 
-// checkSpRev is the optimistic-concurrency gate the gateway asks the ops it
-// shares with the worker to apply before they touch anything (gateway.md
+// checkSpRev is the optimistic-concurrency gate the gateway asks the ops its
+// calls run to apply before they touch anything (gateway.md
 // GW6; architecture.md, Revision keys and the sync fan-out): the stored
 // SpRev.revision MUST equal expectRev. expectRev 0 skips the check entirely,
 // which is what the worker's own internal calls pass — the worker
 // converges on what etcd holds and carries no client token. The gateway passes
-// 0 for the same reason: GW6 is presence-based, so a request that carried no
-// token message is unchecked at the handler and unchecked here too. A request
+// 0 for the same reason: gateway.md GW6 is presence-based, so a request that
+// carried no token message is unchecked at the handler and unchecked here
+// too. A request
 // that DID carry one is never 0 by the time it reaches this function — a
 // present-but-zero token can never match a stored revision (they seed at 1)
-// and the handler has already refused it with ABORTED (GW6).
+// and the handler has already refused it with ABORTED (gateway.md GW6).
 //
-// It runs FIRST inside the op's STM, before every other precondition, so that
-// a stale caller always sees "stale revision" rather than a precondition
-// computed against state it has not read.
+// It runs FIRST inside the op's STM, before every other precondition but
+// one, so that a stale caller always sees "stale revision" rather than a
+// precondition computed against state it has not read: the repair and
+// migration ops that are handed a cluster conf gate it ahead of the token
+// (ValidateClusterConf), and that gate reads no stored state.
 func checkSpRev(
 	s etcdutil.STM,
 	op string,
@@ -358,9 +364,9 @@ func BumpSpRev(
 }
 
 // bumpSpRevTo is BumpSpRev that also returns the revision it writes: the
-// revision the STM commits when it commits, which an op that reports it
-// hands its caller (FlipProvisioned, Failover) so that a record or a term
-// names that revision and never a later one read back.
+// revision the STM commits when it commits, which an op hands its caller
+// (FlipProvisioned) or writes as the pool's term (promoteIn), so that a
+// record or a term names that revision and never a later one read back.
 func bumpSpRevTo(
 	s etcdutil.STM,
 	op string,
@@ -841,7 +847,7 @@ type TdRef struct {
 // false and bumps SpRev exactly once if at least one was flipped (MD6, RW18).
 // It returns the sides it ACTUALLY wrote, in the
 // order they were
-// listed; the MD6 count is len() of that slice. It also returns the SpRev
+// listed. It also returns the SpRev
 // revision its STM committed, 0 when it wrote nothing.
 //
 // The refs and not a bare count, because the caller logs one "flip applied"
@@ -917,8 +923,10 @@ func FlipProvisioned(
 	return flipped, revision, nil
 }
 
-// containsName reports whether names already holds name. The lists it guards
-// hold at most MaxCloneCntPerSp entries, so a linear scan is the right shape.
+// containsName reports whether names already holds name, by a linear scan.
+// The lists it guards are a pool's repair_name_list, which holds up to one
+// name per group, its migr_name_list, and the names one batch or one
+// transaction has collected.
 func containsName(names []string, name string) bool {
 	for _, item := range names {
 		if item == name {
@@ -928,8 +936,9 @@ func containsName(names []string, name string) bool {
 	return false
 }
 
-// containsId reports whether ids already holds id. The lists it guards hold at
-// most MaxSliceCntPerSp entries, so a linear scan is the right shape.
+// containsId reports whether ids already holds id, by a linear scan. The
+// lists it guards hold a pool's slice ids, at most MaxSliceCntPerSp, or, in
+// bumpPools, the pools one transaction has bumped.
 func containsId(ids []uint64, id uint64) bool {
 	for _, item := range ids {
 		if item == id {
@@ -944,8 +953,7 @@ func containsId(ids []uint64, id uint64) bool {
 // the volume's lvol in every slice's store. A snapshot volume's namespace is
 // attached only once its record says created, so the flag rides to every
 // cntlr and the write raises SpRev. It returns the candidates it ACTUALLY
-// wrote, in the order they were listed; the MD6 count is len() of that
-// slice.
+// wrote, in the order they were listed.
 //
 // The refs and not a bare count, for FlipProvisioned's reason: the caller logs
 // one "flip applied" record (dnv-worker.md, Log records) per td it wrote,
@@ -1574,7 +1582,8 @@ func ClearCntlrDemotion(
 // unprovisioned Side per pick, each side carrying its DN's dn_id and
 // listener ([D15]); each picked DN's side pointer, budget, capacity key and
 // DnRev; the budget, capacity key and CnRev of the CN of EVERY cntlr of the
-// SP — a new group is stacked by all of them, so all of them reserve it; the
+// SP — every cntlr, a standby as much as the primary, charges its CN each
+// group of the pool (architecture.md, Terminology and object model); the
 // Slice, the SpConf whose next_id fed the ids, and one SpRev bump. The ids
 // are one run TakeSpIds takes, the group's and a leg and a side per pick,
 // and a pool with fewer left refuses with ReasonNoIdLeft. The group carries
@@ -1888,8 +1897,9 @@ func hasDuplicateAddr(cands []Cand) bool {
 }
 
 // ReasonCnBudgetShort is the refusal of a group a CN of the SP cannot take
-// (architecture.md, GrowSlice): every cntlr of the SP stacks every group, so
-// each cntlr's CN is charged the group's ext_cnt. It is chargeSpCns's reason
+// (architecture.md, GrowSlice): every cntlr of the SP, a standby as much as
+// the primary, charges its CN every group, so each cntlr's CN is charged the
+// group's ext_cnt. It is chargeSpCns's reason
 // and the worker's pre-check's (dnv-worker.md AR6), one rule for both, so the
 // pass and the transaction cannot disagree on what "short" means.
 const ReasonCnBudgetShort = "cn free_ext_cnt too low"
@@ -2303,7 +2313,7 @@ func removeId(ids []uint64, id uint64) []uint64 {
 // enabled and either is the primary or has a zero err_epoch — the primary
 // and every standby the failover may elect (failoverCandidate). Every writer
 // of a CdcEntry applies it: the gateway's subsystem and cntlr calls, and in
-// this package the cntlr health write, Failover and ReplaceCntlr.
+// this package the cntlr health write, Failover, HandOver and ReplaceCntlr.
 func CdcListed(cntlr *pb.Cntlr) bool {
 	return !cntlr.GetDisabled() &&
 		(cntlr.GetPrimary() || cntlr.GetErrEpoch() == 0)

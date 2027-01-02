@@ -28,10 +28,10 @@ import (
 // GW7 is the single error table of the component, and these are its only
 // constructors. Handlers return them straight out of their STM closure,
 // never wrapped: etcdutil.RunSTM hands an error returned by the callback back
-// to the caller unchanged and without committing (EU4), so a status error
-// raised deep inside a transaction reaches the client exactly as written and
-// nothing is written to etcd, while mapStmErr passes on a status only when it
-// is the error itself (isStatusErr).
+// to the caller unchanged and without committing (dnv-worker.md EU4), so a
+// status error raised deep inside a transaction reaches the client exactly as
+// written and nothing is written to etcd, while mapStmErr passes on a status
+// only when it is the error itself (isStatusErr).
 
 // errInvalid is a violation of architecture.md, Common validation, a malformed
 // page_token or a bad enum/oneof.
@@ -114,22 +114,25 @@ func mapStmErr(err error) error {
 }
 
 // mapModelErr maps an error returned by one of the model ops the gateway runs
-// as a deciding STM — GrowSlice and the repair operations CreateRepair,
-// FinishRepair, CancelRepair, SetRepairAbort, ForceStartGroup,
-// ConfirmLegWipe and SetGrpOperatorInCharge — each of which runs its own
-// STM, onto GW7. The repair handlers answer the reasons model exports for
-// the NOT_FOUND, ALREADY_EXISTS and RESOURCE_EXHAUSTED codes, and
-// ForceStartGroup its leg taken away since its planning read, themselves
-// before they hand an error here (modelReason).
+// as a deciding STM — GrowSlice and WithdrawGrowAsked, the repair operations
+// CreateRepair, FinishRepair, CancelRepair, SetRepairAbort, ForceStartGroup,
+// ConfirmLegWipe and SetGrpOperatorInCharge, and the migration operations
+// CreateMigration, FinishMigration, CancelMigration and ForceCancelMigration
+// — each of which runs its own STM, onto GW7. The repair and migration
+// handlers answer the reasons model exports for the NOT_FOUND,
+// ALREADY_EXISTS and RESOURCE_EXHAUSTED codes, and ForceStartGroup the
+// reasons of the refusals it words itself (a disabled primary, a leg that
+// may no longer be named, a copy target, a carried mark), themselves before
+// they hand an error here (modelReason, migrModelErr).
 //
 // ReasonStaleRevision is the token check the gateway asked the op to run and
 // is ABORTED; ReasonCandidateChanged never reaches a client (GW9: the caller
 // re-runs the whole candidate unit) and is reported to the caller of this
-// helper through isCandidateChanged instead — CreateRepair's group that gained
-// a DN since the round's plan, and its pick deleted, disabled or otherwise no
-// longer allocatable, or short of extents, since the scan, arrive that way;
-// every other ErrPrecondition is a documented public precondition and
-// therefore FAILED_PRECONDITION.
+// helper through isCandidateChanged instead — a group of CreateRepair or of
+// CreateMigration that gained a DN since the round's plan, and their pick
+// deleted, disabled or otherwise no longer allocatable, or short of extents,
+// since the scan, arrive that way; every other ErrPrecondition is a
+// documented public precondition and therefore FAILED_PRECONDITION.
 func mapModelErr(err error) error {
 	if err == nil {
 		return nil
@@ -156,18 +159,21 @@ func mapModelErr(err error) error {
 
 // errCandidateChanged is the sentinel an allocating STM closure returns when
 // one pick's exact capacity key — the key the scan outside the transaction saw
-// — is no longer there, when the pick's DN is no longer one a side may be
-// placed on (verifyPick reads its record), or when what the scan was planned
-// from has moved under it: CreateStoragePool's cluster_id or leg count,
-// CreateCntlr's
-// SP, which as the closure reads it has a cntlr on a CN the scan's read of its
-// cntlrs did not, or CreateMigration's group, which as the closure reads it
-// occupies a DN the scan's read of it did not. model.CreateRepair's fresh new
-// leg answers it, through mapModelErr, for the same gain on its group and for
-// a pick deleted, disabled or otherwise no longer allocatable, or short of
-// extents, since the scan. DeleteThinDevice's deciding STM returns it too, for
-// a stale plan: another SP than the one the plan walked, or, for a token-less
-// request, a moved SpRev. It is never surfaced to a client (GW9).
+// — is no longer there, when the pick's node is no longer one the side or the
+// cntlr may be placed on (verifyPick reads its record), or when what the scan
+// was planned from has moved under it: CreateStoragePool's cluster_id, leg
+// count or slice geometry, or CreateCntlr's SP, which as the closure reads it
+// has a cntlr on a CN the scan's read of its cntlrs did not. The new leg of
+// model.CreateRepair and of model.CreateMigration answers it, through
+// mapModelErr, for a group that, as the op reads it, occupies a DN the scan's
+// read of it did not, and for a pick deleted, disabled or otherwise no longer
+// allocatable, or short of extents, since the scan. The deciding STM of an
+// RPC whose plan no transaction can hold — DeleteThinDevice,
+// UpdateNamespaceDev, CreateClone, DeleteCntlr and DeleteTransfer, and
+// CreateCntlr for its link plan — returns it too, for a stale plan: another
+// SP than the one the plan read, for a token-less request a moved SpRev, or,
+// for UpdateNamespaceDev, a namespace that points at another td. It is never
+// surfaced to a client (GW9).
 var errCandidateChanged = errors.New("gateway: candidate changed")
 
 // isCandidateChanged reports whether err is that sentinel.
@@ -224,10 +230,13 @@ func clusterNameOf(name string) string {
 
 // resolveCluster is the first read of every STM but CreateCluster's and
 // ListClusters' (GW5; architecture.md, STM discipline), save the later
-// transactions of GrowSlice and the seven repair calls that run a model op,
-// which reuse the cid their planning snapshot resolved here, and the pool
-// transactions of AdvanceClusterIds (GW19), which reuse the cid its first
-// transaction resolved here. ClusterConf is the only name-keyed message, and
+// transactions of the calls that run a model op — GrowSlice, WithdrawGrow,
+// the seven repair calls and the three migration calls — which reuse the cid
+// their planning snapshot resolved here, the pool transactions of
+// AdvanceClusterIds (GW19), which reuse the cid its first transaction
+// resolved here, and the per-pool snapshots of GetClusterStatus (GW20) and
+// of CheckControllerNodeRestore, which take the cid from the request's first
+// read. ClusterConf is keyed by the cluster's name alone, and
 // cluster_id = fnv64a(name ‖ creation_epoch) is the prefix of every other key
 // the RPC will touch. Reading it INSIDE the transaction is what makes an RPC
 // fail correctly when the cluster is concurrently deleted or recreated.
@@ -248,8 +257,8 @@ func resolveCluster(
 // rejectDeleting is true for every mutator except DeleteStoragePool: an SP
 // whose teardown has begun accepts no further changes (architecture.md,
 // `service Gateway` — RPC specifications). DeleteStoragePool is what SETS the
-// flag (SPD4), so the branch is live from the moment it commits until the
-// worker's drain removes the key — the whole
+// flag (dnv-worker.md SPD4), so the branch is live from the moment it commits
+// until the worker's drain removes the key — the whole
 // duration of a teardown, not a test-only corner.
 func resolveSp(
 	s etcdutil.STM,
@@ -297,8 +306,8 @@ func openSp(
 	return openSpFlags(s, clusterName, spName, tok, true)
 }
 
-// openSpRead is openSp without a token: the opening of every SP-scoped
-// read-only RPC.
+// openSpRead is openSp without the deleting gate and without a token: the
+// opening of every SP-scoped read-only RPC and of DeleteClone's phase 1.
 func openSpRead(
 	s etcdutil.STM,
 	clusterName string,
@@ -533,9 +542,9 @@ func mintClusterId(
 // than wrapped around.
 //
 // The rule itself is model.ReleaseShard, because the sp drain's FinishSpDelete
-// applies it from the worker (SPD12) and DeleteCluster's bucket-sum gate is
-// only exact while both writers agree; this stays as the name GW12's two
-// gateway call sites are read by.
+// applies it from the worker (dnv-worker.md SPD12) and DeleteCluster's
+// bucket-sum gate is only exact while both writers agree; this stays as the
+// name GW12's two gateway call sites are read by.
 func releaseShard(bucket []uint32, shard uint32) []uint32 {
 	return model.ReleaseShard(bucket, shard)
 }
@@ -563,9 +572,9 @@ func zeroBucket() []uint32 {
 
 // spIdMinter hands out the per-SP sub-object ids of one transaction from the
 // SpConf being written. Every id an SP owns — cntlr_id, slice_id, grp_id,
-// leg_id, side_id, ss_id, ns_id, td_id, clone_id, xfer_id, migr_id — comes
-// from the single next_id counter, and the counter is written back exactly
-// once at the end of the STM.
+// leg_id, side_id, ss_id, ns_id, td_id, clone_id, xfer_id, rep_id, migr_id —
+// comes from the single next_id counter, and the counter is written back
+// exactly once at the end of the STM.
 //
 // A minter is created inside the STM closure and thrown away with it, so a
 // retried attempt re-reads next_id and mints exactly the same ids.
@@ -660,7 +669,7 @@ func encodePageToken(lastKey string) string {
 }
 
 // validatePageArgs is the pure half of GW10, hoisted so a list RPC can run it
-// BEFORE the ClusterConf read its prefix needs (GW4: "Violations ⇒
+// BEFORE the ClusterConf read its prefix needs (GW4: "Violations are
 // INVALID_ARGUMENT before any etcd read").
 //
 // Without it a bad `count` or `page_token` against a cluster that does not
@@ -680,8 +689,9 @@ func validatePageArgs(count uint32, token string) error {
 // The range itself is not an STM read: architecture.md, page_token, says the
 // list RPCs never use one, and a transaction cannot range at all. It is a
 // keys-only scan of the whole prefix, cut in Go at the token and the limit —
-// every prefix a list RPC pages is bounded by a Max*CntPerCluster (1024 DNs,
-// 1024 CNs, 4096 SPs), so a keys-only scan of one is cheap, and etcdutil
+// every prefix of a cluster a list RPC pages is bounded by a
+// Max*CntPerCluster (1024 DNs, 1024 CNs, 4096 SPs), and ListClusters' prefix
+// holds one key a cluster, so a keys-only scan of one is cheap, and etcdutil
 // deliberately exposes no "range from key, limited" primitive to build a
 // server-side cut from.
 //
@@ -738,8 +748,8 @@ func pageNames(
 //
 // Both interceptor chains and the message limit are mandatory on every dnv
 // connection (grpc.md, Wiring); the chains are what forwards the request's
-// trace id to the agent (T3), which is how the integration suite ties a
-// script stage to an agent log record, and the limit is what lets a reply as
+// trace id to the agent (grpc.md T3), which is how the integration suite ties
+// a script stage to an agent log record, and the limit is what lets a reply as
 // wide as a cntlr report at the cardinality limits through. The whole
 // dial+call is bounded by common.DefaultGatewayAgentTimeout, so a hung agent
 // bounds an RPC exactly as a hung etcd does.
@@ -851,11 +861,12 @@ func removeId(list []uint64, id uint64) []uint64 {
 // ---------------------------------------------------------------------------
 
 // primaryCntlr is the SP's primary cntlr and its id, or ok = false when the
-// SP has none. Every RPC that must reach "the" cntlr of an SP — InspectCntlr's
-// neighbours, DeleteClone's hydration check, both bitmap reads — goes through
-// the primary, because it is the one that builds the stack of architecture.md,
-// Primary cntlr, and therefore the one that knows about thin volumes, clones
-// and legs.
+// SP has none. Every RPC that must reach "the" cntlr of an SP —
+// InspectStoragePool and InspectGroup, DeleteClone's hydration check, the
+// bitmap read, the proofs and reads of the repair and migration calls — goes
+// through the primary, because it is the one that builds the stack of
+// architecture.md, Primary cntlr, and therefore the one that knows about thin
+// volumes, clones and legs.
 func primaryCntlr(
 	conf *pb.SpConf,
 	cntlrs []*pb.Cntlr,

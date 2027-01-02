@@ -42,16 +42,18 @@ import (
 // ever still leaves with its pool.
 //
 // Cntlrs go first deliberately, inverting the naive slices-first order (SPD9):
-// every cntlr stacks the WHOLE SP on its CN and the coordinator keeps syncing
-// during the drain, so slices-first would make every CN shrink its stores
-// and tear down mirrors on every batch — racing the DN export teardown each
-// time — for stacks nothing will ever use. Cntlrs-first tears each CN stack down
-// exactly once through the pointer diff, frees CN capacity immediately, and
-// leaves the remainder of the drain as pure DN accounting.
+// the primary stacks the WHOLE SP on its CN, every cntlr's CN reserves the
+// SP's size, and the coordinator keeps syncing during the drain, so
+// slices-first would pull groups out from under the primary's concats on
+// every batch, their rows reading error while the DN export teardown goes on
+// beneath them, for a stack nothing will ever use. Cntlrs-first tears the primary's stack down
+// exactly once through the pointer diff, frees every CN's capacity
+// immediately, and leaves the remainder of the drain as pure DN accounting.
 //
 // Nothing here waits on, calls or verifies an agent (SPD13). Etcd emptiness MAY
-// outrun physical teardown; the DN orphan sweep and the CN wrapper sweep are the
-// crash-window backstops, exactly as for every other mutation.
+// outrun physical teardown; each agent's sweep of what its node holds and the
+// desired state does not want (architecture.md, Teardown by sweep) is the
+// crash-window backstop, exactly as for every other mutation.
 
 // The Op names of the drain ops. They are the exported function names, so
 // that a log record names something greppable.
@@ -554,7 +556,8 @@ func DrainSpSlice(
 		if len(conf.GetCntlrIdList()) != 0 {
 			// SPD8's order made a precondition of the transaction (AR2's shape):
 			// a caller that derived D2 from a stale snapshot must not start
-			// popping groups while cntlrs are still stacking the whole SP.
+			// popping groups while the pool still has cntlrs, whose primary
+			// stacks the whole SP.
 			return fail(opDrainSpSlice, "cntlrs not drained")
 		}
 		// Nor while a repair survives: its new leg's side goes back by its
@@ -742,8 +745,8 @@ func removeSidePtr(
 // ---------------------------------------------------------------------------
 
 // FinishSpDelete removes the SP's last keys in one STM (SPD12): `sp_conf`,
-// `sp_id_to_name` and `sp_rev`, plus GW12's deletion half on the cluster's
-// SpGlobal so that DeleteCluster's bucket-sum gate stays exact.
+// `sp_id_to_name` and `sp_rev`, plus gateway.md GW12's deletion half on the
+// cluster's SpGlobal so that DeleteCluster's bucket-sum gate stays exact.
 //
 // It refuses while any cntlr, any repair, any migration or any slice
 // survives. That guard is what makes the drain safe under the accepted
@@ -796,9 +799,10 @@ func FinishSpDelete(
 		s.Del(SpConfKey(cid, spName))
 		s.Del(SpNameKey(cid, spId))
 		s.Del(revKey)
-		// GW12: the bucket shrinks, next_id never rewinds — a deleted sp_id must
-		// never come back, so agents may assume, an etcd restore aside, that it
-		// never does (architecture.md, Globals: id allocation + shard buckets).
+		// gateway.md GW12: the bucket shrinks, next_id never rewinds — a deleted
+		// sp_id must never come back, so agents may assume, an etcd restore
+		// aside, that it never does (architecture.md, Globals: id allocation +
+		// shard buckets).
 		global.ShardBucket = ReleaseShard(global.GetShardBucket(), shard)
 		s.Put(globalKey, global)
 		return nil

@@ -18,11 +18,11 @@ import (
 // latest observation, the one its last converge or background read stored,
 // and take no lock of the node or the object. A round starts a background
 // read of its object when none runs and no converge of it, and no SyncupDn
-// that marks the node, is in flight; the read runs on the agent's root
-// context under the round's trace id, judges what it lists without changing
-// anything, and stores what it found as the object's observation. A round's
-// info rides along when show_info is set, on the stream's first reply with
-// an observation, and whenever it differs from the last one sent.
+// or rebuild that marks the node, is in flight; the read runs on the agent's
+// root context under the round's trace id, judges what it lists without
+// changing anything, and stores what it found as the object's observation.
+// A round's info rides along when show_info is set, on the stream's first
+// reply with an observation, and whenever it differs from the last one sent.
 
 // streamEnded reports whether a Recv error is the normal end of a stream.
 func streamEnded(ctx context.Context, err error) bool {
@@ -255,8 +255,9 @@ func noObsStamp[T proto.Message](now time.Time) *pb.ObsStamp {
 // roundObsLocked is what a round of the object key answers from: its latest
 // observation and the start of a converge of it in flight, zero when none
 // is. When a read may start (rounds start reads, none of the object runs,
-// no converge of it and no node-wide syncup is in flight, the server still
-// starts background work) it begins one, enrolled in bg, and returns its
+// no converge of it and no node-wide syncup or rebuild is in flight, the
+// server still starts background work, the agent neither starts nor refuses
+// its dnv_tgt) it begins one, enrolled in bg, and returns its
 // ctx, on which the caller runs the read; nil otherwise. The caller holds
 // mu.
 func roundObsLocked[T proto.Message](

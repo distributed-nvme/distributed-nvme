@@ -1323,9 +1323,10 @@ def journaled_discard(dev, lba, count, journal=None, zeroout=False, seed=None, t
 # -- no space ----------------------------------------------------------------------------------
 
 class NoSpaceDetector:
-    """What a host sees of a full pool: a write into a new cluster fails at once with
-    ENOSPC at the kernel host (Capacity Exceeded becomes BLK_STS_NOSPC) and with nvme_sct 0 /
-    nvme_sc 0x81 at the host process; nothing queues; the kernel log shows no path error.
+    """What a host sees of a full pool that cannot grow (the gates' hold on no-space off): a
+    write into a new cluster fails at once with ENOSPC at the kernel host (Capacity Exceeded
+    becomes BLK_STS_NOSPC) and with nvme_sct 0 / nvme_sc 0x81 at the host process; nothing
+    queues; the kernel log shows no path error.
 
     d = NoSpaceDetector(kernel_host=kh, spdk_host=sh, journal=<a journal path or None>)
     d.mark()                                  kernel log mark before the step

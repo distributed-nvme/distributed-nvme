@@ -20,10 +20,10 @@
 //   - The cntlrs' teardown comes from the request rather than from a step
 //     (CLD5). The deleting clone stays in every cntlr's plan, flagged, and
 //     out of the primary's chunk-push plans; the primary's cn agent detaches
-//     its volume from the source and drops the source connection, and its
-//     sweep removes the clone's chunk files once the final step takes the
-//     clone out of the request. A clone holds no side, so no disk node is
-//     touched.
+//     its volume from the source and drops its member views and its
+//     clone-source controller, and removes the clone's chunk files once the
+//     final step takes the clone out of the request. A clone holds no side,
+//     so no disk node is touched.
 //   - The final step BUMPS SpRev instead of deleting it. The SP outlives the
 //     clone, so the bump is every mutator's normal epilogue rather than the
 //     stop signal the sp drain's D3 removes.
@@ -76,7 +76,8 @@ const (
 	msgCloneParentedSkipped = "clone parented skipped"
 )
 
-// The "step" attribute of those records: CLD7's two states.
+// The "step" attribute of the clone drain's step and failure records: CLD7's
+// two states.
 const (
 	cloneDrainStepBm    = "bitmap"
 	cloneDrainStepFinal = "final"
@@ -196,9 +197,10 @@ func (w *spWorker) cloneDrainWaits(
 // shows its copy started (CntlrInfo.CloneInfo.parented: every slice's lvol
 // of the destination an esnap clone of the clone's source) gets `parented`
 // written through model.SetCloneParented. Reason: the primary detaches only a
-// clone whose request carries the flag, and sets no parent again on one that
-// does, so a new primary or a restarted agent tells a detached slice from a
-// slice never parented by the record alone (cnagent.md CN18).
+// clone whose request carries the flag, or one being deleted, and sets no
+// parent again on one that carries it, so a new primary or a restarted agent
+// tells a detached slice from a slice never parented by the record alone
+// (cnagent.md CN18).
 //
 // The report's revision is not compared: the fact is of this clone id, and
 // nothing undoes it before a detach, which needs the flag. A write logs
@@ -246,8 +248,9 @@ func (w *spWorker) markClonesParented(ctx context.Context, p *spPass) {
 // destination's namespaces resumed, `deleting` set, one SpRev bump. The
 // clone drain then starts on the next pass (CLD7). Reason: a detached
 // clone's volume needs its source no more, while a clone record that stayed
-// would keep the source's transfer and its connection for nothing. Its
-// detach already reported, its drain is due at once (CLD14).
+// would keep the source's transfer, and its admission of the pool's
+// clone-source hosts, for nothing. Its detach already reported, its drain is
+// due at once (CLD14).
 //
 // The report's revision is not checked: a detach is never undone and a clone
 // id is never used again, so a report that shows this clone id detached

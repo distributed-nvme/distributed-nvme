@@ -43,27 +43,28 @@
 // A round or an info read that refuses its object as unknown — one its parent does
 // not list, one it holds no stored request or revision for, or one a forced
 // reply_code refuses so — carries no revision, no *Info and no observation:
-// its stamp carries only the answer time and the agent's start (dnagent.md
-// SH25). A Syncup* that saved the request also carries the save time, and its
-// observation comes after it; one that refuses the request — a stale
-// revision, an object its parent does not list, or a refusing code the
-// reply_code or syncup_code lever forces — carries its code and the stored
-// revision alone, none for an unknown object, with no *Info, no bitmap info,
-// no stamp and no save time, as a live agent's refusal at a gate or of a
-// failed save carries none of them (dnagent.md SH28). While the Starting lever
-// is set, every Syncup* is refused with ReplyCodeStarting ahead of every
-// gate, with no revision and a stamp of the answer time and the lever's
-// start (dnagent.md SH33). A forced ReplyCodeLeftover is no refusal: it
-// carries an observation, and no save time, since the fake saves nothing on
-// a forced code. The times are not stored: a restarted fake stamps the time
-// it answers, as an agent's startup reconcile stores a new observation.
+// its stamp carries the answer time, the agent's start and
+// data_plane_restarted alone (dnagent.md SH25). A Syncup* that saved the
+// request also carries the save time, and its observation comes after it; one
+// that refuses the request — a stale revision or term, an object its parent
+// does not list, or a refusing code the reply_code or syncup_code lever
+// forces — carries its code and the stored revision alone, none for an
+// unknown object, with no *Info, no bitmap info, no stamp and no save time, as
+// a live agent's refusal at a gate or of a failed save carries none of them
+// (dnagent.md SH28). While the Starting lever is set, every Syncup* is refused
+// with ReplyCodeStarting ahead of every gate, with no revision and a stamp of
+// the answer time and the lever's start (dnagent.md SH33). A forced
+// ReplyCodeLeftover is no refusal: it carries an observation, and no save
+// time, since the fake saves nothing on a forced code. The times are not
+// stored: a restarted fake stamps the time it answers, as an agent's startup
+// reconcile stores a new observation.
 //
 // The stored state — each object's last accepted request and revision plus
 // the clone bitmap chunks it received, and what the agents keep beside
-// their requests: each cntlr's term, each pool's fence on the dn, the terms
-// a data plane restart took and the nodes' data planes — lives in memory,
-// and in the state file of Config.Dir when one is given, so that a
-// restarted program replies like a restarted agent (store.go). The cntlr's
+// their requests: each cntlr's term and forced terms, each pool's fence on
+// the dn, the terms a data plane restart took and the nodes' data planes —
+// lives in memory, and in the state file of Config.Dir when one is given, so
+// that a restarted program replies like a restarted agent (store.go). The cntlr's
 // term and the pool's fence are the agents' safety refusals: a SyncupCntlr
 // whose term is below the cntlr's is refused, and a pool's wanted fence —
 // the highest term the dn's held sides of the pool carry, as the dn agent

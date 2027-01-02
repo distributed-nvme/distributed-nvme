@@ -196,7 +196,7 @@ func (s *Server) CreateMigration(
 			var err error
 			// openSp, not openSpRead: this is a MUTATOR's planning read, so
 			// GW6 wants the token — when one was sent — checked before any
-			// other state check (AG4: the deciding STM checks it again).
+			// other state check, and the deciding STM checks it again.
 			sc, err = openSp(stm, req.GetClusterName(), req.GetSpName(),
 				req.GetSpRev())
 			if err != nil {

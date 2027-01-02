@@ -462,7 +462,7 @@ func TestParseRevKeyRejectsMalformed(t *testing.T) {
 // the ground truth for the
 // field ORDER: CdcEntryKey writes cluster_id before shard_code, the opposite
 // of the rev keys, and a parser that swapped the two would still round-trip
-// four uint64s while sharding dnv-cdc on nonsense (DS2).
+// four uint64s while sharding dnv-cdc on nonsense (cdc.md DS2).
 func TestParseCdcEntryKeyRoundTrip(t *testing.T) {
 	values := []struct {
 		cid   uint64
@@ -518,8 +518,8 @@ func TestParseCdcEntryKeyRoundTrip(t *testing.T) {
 }
 
 // TestParseCdcEntryKeyRejectsMalformed checks that a bad key is skipped,
-// never mis-parsed and never a panic (WV2: dnv-cdc logs cdc entry skipped
-// with reason malformed_key and drops it).
+// never mis-parsed and never a panic (cdc.md WV2: dnv-cdc logs cdc entry
+// skipped with reason malformed_key and drops it).
 func TestParseCdcEntryKeyRejectsMalformed(t *testing.T) {
 	good := CdcEntryKey(goldenCid, 4, goldenSpId, 5)
 	head := "dnv cdc ebada5168620c5fe"

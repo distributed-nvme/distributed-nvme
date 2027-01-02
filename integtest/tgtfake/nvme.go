@@ -251,7 +251,7 @@ func nvmePciNorm(a string) string {
 // nvmeNsInfo is a namespace as a path read it at its Identify: the bdev's
 // UUID, its geometry, for a TCP path its ANA group, and writeCache, the
 // controller's Volatile Write Cache bit (Identify Controller VWC.present,
-// read at the path's connect), which nvme_disk_create makes the bdev's
+// read at the path's connect), which nbdev_create makes the bdev's
 // write_cache.
 type nvmeNsInfo struct {
 	uuid       string

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 dnv authors
 #
-# Shared helpers of the build-host scripts (stage.sh, vm-setup.sh, vm-run.sh). Sourced, not run.
+# Shared helpers of the build-host scripts (stage.sh, vm-setup.sh, vm-run.sh, regression.sh,
+# fork-diff.sh). Sourced, not run.
 #
 # Sets DNV_ROOT, the dataplane folder, from this file's own location: no script knows a user
 # name, a home directory or the folder's place on the disk.

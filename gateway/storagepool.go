@@ -14,9 +14,10 @@ import (
 	"github.com/distributed-nvme/distributed-nvme/pb"
 )
 
-// This file is architecture.md, Storage pools; architecture.md, GrowSlice; and
-// gateway.md, Storage pools and GrowSlice: the seven
-// storage-pool RPCs plus GrowSlice.
+// This file is architecture.md, Storage pools; architecture.md, GrowSlice;
+// architecture.md, WithdrawGrow; and gateway.md, Storage pools and GrowSlice:
+// seven storage-pool RPCs plus GrowSlice and WithdrawGrow (InspectStoragePool
+// has a file of its own).
 //
 // It is the only file that CREATES an SP, and therefore the only one that has
 // to make three separate allocations agree inside one transaction: the DNs
@@ -278,11 +279,12 @@ func validateMergedBdevConf(
 }
 
 // growSliceCnBudget is the CN half of the RESOURCE_EXHAUSTED of
-// architecture.md, GrowSlice: a grow every cntlr of the SP will stack needs
-// extCnt free extents on every one of their CNs (architecture.md,
-// Per-operation allocation). It reads the cntlrs and their CnConfs at one
-// store revision, so the answer describes one consistent moment rather than a
-// walk that a concurrent delete could tear.
+// architecture.md, GrowSlice: a grow is charged to the CN of every cntlr of
+// the SP, a standby's as the primary's, so it needs extCnt free extents on
+// every one of them (architecture.md, Per-operation allocation). It reads
+// the cntlrs and their CnConfs at one store revision, so the answer
+// describes one consistent moment rather than a walk that a concurrent
+// delete could tear.
 //
 // A cntlr or a CnConf whose key is gone is skipped rather than raised: this is
 // a pre-check whose only job is to give the common case the code
@@ -363,7 +365,8 @@ func planSpGroups(sliceCnt int, geo model.SliceGeometry) []spGrpPlan {
 
 // spPlanFootprint is Σ ext_cnt over a plan's groups, which one cntlr's CN
 // reserves for the SP (architecture.md, Per-operation allocation: every
-// cntlr stacks every group of every slice).
+// cntlr, a standby as the primary, charges its CN every group of every
+// slice).
 func spPlanFootprint(plans []spGrpPlan) uint64 {
 	footprint := uint64(0)
 	for _, plan := range plans {
@@ -643,8 +646,8 @@ func (s *Server) CreateStoragePool(
 		}
 		plans := planSpGroups(sliceCnt, scanGeo)
 		// architecture.md, Per-operation allocation: one cntlr's CN reserves
-		// the WHOLE SP, because every cntlr stacks every group of every
-		// slice.
+		// the WHOLE SP, every group of every slice, a standby's as the
+		// primary's.
 		footprint := spPlanFootprint(plans)
 		// The primary threshold against the cluster's cntlr_interval
 		// (architecture.md, Common validation), before the scans for the
@@ -890,7 +893,7 @@ func (s *Server) CreateStoragePool(
 					// dnv-worker.md HL2: the first primary is created
 					// settling, so AR5 judges it by primary_unhealthy alone
 					// only once it has reported its stack built and clean
-					// as primary; its first replies, which read its pools
+					// as primary; its first replies, which read its stack
 					// PROVISIONING until the sides are ready, do not.
 					Settling: idx == 0,
 				})
@@ -995,9 +998,10 @@ func (s *Server) DeleteStoragePool(
 		}
 		spId = sc.SpId()
 		if sc.Conf.GetDeleting() {
-			// SPD3: a repeat delete is an OK no-op with NO writes. It must not
-			// bump SpRev — the drain is already running, and a bump would only
-			// invalidate every client's token to force a pointless re-resolve.
+			// dnv-worker.md SPD3: a repeat delete is an OK no-op with NO
+			// writes. It must not bump SpRev — the drain is already running,
+			// and a bump would only invalidate every client's token to force
+			// a pointless re-resolve.
 			// The GW6 check above has already run, so a stale token still
 			// ABORTs here rather than being answered OK.
 			return nil
@@ -1281,7 +1285,7 @@ func restartBound(cntlr *pb.Cntlr, now uint64) {
 
 // FindStoragePoolNames is the FindStoragePoolNames of architecture.md, Storage
 // pools: the reverse lookup admin tooling and log analysis need, because keys
-// and device names carry sp_id and never sp_name.
+// and the names of the objects in a dnv_tgt carry sp_id and never sp_name.
 //
 // It is a Snapshot — one store revision, no commit — so a batch of ids is
 // answered from one consistent view rather than from a store that moved
@@ -1324,12 +1328,12 @@ func (s *Server) FindStoragePoolNames(
 // adds a metadata group.
 //
 // The transaction is model.GrowSlice's, not this handler's: the gateway and
-// the sp-worker's AR6 auto-grow append a group by the same op, so the rule
-// that computes the new group's size, re-validates every pick and writes the
-// Group has exactly one implementation. Consequently this handler bumps
-// NOTHING — model.GrowSlice bumps SpRev, every leg DN's DnRev and the CnRev of
-// every cntlr's CN itself, in the same transaction as the write, and a bump
-// here would be a second one.
+// the sp-worker's auto-grow (dnv-worker.md AR6) append a group by the same
+// op, so the rule that computes the new group's size, re-validates every
+// pick and writes the Group has exactly one implementation. Consequently
+// this handler bumps NOTHING — model.GrowSlice bumps SpRev, every leg DN's
+// DnRev and the CnRev of every cntlr's CN itself, in the same transaction as
+// the write, and a bump here would be a second one.
 //
 // req.ext_cnt never reaches the model (architecture.md, GrowSlice): a grow
 // adds the slice's first data group's sizes, which its store was created to
@@ -1469,8 +1473,8 @@ func (s *Server) GrowSlice(
 		}
 		// The Errors of architecture.md, GrowSlice: "RESOURCE_EXHAUSTED ...
 		// when any cntlr's CN has free_ext_cnt below the new group's ext_cnt".
-		// Every cntlr of the SP stacks the new group, so every one of their
-		// CNs reserves it (architecture.md, Per-operation allocation), and
+		// The new group is charged to the CN of every cntlr of the SP, a
+		// standby's too (architecture.md, Per-operation allocation), and
 		// model's in-STM charge refuses when one cannot — but as an
 		// ErrPrecondition, which mapModelErr can only render as
 		// FAILED_PRECONDITION. The check is therefore made HERE, where the
@@ -1546,8 +1550,9 @@ func newestGrownNotReady(slice *pb.Slice) (*pb.Group, bool) {
 // above, a first group, a group that is not the newest and one whose every
 // leg has a side ready are FAILED_PRECONDITION; a zero grp_id is
 // INVALID_ARGUMENT before it. Then model.WithdrawGrowAsked decides in its own
-// transaction, which re-checks them all and the repair, migration, forced
-// start and operator-in-charge guards, and gives the group's extents back.
+// transaction, which re-checks them all and the created, repair, migration,
+// forced start and operator-in-charge guards, and gives the group's extents
+// back.
 func (s *Server) WithdrawGrow(
 	ctx context.Context,
 	req *pb.WithdrawGrowRequest,

@@ -127,7 +127,7 @@ func mustEnd(t *testing.T, done <-chan struct{}, what string) {
 	}
 }
 
-// reading reports whether a background read of the object runs.
+// sideReading reports whether a background read of side n runs.
 func (h *harness) sideReading(n int) bool {
 	h.srv.mu.Lock()
 	defer h.srv.mu.Unlock()
@@ -317,7 +317,7 @@ func (h *harness) heldDnRevision() uint64 {
 	return st.req.Load().GetRevision()
 }
 
-// storedRevision is the revision of a store file's request.
+// storedSideRevision is the revision of a store file's request.
 func (h *harness) storedSideRevision(n int) uint64 {
 	h.t.Helper()
 	req := &pb.SyncupSideRequest{}

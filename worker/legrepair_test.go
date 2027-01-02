@@ -401,8 +401,8 @@ func TestLegRepairCreateHoldsOnlyItsGroup(t *testing.T) {
 
 // TestLegRepairCreateNeedsTheGroupRunning pins AR8's gate: a repair is
 // created only while the group's row in the current primary's latest report
-// reads OK, the one status that says the group's mirror runs, whole or
-// degraded. Any other status, or a report without the
+// reads OK with the group's mirror running, whole or degraded. Any other
+// status, or a report without the
 // row, holds the create with a reason naming it, runs no scan and no op, and
 // the scan goes on to the next candidate leg (AR2). The row is the current
 // primary's: from a failover's hand-over until the promotion's reply the
@@ -458,8 +458,8 @@ func TestLegRepairCreateNeedsTheGroupRunning(t *testing.T) {
 			reactDataGrp, reactDataLegA)
 	})
 
-	// A row the primary's dead stream marked UNKNOWN holds, though the
-	// group's reading stays as the last report had it (markCntlrUnknown).
+	// A row the primary's dead stream marked UNKNOWN holds; the mark drops
+	// the group's reading too (markCntlrUnknown).
 	t.Run("a row marked unknown", func(t *testing.T) {
 		h := build(t)
 		h.setGrpRow(reactDataGrp, pb.ResStatus_RES_STATUS_OK)
@@ -542,7 +542,7 @@ func TestLegRepairCreateNeedsTheGroupRunning(t *testing.T) {
 
 // TestLegRepairCreateWaitsForTheReportOfTheSnapshot pins the revision test of
 // AR8's gate: an OK group row in a report older than the snapshot's
-// SpRevision holds the create (grp_row_stale) until the primary reports an
+// SpRevision holds the create (mirror_stale) until the primary reports an
 // observation of that revision. The case: the worker's repair of the data
 // group's leg A has just finished — the new leg sits in A's place and the
 // finish bumped SpRevision — and the other leg, B, is now due. The primary's
@@ -592,13 +592,13 @@ func TestLegRepairCreateWaitsForTheReportOfTheSnapshot(t *testing.T) {
 
 // TestLegRepairNeedsAHealthyLeg pins AR8's healthy-leg test on a slice's
 // group: a create runs only while another leg of the group's leg_list has no
-// health epoch and sits in a HEALTHY slot. The mirror learns that a leg is
-// dead only from IO to it or its leg deadline, so an idle mirror whose legs
-// all died can still run and its row read OK, which the gate lets through;
-// the legs' health epochs come from the primary's reading of each leg and
-// see what the row does not. With no
-// healthy leg the pass logs no_healthy_leg, creates nothing for the group,
-// and goes on to the next candidate; with one, the repair proceeds.
+// health epoch and sits in a HEALTHY slot. The mirror never fails its last
+// healthy leg, so a mirror whose legs all died can still run with that leg
+// in a HEALTHY slot and its row read OK until its lease runs out, which the
+// gate lets through; the legs' health epochs come from the primary's reading
+// of each leg and see what the row does not. With no healthy leg the pass
+// logs no_healthy_leg, creates nothing for the group, and goes on to the
+// next candidate; with one, the repair proceeds.
 func TestLegRepairNeedsAHealthyLeg(t *testing.T) {
 	// build makes both legs of the data group unhealthy, the first due for
 	// repair, while the group's mirror still runs.
@@ -1165,10 +1165,10 @@ func TestLegRepairAbortsWhenTheBadLegReturns(t *testing.T) {
 // old, or its side's side_unhealthy old, each with this coordinator's own
 // unhealthy verdict on it; another leg of the group asks only on AR8's own
 // triggers. A fresh new leg reading PENDING from its provisioned flip until
-// its first probe completes, or ERROR with its epoch stamped at once when its
-// connect ran before the side's export existed, aborts
-// nothing; an unprovisioned new leg, neither connected nor probed, aborts on
-// its side's clock alone when its DN dies while it zeroes. Two triggers that
+// the request confirms it, or ERROR with its epoch stamped at once when its
+// controller's attach ran before the side's export existed, aborts
+// nothing; an unprovisioned new leg, not attached, aborts on its side's
+// clock alone when its DN dies while it makes the side. Two triggers that
 // hold at once name the first in AR8's order: the bad leg healthy again, then
 // the new leg, then another leg.
 func TestLegRepairAbortClocks(t *testing.T) {
@@ -1277,8 +1277,7 @@ func TestLegRepairAbortClocks(t *testing.T) {
 
 // TestLegRepairDrivesOnlyWhatIsDue pins what the drive step leaves alone: an
 // operator's repair at any stage (AR9); a CREATED worker's repair whose
-// abort flag is set already, which waits for the primary's verdict; the
-// repair of a deleting clone, which the clone drain gives back; and a
+// abort flag is set already, which waits for the primary's verdict; and a
 // repair whose stage this pass moved, which the next pass drives from its
 // new stage.
 func TestLegRepairDrivesOnlyWhatIsDue(t *testing.T) {

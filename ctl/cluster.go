@@ -60,7 +60,7 @@ func registerCluster(root *cobra.Command) {
 }
 
 // clusterNameFlag declares the group's own identity flag. It is shared by the
-// five commands that carry cluster_name, and is named with this file's group
+// six commands that carry cluster_name, and is named with this file's group
 // prefix so it cannot collide with a sibling group file (dnvctl.md, Files).
 //
 // The default is empty rather than anything cluster-like precisely so that
@@ -367,7 +367,7 @@ func (st statusTable) render() []byte {
 }
 
 // statusCell is a row's kind, then its status and its reason where it has
-// them, each as its lower-case short name: "row/error/pool_needs_check",
+// them, each as its lower-case short name: "row/error/store_load_failed",
 // "health", "lost-record".
 func statusCell(row *pb.StatusRow) string {
 	cell := strings.ReplaceAll(strings.ToLower(strings.TrimPrefix(

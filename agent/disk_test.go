@@ -16,7 +16,7 @@ import (
 // number of the block device the path names, once, then the "size" sysfs
 // keeps under that number, which counts 512-byte sectors, and its logical
 // block size, all read in the agent's own process on a ctx carrying the soft
-// timeout (architecture.md, Common validation), with no command run. A whole
+// timeout (SH15), with no command run. A whole
 // disk's block size is in its own queue/; a partition, which its
 // "partition" file marks, has none, and its disk's is read through "..",
 // the path joined as given and never cleaned, since only the kernel's walk

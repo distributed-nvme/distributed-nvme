@@ -10,9 +10,9 @@ import (
 )
 
 // TestLeftoverKindsNameEachObjectKind pins the leftover labels: one for each
-// kind of dnv_tgt object an agent's sweep removes (the gates, stripes,
-// lvols, stores, member views, concats, mirrors, NVMe controllers and
-// subsystems of a controller node, and a disk node's disk bdev or adapter),
+// kind of dnv_tgt object (the gates, stripes, lvols, stores, member views,
+// concats, mirrors, NVMe controllers and subsystems the agents' sweeps
+// remove, and a bdev of no kind above, LeftoverKindBdev),
 // each a distinct lower-case word, so that a leftover of one kind never
 // reads as another's. A leftover reads "<kind>:<name>" in the pass's
 // leftovers and in its reply, sorted, whatever order the sweep added them

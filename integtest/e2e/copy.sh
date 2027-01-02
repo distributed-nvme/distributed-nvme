@@ -121,10 +121,12 @@ COPY_LAST=""
 COPY_ALONE_TAGS=()
 
 # The state of shared helpers other parts call (the helpers are in
-# integtest/e2e/lib.sh): slice 0's first data group, which the react case's
-# leg steps read too; the readings the lib's leg, repair, bitmap and stamped
-# writer helpers keep; the stamped writer's shape; the bound of a host's
-# stamp.
+# integtest/e2e/lib.sh): slice 0's first data group, which the react and
+# legs3 cases' leg steps read too; COPY_BM_RECS to SRC_STACK_LAST, the
+# readings of lib.sh helpers no part calls (copy_bm_records, grp_md_clean,
+# copy_primary_cn_id, src_cntlr_ready, copy_rep_leg_epoch, copy_rep_copying,
+# copy_ret_side_healthy); the stamped writer's shape and readings (the react
+# case runs the writer); the bound of a host's stamp.
 COPY_GRP0='.slice_list[0].data_grp_list[0]'
 COPY_BM_RECS=""
 COPY_REP_LAST=""
@@ -964,7 +966,7 @@ copy_migr_crash_unflushed() {
 # re-adds it: the pool's revision does not move, no repair and no failover
 # follow, and host1's writer loses nothing.
 
-# copy_ctrls_gone <cn vm> <traddr>: controller node v's dnv_tgt answers its
+# copy_ctrls_gone <v> <traddr>: controller node v's dnv_tgt answers its
 # controller listing and lists no controller with a path to traddr.
 copy_ctrls_gone() {
 	local j n

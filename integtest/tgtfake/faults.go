@@ -367,7 +367,8 @@ func (f *Fake) DisconnectHost(subnqn string, cntlid uint16) error {
 	})
 }
 
-// DrainHosts lets every sticky controller of a host no longer allowed
+// DrainHosts lets every controller a disconnect waits for, of an allowed
+// host or not, and every sticky controller of a host no longer allowed,
 // finish and leave.
 func (f *Fake) DrainHosts() error {
 	return f.lever("DrainHosts", levers.drainHosts != nil, func() error {
@@ -403,8 +404,8 @@ func (f *Fake) CorruptSuperblock(bdev string, slot int) error {
 // PlantStoreImage leaves on the mirror leg under bdev what a deleted pool's
 // slice leaves on extents a new side reuses: the superblock of another array
 // (generation 1 in slot B, the leg its one healthy member, slot A zeros) and
-// that array's data region holding the image of a store named lvsName (1 MiB
-// clusters, 4 MiB, no lvol), which a load finds wherever that data region is
+// that array's data area holding the image of a store named lvsName (1 MiB
+// clusters, 4 MiB, no lvol), which a load finds wherever that data area is
 // read again.
 func (f *Fake) PlantStoreImage(bdev, lvsName string) error {
 	return f.lever("PlantStoreImage", true, func() error {

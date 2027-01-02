@@ -33,8 +33,9 @@ CA_SIDES="$CA_LEGS | .side_list[]"
 CA_DNV_PREFIX=dnv
 
 # The lane role of a controller node or a disk node by its gRPC address, and
-# the process of a disk node's agent: CN VM v is the role cn<v>, DN VM v the
-# role dn<v> with its agent k the process agent<k> (integtest/e2e/lib.sh).
+# the process of a disk node's agent: controller node v is the role cn<v>,
+# disk node machine v the role dn<v> with its agent k the process agent<k>
+# (integtest/e2e/lib.sh).
 ca_cn_role() { # <cn addr_port>
 	local v
 	v=$(cn_vm_of_addr "$1")
@@ -477,14 +478,15 @@ LEVEL_WANT=()
 LEVEL_LAST=""
 
 # ---------------------------------------------------------------------------
-# Host IO, after sha_range and write_range
+# Host IO
 # (the rest of this section is in integtest/e2e/lib.sh)
 # ---------------------------------------------------------------------------
 
-# host_write_probe is host_write_range for a write that is SUPPOSED to fail:
-# it echoes "rc=<dd's status>" and succeeds whatever dd did. Only for a
-# device whose writes fail rather than wait: the read-only level's gate fails
-# them with a status at once (fail_writes, 0/0x06).
+# host_write_probe is host_write_range for a write whose status the caller
+# judges: it echoes "rc=<dd's status>" and succeeds whatever dd did. It runs
+# with no watchdog, so it is only for a device whose writes do not wait: the
+# read-only level's gate fails them with a status at once (fail_writes,
+# 0/0x06), and step 7 writes through a namespace that serves.
 host_write_probe() { # <h> <src> <dst> <countMiB> [seekMiB]
 	ssh_host "$1" \
 		"dd if=$2 of=$3 bs=1M count=$4 seek=${5:-0} conv=fsync status=none; echo rc=\$?"
@@ -647,7 +649,7 @@ ops_grow() {
 # third cntlr, on the third controller node, in the new slot. Its NVMe-oF
 # subsystem takes the slot's cntlid range, 10000 + 5000 x slot to + 4999,
 # read from its dnv_tgt's listing; a standby holds the subsystem, its
-# namespace and a gate with no base, and nothing else: it connects legs only
+# namespace and a gate with no base, and nothing else: it attaches legs only
 # when it is promoted.
 
 # ops_cntlid_range <cn addr_port> <nqn>: "<min> <max>" of the subsystem in
@@ -961,8 +963,8 @@ ops_inspect() {
 #
 # The level ladder. READONLY by the gate (lab.read_only):
 # reads served, writes, unmaps and Write Zeroes failed with a status, the
-# data unchanged. NO_STORE under IO is a pause (difference (16);
-# lab.teardown_ladder (a), single_path (b)): a hold at NO_STORE, where every
+# data unchanged. NO_STORE under IO is a pause (lab.teardown_ladder (a),
+# single_path (b)): a hold at NO_STORE, where every
 # gate has no base, fails IO with ANA Inaccessible and the listener reads
 # inaccessible, so that hosts wait. host0, a Linux host, waits through it: its
 # write loop rewrites setup's own bytes of SS0's namespace, one synchronous

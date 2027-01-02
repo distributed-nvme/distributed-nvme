@@ -1,5 +1,6 @@
 // cntlr.go is the `cntlr` group (dnvctl.md, `cntlr` — `ctl/cntlr.go`): the
-// four RPCs that manage the NVMe-oF controllers of one storage pool. Every
+// four RPCs that manage the cntlrs of one storage pool, its instances on
+// controller nodes. Every
 // request here is SP-scoped — `cluster_name` from the global --cluster and
 // `sp_name` from the global --sp (dnvctl.md, Conventions) — and the three
 // mutators carry the SpRev token, not a CnRev: a cntlr belongs to the pool,
@@ -24,7 +25,7 @@ import (
 // cntlrIdFlag declares the group's identity flag, the cntlr_id (dnvctl.md,
 // Conventions). It is a string flag read back through hexOf so that decimal
 // and hex after 0x both apply — 3 and 0x3 name the same controller, so an
-// id copied from a device name or an NQN, which spell ids in zero-padded
+// id copied from an object name or an NQN, which spell ids in zero-padded
 // hex, is typed with the 0x, and one copied from dnvctl's JSON, a log
 // record's id attribute or a gateway message, which print ids in decimal,
 // without it — and so that a malformed or typed-empty value is a usage error
@@ -76,9 +77,9 @@ func registerCntlr(root *cobra.Command) {
 	selectorFlags(createFlags, "cn")
 
 	// cntlr delete — DeleteCntlr. The gateway requires the target to be
-	// non-primary and already disabled; dnvctl checks neither and cannot,
-	// since both are server state (CT8) — the refusal comes back as
-	// FAILED_PRECONDITION.
+	// non-primary, already disabled and handing no primary role over; dnvctl
+	// checks none of them and cannot, since all are server state (CT8) — the
+	// refusal comes back as FAILED_PRECONDITION.
 	del := leaf("delete", "delete a controller",
 		func() (job, error) {
 			rev, err := spRev()
@@ -111,8 +112,10 @@ func registerCntlr(root *cobra.Command) {
 	// written --enabled=false; --enabled false would be read as a positional
 	// argument and rejected by cobra.NoArgs.
 	//
-	// Disabling the last enabled controller stops IO for the pool. The
-	// gateway allows it and dnvctl does not pre-warn (CT8): the
+	// Disabling the last enabled controller leaves the pool's primary
+	// serving with no failover to follow, and its discovery entries list no
+	// controller node. The gateway allows it and dnvctl does not pre-warn
+	// (CT8): the
 	// warning would need a pre-read of the pool's controllers, which is an
 	// RPC the operator did not type.
 	setEnabled := leaf("set-enabled", "set a controller's enabled flag",
@@ -148,7 +151,9 @@ func registerCntlr(root *cobra.Command) {
 
 	// cntlr inspect — InspectCntlr. A read, so it carries no token: the
 	// gateway asks the CN agent that hosts the controller for the CntlrInfo
-	// of its latest observation rather than reading etcd.
+	// of its latest observation rather than reading etcd, and for the
+	// counters of its legs' bdevs and its namespaces' gates, which the agent
+	// reads at the call.
 	inspect := leaf("inspect",
 		"read a controller's latest observed CntlrInfo from its agent",
 		func() (job, error) {

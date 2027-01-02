@@ -312,8 +312,9 @@ func TestNoTransferOfAVolumeACloneFills(t *testing.T) {
 		}
 		env.wantUntouched(before, beforeRev)
 
-		// A clone latched for deletion still fills the volume until the
-		// drain removes its record (CLD9), so the refusal stands.
+		// A clone latched for deletion keeps the refusal until the drain
+		// removes its record (CLD9): its volume reads its source until the
+		// primary detaches it (tdCloneRef).
 		if _, err := env.srv.DeleteClone(env.ctx, &pb.DeleteCloneRequest{
 			ClusterName: env.cluster, SpName: volSpName,
 			SpRev:     &pb.SpRev{Revision: env.spRev()},

@@ -20,11 +20,11 @@ import (
 // and revision per object plus the received clone bitmap chunks (address +
 // byte length; a clone chunk is addressed by the (src_slice_idx, bm_idx)
 // pair it sits at: architecture.md, Bitmap push protocol), and what the
-// agents keep beside their requests: each cntlr's term, each pool's fence
-// on the dn, the terms a data plane restart took and the nodes' data
-// planes. It is written on every change (temp file + rename) and loaded at
-// start, so a killed and restarted fake replies like a restarted real
-// agent — the last revision and the applied set derived from the recorded
+// agents keep beside their requests: each cntlr's term and forced terms,
+// each pool's fence on the dn, the terms a data plane restart took and the
+// nodes' data planes. It is written on every change (temp file + rename) and
+// loaded at start, so a killed and restarted fake replies like a restarted
+// real agent — the last revision and the applied set derived from the recorded
 // chunks, a clone's chunk_id_list — and refuses what the agent refuses
 // after a restart: an older term, an older fence. The requests are
 // protojson so the file stays human-editable: a script may set a stored

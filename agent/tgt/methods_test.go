@@ -497,7 +497,8 @@ func TestTypedMethodsSendTheExactJSON(t *testing.T) {
 			t.Errorf("%s sent\n  %s\nwant\n  %s", tc.method, r.Params, tc.params)
 		}
 	}
-	// Every product method of the plan's list has a typed method.
+	// Every method of this list, the product build's and the test build's,
+	// has a typed call in the table above, so its JSON is checked.
 	for _, m := range []string{
 		MethodBdevSetOptions, MethodNvmfSetConfig, MethodFrameworkStartInit, MethodFrameworkWaitInit,
 		MethodFrameworkGetConfig, MethodNvmfCreateTransport, MethodNvmfGetTransports,

@@ -303,9 +303,9 @@ func TestRepairStageMovedFromTheVerdict(t *testing.T) {
 }
 
 // TestRepairStageSkippedOnATakeBackRefusal pins AR11 on a verdict that
-// carries the primary's refusal of a take-back: the repair moves no stage,
-// and every pass while the verdict stands logs `repair stage skipped` with
-// take_back_refused, naming the repair, the primary and its report, and
+// carries the primary's refusal of the new leg's add: the repair moves no
+// stage, and every pass while the verdict stands logs `repair stage skipped`
+// with add_refused, naming the repair, the primary and its report, and
 // carrying the refusal's text; a verdict that says started beside a
 // refusal moves as any started does.
 func TestRepairStageSkippedOnATakeBackRefusal(t *testing.T) {
@@ -390,8 +390,8 @@ func TestRepairAbortRaceBothOrders(t *testing.T) {
 
 // TestRepairStageMovesAtEveryLevel pins AR11's placement in the pass: a stage
 // move runs at every sp_level, the levels where reactions are suppressed
-// included (AR3), where neither the retire timer nor a reaction runs; and a
-// deleting pool runs its drain step and no stage move.
+// included (AR3), where no reaction runs; and a deleting pool runs its drain
+// step and no stage move.
 func TestRepairStageMovesAtEveryLevel(t *testing.T) {
 	for _, level := range []pb.SpLevel{
 		pb.SpLevel_SP_LEVEL_NO_STORE, pb.SpLevel_SP_LEVEL_DISABLE,
@@ -777,7 +777,8 @@ func sideInfos(
 	}
 }
 
-// sideDevError is a SideInfo whose side device reads ERROR (HL2).
+// sideDevError is a SideInfo whose side_info row, the side's lvol, reads
+// ERROR (HL2).
 func sideDevError() *pb.SideInfo {
 	return &pb.SideInfo{SideInfo: resErr("side-dev", "io error")}
 }

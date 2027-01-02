@@ -1,6 +1,6 @@
 {
   "name": "product_build",
-  "doc": "The product build carries no test RPC: the fault and wrapper bdevs, the dnvtest RPCs and the stock modules the test build adds answer method not found (-32601), which a test agent tells from a refusal; dnv_tgt_get_info is there as in every build, and answers build product.",
+  "doc": "The product build carries no test RPC: the fault and wrapper bdevs, the dnvtest RPCs and the stock modules the test build adds answer method not found (-32601), which the agents' client tells from a refusal (IsMethodMissing); dnv_tgt_get_info is there as in every build, and answers build product.",
   "role": "dn",
   "build": "product",
   "setup": {},

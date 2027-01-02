@@ -158,7 +158,7 @@ func (w *tbWorld) sync(req *pb.SyncupCntlrRequest, codes ...uint32) *pb.SyncupCn
 	return r
 }
 
-// leaseWait is the harness pool's lease plus margin.
+// tbLeaseWait is the harness pool's lease plus margin.
 func tbLeaseWait() time.Duration {
 	lc := testBdevConf().GetLeaseConf()
 	return time.Duration(lc.GetLeaseMs()+lc.GetMarginMs()) * time.Millisecond
@@ -222,7 +222,7 @@ func (w *tbWorld) read() (*pb.CntlrInfo, *pb.AgentReply) {
 	return info, verdict.Reply()
 }
 
-// tbAna is the ANA state of namespace group grp at the agent's listener for
+// ana is the ANA state of namespace group grp at the agent's listener for
 // nqn ("" when not listed).
 func (w *tbWorld) ana(nqn string, grp uint32) string {
 	w.t.Helper()

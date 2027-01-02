@@ -233,7 +233,8 @@ func (s *DnAgentServer) ensureFence(
 	var step fenceStep
 	if !mutate {
 		// A read takes no fence lock: the record is replaced whole, and a
-		// fence that holds the lock through its poll would hold the read.
+		// fence holds the lock through its host removals, which wait for
+		// the hosts' controllers, so it would hold the read.
 		rec, err := s.loadFence(ctx, d, spId)
 		if err != nil {
 			step.err = err
@@ -542,9 +543,9 @@ func (s *DnAgentServer) addHost(ctx context.Context, nqn, host string) error {
 }
 
 // removeTimeoutMs (DN41) is the timeout_ms of a host removal that must end by
-// deadline: dnv_tgt's own default, or less as the deadline nears, never below
-// 100 ms. The removal itself is at once; the timeout bounds only the wait for
-// the controllers, which the poll takes over.
+// deadline: common.RemoveHostTimeoutMs, or less as the deadline nears, never
+// below 100 ms. The removal itself is at once; the timeout bounds only the
+// wait for the controllers, which the poll takes over.
 func (s *DnAgentServer) removeTimeoutMs(deadline time.Time) uint64 {
 	left := deadline.Sub(s.now()).Milliseconds()
 	return uint64(min(max(left, 100), common.RemoveHostTimeoutMs))

@@ -1726,9 +1726,9 @@ func TestClonesSourceViews(t *testing.T) {
 // or larger than its volume, at one slice and at two, is refused: its
 // source row reads ERROR with RES_REASON_CLONE_REFUSED and the two sizes,
 // in the converge and in a read; no view is made, no lvol gets the source
-// (no set_parent, clone_bdev or hydrate call), and the volume's lvol is
-// created plain, its base standing. A clone whose record says its copy
-// started is not refused for its source's size.
+// (no bdev_lvol_set_parent_bdev, bdev_lvol_clone_bdev or bdev_lvol_hydrate
+// call), and the volume's lvol is created plain, its base standing. A clone
+// whose record says its copy started is not refused for its source's size.
 func TestClonesSourceOfAnotherSizeIsRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

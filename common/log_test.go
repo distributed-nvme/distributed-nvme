@@ -22,8 +22,9 @@ import (
 
 // ---------------------------------------------------------------------------
 // Shared test plumbing: a capturing logger with the production handler chain
-// (TraceIdHandler over a JSONHandler), used by log_test, osclient_test and
-// interceptor_test (log.md R2; osclient.md, Logging; grpc.md L2 to L4).
+// (TraceIdHandler over a JSONHandler), used by log_test, osclient_test,
+// interceptor_test and the level and message-limit tests beside them
+// (log.md R2; osclient.md, Logging; grpc.md L2 to L4).
 // ---------------------------------------------------------------------------
 
 // syncBuffer is a bytes.Buffer safe for the concurrent writes produced by

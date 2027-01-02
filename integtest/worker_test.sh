@@ -120,7 +120,7 @@ ALL_PORTS=(12379 12380 29600 29601 29602 29603 29700 29701 29702)
 # The three-member mode (--etcd-members 3; dnv-worker.md, Integration test
 # plan, The three-member etcd mode): members 2 and 3 listen beside member 1,
 # on four more loopback ports, every program gets all three endpoints, and
-# the run is the four etcd cases alone, at a backend quota small enough for
+# the run is the five etcd cases alone, at a backend quota small enough for
 # the NOSPACE case to fill.
 ETCD_MEMBERS=1
 ETCD2_CLIENT_PORT=12381
@@ -292,8 +292,9 @@ on_exit() {
 	# SIGTERM, SIGINT or SIGHUP stops before this handler exits non-zero and
 	# logs no PASS; the removals below are best effort, as a signal while
 	# they run, a dead terminal or tee or a full disk can end them early;
-	# after a stopped or failed run, run the suite's --cleanup-only, as every
-	# lab chain does. The lines below take the handler as far as they can: a
+	# after a stopped or failed run, run the suite's --cleanup-only, as the
+	# runner does after a failed run. The lines below take the handler as
+	# far as they can: a
 	# SIGTERM ends it at once, a Ctrl-C does nothing to this shell itself, a
 	# SIGHUP and a SIGPIPE are ignored, output already gone goes to
 	# /dev/null, and log loses a line it cannot write rather than end the
@@ -1013,7 +1014,9 @@ reset_fakes() {
 # whole vote interval whose dead threshold, twice it, exceeds
 # common.DefaultEtcdOpTimeout, so that no one heartbeat put a stopped leader
 # holds, which that timeout bounds (dnv-worker.md EU5), can reach VW8 (a)'s
-# limit; its grace times keep CM3's rules over that interval.
+# limit; its grace times keep CM3's rules over that interval. Case
+# etcd_defaults's fleet runs at the worker's default vote timers, read from
+# the build.
 set_vote_timers() { # <case name>
 	VOTE_INTERVAL=$BASE_VOTE_INTERVAL
 	VOTE_GRACE=$BASE_VOTE_GRACE
@@ -1174,7 +1177,8 @@ need_local() {
 	command -v "$1" >/dev/null 2>&1 || die "missing: $1 on the driver"
 }
 
-# resolve_jq picks the driver's JSON parser exactly as the dn suite does: a
+# resolve_jq picks the driver's JSON parser exactly as the gateway, dnvctl
+# and cdc suites do: a
 # system jq if there is one, else the gojq drop-in built into the gitignored
 # integtest/bin with the Go toolchain the driver already needs.
 resolve_jq() {
@@ -1540,7 +1544,7 @@ sp_primary() { # <sp>
 	printf '%d %s\n' "$((16#$key))" "$addr"
 }
 
-# is_provisioned reports whether every side of a slice is provisioned.
+# all_provisioned reports whether every side of a slice is provisioned.
 all_provisioned() { # <sp> <slice>
 	local got
 	got=$(slice_json "$1" "$2" | "$JQ" -r '
@@ -2022,7 +2026,7 @@ EOF
 	# the clear. Two things it is NOT:
 	#
 	#   * the fake's stored revision — already 1 before the code was injected,
-	#     and a forced non-zero code SUPPRESSES the apply (fakeagent's
+	#     and a forced non-zero code SUPPRESSES the apply (agentfake's
 	#     gateSyncupLocked), so that predicate is constant for the whole step;
 	#   * a SyncupCn reply with code 0 — once the code is cleared, the CheckCn
 	#     reply carries code 0 at the desired revision, so RW4 step 5's re-sync
@@ -2395,7 +2399,7 @@ cntlr_gone() { # <sp> <cntlr id>
 	[ "$(printf '%s\n' "$ids" | grep -cx "$2" || true)" = 0 ]
 }
 
-# grp_count / grp_field address the groups of one slice by kind and position.
+# grp_count / last_grp address the groups of one slice by kind and position.
 grp_count() { # <sp> <slice> <meta|data>
 	slice_json "$1" "$2" | "$JQ" -r "(.${3}_grp_list // []) | length"
 }
@@ -3148,8 +3152,9 @@ EOF
 	failovers=$(reaction_cnt failover)
 	handovers=$(reaction_cnt handover)
 	# The disable is workerctl's direct etcd write — what the gateway's
-	# UpdateCntlrEnabled does to the store: `disabled` plus one SpRev bump,
-	# which is what wakes the sp-worker. Nothing here is unhealthy, so the
+	# UpdateCntlrEnabled writes but its CdcEntry lists: `disabled` plus one
+	# SpRev bump, which is what wakes the sp-worker. Nothing here is
+	# unhealthy, so the
 	# err_epoch trigger cannot fire at ANY threshold and the flag is the only
 	# thing the role's move can come from; the two err_epoch assertions below
 	# are that proof in the stored state. The primary is healthy and serves
@@ -5151,8 +5156,8 @@ member_cnt_seen() { # <w> <seed> <cnt>
 worker_seeds() { ctl list-workers | "$JQ" -r .seed; }
 
 # worker_not_listed is VW6's delete: the seed's registrations are gone. It runs
-# the read itself rather than negating a `worker_listed` that also returns
-# non-zero when the read fails — that negation turned every transient ssh
+# the read itself rather than negating a predicate that also returns
+# non-zero when the read fails — that negation would turn every transient ssh
 # failure into a pass.
 worker_not_listed() { # <seed>
 	local seeds
@@ -5606,9 +5611,9 @@ EOF
 	drain_assert_dns "$held" 4 "$dn1_rev" "$dn2_rev" "after c0 drained"
 	# CLD5, observed from the agent's side: the latched clone stayed in every
 	# cntlr's plan, flagged, until the final STM removed its record, and left
-	# the plan with it. The cn agent's sweep drops the clone's local chunk
-	# files once the id stops appearing, so the SP must keep syncing while
-	# carrying no clone at all.
+	# the plan with it. The cn agent's converge drops the clone's local chunk
+	# files once its request stops naming the clone (cnagent.md CN52), so the
+	# SP must keep syncing while carrying no clone at all.
 	wait_until "$WAIT_SYNCUP" "cn0: a NEW SyncupCntlr with the clone excluded" \
 		reqs_gt "$excluded_before" cn0 SyncupCntlr \
 		'((.clone_list // []) | length) == 0'
@@ -6341,8 +6346,8 @@ flip_gt() { # <n> <kind>
 
 # ---------------------------------------------------------------------------
 # The three-member etcd mode (dnv-worker.md, Integration test plan, The
-# three-member etcd mode): four cases over etcd faults, each case's
-# expectation the one the lab measured for this etcd and these timers
+# three-member etcd mode): five cases over etcd faults, each case's
+# expectation the outcome the plan gives for this etcd and these timers
 # ---------------------------------------------------------------------------
 
 # etcdctl_at runs the shipped etcdctl against <endpoints>.
@@ -6635,8 +6640,8 @@ case_etcd_compact() {
 	# under the compaction: those watches end compacted and log their
 	# restart as such (SW4), the cluster conf watch too (RW21); the rescan's
 	# diff is the unit tests' (dnv-worker.md, Integration test plan, Rules
-	# exercised). The member is made a follower first, since the lab saw a
-	# kill of the leader fence every worker, as a stop of the leader of 4 s or
+	# exercised). The member is made a follower first, since a kill of the
+	# leader can fence every worker, as a stop of the leader of 4 s or
 	# more at this case's vote interval does (case etcd_leader runs at timers
 	# of its own); a follower's restart is shorter than the dead threshold plus one
 	# vote interval (VW8 (a)), so no worker fences.

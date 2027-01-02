@@ -334,10 +334,11 @@ func endMigrationIn(
 // report of the running mirror holding the new leg healthy and the old leg
 // in no slot (SetMigrationState), so a finish never frees a copy the mirror
 // still needs. migrId, when not zero, is the migr_id the caller read, and a
-// record that carries another is refused (ReasonMigrationGone). It checks
-// the token first (checkSpRev) and takes a pool at any level that is not
-// being deleted. cc is the cluster's stored conf, gated at the top of the
-// STM, for the bins of the capacity keys the release maintains.
+// record that carries another is refused (ReasonMigrationGone). cc is the
+// cluster's stored conf, gated at the top of the STM, for the bins of the
+// capacity keys the release maintains; the token's check follows
+// (checkSpRev), and the pool is taken at any level that is not being
+// deleted.
 func FinishMigration(
 	ctx context.Context,
 	cli *etcdutil.Client,
@@ -404,9 +405,9 @@ func FinishMigration(
 // leg has left the mirror, and only the finish ends it.
 //
 // migrId, when not zero, is the migr_id the caller read
-// (ReasonMigrationGone). It checks the token first (checkSpRev) and takes a
-// pool at any level that is not being deleted. cc is the cluster's stored
-// conf, gated at the top of the STM.
+// (ReasonMigrationGone). cc is the cluster's stored conf, gated at the top
+// of the STM; the token's check follows (checkSpRev), and the pool is taken
+// at any level that is not being deleted.
 func CancelMigration(
 	ctx context.Context,
 	cli *etcdutil.Client,

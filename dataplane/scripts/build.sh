@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 dnv authors
 #
-# Builds everything "make" builds (the fork's libraries, dnv_mirror, dnv_tgt, SPDK's programs
-# linked with the fork, the unit tests) with a moderate -j, and says where the outputs are.
+# Builds everything "make" builds (the fork's libraries, dnv_mirror and the other modules, both
+# dnv_tgt builds, SPDK's programs linked with the fork, the unit tests) with a moderate -j, and
+# says where the outputs are.
 #
 #   scripts/build.sh [-j N | --jobs N] [--unit-run] [--check] [--no-mirror] [--release] [--clean]
 #                    [-- make args...]

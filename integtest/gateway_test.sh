@@ -96,8 +96,9 @@ FAKEAGENT_BIN="$BIN_DIR/fakeagent"
 # are asserted from the named constants in gateway/txnbudget_test.go, not
 # restated here. This suite's own creates and drains stay far under the
 # ceiling: it creates SP_SLICE_CNT-slice pools, and `wctl drain-sp` is
-# asserted to take 2 + SP_SLICE_CNT steps, which is one D2 batch per slice and
-# therefore a whole slice's groups inside a single batch, and its
+# asserted to take 3 + SP_SLICE_CNT steps (D1, the migration batch, one D2
+# batch per slice and D3), so a whole slice's groups fit inside a single
+# batch, and its
 # `wctl drain-clone` removes three chunk keys where CLD11 allows
 # MaxDelBmPerTxn and fits etcd's default anyway. So do its created flips:
 # `wctl set-created` flips one td per call.
@@ -322,8 +323,9 @@ on_exit() {
 	# SIGTERM, SIGINT or SIGHUP stops before this handler exits non-zero and
 	# logs no PASS; the removals below are best effort, as a signal while
 	# they run, a dead terminal or tee or a full disk can end them early;
-	# after a stopped or failed run, run the suite's --cleanup-only, as every
-	# lab chain does. The lines below take the handler as far as they can: a
+	# after a stopped or failed run, run the suite's --cleanup-only, as the
+	# runner does after a failed run. The lines below take the handler as
+	# far as they can: a
 	# SIGTERM ends it at once, a Ctrl-C does nothing to this shell itself, a
 	# SIGHUP and a SIGPIPE are ignored, output already gone goes to
 	# /dev/null, and log loses a line it cannot write rather than end the
@@ -400,7 +402,8 @@ gwx() { # <UPPER_SNAKE code> <args…>
 # etcd state, read back by a binary that is NOT the code under test. Its only
 # writes in this suite are the worker-role stand-ins named there —
 # set-formatted, set-created, set-provisioned, set-migr-state, set-epoch of
-# a leg, set-repair-stage, drain-sp and drain-clone; the format mark lets a
+# a leg, set-repair-stage, drain-sp and drain-clone — and del-rev, the lost
+# record the faults case's status read lists; the format mark lets a
 # disk node take sides (format_dn), a migration's state lets `finish-migr`
 # and the second `cancel-migr` past their state refusals
 # (play_migr_state), a leg's health epoch lets `create-repair` past its
@@ -751,8 +754,9 @@ reset_state() { # <agent>
 # set_state writes one fake's whole state.json from stdin.
 #
 # It exists because the gateway's agent reads — the inspects, the bitmap
-# read, the space read, the proofs of DeleteClone and FinishRepair, the
-# forced start's loss guard and the wipe confirmation — read an *Info the
+# read, the space read, the proofs of DeleteClone, FinishRepair,
+# FinishMigration and the node deletes, the forced start's loss guard, the
+# wipe confirmation and the status read — read an *Info the
 # fake derives from the LAST Syncup* request it accepted, and this suite runs
 # no dnv-worker, so no Syncup* ever arrives. Hand-writing the state is the
 # fake's documented operator-edit path (integtest/fakeagent: state.json is
@@ -963,8 +967,9 @@ make_sp() { # <sp name>
 	assert_eq "$SP_REV" 1 "$1: SpRev after create-sp"
 }
 
-# sp_first_slice / sp_first_data_grp / sp_first_data_leg / sp_first_data_side
-# pull one id out of the SP's stored slices. They exist because every id below
+# sp_first_slice / sp_grp_id / sp_leg_id / sp_side_id / sp_side_addr
+# pull one id, or a side's address, out of the SP's stored slices. They
+# exist because every id below
 # the SP is minted by the gateway, so the script can only learn them by reading
 # them back.
 sp_first_slice() { # <sp>
@@ -1033,9 +1038,10 @@ SENT_CLONES='[.tds[] | .td_id] as $tdIds
 # test plan, The fake agent, `fakeagent`), since no worker runs here — the
 # pool's stored layout, volumes, subsystems, the clones the worker sends
 # (SENT_CLONES), transfers, repairs and migrations, the cntlr's own record and
-# the pool's term, the primary's primary_revision. The primary's request also
-# carries every side provisioned and every leg — each group's and each
-# repair's and migration's new leg — confirmed at the term for the primary's
+# the pool's term, the primary's primary_revision. Every request carries
+# every side provisioned, and the primary's also every leg — each group's
+# and each repair's and migration's new leg — confirmed at the term for the
+# primary's
 # host NQN, as the fence round leaves them (architecture.md, Failover), so
 # that its fake reports the stack built: every leg attached, every mirror
 # running at the term with each new leg filling, each slice's store up with
@@ -1585,7 +1591,8 @@ smoke_gwx_out() { # <UPPER_SNAKE code> <args…>
 
 # smoke_sp_footprint is Σ ext_cnt over every group of the SP's slices —
 # what architecture.md, Per-operation allocation, says ONE cntlr's CN
-# reserves, because every cntlr stacks every group of every slice. It is
+# reserves: every group of every slice, a standby's CN as much as the
+# primary's, though only the primary stacks them. It is
 # recomputed from the stored slices rather than tracked in a variable so
 # that it stays right across the GrowSlice of step 7.
 smoke_sp_footprint() { # <sp>
@@ -1596,8 +1603,8 @@ smoke_sp_footprint() { # <sp>
 
 # smoke_dn_charge is what one DN owes this SP: the ext_cnt of the GROUP each
 # of its sides belongs to, summed over its sides
-# (architecture.md, Capacity index keys — a side is charged its group's
-# size).
+# (architecture.md, Per-operation allocation — a side is charged its
+# group's size).
 smoke_dn_charge() { # <sp> <addr_port>
 	smoke_jq "$(sp_json "$1")" '
 		[ .slices[] | (.meta_grp_list[]?, .data_grp_list[]?)
@@ -1814,7 +1821,8 @@ smoke_grp_field() { # <sp> <grp_id> <field>
 
 # smoke_side_field reads one field of one side by side_id, wherever in the SP
 # it lives. A side_id is unique inside an SP but carries no hint of its slice
-# or leg (architecture.md, Cntlrs), so every side assertion goes through this
+# or leg (architecture.md, Globals: id allocation + shard buckets), so every
+# side assertion goes through this
 # scan. A failed read DIES, for smoke_grp_addrs' reason and with its caveat:
 # an empty field would pass a comparison with another empty read.
 smoke_side_field() { # <sp> <side_id> <field>
@@ -1927,7 +1935,8 @@ case_smoke() {
 	# sub-message, and GW11 resolves every defaultable member at WRITE
 	# time, so what is in the store is CONCRETE — this is the assertion that
 	# catches a conf stored with a zero geometry. Only
-	# qos_ratio, which is not defaultable, is still absent. Each default is
+	# qos_ratio, which is not defaultable, is still absent. Each default but
+	# the typed low water mark, fill rate, bin shifts and batch sizes is
 	# the common constant preflight reads from the binary; the scrub and the
 	# start hold are left to the Go cases (Integration test plan, Cases).
 	assert_eq "$(jq_of "$cc" '.qos_ratio')" "null" \
@@ -2531,8 +2540,8 @@ EOF
 		"t0 origin_td_id (no origin)"
 	assert_eq "$(smoke_td_field sp0 t0 size)" "$TD_SIZE" "t0 size"
 	# The gateway always writes created false (architecture.md, Thin devices);
-	# only the sp-worker flips it, once a cntlr has reported the thin volume OK
-	# in every slice.
+	# only the sp-worker flips it, once the primary has reported its volume's
+	# lvol OK in every slice.
 	assert_eq "$(smoke_td_field sp0 t0 created)" "false" "t0 created"
 	assert_eq "$(smoke_jq "$(sp_json sp0)" '.sp_conf.td_name_list | @json')" \
 		'["t0"]' "sp0 td_name_list"
@@ -2684,8 +2693,8 @@ EOF
 	assert_eq "$(jq_of "$(raw_key "$cdcKey")" '.nvme_tr_conf_list | length')" \
 		"3" "CdcEntry gained the new cntlr's transport"
 	smoke_check_cn sp0 "$freeCn" 2
-	# Disabling makes its namespaces ANA-inaccessible, so its CN must stop
-	# being advertised at the same instant (architecture.md [D18]).
+	# A disabled cntlr leaves primary eligibility, so a disable takes its
+	# CN out of the discovery records at once (architecture.md [D18]).
 	out=$(gw set-cntlr-enabled --sp sp0 --rev "$SP_REV" --id "$newCntlr" \
 		--enabled=false)
 	refresh_rev sp0
@@ -3551,7 +3560,7 @@ EOF
 	# -------------------------------------------------------------------
 	stage 16 "the bitmap read, the inspects, the space read, a forced start, a wipe confirmation"
 	# -------------------------------------------------------------------
-	# Every call here reads the primary's report between its phases (AG1),
+	# Every call here reads an agent's report between its phases (AG1),
 	# and no worker runs to send the fakes a request, so the stage plants
 	# the requests a worker would send (plant_cntlrs) and turns the fakes'
 	# levers, the operator-edit path of integtest/fakeagent.
@@ -5234,8 +5243,10 @@ case_contention() {
 	refresh_rev sp0
 	# Put the level back before steps 5-6 create namespaces and thin devices on
 	# this SP. Nothing in gateway.md, Handlers by resource group, gates a
-	# gateway mutator on sp_level (READONLY is
-	# enforced on the CN, [D11]), so this is not needed for the assertions to
+	# gateway mutator on READONLY (READONLY is
+	# enforced on the CN, [D11]; the level refuses only grows, migrations,
+	# repairs and forced starts, and only from SP_LEVEL_NO_STORE or
+	# SP_LEVEL_NO_MIRROR up), so this is not needed for the assertions to
 	# pass — it keeps the SP the case goes on to exercise in the state a reader
 	# of the trace would expect it to be in.
 	rev=$(sp_rev_of sp0)
@@ -6177,7 +6188,7 @@ case_faults() {
 	refresh_rev sp0
 	# The first worker-role flip (Integration test plan,
 	# The etcd verification, `workerctl`), the one write workerctl is allowed
-	# to make here: the sp-worker's materialization of tp, without which
+	# to make here: the sp-worker's created flip of tp, without which
 	# architecture.md, Thin devices, refuses to snapshot it. It goes through
 	# model.FlipCreated, so it bumps SpRev exactly as the worker's would.
 	wctl set-created --sp sp0 --name tp >/dev/null
@@ -6746,7 +6757,7 @@ restart_sp_conf_cnt() { # <key dump> <sp name>
 # sorted — the raw material of the "no third state" audit.
 #
 # It exists because a half-written SP cannot be chased by NAME: only SpConf
-# and the capacity keys carry the name, while SpName, SpRev, Cntlr and Slice
+# carries the name in its key, while SpName, SpRev, Cntlr and Slice
 # are addressed by the minted sp_id, and an SP with no SpConf has no id the
 # script can look up. Comparing ID SETS closes that hole from the other side —
 # an id nothing owns is an orphan by construction.
@@ -6783,7 +6794,7 @@ restart_sp_dn_use() { # <sp name>
 
 # restart_sp_cn_use prints "<cn addr_port> <extents>" once per stored Cntlr of
 # one SP. The CN candidate unit of gateway.md, Storage pools and GrowSlice,
-# reserves `CandExtCnt = Σ ext_cnt` over ALL groups on every CN it picks, so
+# reserves `candExt = Σ ext_cnt` over ALL groups on every CN it picks, so
 # the reservation is the same number for every cntlr of the SP; it is derived
 # from the slice records here rather than restated as a literal 3.
 restart_sp_cn_use() { # <sp name>
@@ -7312,8 +7323,9 @@ case_restart() {
 	# of them exists any more.
 	assert_field "$(raw_key "$DNV_PREFIX sp_global $(printf '%016x' "$CID")")" \
 		'.next_id' "$((${#names[@]} + 1))" "SpGlobal next_id after ten mints"
-	# No arguments: every DN back to 64 free with an empty side_ptr_list,
-	# every CN back to CN_EXTENTS, every capacity key rewritten to match.
+	# No arguments: every DN back to DN_EXTENTS free with an empty
+	# side_ptr_list, every CN back to CN_EXTENTS, every capacity key
+	# rewritten to match.
 	restart_assert_accounting
 
 	# ③ read-back.

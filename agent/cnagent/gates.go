@@ -13,8 +13,9 @@ import (
 )
 
 // The gates (cnagent.md CN49): a dnv_gate per namespace, the bdev its namespace
-// exports, which holds IO on a path error for the pool's hold, follows the
-// pool's mirror lease on the primary, and takes its volume's base in step 12.
+// exports, which holds the IO its base fails (no-space aside, CN66) for the
+// pool's hold, follows the pool's mirror lease on the primary, and takes its
+// volume's base in step 12.
 
 // The gates' constants.
 const (
@@ -443,10 +444,11 @@ func (p *pass) gateEndHoldSent(name string, held bool,
 
 // repointGate moves a gate active or held on a base that is not its volume's
 // onto base (architecture.md, Subsystems, namespaces: UpdateNamespaceDev,
-// where every cntlr gives the namespace's gate the new td's volume as its
-// base): a suspend with the action resume (gateRepointDeadlineMs), which
-// drains the IO in flight on the old base and queues new IO, then a resume
-// onto base, which replays the queue there, so that the host sees a pause
+// where the primary gives the namespace's gate the new td's volume as its
+// base; a standby's gate has none): a suspend with the action resume
+// (gateRepointDeadlineMs), which drains the IO in flight on the old base
+// and queues new IO, then a resume onto base, which replays the queue
+// there, so that the host sees a pause
 // and reads the new volume through the same namespace. A refused suspend
 // leaves the gate as it was and a refused resume leaves it suspended, whose
 // deadline reopens the old base: each is an error row, and the next pass
@@ -680,12 +682,12 @@ func (p *pass) deleteGate(name string) bool {
 }
 
 // gateIdle reports whether a gate holds no IO, so that its namespace or a
-// host of its subsystem may go (a removal pauses the subsystem for its
-// namespaces' IO): no queue, no transition running, and a gate that holds
-// IO (held, suspended) only in mode fail_all, which fails new IO before it
-// queues. It reads the gate as the probe last listed it (a caller about to
-// remove refreshes it first); no gate is idle, a listing that did not
-// answer is not.
+// host of its subsystem may go (a namespace's removal pauses the subsystem
+// for its namespaces' IO): no queue, no transition running, and a gate that
+// holds IO (held, suspended) only in mode fail_all, which fails new IO before
+// it queues. It reads the gate as the probe last listed it (a caller about to
+// remove refreshes it first); no gate is idle, a listing that did not answer
+// is not.
 func (p *pass) gateIdle(name string) bool {
 	g, known := p.probe.Gate(name)
 	if !known {

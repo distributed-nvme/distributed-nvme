@@ -35,9 +35,9 @@ const (
 	cloneDrainMaxCompares = 66
 )
 
-// TestCloneDrainBatchBudget is CLD11's arithmetic tripwire: DeleteClone
-// latches (gateway.md, Clones) and the worker drains the chunk keys in batches
-// of a constant size (dnv-worker.md, The clone drain).
+// TestCloneDrainBatchBudget is dnv-worker.md CLD11's arithmetic tripwire:
+// DeleteClone latches (gateway.md, Clones) and the worker drains the chunk
+// keys in batches of a constant size (dnv-worker.md, The clone drain).
 //
 // The arithmetic is one line, because chunk removal is LEDGER-FREE — no DN or
 // CN accounting, pure point deletes. etcd caps a transaction at
@@ -96,12 +96,13 @@ func TestCloneDrainBatchBudget(t *testing.T) {
 			budget, common.MaxDelBmPerTxn, cloneDrainReads,
 			cloneDrainWritesFixed, common.EtcdMaxTxnOps)
 	}
-	// Prose, not a requirement (CLD11): the batch also fits etcd's DEFAULT
-	// cap, and so does the drain's final step (TestFinishCloneDeleteTxnBudget
-	// below), so no clone drain transaction needs the raised flag. The
-	// deployment requirement stays EtcdMaxTxnOps for the sake of the
-	// transactions that do exceed the default — among them CreateStoragePool's
-	// maximum shape, which is the one the number is SIZED by
+	// Prose, not a requirement (dnv-worker.md CLD11): the batch also fits
+	// etcd's DEFAULT cap, and so does the drain's final step
+	// (TestFinishCloneDeleteTxnBudget below), so no clone drain transaction
+	// needs the raised flag. The deployment requirement stays EtcdMaxTxnOps
+	// for the sake of the transactions that do exceed the default — among
+	// them CreateStoragePool's maximum shape, which is the one the number is
+	// SIZED by
 	// (TestCreateStoragePoolBudget below), the SP drain's D2 batch
 	// (TestSpDrainBatchBudget below), its repair batch
 	// (TestSpDrainRepairBatchBudget below) and the created flip's
@@ -142,8 +143,9 @@ const (
 	spDrainMaxCompares = 366
 )
 
-// TestSpDrainBatchBudget is SPD14's arithmetic tripwire: the worst-case D2
-// batch must fit inside the transaction size dnv requires of every etcd.
+// TestSpDrainBatchBudget is dnv-worker.md SPD14's arithmetic tripwire: the
+// worst-case D2 batch must fit inside the transaction size dnv requires of
+// every etcd.
 //
 // etcd caps a transaction at max(len(Compare), len(Success), len(Failure)),
 // and etcdutil's serializable-snapshot STM compares every key it READ and every
@@ -287,8 +289,9 @@ func TestSpDrainBatchBudget(t *testing.T) {
 const (
 	spCreateReadsFixed  = 3 // ClusterConf, SpConf (absent), SpGlobal
 	spCreateWritesFixed = 4 // SpConf, sp_id_to_name, SpRev, SpGlobal
-	// spCreateGrpsPerSlice is planSpGroups' shape: one meta group of one
-	// extent and one data group of init_ext_cnt, per slice.
+	// spCreateGrpsPerSlice is planSpGroups' shape: one meta group, whose
+	// mirror holds the slice store's metadata region, and one data group of
+	// init_ext_cnt, per slice.
 	spCreateGrpsPerSlice   = 2
 	spCreateWritesPerSlice = 1 // the Slice put
 	spCreateReadsPerDn     = 3 // DnConf, the scan's dn_capacity key, DnRev
@@ -626,11 +629,12 @@ const (
 	flipCreatedMaxCompares = 514
 )
 
-// TestFlipCreatedTxnBudget is the created flip's arithmetic tripwire (RW19):
-// one transaction of model.FlipCreated must fit inside the transaction size
-// dnv requires of every etcd. The candidate list the sp worker hands it holds
-// every td one drain of its reports completed, which only MaxTdCntPerSp
-// bounds, so what bounds the transaction is T = MaxFlipCreatedPerTxn:
+// TestFlipCreatedTxnBudget is the created flip's arithmetic tripwire
+// (dnv-worker.md RW19): one transaction of model.FlipCreated must fit inside
+// the transaction size dnv requires of every etcd. The candidate list the sp
+// worker hands it holds every td one drain of its reports completed, which
+// only MaxTdCntPerSp bounds, so what bounds the transaction is
+// T = MaxFlipCreatedPerTxn:
 //
 //	reads    = flipCreatedReadsFixed  + flipCreatedReadsPerTd  x T
 //	writes   = flipCreatedWritesFixed + flipCreatedWritesPerTd x T

@@ -2634,15 +2634,18 @@ func replaceStandbyB(t *testing.T, env *opsEnv) uint64 {
 	return newId
 }
 
-// TestReplaceCntlrAtTheCeiling commits one maximum-shape ReplaceCntlr against
-// the real etcd this package runs with --max-txn-ops=common.EtcdMaxTxnOps:
-// MaxCntlrCntPerSp cntlrs on as many CNs, MaxSliceCntPerSp slices for the
-// footprint and MaxSsCntPerSp subsystems whose CdcEntry the listing rule
-// rewrites. TestReplaceCntlrTxnBudget counts that shape below etcd's own
-// default limit and is the test that pins it there; this commits it, so a
-// change in how etcdutil builds the txn shows up here as "too many
-// operations in txn request" once the shape passes EtcdMaxTxnOps. Every key
-// the op writes carries one mod_revision: it is one transaction.
+// TestReplaceCntlrAtTheCeiling commits one ReplaceCntlr at the cntlr, slice
+// and subsystem ceilings against the real etcd this package runs with
+// --max-txn-ops=common.EtcdMaxTxnOps: MaxCntlrCntPerSp cntlrs on as many CNs,
+// MaxSliceCntPerSp slices for the footprint and MaxSsCntPerSp subsystems
+// whose CdcEntry the listing rule rewrites. The pool has no clone and no
+// transfer, so that shape stays below etcd's own default limit;
+// TestReplaceCntlrTxnBudget counts the widest shape, whose clones and linked
+// pools (cntlrLinkTerms) take it past that limit, and pins it within
+// EtcdMaxTxnOps. This commits the narrower shape, so a change in how etcdutil
+// builds the txn shows up here as "too many operations in txn request" once
+// the shape passes EtcdMaxTxnOps. Every key the op writes carries one
+// mod_revision: it is one transaction.
 func TestReplaceCntlrAtTheCeiling(t *testing.T) {
 	env := newOpsEnv(t)
 	const newCnAddr = "ceil-cn-new:9000"

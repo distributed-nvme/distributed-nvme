@@ -110,8 +110,8 @@ func TestStopJoinsTheWaiter(t *testing.T) {
 	}
 }
 
-// The local store row: OK while saves hold; an error once a save is refused
-// by the disk, cleared by the next save that holds.
+// The local store row: OK while saves hold; once a save is refused by the
+// disk, a read's probe that holds clears the refusal (SH35).
 func TestLocalStoreRow(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root writes into a folder of no write permission")

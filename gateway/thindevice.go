@@ -38,7 +38,7 @@ const (
 )
 
 // msgOriginNotCreated is the refusal architecture.md, Thin devices, names
-// for a snapshot whose origin has not materialized. It is a format
+// for a snapshot whose origin is not created yet. It is a format
 // constant rather than an inline string because the integration suite greps
 // the sentence, and because it is the one error in this file that also
 // promises the client a way forward.
@@ -72,13 +72,13 @@ const msgSnapshotNotCreated = "snapshot %s of %s is not created yet"
 // literally nothing: a snapshot whose origin has `created == false`. Nothing
 // means no key, no next_id consumed and no SpRev bump, so the check sits
 // before the minter is ever created and returns straight out of the closure,
-// which leaves the whole transaction uncommitted (EU4). Consuming an id there
-// would be visible forever — ids are never reused — for a request that
-// failed. A snapshot of a clone's destination is accepted: the primary takes
-// it once the clone has detached from its source, so a snapshot never holds
-// a partial copy (architecture.md, Clones).
+// which leaves the whole transaction uncommitted (dnv-worker.md EU4).
+// Consuming an id there would be visible forever — ids are never reused —
+// for a request that failed. A snapshot of a clone's destination is
+// accepted: the primary takes it once the clone has detached from its
+// source, so a snapshot never holds a partial copy (architecture.md, Clones).
 //
-// The RPC never blocks on materialization (architecture.md, STM discipline,
+// The RPC never blocks on the created flip (architecture.md, STM discipline,
 // keeps every RPC short); a client that wants to snapshot polls
 // ListThinDevices instead.
 func (s *Server) CreateThinDevice(
@@ -143,7 +143,7 @@ func (s *Server) CreateThinDevice(
 			if !origin.GetCreated() {
 				// Checked after NOT_FOUND (architecture.md, Thin devices) and
 				// before anything is minted, so the request is a no-op the
-				// client can retry unchanged once the origin materializes. A
+				// client can retry unchanged once the origin is created. A
 				// snapshot OF a snapshot follows the same rule: only the
 				// IMMEDIATE origin is gated.
 				return errPrecondition(
@@ -227,9 +227,9 @@ func (s *Server) CreateThinDevice(
 			TdId:       tdId,
 			OriginTdId: origin.GetTdId(),
 			Size:       size,
-			// Always false: materialization is the sp-worker's write
+			// Always false: the created flip is the sp-worker's write
 			// (architecture.md, sp role; architecture.md, Thin devices,
-			// Materialization; dnv-worker.md RW19), and this RPC has no way to
+			// The created flip; dnv-worker.md RW19), and this RPC has no way to
 			// know whether every slice store already holds the lvol.
 			Created: false,
 		})
@@ -471,8 +471,8 @@ func decideDeleteThinDevice(
 
 // ListThinDevices is the ListThinDevices of architecture.md, Thin devices: one
 // Snapshot over the SpConf and every td it lists, so the whole map is read at
-// ONE store revision (EU4) and no caller can see a td that was created after
-// another one it also sees.
+// ONE store revision (dnv-worker.md EU4) and no caller can see a td that was
+// created after another one it also sees.
 //
 // This is the documented client wait primitive for `created` (architecture.md,
 // Thin devices): a client
@@ -646,7 +646,7 @@ func tdNameById(
 
 // tdUncreatedSnapshots is the third delete guard of architecture.md, Thin
 // devices: the names, among names, of the snapshots of the td tdId that have
-// not materialized yet, in the order given.
+// not been created yet, in the order given.
 //
 // The match is on td_id and not on name, which is what makes a same-name
 // recreate safe: td_ids are never reused, so a snapshot left over from an
@@ -657,12 +657,12 @@ func tdNameById(
 //
 // Every blocker is reported rather than only the first: the operator's next
 // step is to wait for all of them, and a one-at-a-time refusal would make that
-// a guessing game. Reads are per key because an STM cannot range
-// (architecture.md, Thin devices, allows the plan one range instead, but only
-// at the store revision it read SpRev at). The plan passes the whole
-// td_name_list — the ListThinDevices read set,
-// bounded by MaxTdCntPerSp, which is why it is read in a Snapshot and never in
-// the deciding transaction — and the deciding STM only the names the plan
+// a guessing game. Reads are per key because an STM cannot range, and the
+// plan's are all served at the store revision its Snapshot pinned, the one
+// its SpRev read is served at too (architecture.md, Thin devices). The plan
+// passes the whole td_name_list — the ListThinDevices read set, bounded by
+// MaxTdCntPerSp, which is why it is read in a Snapshot and never in the
+// deciding transaction — and the deciding STM only the names the plan
 // returned.
 func tdUncreatedSnapshots(
 	stm etcdutil.STM,

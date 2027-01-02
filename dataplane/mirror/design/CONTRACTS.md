@@ -371,4 +371,5 @@ On the primary's CN the agent must:
    (`spdk-26.09/lib/nvmf/subsystem.c:2769-2770`). So every namespace in a
    volume's subsystem must report no write cache, and namespaces must be
    added before hosts connect.
-3. Hold and fail host IO as dnv's suspend module does today.
+3. Hold and fail host IO: suspend, hold on error and fail with a path
+   status (`gate/design/DESIGN.md`).

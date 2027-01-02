@@ -92,10 +92,10 @@ func TestCloneDrainDerivation(t *testing.T) {
 			t.Errorf("chunk_cnt = %v, want 2", recs[0]["chunk_cnt"])
 		}
 		// An slog attribute name is a string literal, so the compiler guards
-		// nothing here: deleting `Clone.bm_cnt` does not stop anyone adding
-		// `slog.Int("bm_cnt", …)` beside chunk_cnt. The record's entry in
-		// dnv-worker.md, Log records, lists chunk_cnt only, and no record
-		// of dnv carries a `bm_cnt` any more.
+		// nothing here: nothing stops anyone adding `slog.Int("bm_cnt", …)`
+		// beside chunk_cnt. The record carries chunk_cnt, the batch's size,
+		// the Clone record carries no count, and no record of dnv carries a
+		// `bm_cnt`.
 		if _, ok := recs[0]["bm_cnt"]; ok {
 			t.Errorf("the clone drain record must carry no bm_cnt attribute")
 		}
@@ -192,18 +192,17 @@ func TestCloneDrainRunsAlongsideTheReactions(t *testing.T) {
 // would strand a latched clone for as long as it held — permanently, the latch
 // being one-way and nothing else ever removing those keys.
 //
-//   - the RW21 cluster-conf cache MISS: a batch reads no cluster conf, and
+//   - the RW21 cluster-conf cache MISS: a batch reads no cluster conf, nor
+//     does the final step (TestCloneDrainFinalStepTakesTheClusterConf), and
 //     a cluster absent from a watch-populated cache is an ordinary startup
-//     state. The final step reads it itself and fails alone
-//     (TestCloneDrainFinalStepTakesTheClusterConf).
+//     state.
 //   - an INVALID cluster conf: the reactions refuse, the batches do not.
+//   - a lost listed record (MD3): the reactions refuse, the batches do not.
 //   - sp_level: a doomed clone drains at any level, SPD6's rule scoped down to
 //     the clone. At SP_LEVEL_NO_STORE the reactions are suppressed and the
 //     batch still runs.
 //   - the SP's own bdev_conf: the drain reads no geometry, so a stored conf
 //     that cannot be read must not be able to strand a clone.
-//   - a group whose stored counts give its sides no length to zero (AR1): the
-//     drain reads no group's block counts either.
 func TestCloneDrainIgnoresEveryPassGate(t *testing.T) {
 	// The two CLUSTER-level gates. Both are reachable in production — the RW21
 	// cache is watch-populated, so a cluster can be absent at startup or after
@@ -819,7 +818,8 @@ func TestCloneParentedFollowsTheReport(t *testing.T) {
 }
 
 // setCloneInfo installs one clone's typed reading on the primary, the field
-// CLD13 reads: detached once the copy is whole and the source path is gone.
+// CLD13 reads: detached once the copy is whole and the volume needs the
+// source no more.
 func (h *reactHarness) setCloneInfo(cloneId uint64, detached bool) {
 	h.t.Helper()
 	child, ok := h.w.cntlrs[reactCntlrA]
@@ -1018,9 +1018,9 @@ func TestCloneLatchOpOutcomes(t *testing.T) {
 
 // TestCloneLatchBehindThePassGates pins CLD13's place after the pass's
 // gates (AR1): a latch is a write the fan-out must deliver, so a lost listed
-// record, an unreadable bdev_conf, a group with no length to zero, a cluster
-// missing from the cache or an unusable cluster conf each hold it, as they
-// hold the reactions; and a deleting pool runs its drain step alone.
+// record, an unreadable bdev_conf, a cluster missing from the cache or an
+// unusable cluster conf each hold it, as they hold the reactions; and a
+// deleting pool runs its drain step alone.
 func TestCloneLatchBehindThePassGates(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

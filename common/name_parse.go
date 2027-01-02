@@ -300,8 +300,9 @@ type NqnParts struct {
 // arity, a non-hex id — is "not ours" unless a held request names it, NOT
 // the user-chosen host-facing NQN that ParseNqn's false otherwise means.
 // Treating it as host-facing would let a malformed name get a subsystem
-// deleted, because a host-facing subsystem with no namespace can be swept as
-// unowned; the cn agent attributes one only by a held request that names it.
+// deleted, because a host-facing subsystem of dnv's model and serial that no
+// held request names is swept as an orphan; the cn agent attributes one only
+// by a held request that names it.
 func IsDnvNqn(nqn string) bool {
 	return strings.HasPrefix(nqn, NqnPrefix+":")
 }
@@ -309,8 +310,9 @@ func IsDnvNqn(nqn string) bool {
 // IsCloneSrcNqn reports whether an NQN may be a clone's source by the dnv
 // namespace rule (architecture.md, Common validation): one in no dnv
 // namespace, or one that decodes as a transfer NQN (XferNqn). Any other NQN
-// in the dnv namespace is one the cn agent never judges as a clone source,
-// so its connection would outlive its clone.
+// in the dnv namespace names no volume a clone could copy: a leg subsystem
+// (LegNqn) exports one side of a mirror, the other kinds are host NQNs, and
+// one that does not decode names nothing dnv makes.
 func IsCloneSrcNqn(nqn string) bool {
 	if !IsDnvNqn(nqn) {
 		return true

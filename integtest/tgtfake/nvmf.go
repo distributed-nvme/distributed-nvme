@@ -450,7 +450,7 @@ func (s *nvmfSubsystem) refreshVWC() {
 	s.vwcPresent = !anyNs || present
 }
 
-// destroy deletes s: its controllers are dropped, its namespaces release
+// nvmfDestroy deletes s: its controllers are dropped, its namespaces release
 // their bdevs, its listeners go.
 func (f *Fake) nvmfDestroy(s *nvmfSubsystem) {
 	for _, hc := range append([]*nvmfHostCtrlr(nil), s.ctrlrs...) {

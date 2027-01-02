@@ -131,10 +131,8 @@ const (
 	MaxStripeUnit     = 1 * 1024 * 1024
 	DefaultStripeUnit = 1 * 1024 * 1024
 	// MaxNvmeTcpCmdBytes is the widest stripe row, the unit times the slice
-	// count: dnv_stripe refuses a wider one. A host lets one request grow to
-	// the optimal IO size its namespace reports, which is the row, so the
-	// bound also caps the largest request a volume invites (architecture.md,
-	// Common validation).
+	// count: dnv_stripe refuses a wider one (architecture.md, Common
+	// validation).
 	MaxNvmeTcpCmdBytes = 4 * 1024 * 1024
 	// The legs of each group of a pool (RedundConf): from MinLegCntPerGrp,
 	// no redundancy, to MaxLegCntPerGrp, each leg on a disk node of its own;
@@ -359,8 +357,8 @@ const (
 	// in when --local-store is not given (architecture.md, Agent local-store paths).
 	// It must exist before the agent starts (dnagent.md SH3). Not /var/tmp, where the
 	// stock tmpfiles rule of some distributions deletes files that nothing
-	// has touched for 30 days: a store file is written only when a request for
-	// its object is applied and read only at startup.
+	// has touched for 30 days: a store file is written only when its object's
+	// request or record changes, and most are read only at startup.
 	DefaultLocalStorPrefix = "/var/lib/dnv"
 
 	IdKeyFmt     = "%016x"
@@ -407,11 +405,11 @@ const (
 	IoStatErrorMax = 128
 	// AgentTextMax bounds every text an agent writes into a row or beside
 	// one (architecture.md, Live-state reporting): a row's details, a group
-	// reading's refusal, a repair verdict's refusal and waits, a forced
-	// start dry run's refusal and each text of its list of refusals, the
-	// error of each failure line of a leftover answer and every other
-	// AgentReply's details. A longer text keeps its head, what failed, and
-	// its end, where a call's cause is; the agent's log record of a call
+	// member's read error, a repair verdict's refusal, a forced start dry
+	// run's refusal and each text of its lists of refusals and of refused
+	// legs, the error of each failure line of a leftover answer and every
+	// other AgentReply's details. A longer text keeps its head, what failed,
+	// and its end, where a call's cause is; the agent's log record of a call
 	// keeps its text whole. The value is the largest round one at which a
 	// cntlr's inspect reply, every such text at the cap, fits GrpcMaxMsgSize
 	// at the cardinality limits (model's TestWidestMessagesFitGrpcMaxMsgSize).
@@ -568,14 +566,16 @@ const (
 	// CnFenceCheckInterval is the period of the cn agent's fence watch loop:
 	// a read of the mirrors and the lease of each pool the node is primary
 	// of, whose loss starts the deposed teardown on the node itself, since a
-	// node cut off from the worker gets no call.
+	// node cut off from the worker gets no call. The same round runs the
+	// gate watch (cnagent.md CN65).
 	CnFenceCheckInterval = 1 * time.Second
 
 	// LegDialTimeoutMs is the bound, in milliseconds, of one TCP dial a cn
-	// agent makes of a disk node's listener in a check read (cnagent.md
-	// CN10): the read names a leg whose controller is gone only once its
-	// disk node answers. It outlives one lost SYN, which Linux sends again
-	// after a second, and stays below CmdSoftTimeout.
+	// agent makes of a disk node's listener (cnagent.md CN10): a check read
+	// names a leg whose controller is gone only once its disk node answers,
+	// and a standby reports the legs whose listener does not answer
+	// (CntlrInfo.unreached_leg_id_list). It outlives one lost SYN, which
+	// Linux sends again after a second, and stays below CmdSoftTimeout.
 	LegDialTimeoutMs = 1500
 
 	// dnv-worker (dnv-worker.md, Constants this document owns), plus one
@@ -697,8 +697,9 @@ const (
 	// from it, though nothing caps how many pools clone from one transfer
 	// (4 compares more for each further one). gateway/txnbudget_test.go
 	// asserts each from the named constants, and model's tests commit the
-	// drain's, the flip's and ReplaceCntlr's against a real etcd at their
-	// ceilings. The sp drain's migration batch (SPD16,
+	// drain's and the flip's against a real etcd at their ceilings, and
+	// ReplaceCntlr's at a narrower shape, with no clone and no transfer
+	// (TestReplaceCntlrAtTheCeiling). The sp drain's migration batch (SPD16,
 	// 4 + MaxSliceCntPerSp + 8 x MaxMigrCntPerSp = 68; see MaxMigrCntPerSp)
 	// stays below etcd's default, and gateway/txnbudget_test.go asserts it
 	// there.
@@ -759,22 +760,23 @@ const (
 	// DefaultGatewayAgentTimeout is the per-call budget of the gateway's
 	// agent RPCs (GetDnSize/GetCnSize, the Get*Info behind Inspect*, behind
 	// the force = false proof of DeleteDiskNode/DeleteControllerNode that
-	// the node is clean, behind the checks of DeleteClone and
-	// FinishMigration, behind ForceStartGroup's check of the group's
-	// mirrors, behind CreateRepair's read of the bad leg's row and behind
-	// GetThinDeviceBitmap's check of the parks, the bitmap reads, the
+	// the node is clean, behind the proofs of DeleteClone, FinishRepair,
+	// FinishMigration and ConfirmLegWipe and behind GetMigration's read,
+	// ForceStartGroup's dry run and its check of the group's mirrors,
+	// GetThinDeviceBitmap's check of the parks and its bitmap read, the
 	// GetCntlrInfo and InspectGrp behind InspectGroup, and the
 	// GetCnStore behind CheckControllerNodeRestore), in seconds; the status
 	// read's calls, and the GetCntlrInfo behind CancelMigration's forced
 	// cancel, take StatusAgentTimeout instead. Applied with
 	// context.WithTimeout around each dial and its calls (AG2), so
-	// InspectGroup's two calls share one budget; chosen equal to
+	// InspectGroup's two calls share one budget, and the loss guard's reads,
+	// made at once, share one more (readGuard); chosen equal to
 	// DefaultEtcdOpTimeout so a hung agent and a hung etcd bound an RPC
 	// alike. A Get*Info answers from
-	// the agent's latest observation and reads nothing of the node
-	// (dnagent.md SH28), so for it the budget bounds the dial and a hung
-	// agent; the size probes and the bitmap reads still do their work inside
-	// it.
+	// the agent's latest observation and reads nothing of the node but an
+	// inspect call's counters (dnagent.md SH28), so for it the budget bounds
+	// the dial and a hung agent; the size probes and the bitmap read still
+	// do their work inside it.
 	DefaultGatewayAgentTimeout = 10
 	// MaxCandidateRoundCnt is the most rounds one candidate unit runs
 	// (gateway.md GW9): candidateUnit plans again after a round that ends in

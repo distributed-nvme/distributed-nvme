@@ -4,16 +4,17 @@
 
 Rules (all sizes in bytes):
 
-- Cluster CS = 1 MiB (every store), region RS = 8 MiB (every mirror), alignment A = lcm(CS, RS):
-  every concat member, hence every mirror's data size, is a multiple of A, so it is a whole
-  number of clusters and of regions.
+- Cluster CS = 1 MiB (a slice store's, by default; a DN store's cluster is the extent size),
+  region RS = 8 MiB (every mirror), alignment A = lcm(CS, RS): every concat member, hence every
+  mirror's data size, is a multiple of A, so it is a whole number of clusters and of regions.
 - A mirror of data size D keeps its superblocks and saved maps before its data: the data offset
   for n = D / RS regions is roundup(8192 + 4096 * (5 * ceil(n / 32256) + 1), 1 MiB)
   (mirror/module/dnv_mirror_format.c, dnv_data_offset_for(); mirror/design/DESIGN.md 3.1, 3.4):
-  1 MiB for any mirror up to 32256 regions. A side (a leg's thick lvol on a DN) is data offset +
-  D, a whole number of MiB, so bdev_lvol_create's size_in_mib is exact on a DN store with 1 MiB
-  clusters. The lab gives the mirror its data size (dnv_mirror_create "size": D), so the data
-  size never depends on how a DN rounded a side.
+  1 MiB for any mirror up to 32256 regions. A side (a leg's thick lvol on a DN) holds data offset
+  + D, a whole number of MiB (side_size), which the DN agent rounds up to whole extents, its
+  store's clusters (pbconv.ext_cnt). The request gives the mirror its data size, which the CN
+  agent passes on (dnv_mirror_create "size": D), so the data size never depends on how a DN
+  rounded a side.
 - The store on a slice's concat has its metadata region exactly on concat member 0 (the metadata
   mirror): bdev_lvol_create_lvstore with md_size = member 0's size (the fork's creation option,
   blobstore/spdk/schema/schema.yaml). The fork lays out, for md_len = L metadata pages,
@@ -67,7 +68,7 @@ MiB = 1024 * KiB
 GiB = 1024 * MiB
 
 BLOCK_SIZE = 4096               # every leg, mirror, concat, store and volume
-CLUSTER_SIZE = 1 * MiB          # every lvol store (DN and slice)
+CLUSTER_SIZE = 1 * MiB          # a slice store's (a DN store's cluster is the extent size)
 REGION_SIZE = 8 * MiB           # every mirror
 MD_PAGE_SIZE = 4096             # blobstore metadata page
 MD_RATIO = 10                   # metadata pages per 100 clusters of the largest store
@@ -139,7 +140,7 @@ def side_size(data_size, region_size=REGION_SIZE):
 
 
 def side_size_mib(data_size, region_size=REGION_SIZE):
-    """side_size in MiB, for bdev_lvol_create {size_in_mib} (always exact)."""
+    """side_size in MiB (always exact)."""
     s = side_size(data_size, region_size)
     if s % MiB:
         raise ValueError('side of %d bytes is not a whole number of MiB' % s)

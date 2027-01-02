@@ -57,7 +57,7 @@ const (
 
 // LoadTimeout is the timeout of bdev_lvol_load_lvstore for a store of mdPages
 // metadata pages: DefaultTimeout plus LoadPageTimeout per page, since a load
-// reads every metadata page.
+// after an unclean stop reads every metadata page.
 func LoadTimeout(mdPages uint64) time.Duration {
 	return DefaultTimeout + time.Duration(mdPages)*LoadPageTimeout
 }
@@ -288,7 +288,8 @@ func (c *Client) roundTrip(ctx context.Context, method string, params json.RawMe
 	// A bulk call takes its place among the bulk calls first, then its
 	// connection, never the other way round: no call holds a connection
 	// while it waits for a place. Both waits are bounded by ctx alone; the
-	// timeout counts from the moment the call has its connection.
+	// timeout counts from the moment the call has its place in the pool,
+	// before it takes an idle connection or opens one.
 	if IsBulk(ctx) {
 		select {
 		case c.bulk <- struct{}{}:

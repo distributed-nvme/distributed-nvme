@@ -1,8 +1,8 @@
 // Command dnv-cdc is the NVMe-oF central discovery controller
 // (cdc.md, `cmd/dnv-cdc`): one cobra root command without subcommands that
 // parses the CM1 flags through viper, builds the process's single etcdutil
-// client (EU1) and hands off to cdc.Run, which owns the etcd watcher, the
-// per-host view registry and the NVMe/TCP listener.
+// client (dnv-worker.md EU1) and hands off to cdc.Run, which owns the etcd
+// watcher, the per-host view registry and the NVMe/TCP listener.
 //
 // main itself is deliberately thin (layout.md, `cmd/` wiring): it never
 // touches etcd, it never opens a socket, and the "cdc starting" / "cdc
@@ -77,7 +77,8 @@ func addVersionFlag(root *cobra.Command) {
 
 // addFlags declares the CM1 flag set. There is deliberately no
 // --etcd-op-timeout: every plain etcd operation is bounded by
-// common.DefaultEtcdOpTimeout (EU5), exactly as in cmd/dnv-worker.
+// common.DefaultEtcdOpTimeout (dnv-worker.md EU5), exactly as in
+// cmd/dnv-worker.
 func addFlags(cmd *cobra.Command) {
 	flags := cmd.Flags()
 	flags.String("etcd-endpoints", "",

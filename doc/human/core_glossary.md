@@ -8,13 +8,13 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 **node** — A disk node or a controller node.
 
-**disk node, DN** — One disk that a machine gives to the cluster: an NVMe drive, a block device or a file. The machine's `dnv_tgt` of the disk node role serves it, and a dn agent of its own drives it. A machine with several disks runs one dn agent for each disk, and each disk is a disk node of its own; all of them share the machine's one `dnv_tgt` of that role. A disk node keeps a store on its disk and hands its space out to storage pools in extents.
+**disk node, DN** — One disk that a machine gives to the cluster: an NVMe drive, a block device or a file. The machine's `dnv_tgt` of the disk node role serves it, and a dn agent of its own drives it. A machine with several disks runs one dn agent for each disk, and each disk is a disk node of its own. All of them share the machine's one `dnv_tgt` of that role. A disk node keeps a store on its disk and hands its space out to storage pools in extents.
 
 **extent** — The unit in which disk space is handed out, a power of two from 64 MiB to 1 GiB, set per cluster. A disk node's first extent holds the records of its store and no pool data. The budget of a controller node, the pool space it may serve, is counted in extents as well.
 
-**controller node, CN** — A machine that runs the volume logic of the storage pools on top of disk node space: the mirrors, the stores of thin volumes, the striping and the NVMe-oF export to hosts, all in its `dnv_tgt` of the controller node role. It keeps no data of its own: all volume data, and the records of the stores and the mirrors, are on the disk nodes.
+**controller node, CN** — A machine that runs the volume logic of the storage pools on top of disk node space: the mirrors, the stores of thin volumes, the striping and the NVMe-oF export to hosts. All of it runs in the machine's `dnv_tgt` of the controller node role. It keeps no data of its own: all volume data, and the records of the stores and the mirrors, are on the disk nodes.
 
-**host** — A machine that uses the volumes, as a Linux NVMe/TCP initiator. It connects to several controller nodes for the same volume; the kernel's native NVMe multipath joins these paths into one device, and ANA, the NVMe way of saying which path serves IO, tells it which path to use.
+**host** — A machine that uses the volumes, as a Linux NVMe/TCP initiator. It connects to several controller nodes for the same volume. The kernel's native NVMe multipath joins these paths into one device. ANA, the NVMe way of saying which path serves IO, tells it which path to use.
 
 **location** — The failure domain a node is registered with, for example a rack. By default it is the host name of the node's machine, so the disk nodes of one machine share one location. Allocation places the legs of a new group in different locations, so that the loss of one machine takes at most one leg of a group. It also keeps the cntlrs of a pool, and the new leg of a repair or a migration, out of locations that are already in use, when it can.
 
@@ -22,9 +22,9 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 **control plane, data plane** — The control plane is etcd and the programs that work on it: the gateway, the worker and the cdc. The data plane is the `dnv_tgt` processes of the disk nodes and the controller nodes, and the NVMe/TCP paths that carry the IO.
 
-**SPDK** — The Storage Performance Development Kit, a set of libraries for storage programs that run in user space. Such a program drives NVMe drives with a driver of its own instead of the kernel's, polls its cores instead of waiting for interrupts, and takes its memory from hugepages, memory pages of 2 MiB that the kernel reserves at the start.
+**SPDK** — The Storage Performance Development Kit, a set of libraries for storage programs that run in user space. Such a program drives NVMe drives with a driver of its own instead of the kernel's. It polls its cores instead of waiting for interrupts. It takes its memory from hugepages, memory pages of 2 MiB that the kernel reserves at the start.
 
-**`dnv_tgt`** — The program built on SPDK that holds the data plane of a machine: every block device that dnv builds on the machine, the NVMe/TCP target that exports them, and the NVMe/TCP initiator that connects them to other machines. A machine runs one `dnv_tgt` for each role it has: one for all its disk nodes, and one for its controller node. It keeps its cores busy all the time, idle or not. Its agents drive it through a local socket. A restart of an agent leaves `dnv_tgt` serving; a restart of `dnv_tgt` takes the role's whole data plane on that machine down, and the agents build it again.
+**`dnv_tgt`** — The program built on SPDK that holds the data plane of a machine. It holds every block device that dnv builds on the machine, the NVMe/TCP target that exports them, and the NVMe/TCP initiator that connects them to other machines. A machine runs one `dnv_tgt` for each role it has: one for all its disk nodes, and one for its controller node. It keeps its cores busy all the time, idle or not. Its agents drive it through a local socket. A restart of an agent leaves `dnv_tgt` serving; a restart of `dnv_tgt` takes the role's whole data plane on that machine down, and the agents build it again.
 
 **etcd** — The key-value store of the control plane. It holds the desired state of every node and storage pool. Only the gateway, the worker and the cdc talk to it.
 
@@ -32,9 +32,9 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 **gateway** — `dnv-gateway`, the API server. Every request of an operator goes through it: it checks the request and, when the request changes something, writes the change to etcd. It builds nothing on the nodes.
 
-**worker** — `dnv-worker`, the program that makes the nodes follow etcd. It watches etcd, sends each agent the desired state, checks health and runs the reactions. Its roles are the dn role, which drives the disk nodes, the cn role, which drives the controller nodes, and the sp role, which drives the sides and the cntlrs of the storage pools. Several workers can run at once and share the work.
+**worker** — `dnv-worker`, the program that makes the nodes follow etcd. It watches etcd, sends each agent the desired state, checks health and runs the reactions. It has three roles. The dn role drives the disk nodes. The cn role drives the controller nodes. The sp role drives the sides and the cntlrs of the storage pools. Several workers can run at once and share the work.
 
-**agent** — `dnv-agent`, the program that drives a node's part of its machine's `dnv_tgt`: the dn agent of a disk node, one for each disk, and the cn agent of a controller node, one for each machine. It builds and removes the objects in `dnv_tgt` that the node's desired state names, touches no object of another agent, and reports the real state of the node. It keeps the last desired state it accepted in local files, its local store, and builds from them again after a restart. It never talks to etcd.
+**agent** — `dnv-agent`, the program that drives a node's part of its machine's `dnv_tgt`. A disk node has a dn agent, one for each disk. A controller node has a cn agent, one for each machine. It builds and removes the objects in `dnv_tgt` that the node's desired state names, touches no object of another agent, and reports the real state of the node. It keeps the last desired state it accepted in local files, its local store, and builds from them again after a restart. It never talks to etcd.
 
 **cdc** — `dnv-cdc`, the NVMe-oF discovery service. A host asks it where its subsystems are, and it answers with the addresses of the controller nodes that export them. It tells a connected host when that answer changes.
 
@@ -60,7 +60,7 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 **side** — The part of a leg that lives on a disk node: a run of the node's extents in the node's store, exported over NVMe/TCP to the pool's primary alone.
 
-**mirror** — dnv's RAID1 over the legs of one group, which the primary runs. A write completes once every healthy leg holds it. The mirror fails a leg whose IO fails or does not answer within the leg deadline, two seconds by default, never the group's last healthy leg, and copies onto a leg what it missed. It tracks, copies and compares its legs in regions, 8 MiB by default. At the start of each leg the mirror keeps its superblock: which legs hold the newest data, under which term, and whether the mirror stopped in order.
+**mirror** — dnv's RAID1 over the legs of one group, which the primary runs. A write completes once every healthy leg holds it. The mirror fails a leg whose IO fails, or does not answer within the leg deadline, two seconds by default. It never fails the group's last healthy leg. It copies onto a leg what the leg missed. It tracks, copies and compares its legs in regions, 8 MiB by default. At the start of each leg the mirror keeps its superblock: which legs hold the newest data, under which term, and whether the mirror stopped in order.
 
 **store** — SPDK's logical volume store, the space manager that holds volumes on a device in clusters, units of a fixed size. A disk node's store holds the node's sides, and its clusters are the cluster's extents. A slice's store, on the primary, holds the slice's volumes as thin volumes, its records in the slice's metadata group and its clusters, 1 MiB by default, in the data groups. The records of a slice's store have a fixed room, sized when the pool is created, which bounds the volumes and snapshots of a slice.
 
@@ -76,7 +76,7 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 **namespace** — A volume as a host sees it: one namespace of a subsystem, backed by one thin device. On each cntlr it reads and writes through a gate of its own.
 
-**gate** — The layer between a namespace and its volume on each cntlr. It passes IO, fails writes when the pool is read-only, holds IO for a bounded time while the stack below it changes, and fails IO with a path error, which tells the host's multipath to send the IO again on another path. A standby's gates have nothing below them and fail every IO with a path error.
+**gate** — The layer between a namespace and its volume on each cntlr. It passes IO. It fails writes when the pool is read-only. It holds IO for a bounded time while the stack below it changes. It can also fail IO with a path error, which tells the host's multipath to send the IO again on another path. A standby's gates have nothing below them and fail every IO with a path error.
 
 **park** — The setting aside of a namespace: it serves no IO, and the hosts see its paths ANA inaccessible, until it is resumed.
 
@@ -94,11 +94,11 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 **check round** — The question the worker asks an agent at a fixed interval, two seconds by default, about one disk node, side, controller node or cntlr. The agent answers with the revision it holds, whether the node is clean, and the real state when it changed. From the answers the worker decides what is healthy and whether to send the syncup again.
 
-**row** — One line of an agent's report about one object of a node: a status, a short text and the time the status last changed. The status is ok, missing, error, provisioning or pending. The worker reads the rows to judge health, and only an error row, no answer at all, or a primary that has not served its term within the cntlr threshold since it was last asked to start serving, makes it set a health epoch. A pending row means a step still waits, for example a fence or a lease wait.
+**row** — One line of an agent's report about one object of a node: a status, a short text and the time the status last changed. The status is ok, missing, error, provisioning or pending. The worker reads the rows to judge health. Only three things make it set a health epoch: an error row, no answer at all, or a primary that has not served its term within the cntlr threshold since it was last asked to start serving. A pending row means a step still waits, for example a fence or a lease wait.
 
 ## Health and reactions
 
-**health epoch** — The time at which the worker first saw a node, a cntlr, a leg or a side unhealthy, written `err_epoch` in the records. It is zero while that node, cntlr, leg or side is healthy. A primary that has not served its term in time gets instead the time it was last asked to start serving: its promotion, a new term, its re-enable, or the pool's return to a level that serves. So the role can move one cntlr threshold after that time.
+**health epoch** — The time at which the worker first saw a node, a cntlr, a leg or a side unhealthy, written `err_epoch` in the records. It is zero while that node, cntlr, leg or side is healthy. A primary that has not served its term in time gets another value instead: the time it was last asked to start serving. That is its promotion, a new term, its re-enable, or the pool's return to a level that serves. So the role can move one cntlr threshold after that time.
 
 **event thresholds** — How long a cntlr, a side or a leg must stay unhealthy before the worker reacts. A storage pool has one for its primary, four seconds by default, one for any cntlr, one for a side and one for a leg.
 
@@ -106,43 +106,43 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 **term** — A number that grows each time a pool gets a primary: at its creation, at a failover, at a planned handover, and when the worker makes the same cntlr the primary again. The primary connects its legs under a host NQN that carries the term, and its mirrors and gates hold the term. An agent never serves an older term again.
 
-**fence** — A disk node's record, for each pool, of the one host that may reach the pool's legs on that node: the primary of the newest term the node has received. To take a new fence, the disk node takes every other host off the pool's legs, waits until their connections are gone, lets in the new primary's host and only then confirms the fence. It never confirms on a timeout.
+**fence** — A disk node's record, for each pool, of the one host that may reach the pool's legs on that node: the primary of the newest term the node has received. To take a new fence, the disk node first takes every other host off the pool's legs. It waits until their connections are gone. Then it lets in the new primary's host, and only then does it confirm the fence. It never confirms on a timeout.
 
-**lease** — How long a primary's mirrors keep serving after their last successful IO to a leg, four seconds by default. A primary cut off from its legs, by a fence or by the network, stops serving within one lease, and its gates then fail every IO with a path error. A new primary waits one lease and a margin, three seconds by default, before it serves, unless every leg of the pool confirmed its fence and every mirror of the pool stopped in order before, as a planned handover leaves them when the old primary's release ends within the worker's fifteen-second wait for it.
+**lease** — How long a primary's mirrors keep serving after their last successful IO to a leg, four seconds by default. A primary cut off from its legs, by a fence or by the network, stops serving within one lease, and its gates then fail every IO with a path error. A new primary waits one lease and a margin, three seconds by default, before it serves. It skips this wait in one case: every leg of the pool confirmed its fence, and every mirror of the pool stopped in order before. A planned handover leaves the pool in that state when the old primary's release ends within the worker's fifteen-second wait for it.
 
 **failover** — The move of a pool's primary role to a standby, which the worker starts when the primary is disabled or has been unhealthy for too long. It gives the pool a new term, fences every side of the pool to the new primary, and builds the new primary's stack from the confirmed legs up. A takeover, of a primary that is unhealthy, gives the old primary no say; a planned handover, of a healthy primary that an operator disables, holds then flips.
 
-**planned handover** — The failover of a healthy primary: the old primary holds the hosts' IO in its gates while it stops its stack in order, the new primary is fenced, built and set optimized, and then the old primary sets its paths inaccessible and fails the held IO with a path error, so the hosts send it again on the new path. A host that keeps its path to the old primary sees no moment with every path inaccessible. A host that follows the discovery log drops that path soon after the disable, which takes the old primary out of the discovery records, and its IO then waits until the new primary serves. The worker waits fifteen seconds at most for the old primary's release; a slower release is cut off by the fence, and the new primary then waits one lease and the margin.
+**planned handover** — The failover of a healthy primary. First the old primary holds the hosts' IO in its gates while it stops its stack in order. Then the new primary is fenced, built and set optimized. Last, the old primary sets its paths inaccessible and fails the held IO with a path error, so the hosts send it again on the new path. A host that keeps its path to the old primary sees no moment with every path inaccessible. A host that follows the discovery log is different. The disable takes the old primary out of the discovery records, so such a host drops that path soon after the disable. Its IO then waits until the new primary serves. The worker waits fifteen seconds at most for the old primary's release; a slower release is cut off by the fence, and the new primary then waits one lease and the margin.
 
 **demotion** — The syncup that tells the old primary it is a standby. In a takeover it tears down the stack it built under the old term at once; in a planned handover it first holds the hosts' IO and stops its stack in order. Either way it ends with only the subsystems and the namespaces, inaccessible, with gates that fail every IO with a path error.
 
-**hold** — The worker's bounded waits during a failover: before the fence it waits for the old primary's demotion, and before the new primary's syncup it waits for the disk nodes to confirm the fence.
+**hold** — The worker's bounded waits during a failover. Before the fence, it waits for the old primary's demotion. Before the new primary's syncup, it waits for the disk nodes to confirm the fence.
 
 **cntlr replacement** — The reaction that deletes a cntlr that has been unhealthy for too long and creates a new one on another controller node.
 
-**leg repair** — The reaction for a leg that has been unhealthy for too long: the worker puts a new leg on another disk node, and the primary's mirror replaces the bad leg with it, copying the data from the healthy legs. The bad leg's side is freed once the copy is whole.
+**leg repair** — The reaction for a leg that has been unhealthy for too long. The worker puts a new leg on another disk node. The primary's mirror then replaces the bad leg with it, and copies the data from the healthy legs. The bad leg's side is freed once the copy is whole.
 
-**auto-grow** — The reaction that adds a data group to a slice when the slice's store is filling up. A write that needs a new cluster of a full store waits in its gate for the grow, up to the pool's gate hold, while the pool can still grow, and fails with Capacity Exceeded when the hold ends first or the slice cannot grow any more.
+**auto-grow** — The reaction that adds a data group to a slice when the slice's store is filling up. A write may need a new cluster of a full store. While the pool can still grow, such a write waits in its gate for the grow, up to the pool's gate hold. It fails with Capacity Exceeded when the hold ends first, or when the slice cannot grow any more.
 
 **scrub** — The worker's regular compare of each group's legs, every 30 days by default, one group of a pool at a time. It counts and reports the regions whose legs differ, and changes none.
 
-**disabled** — A flag an operator sets on a node or on a cntlr. A disabled node gets no new allocations, and what it already holds keeps running. A disabled cntlr serves no IO once its role has moved, is never made the primary, and the cdc does not show it to hosts from the moment it is disabled; disabling a healthy primary starts a planned handover.
+**disabled** — A flag an operator sets on a node or on a cntlr. A disabled node gets no new allocations, and what it already holds keeps running. A disabled cntlr serves no IO once its role has moved, and it is never made the primary. The cdc does not show it to hosts from the moment it is disabled. Disabling a healthy primary starts a planned handover.
 
 **level** — A setting of a storage pool, with steps from read-write down to fully switched off. Each step switches off more of the pool, so that an operator can take a damaged pool apart in stages.
 
 ## Creating, moving and deleting
 
-**provisioned** — The mark the worker sets on a side once its disk node reports the side's space ready. Only a provisioned side is exported, and the primary uses no leg before its side is provisioned. The disk node zeroes nothing on a side: the mirror's create writes zeros over the first megabyte of its data area, where a new store's record goes, and then its superblocks, and zero-on-allocate keeps the old bytes of the disk from every host.
+**provisioned** — The mark the worker sets on a side once its disk node reports the side's space ready. Only a provisioned side is exported, and the primary uses no leg before its side is provisioned. The disk node zeroes nothing on a side. The mirror's create writes zeros over the first megabyte of its data area, where a new store's record goes, and then writes its superblocks. Zero-on-allocate keeps the old bytes of the disk from every host.
 
 **migration** — The move of one leg to another disk node while the group serves. An operator starts it: a new leg is created on the other disk node, and the primary's mirror replaces the old leg with it, copying the data through the primary. The operator finishes it once the copy is whole, and the old side is freed.
 
 **repair** — The replacement of a bad leg by a new leg on another disk node, by the same replace of the mirror. The worker's leg repair is a repair, and an operator can start one by hand.
 
-**forced start** — An operator's start of a group's mirror from legs the operator names, for a mirror that will not start by itself because a leg that may hold the newest data is gone. It can lose the writes that only the missing leg held, and it is the last resort.
+**forced start** — An operator's start of a group's mirror from legs the operator names. It is for a mirror that will not start by itself, because a leg that may hold the newest data is gone. It can lose the writes that only the missing leg held, and it is the last resort.
 
 **clone** — A copy of an NVMe-oF namespace, of another pool or from outside dnv, into a new thin device. The new thin device serves at once, reading what it has not copied yet from the source, while the primary copies the rest in the background.
 
-**transfer** — The other end of a clone: a storage pool exports one of its volumes, read-only, over a subsystem made for this purpose, so that a clone in another pool can read it.
+**transfer** — The other end of a clone. A storage pool exports one of its volumes, read-only, over a subsystem made for this purpose, so that a clone in another pool can read it.
 
 **cross-SP live migration** — The move of a volume from one storage pool to another, even in another cluster, while hosts keep using it. It is a transfer in the source pool together with a clone in the destination pool, both under the same subsystem NQN and namespace identity.
 
@@ -150,7 +150,7 @@ The core words of dnv in plain language: the short list to read first. The entri
 
 ## Tests and logs
 
-**suite** — An integration test script that drives the real programs on the test machine. The end-to-end suite runs the whole system with two hosts; the worker's, the gateway's, dnvctl's, the cdc's, the Kubernetes and the tutorial suites run their parts; the lab drives the agents and their `dnv_tgt` processes from a scripted control plane, one case for each feature; and the consistency campaign puts one fault into the data plane under a load that keeps a journal of its writes, and checks that no write a host saw complete is lost.
+**suite** — An integration test script that drives the real programs on the test machine. The end-to-end suite runs the whole system with two hosts. The worker's, the gateway's, dnvctl's, the cdc's, the Kubernetes and the tutorial suites run their parts. The lab drives the agents and their `dnv_tgt` processes from a scripted control plane, one case for each feature. The consistency campaign puts one fault into the data plane, under a load that keeps a journal of its writes. It then checks that no write a host saw complete is lost.
 
 **case** — One scenario of a suite. A suite runs its cases in a fixed order and stops at the first failure.
 

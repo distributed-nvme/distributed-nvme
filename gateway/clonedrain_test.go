@@ -151,10 +151,10 @@ func TestDeleteCloneLatchesOnly(t *testing.T) {
 		t.Errorf("sp_rev: got %d, want %d (exactly one bump)",
 			got, beforeRev+1)
 	}
-	// CLD4: the unsuspend rides the LATCH, not the final STM. Otherwise the
-	// cn agent's auto_resume override vanishes when the clone leaves the plan
-	// while etcd still says suspended, and the destination namespace goes
-	// dark for the whole drain.
+	// CLD4: the unsuspend rides the LATCH, not the final STM. From the latch
+	// on, the deleting clone's auto_resume unparks nothing in the cn agent's
+	// rule, nsParked (agent/cnagent/hostside.go), so a destination namespace
+	// left suspended in etcd would go dark for the whole drain.
 	if findNs(env.subsystem(volNqn), 1).GetSuspended() {
 		t.Errorf("the dst namespace must resume with the latch, not later")
 	}
@@ -250,9 +250,10 @@ func volAppendBm(env *volEnv, name string, sliceIdx uint32, bmIdx uint32) {
 //
 // The call count is the one that matters most and is easiest to leave out. The
 // short-circuit sits BEFORE the between-phase `GetCntlrInfo` precisely because
-// after the latch the CN has retired the stack, so the hydration check would
-// find no clone state and wedge every repeat delete in FAILED_PRECONDITION
-// for ever. A short-circuit placed in phase 2 instead would pass every assertion
+// a clone latched with force reports no detach until the primary has
+// detached its volume, which may take long, so the hydration check would
+// answer every repeat delete FAILED_PRECONDITION all that time (dnv-worker.md
+// CLD14). A short-circuit placed in phase 2 instead would pass every assertion
 // here except the call count.
 func TestDeleteCloneRepeatIsANoOp(t *testing.T) {
 	env := newVolEnv(t)

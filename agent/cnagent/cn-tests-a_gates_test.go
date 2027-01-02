@@ -510,7 +510,7 @@ func TestCtaReadNamesAHeldGate(t *testing.T) {
 }
 
 // A check read names no gate that fails one of the gate watch's tests a to
-// i (ctaOtherGates): a probe with a listing that did not answer, a primary
+// j (ctaOtherGates): a probe with a listing that did not answer, a primary
 // that does not serve its term, a pool with a frozen mirror or a concat that
 // lost a member, a gate in the snapshot barrier, following a lost lease or
 // on another base, a parked or a suspended gate; in each shape but the

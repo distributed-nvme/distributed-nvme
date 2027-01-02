@@ -3,7 +3,7 @@
 //
 // dnvctl.md, `cn` — `ctl/cn.go`, defines the group as mirroring `dn`
 // exactly, with "the same verbs and the same flags", and that is literal:
-// the DN and CN message families differ on the wire only in their names and
+// the DN and CN requests differ on the wire only in their names and
 // in which revision token they carry (CnRev here, DnRev there), so every
 // verb, every flag spelling and every default matches ctl/dn.go row for row.
 // A change to one is a change to both. The one exception is `cn

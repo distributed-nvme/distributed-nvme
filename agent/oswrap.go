@@ -14,7 +14,7 @@ import (
 )
 
 // osBase is the shared plumbing of the agents' OS touches: one process-wide
-// OsClient, and the soft timeout of architecture.md, Common validation,
+// OsClient, and the soft timeout of architecture.md, Common agent rules,
 // wrapped around every call (osclient.md, RunCommand, turns it into SIGTERM,
 // then SIGKILL at the hard timeout).
 type osBase struct {
@@ -27,7 +27,7 @@ func cmdCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 // CmdCtx bounds one OS touch by the soft timeout (architecture.md, Common
-// validation). The unexported cmdCtx stays; this is the same thing for
+// agent rules; SH15). The unexported cmdCtx stays; this is the same thing for
 // packages that call the OsClient directly, the node check and the gather
 // among them.
 func CmdCtx(ctx context.Context) (context.Context, context.CancelFunc) {

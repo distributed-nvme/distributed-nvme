@@ -428,7 +428,7 @@ func sptSmallSpec(name string) sptSpec {
 // req builds the CreateStoragePoolRequest a spec describes. The
 // event_threshold is deliberately non-default: architecture.md, Common
 // validation, stores it verbatim — it is
-// still resolved at read time, one of the two conf messages that are — and a
+// still resolved at read time, the one conf message that is — and a
 // zero one could not tell that apart from a dropped field.
 func (spec sptSpec) req(clusterName string) *pb.CreateStoragePoolRequest {
 	req := &pb.CreateStoragePoolRequest{
@@ -1185,7 +1185,7 @@ func (e *sptEnv) setCntlrInterval(interval uint32) {
 // primary_unhealthy, after its default is resolved, against twice the
 // cntlr_interval of the cluster the pool is created in. The interval is the
 // cluster's, so the rule is judged where the merged geometry is
-// (TestCreateStoragePoolJudgesTheMergedGeometry): on the plain pre-read,
+// (TestCreateStoragePoolJudgesTheMergedConf): on the plain pre-read,
 // after the stored-conf gate and the merged geometry and before both scans,
 // and again on the transaction's own read.
 //
@@ -1214,7 +1214,7 @@ func (e *sptEnv) setCntlrInterval(interval uint32) {
 // written, so it is the stored-conf gate's ABORTED (GW11), never this rule's
 // INVALID_ARGUMENT, which would blame the request for the cluster's fault. A
 // request whose merged bdev_conf breaks a geometry rule gets the merged
-// geometry's refusal (TestCreateStoragePoolJudgesTheMergedGeometry), not this
+// geometry's refusal (TestCreateStoragePoolJudgesTheMergedConf), not this
 // one.
 //
 // The transaction's own verdict is reached by raising the interval while the
@@ -1829,16 +1829,16 @@ func TestCreateStoragePoolRefusesMoreClustersThanAStoreCounts(t *testing.T) {
 // the default for the minting loop but left planSpGroups reading the
 // request's zero passes the first assertion and fails this one.
 //
-// Both expectations are computed from the constant, never from the literal 2,
+// Both expectations are computed from the constant, never from a literal,
 // and so is the FIXTURE: at the file's stock sptDnCnt a
 // DefaultSliceCntPerSp of 4 would make this test die RESOURCE_EXHAUSTED in
 // the DN scan instead of reporting a moved expectation. The one extra slice's
 // worth of nodes is what makes a handler that substitutes one slice too many
 // fail on an assertion here rather than starve that same scan.
 //
-// The request is otherwise the file's default spec with slice_cnt zeroed.
-// sptSliceCnt happens to equal DefaultSliceCntPerSp; what makes this
-// test meaningful is the zero in the REQUEST, not the shape of the SP.
+// The request is otherwise the file's default spec with slice_cnt zeroed;
+// what makes this test meaningful is the zero in the REQUEST, not the shape
+// of the SP.
 func TestCreateStoragePoolDefaultsSliceCnt(t *testing.T) {
 	// architecture.md, Per-operation allocation: every leg of the WHOLE SP lands on
 	// a DN of its own, and one
@@ -2964,8 +2964,7 @@ func TestUpdateStoragePoolCntlidSlotListLetsTheSidesSlotGo(t *testing.T) {
 // NOT the request's ext_cnt — which is only the exclusivity signal of that
 // section. The group lands on legs on distinct
 // disk nodes (architecture.md, Per-operation allocation), its sides are
-// unprovisioned ([D15]) and carry
-// cntlid_slot_list[0], every leg's DN is charged the new size and every
+// unprovisioned ([D15]), every leg's DN is charged the new size and every
 // cntlr's CN reserves it too (architecture.md, Per-operation allocation), and
 // SpRev, DnRev and CnRev each bump
 // exactly once — all inside model.GrowSlice's own transaction, so the handler
@@ -3084,8 +3083,8 @@ func TestGrowSliceData(t *testing.T) {
 	if got := env.spRev(0, spId); got != 2 {
 		t.Errorf("sp_rev: got %d, want exactly one bump to 2", got)
 	}
-	// architecture.md, GrowSlice and Per-operation allocation: every cntlr stacks
-	// the new group, so every one of their CNs reserves it.
+	// architecture.md, GrowSlice and Per-operation allocation: the primary
+	// stacks the new group, and every cntlr's CN reserves it.
 	for _, cntlrId := range env.spConf(sptSpName).GetCntlrIdList() {
 		addrPort := env.cntlr(spId, cntlrId).GetAddrPort()
 		cn := env.cnConf(addrPort)
@@ -3101,15 +3100,15 @@ func TestGrowSliceData(t *testing.T) {
 	}
 }
 
-// TestGrowSliceConsecutiveDataGrows pins the poolTotal argument of gateway.md,
-// Storage pools and GrowSlice (architecture.md, GrowSlice): the gateway
-// passes math.MaxUint64, so
+// TestGrowSliceConsecutiveDataGrows pins the store size argument of
+// model.GrowSlice, storeDataBytes (gateway.md, Storage pools and GrowSlice;
+// architecture.md, GrowSlice): the gateway passes math.MaxUint64, so
 // AR6's pending rule — a WORKER convergence guard judged by the primary's
 // reported usage — never refuses a user-driven grow. The discriminator is
-// the SECOND grow of a kind: per kind the first is never pending
-// (len(grps) < 2), so a gateway that passed a real total (0 being what
-// "no report" naively becomes) would refuse it FAILED_PRECONDITION
-// "grow_pending". The first grown group is made ready between the two, as
+// the SECOND grow: the first is never pending (len(grps) < 2), so a gateway
+// that passed a reported size (0 being what "no report" naively becomes)
+// would refuse it FAILED_PRECONDITION "grow_pending". The first grown group
+// is made ready between the two, as
 // the worker's flips do, since a grow over a grown group not ready is
 // refused.
 func TestGrowSliceConsecutiveDataGrows(t *testing.T) {
@@ -3298,8 +3297,8 @@ func TestGrowSliceWithoutAToken(t *testing.T) {
 	}
 	// Two grows, neither carrying a token: the bypass is a property of each
 	// request, not a one-shot the first grow uses up. The second is also the
-	// grow AR6's pending rule would refuse if the gateway passed a real
-	// poolTotal (see TestGrowSliceConsecutiveDataGrows), so it is the one
+	// grow AR6's pending rule would refuse if the gateway passed a reported
+	// store size (see TestGrowSliceConsecutiveDataGrows), so it is the one
 	// worth repeating.
 	for round := 1; round <= 2; round++ {
 		reply, err := env.srv.GrowSlice(env.ctx, &pb.GrowSliceRequest{
@@ -3341,7 +3340,7 @@ func TestGrowSliceWithoutAToken(t *testing.T) {
 	}
 	// The ledgers ran for both grows, so these were whole transactions and
 	// not an early exit that reported OK (architecture.md, Per-operation
-	// allocation: every cntlr's CN stacks the new group).
+	// allocation: every cntlr's CN reserves the new group).
 	for addrPort, was := range cnRevBefore {
 		cn := env.cnConf(addrPort)
 		want := sptCnFree - sptFootprint - 2*sptInitExt
@@ -3566,7 +3565,7 @@ func TestCreateCntlrSkipsSharedNqnCns(t *testing.T) {
 }
 
 // TestCreateCntlrRefusals pins the refusals of architecture.md, Cntlrs, all of
-// which write nothing: a cntlid_slot at or past CnCntlidSlotCnt, one the SP's
+// which write nothing: a cntlid_slot at or past CntlidSlotCnt, one the SP's
 // cntlid_slot_list does not name, one another cntlr of the SP already holds,
 // a token that was sent and does
 // not match, and the MaxCntlrCntPerSp ceiling — which is RESOURCE_EXHAUSTED
@@ -4678,11 +4677,12 @@ func TestUpdateCntlrEnabled(t *testing.T) {
 	sptWantCode(t, err, codes.NotFound)
 
 	// Re-enabling the PRIMARY marks it settling again (dnv-worker.md HL2):
-	// its agent rebuilds the primary stack from the standby shape it held
-	// while disabled. It is planted settled first, as a primary the worker
-	// has already seen clean, and the disable leaves the flag alone. The
-	// disable unlists it although it stays the primary, and the enable lists
-	// it again ahead of the standby, its place in cntlr_id_list.
+	// its stack as primary is judged as a promotion's until the worker first
+	// sees it clean and serving its term. It is planted settled first, as a
+	// primary the worker has already seen clean, and the disable leaves the
+	// flag alone. The disable unlists it although it stays the primary, and
+	// the enable lists it again ahead of the standby, its place in
+	// cntlr_id_list.
 	primaryId := conf.GetCntlrIdList()[0]
 	settled := env.cntlr(spId, primaryId)
 	settled.Settling = false

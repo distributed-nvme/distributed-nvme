@@ -19,7 +19,7 @@ import (
 // memStm is an in-memory etcdutil.STM over marshaled values, so a value read
 // back is a fresh copy, as it is from etcd, and a staged write is seen by a
 // later read. It counts the reads and the writes of every key: "one write
-// per node" and "zero units read nothing" are counts.
+// per node" is a count.
 type memStm struct {
 	vals map[string][]byte
 	gets map[string]int

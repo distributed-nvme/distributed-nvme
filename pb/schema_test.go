@@ -504,7 +504,7 @@ func TestTypedFields(t *testing.T) {
 		{"ForcedStartDryRun.RefusedLeg", "leg_id", 1, "uint64"},
 		{"ForcedStartDryRun.RefusedLeg", "text", 2, "string"},
 
-		// The gateway's new and changed calls.
+		// The gateway's requests and replies.
 		{"ConfirmLegWipeRequest", "grp_id", 4, "uint64"},
 		{"ConfirmLegWipeRequest", "leg_id", 5, "uint64"},
 		{"ConfirmLegWipeRequest", "forced_term", 6, "uint64"},
@@ -741,10 +741,11 @@ func TestNoKernelWordsInComments(t *testing.T) {
 	}
 }
 
-// TestLocalStoreRecordsNameTheirObject pins that each record an agent keeps
-// in its local store beside its stored requests names the object it belongs
-// to by its content, as every store file does: the cluster and the node, and
-// the pool or the cntlr where the record is one of a pool.
+// TestLocalStoreRecordsNameTheirObject pins that each record of one pool or
+// cntlr an agent keeps in its local store beside its stored requests names
+// the object it belongs to by its content, as the stored requests do: the
+// cluster and the node, and the pool or the cntlr. TgtInstance, one per
+// agent store, names none.
 func TestLocalStoreRecordsNameTheirObject(t *testing.T) {
 	for msg, names := range map[string][]protoreflect.Name{
 		"PoolFence":   {"cluster_id", "dn_id", "sp_id"},

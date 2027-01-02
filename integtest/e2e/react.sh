@@ -52,8 +52,8 @@ rc_log_mark() { # <role> <name>
 
 # rc_tgt_rpcs prints the `tgt rpc` records of agent <name> of role <role>
 # after line <mark> of its log, one compact JSON object {method, params,
-# error} per line, in log order: every call the agent sent its dnv_tgt that
-# is not a read (and every read that failed), with its parameters. Given
+# error} per line, in log order: every call the agent sent its dnv_tgt, with
+# its parameters (the reads too, as the suite's agents log at Debug). Given
 # methods, only those. `fromjson?` drops a line torn by a write in progress.
 rc_tgt_rpcs() { # <role> <name> <mark> [method…]
 	local role=$1 name=$2 mark=$3 lines
@@ -389,7 +389,7 @@ poll_for() { # <secs> <cmd…>
 }
 
 # ---------------------------------------------------------------------------
-# The write cache a path reads (e2e_integtest.md, The cases, react and copy)
+# The write cache a path reads (e2e_integtest.md, The cases, react)
 # (the rest of this section is in integtest/e2e/lib.sh)
 # ---------------------------------------------------------------------------
 
@@ -557,10 +557,10 @@ REACT_RESTART_MS=""
 # killed at once.
 REACT_PL_CN=-1
 
-# The writers' volumes of steps 12 and 13 (and of copy steps 5 and 7, which
-# take the stamped writer's): a thin device and a namespace of $SS0 each, at
-# an index of 1 to common.MaxNsCntPerSs (architecture.md, Subsystems,
-# namespaces: CreateNamespace).
+# The writers' volumes of steps 12 and 13 (and of the cutoff case's stage
+# 11, which takes the fsync writer's): a thin device and a namespace of $SS0
+# each, at an index of 1 to common.MaxNsCntPerSs (architecture.md,
+# Subsystems, namespaces: CreateNamespace).
 TD_SWRITE=s0
 SWRITE_IDX=4
 UUID_SWRITE=2b6f0cc9-04d2-4f1a-9c3e-1d0a5e7b8c06
@@ -613,7 +613,8 @@ REACT_NEW_ADDR=""
 
 # Step 6: the group's legs before the kills, a jq array literal, and the
 # worker log's line count then; the driver-clock instant the watch past the
-# thresholds ends; the two disk nodes it kills, the one that died last first.
+# thresholds ends. No step sets REACT_DEAD_ADDRS: step 6 keeps the two disk
+# nodes it kills in locals.
 REACT_DEAD_LEGS=""
 REACT_DEAD_MARK=0
 REACT_DEAD_UNTIL=0
@@ -625,8 +626,8 @@ REACT_DEAD_ADDRS=""
 REACT_DEAD_PASSES=3
 
 # The forced start of step 7: the leg that holds the group's data through
-# the step's faults (A), the leg the worker's repair replaces (B) and that
-# repair's fresh leg (C), and their disk nodes.
+# the step's faults (A) and the leg whose disk node dies (B), and their disk
+# nodes. No step sets or reads REACT_FS_NEW.
 REACT_FS_DATA=""
 REACT_FS_DATA_ADDR=""
 REACT_FS_BAD=""
@@ -651,9 +652,10 @@ REACT_STEER_OUT=""
 REACT_STEER_FREE=""
 
 # Step 9's take-over: the operator's repair, a bare word like copy's, outside
-# the reserved prefix (architecture.md, Common validation); the disk nodes
-# whose listeners hold the worker's repair at CREATED, as rx_dn_silence cut
-# them; the worker log mark after which the step counts the worker's holds.
+# the reserved prefix (architecture.md, Common validation); the tags of the
+# cuts (ls_nft_cut_listener) of the listeners that hold the worker's repair
+# at CREATED; the worker log mark after which the step counts the worker's
+# holds.
 REACT_OIC_REP=o0
 REACT_OIC_HELD=""
 REACT_OIC_MARK=0
@@ -692,7 +694,8 @@ REACT_ROLE_LAST=""
 REACT_REP_LAST=""
 REACT_NO_REP_LAST=""
 REACT_NO_REP_UNTIL=0
-# The readings react_new_primary_ready and react_mc_path_is (lib.sh) log.
+# The readings react_new_primary_ready (lib.sh) logs, and those of
+# react_mc_path_is (lib.sh), which no step calls.
 REACT_SETTLE_LAST=""
 REACT_MC_LAST=""
 
@@ -809,10 +812,10 @@ worker_grp_reaction_cnt() { # <mark> <msg> <kind|reason> <value> <grp id> [<leg 
 # (worker_log_mark) whose msg is <msg> and whose grp_id is <grp id>, one
 # compact JSON object per line in log order, for a record that carries no
 # kind or reason to count by, as `forced start cleared` does not, and for a
-# caller that reads an attribute of the record, as react step 8 reads the
-# refusal text a `repair stage skipped` record carries (dnv-worker.md, Log
-# records). It reads the log as worker_grp_reaction_cnt does and refuses
-# what that one refuses.
+# caller that reads an attribute of the record, as the refusal text a
+# `repair stage skipped` record carries (dnv-worker.md, Log records); no
+# step calls it. It reads the log as worker_grp_reaction_cnt does and
+# refuses what that one refuses.
 worker_grp_records() { # <mark> <msg> <grp id>
 	local lines
 	case "$2" in
@@ -925,12 +928,12 @@ react_rep_name_ok() { # <rep name>
 # their readings and of their pick of legs: it waits until the pool holds no
 # repair at all, sp_conf.repair_name_list empty in `sp get`, logs every
 # repair it sees meanwhile, and dies naming the ones still there after
-# $WAIT_PROVISION. Two things need it. `sp get` leaves out a repair's new
-# leg, which every cntlr connects at every stage of the repair,
-# so the disk-node rule (react_leg_alone) cannot see whether such a
-# leg sits on a disk node the step kills. And every stage move, provisioned
-# flip, finish, abort or cancel of a repair bumps the pool's revision, which
-# step 6 holds unchanged across its watch. This case's build may leave a
+# $WAIT_PROVISION. Two things need it. `sp get` leaves out the side of a
+# repair's new leg, which the primary attaches and whose record is the
+# repair's until its finish, so the disk-node rule (react_leg_alone) cannot
+# see whether such a leg sits on a disk node the step kills. And step 6's
+# watch dies on any repair of its group and on any move of the group's leg
+# list, which a repair's finish makes. This case's build may leave a
 # repair of the worker's open (see the section header), and this wait lets
 # it end.
 react_wait_no_repair() {
@@ -1716,9 +1719,10 @@ rx_standby_ready() { # <cntlr id>
 # AR7 replaces the dead cntlr on the third CN, the one that carried none; the
 # replacement is a standby (no leg, no mirror, gates with no base).
 # host0 connects to it through the cdc. Then the dead
-# agent's CN gets its agent back: the agent finds a stack of a term it no
-# longer holds in its dnv_tgt, and its sweep removes all of it (dataplane.md
-# DP22, attribution), which the CN's dnv_tgt listing shows.
+# agent's CN gets its agent back: the agent finds in its dnv_tgt the stack of
+# a cntlr its CN no longer carries, and its sweep removes all of it
+# (cnagent.md CN21; dataplane.md DP22, attribution), which the CN's dnv_tgt
+# listing shows.
 react_replace() {
 	stage 04 "AR7: the dead cntlr is replaced on the CN that carried none; the dead agent's CN comes back empty"
 	local i cnt=0 idx=-1 hits role
@@ -1834,8 +1838,7 @@ rx_rep_open() { # <position> <leg id>
 # rx_rep_done is true once slice 0's first data group names no repair and
 # position <pos> holds a leg other than <leg id>: the repair finished, its
 # new leg in the bad leg's place (a finished repair frees the bad leg's
-# side: no retired legs). It dies when the repair went away
-# and the bad leg stayed.
+# side). It dies when the repair went away and the bad leg stayed.
 rx_rep_done() { # <position> <leg id>
 	local rep id sig
 	ctl_try sp get || return 1
@@ -1897,10 +1900,6 @@ rx_rep_read() { # <leg id>
 		"bad leg $1, new leg $REACT_NEW_LEG with side $REACT_NEW_SIDE on $REACT_NEW_ADDR"
 }
 
-# rx_pick_alone picks the first leg of slice 0's first data group whose one
-# side is the only side of the pool on its disk node (react_leg_alone), into
-# REACT_LEG_POS, REACT_LEG_ID, REACT_SIDE_ID and REACT_SIDE_ADDR; with a leg
-# id to skip, another one. Dies when none is.
 # rx_start_refused <cntlr id> <grp id> <min applied revision>: the cntlr has
 # applied the revision and its row of the group's mirror reads the mirror's
 # refusal of its start (RX_START_LAST: the row's details).
@@ -1931,6 +1930,10 @@ rx_leg_out() {
 		(length == 0 or all(.state == \"MIRROR_SLOT_STATE_OUT\")))")" = true ]
 }
 
+# rx_pick_alone picks the first leg of slice 0's first data group whose one
+# side is the only side of the pool on its disk node (react_leg_alone), into
+# REACT_LEG_POS, REACT_LEG_ID, REACT_SIDE_ID and REACT_SIDE_ADDR; with a leg
+# id to skip, another one. Dies when none is.
 rx_pick_alone() { # [<leg id to skip>]
 	local n i id
 	n=$(sp_field "$COPY_GRP0.leg_list | length")
@@ -3226,7 +3229,7 @@ react_fsync_remove() {
 	assert_field "$CTL_OUT" '.td_id' "$FSYNC_TD_ID" "DeleteThinDeviceReply.td_id"
 }
 
-# rx_cn_restarted is true once role <role>'s agent reports its node with a
+# rx_cn_restarted is true once cn<v>'s agent reports its node with a
 # dnv_tgt instance other than <old instance>: the agent of a machine that
 # came back reads a new data plane.
 rx_cn_restarted() { # <v> <old instance>

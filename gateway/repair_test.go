@@ -227,8 +227,8 @@ func repWantDn(
 // TestCreateRepairWritesTheRecord pins CreateRepair with a fresh new leg
 // (architecture.md, Repairs): three ids from next_id, the rep_id, the new leg
 // and its side in that order; the new leg at the group's next leg_idx with
-// one side written unprovisioned ([D15]) on a DN outside the group, with the
-// pool's first cntlid slot; the record CREATED with its flag clear, its bad
+// one side written unprovisioned ([D15]) on a DN outside the group, with
+// that DN's dn_id and listener; the record CREATED with its flag clear, its bad
 // leg and its parent, the slice; the group's rep_name and the pool's list;
 // the DN charged the group's extents with one DnRev bump; no CN touched; one
 // SpRev bump. The bad leg stays in leg_list with its err_epoch.
@@ -613,10 +613,9 @@ func repRefusals() []repRefusal {
 // TestCreateRepairRefusals pins every refusal of CreateRepair
 // (architecture.md, Repairs), its code and its words, each against a fresh
 // fixture, and that it writes nothing anywhere in the cluster. The pool's
-// primary sits on a fake agent whose report names no identity reason, which
-// CreateRepair reads before it judges the bad leg's health, so the health's
-// refusal keeps its place in the order: after the bad leg's sides, before
-// the new leg's own checks.
+// primary sits on a fake agent, which CreateRepair never calls: the bad leg's
+// health is its err_epoch, judged after the bad leg's sides and before the
+// new leg's own checks.
 func TestCreateRepairRefusals(t *testing.T) {
 	for _, tc := range repRefusals() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -791,8 +790,8 @@ func TestRepairMutatorsCheckTheTokenInTheirOp(t *testing.T) {
 			},
 		},
 		{
-			// The flag's write bumps no SpRev itself, but its op checks the
-			// token the request carried all the same.
+			// The flag's op, too, checks the token the request carried
+			// before any other read (model.SetGrpOperatorInCharge).
 			name:  "UpdateGroupOperatorInCharge",
 			setup: func(*volEnv) {},
 			call: func(env *volEnv, ctx context.Context, tok *pb.SpRev) error {

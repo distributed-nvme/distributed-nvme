@@ -78,9 +78,11 @@ type sweepRow struct {
 }
 
 // sweepRows is the sweep case's table, one row per RPC, in the order of
-// dnvctl.md, The command tree. Together with the global prefix (--cluster
-// itctl --sp sp0) it is the complete argv → request corpus: every command
-// covered at least once, every field of every request asserted.
+// dnvctl.md, The command tree, save the six steps the sweep case runs out
+// of that order (dnvctl.md, Integration test plan). Together with the
+// global prefix (--cluster itctl --sp sp0) it is the complete argv → request
+// corpus: every command covered at least once, every field of every request
+// asserted.
 var sweepRows = []sweepRow{
 	// ---- cluster ----
 	{1, "CreateCluster",
@@ -645,8 +647,8 @@ var sweepRows = []sweepRow{
 	{67, "InspectStoragePool",
 		[]string{"sp", "inspect"},
 		// A read of the pool the global --sp names; no flag of its own and
-		// no token. The step is last, after `worker list`, so that the
-		// steps before it keep their numbers.
+		// no token. The step comes after `worker list`, so that the steps
+		// before it keep their numbers.
 		&pb.InspectStoragePoolRequest{ClusterName: itCluster, SpName: itSp}},
 
 	// ---- cluster: the status read ----
@@ -656,7 +658,7 @@ var sweepRows = []sweepRow{
 		// No --name: the fallback to the global --cluster, as for
 		// `cluster get`; a read, so the request has no token field.
 		// --json chooses the CT4 document and reaches no field. The step
-		// is last, after `sp inspect`, so no step before it moves.
+		// comes after `sp inspect`, so no step before it moves.
 		&pb.GetClusterStatusRequest{
 			ClusterName: itCluster,
 			Count:       3,
@@ -667,7 +669,7 @@ var sweepRows = []sweepRow{
 	{69, "CheckControllerNodeRestore",
 		[]string{"cn", "check-restore", "--addr", itCnAddr},
 		// A read: no token field, and the global --sp reaches nothing. The
-		// step is last, after `cluster get-status`, so no step before it
+		// step comes after `cluster get-status`, so no step before it
 		// moves.
 		&pb.CheckControllerNodeRestoreRequest{
 			ClusterName: itCluster, AddrPort: itCnAddr}},
@@ -676,7 +678,7 @@ var sweepRows = []sweepRow{
 	{70, "WithdrawGrow",
 		[]string{"sp", "withdraw-grow", "--slice", "0", "--grp", "9",
 			"--rev", "7"},
-		// Last, after the restore check, so no step before it moves.
+		// After the restore check, so no step before it moves.
 		&pb.WithdrawGrowRequest{
 			ClusterName: itCluster,
 			SpName:      itSp,
@@ -1801,8 +1803,7 @@ func TestEnvBinding(t *testing.T) {
 // (--force, --enabled), uint32 (--count) and the five built on strOf's text
 // (hexOf for --id, idListOf for --ids, u32ListOf for --slots, hexBytesOf for
 // --bm-hex, strListOf for --hosts); TestClusterCreateExtentSize holds the
-// uint64 one — because each reader could grow a fallback of its own, and
-// each of those five read viper itself before CT9.
+// uint64 one — because each reader could grow a fallback of its own.
 func TestLeafFlagsIgnoreTheEnvironment(t *testing.T) {
 	t.Run("DNVCTL_REV sends no token", func(t *testing.T) {
 		t.Setenv("DNVCTL_REV", "12")
@@ -1858,8 +1859,8 @@ func TestLeafFlagsIgnoreTheEnvironment(t *testing.T) {
 	})
 
 	// hexOf (the id flags), idListOf, u32ListOf, hexBytesOf and strListOf
-	// parse strOf's text, and each read viper itself before CT9, so each
-	// is pinned on its own.
+	// parse strOf's text, and each could grow a fallback of its own, so
+	// each is pinned on its own.
 	t.Run("the id, list and hex readers take nothing from the environment",
 		func(t *testing.T) {
 			t.Setenv("DNVCTL_ID", "3")
@@ -2015,8 +2016,8 @@ func TestBadNumericEnvIsAUsageError(t *testing.T) {
 
 // TestIdFlagsAcceptDecimalAndHex pins the id rule of dnvctl.md,
 // Conventions, Value types, across the groups that declare one: 17 and 0x11
-// name the same object, and so does 0x0000000000000011, the padded form a
-// device name or an NQN spells, typed with its 0x.
+// name the same object, and so does 0x0000000000000011, the padded form an
+// object name or an NQN spells, typed with its 0x.
 func TestIdFlagsAcceptDecimalAndHex(t *testing.T) {
 	cntlr := runArgv(t, "DeleteCntlr",
 		"cntlr", "delete", "--id", "0x11").(*pb.DeleteCntlrRequest)

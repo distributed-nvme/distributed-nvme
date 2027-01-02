@@ -6,7 +6,7 @@
 // a place for a test to accidentally assert against the stub instead of
 // against dnvctl, and the whole value of the recorder is that it records and
 // nothing else. The list is also a second, independent census of the service:
-// if pb ever grows a 74th RPC, this type stops satisfying pb.GatewayClient
+// if pb ever grows a 72nd RPC, this type stops satisfying pb.GatewayClient
 // through its own methods and falls through to the embedded nil — which
 // the CT1 test's len(Methods) == 71 pin catches first, at the same commit.
 package ctl

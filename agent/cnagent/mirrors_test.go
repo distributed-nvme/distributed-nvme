@@ -296,7 +296,7 @@ func mirrorsLeg(id uint64) *pb.Leg {
 			TrAddr: "127.0.0.1", TrSvcId: "4421"}}}}
 }
 
-// created is req with every group recorded created.
+// mirrorsCreated is req with every group recorded created.
 func mirrorsCreated(req *pb.SyncupCntlrRequest) *pb.SyncupCntlrRequest {
 	for _, g := range allGroups(req) {
 		g.grp.Created = true
@@ -314,7 +314,7 @@ func (w *legsWorld) status(name string) *tgt.MirrorStatus {
 	return st
 }
 
-// slotOf is the slot of a mirror's status holding leg id's bdev.
+// mirrorsSlotOf is the slot of a mirror's status holding leg id's bdev.
 func mirrorsSlotOf(st *tgt.MirrorStatus, id uint64) *tgt.MirrorLeg {
 	if st == nil {
 		return nil

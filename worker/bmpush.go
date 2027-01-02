@@ -65,8 +65,8 @@ type bmPart struct {
 // id that is never reused, it never advances the agent's stored revision, and
 // an agent that does not know the object refuses it by name — so a push
 // planned against a report the desired state has since superseded is either
-// still correct or refused, and gating it on a revision only ever discarded
-// work that was about to be redone.
+// still correct or refused, and gating it on a revision would only ever
+// discard work that was about to be redone.
 type bmPlan struct {
 	resId uint64
 	name  string
@@ -117,8 +117,8 @@ type bmPusherParams struct {
 		sliceIdx uint32,
 		bmIdx uint32,
 	) ([]byte, bool, error)
-	// deliver issues the kind's Push*Bitmap and returns the AgentReply's
-	// code and details.
+	// deliver issues the kind's push, PushCloneBitmap, and returns the
+	// AgentReply's code and details.
 	deliver func(
 		ctx context.Context,
 		conn *grpc.ClientConn,

@@ -344,9 +344,11 @@ func TestEveryGrpcEndpointSetsTheMessageLimit(t *testing.T) {
 		}
 	}
 	// A walk that finds no endpoint holds nothing to the rule: the tree's
-	// servers are the gateway's, the agents', fakegateway's and fakeagent's,
-	// and its connections are the gateway's and the worker's to the agents,
-	// dnvctl's and the three drivers'.
+	// servers are the gateway's, the agents', dnv-csi's, fakegateway's and
+	// fakeagent's (integtest/agentfake), and its connections are the
+	// gateway's and the worker's to the agents, dnv-csi's and dnvctl's to the
+	// gateway, the three drivers' and the fake fleet's, which the worker's
+	// tests dial with: Dial (integtest/agentfake/fleet.go).
 	if len(servers) == 0 || len(clients) == 0 {
 		t.Fatalf("the walk found servers in %v and connections in %v: it "+
 			"did not see the tree", servers, clients)

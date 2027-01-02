@@ -218,15 +218,16 @@ func hnodeCnShard(t *testing.T, s *Server, cid uint64, addrPort string) uint32 {
 // stamped — the reply's id must be exactly the one recomputable from what was
 // stored, or no later RPC could address the cluster's keys at all.
 //
-// The five sub-messages are asserted as the handler RESOLVED them
+// The seven sub-messages are asserted as the handler RESOLVED them
 // (architecture.md, Common validation): what
 // the request said where it said anything, and the concrete constant in every
 // member it left unset. Freezing DefaultDnExtSize into the stored conf is the
 // POINT, not a mistake — ClusterConf is write-once, so a concrete extent size
-// is what makes every DN's disk header match the cluster forever, instead of
-// floating with whatever constant the binary that happens to read the conf
-// next was compiled against. The members the request DID set are the other
-// half of the same assertion: resolution fills gaps, it never overrides.
+// is what keeps every DN's store, whose cluster is the extent, matching the
+// cluster forever, instead of floating with whatever constant the binary
+// that happens to read the conf next was compiled against. The members the
+// request DID set are the other half of the same assertion: resolution
+// fills gaps, it never overrides.
 //
 // This test uses a request with some members set and some unset, so it pins
 // both halves at once; TestCreateClusterResolvesAnEmptyRequest below pins the
@@ -558,9 +559,9 @@ func TestCreateClusterRefusesANonLadderShiftSet(t *testing.T) {
 // TestCreateClusterRefusesAnExtentSizeOffAPowerOfTwo pins the extent rule
 // of architecture.md, Common validation: an extent size inside its bounds
 // that is not a power of two is INVALID_ARGUMENT, naming the size, and
-// nothing is written — a DN's store carves whole extents from clusters of
-// its extent size, and the extent size never changes. A power of two inside
-// the bounds is stored.
+// nothing is written — the extent is the cluster size of every DN's store,
+// and the extent size never changes. A power of two inside the bounds is
+// stored.
 func TestCreateClusterRefusesAnExtentSizeOffAPowerOfTwo(t *testing.T) {
 	s := newTestServer(t)
 	ctx := context.Background()
@@ -1251,10 +1252,10 @@ func TestCreateDiskNodeWritesThreeKeys(t *testing.T) {
 // architecture.md, Disk nodes, that can
 // happen after the cluster has been resolved: a second create under the same
 // addr_port is ALREADY_EXISTS, and a node whose reported size does not cover
-// one extent is INVALID_ARGUMENT. Neither may leave a trace — in particular
-// neither may consume a dn_id, because ids are never reused (architecture.md,
-// Globals: id allocation + shard buckets) and a refused create that burned one
-// would leave a permanent hole.
+// two extents (here half of one) is INVALID_ARGUMENT. Neither may leave a
+// trace — in particular neither may consume a dn_id, because ids are never
+// reused (architecture.md, Globals: id allocation + shard buckets) and a
+// refused create that burned one would leave a permanent hole.
 func TestCreateDiskNodeRefusalsWriteNothing(t *testing.T) {
 	s := newTestServer(t)
 	ctx := context.Background()

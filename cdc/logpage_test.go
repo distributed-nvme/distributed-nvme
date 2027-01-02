@@ -20,10 +20,9 @@ import (
 // one of logpage.go's own constants: a golden that imports the constants it is
 // pinning proves nothing, because a layout change moves both sides at once.
 
-// The fixture the goldens are taken from. The addresses are the lab's CN
-// endpoints (the topology of cdc.md, Integration test plan) and the NQN is
-// dnv-shaped, so the padded string fields are exercised at realistic
-// lengths.
+// The fixture the goldens are taken from. The addresses and ports stand for
+// controller node listeners, over IPv4 and IPv6, and the NQN is dnv-shaped,
+// so the padded string fields are exercised at realistic lengths.
 const (
 	lpGoldenNqn   = "nqn.2024-01.io.dnv:cdc-golden-ss"
 	lpGoldenAddr  = "192.168.0.21"

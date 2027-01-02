@@ -1,6 +1,6 @@
 {
   "name": "dn_test_loads",
-  "doc": "The test build's journaled loads and their check, which the cases drive IO and verify data with: dnvtest_load_start over a disk (a second start of the same name EEXIST, bad sizes -32602), dnvtest_load_status until it has done IO, dnvtest_load_stop with its counters, after which the name is unknown (ENOENT), and dnvtest_verify of the load's journal against the disk; dnvtest_close then drops the descriptor the load opened. The journal lies in the run's work folder.",
+  "doc": "The test build's journaled loads and their check, which the cases drive IO and verify data with: dnvtest_load_start over a disk (a second start of the same name EEXIST, a queue depth of 0 -32602), dnvtest_load_status until it has done IO, dnvtest_load_stop with its counters, after which the name is unknown (ENOENT), and dnvtest_verify of the load's journal against the disk; dnvtest_close then drops the descriptor the load opened. The journal lies in the run's work folder.",
   "role": "dn",
   "build": "test",
   "setup": {"files": [{"name": "disk", "size_mib": 16}]},

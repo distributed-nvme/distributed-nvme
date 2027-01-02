@@ -57,8 +57,8 @@
 # clean, and goes on. Nothing runs in parallel: the suites share guests.
 #
 # The copy comes first because the cleanup-only run deletes those logs, which
-# the suite's failure report points at (the tutorial suite's keeps them, and
-# its next run removes them). From each guest that a word among the run's
+# the suite's failure report points at (a suite of the lane's harness fetches
+# them itself, below). From each guest that a word among the run's
 # arguments names, alone or as the value of a --<flag>=, once per host, a
 # user@host word or a guest the command line gave, it takes the *.log files
 # at any depth under the work directory the suite's first WORK=/ line names,
@@ -104,9 +104,9 @@
 # E2E6): a run that SIGTERM, SIGINT or SIGHUP stops before its exit handler
 # exits non-zero and logs no PASS; the handler's removals are best effort,
 # as a signal while they run, a dead terminal or tee or a full disk can end
-# them early; after a stopped or failed run, run the suite's --cleanup-only,
-# as every lab chain does. The runner runs that after every failed run, and
-# not after an interrupt of its own (Exit status, above).
+# them early; after a stopped or failed run, run the suite's --cleanup-only.
+# The runner runs that after every failed run, and not after an interrupt of
+# its own (Exit status, above).
 
 set -uo pipefail
 
@@ -423,12 +423,14 @@ tree_state() {
 # diagnostics banner, and its next line: a die inside the diagnostics comes
 # after the banner and is not the failure's. Among the failures that print no
 # stage line, and so leave the trace id and the reason unread, are a usage
-# error, an end cleanup that did not finish (the e2e suite prints its LAB NOT
-# CLEAN banner instead), and a run whose exit handler never ran or ended
-# early, as the contract above allows. A signal that stops a run before its
-# handler ends it through the failure branch with no die, so where the
-# handler gets that far its stage line comes with no FAILED line, and the
-# trace id and the reason stay unread too.
+# error, an end cleanup that did not finish (named from a LAB NOT CLEAN
+# line, which no suite prints), and a run whose exit handler never ran or
+# ended early, as the contract above allows. A signal that stops a run
+# before its handler ends it through the failure branch with no die, so
+# where the handler gets that far its stage line comes with no FAILED line,
+# and the trace id and the reason stay unread too; but a suite of the lane's
+# harness that names its stage (LANE_STAGE_NOW) prints a FAILED line for the
+# signal (lanelib.sh, lane_signalled).
 failure_of() { # <run index> <rc>
 	local i=$1 rc=$2 log stage last
 	log=$(log_of "$i")

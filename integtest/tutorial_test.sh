@@ -109,7 +109,8 @@ TGT_RUN_DIRS=(/run/dnv-tgt-dn /run/dnv-tgt-cn)
 # host's too.
 PORTS=(2379 2380 29527 8009 29900 29901 29902 29903 29950 4301 4302 4303 4304 4420)
 CSI_PORTS=(9809 6443 6444 10248 10249 10250 10256 10257 10258 10259)
-# The packages the tutorials install with --no-upgrade, logged at preflight.
+# The tools among the packages the tutorials install with --no-upgrade (the
+# libraries dnv_tgt runs with left out), logged at preflight.
 AIO_PKGS=(nvme-cli nvme-stas python3)
 CSI_PKGS=(podman)
 # The mark of a k3s a suite installed on the lane, which the csi suite keeps
@@ -1553,7 +1554,7 @@ tgt_current() {
 }
 
 # build_archive builds the release archive into a folder of the run's own on
-# this machine (M8's way: the release target refuses a git worktree, and the
+# this machine (the release target refuses a git worktree, and the
 # clone has no SPDK tree): a clone of HEAD, `make release` there with the
 # fixed version and the tree's product dnv_tgt, linked again first when it is
 # stale (tgt_current), the clone removed after.

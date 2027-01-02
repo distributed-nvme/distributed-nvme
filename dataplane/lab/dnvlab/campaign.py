@@ -1511,7 +1511,7 @@ def md_error(w):
     snapshot is taken (or its torn copy deleted and taken again) and the merge done; then a
     last takeover (pending rows only: every injection is cleared), and the oracle with the
     snapshot checks and the cluster owners. Before that dirty load the space is not counted: a
-    failed insert keeps its claim until a dirty load (fork change 58). The fork's seven recorded
+    failed insert keeps its claim until a dirty load (fork change 58). The fork's six recorded
     snapshot and clone failure-path bugs stay unfixed; this scenario injects their errors, and
     what reproduces is fixed (decision row 18)."""
     from . import flows_m7

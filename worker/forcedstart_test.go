@@ -38,8 +38,8 @@ func (h *reactHarness) reportAt(rev uint64) {
 	h.state.SpRevision = rev
 }
 
-// setLegRow installs one leg's row (leg_id_to_leg) on the primary, which
-// AR13 reads for every leg in a HEALTHY slot, the named one included.
+// setLegRow installs one leg's row (leg_id_to_leg), its controller's, on the
+// primary.
 func (h *reactHarness) setLegRow(legId uint64, status pb.ResStatus) {
 	h.t.Helper()
 	child, ok := h.w.cntlrs[reactCntlrA]
@@ -422,13 +422,14 @@ func TestForcedStartClearIsNotTheOneAction(t *testing.T) {
 
 // TestLegRepairCreateHoldsWhileAForcedStartStands pins AR8's hold on a group
 // with a forced-start mark, through to its release: with the data group's
-// leg A due and leg B healthy, a mark naming leg B, while the primary's
-// mirror of the group runs not started with force, keeps the mark standing
-// and holds the create, the record naming the mark's leg; once the report
-// shows the mirror started with force at the mark's term the clear runs and
-// the snapshot's mark still holds the create that pass; and the pass after
-// the clear's commit creates the repair. The drive step is not held: a
-// worker's STARTED repair of a group with a mark is finished.
+// leg A due and leg B healthy, a mark naming leg B, while the primary
+// reports no forced start of the group, its mirror running not started with
+// force, keeps the mark standing and holds the create, the record naming the
+// mark's leg; once the report shows the group force-started at the mark's
+// term (grp_id_to_forced_term) the clear runs and the snapshot's mark still
+// holds the create that pass; and the pass after the clear's commit creates
+// the repair. The drive step is not held: a worker's STARTED repair of a
+// group with a mark is finished.
 func TestLegRepairCreateHoldsWhileAForcedStartStands(t *testing.T) {
 	t.Run("the hold and its release", func(t *testing.T) {
 		h := newReactHarness(t, reactFixture(t))

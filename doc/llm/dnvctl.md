@@ -374,7 +374,7 @@ without the prefix (0 itself is decimal), `0o`, `0b`, an underscore and a
 sign fail to parse, a usage error, save one minus before a `--level` number,
 whose field is a signed enum (`sp` — `ctl/sp.go`). Go's base-0 parse, pflag's
 too, reads a leading zero as octal and takes the other forms; an id copied
-from a device name or an NQN, which spell ids as zero-padded hex digits with
+from an object name or an NQN, which spell ids as zero-padded hex digits with
 no prefix (`architecture.md`, Naming), would then name another object with no
 error. dnvctl's own JSON prints ids in decimal, so an id is typed as printed,
 or with `0x` before the hex of a name. A padded id starts with a zero until
@@ -384,7 +384,7 @@ copy without `0x` is refused; a hex id typed by hand without its zeros and
 without `0x` still parses as decimal where its digits allow, which no rule
 can tell apart. `dnv-agent --capacity` refuses a leading zero too, since Go
 reads it as octal, and refuses `0x` as well (`dnagent.md` CM3); dnvctl keeps
-`0x` because an id has a hex source, a device name or an NQN, and a size has
+`0x` because an id has a hex source, an object name or an NQN, and a size has
 none. `--timeout` is a deadline, not a request field, and keeps Go's float
 parse (CT9).
 
@@ -998,6 +998,7 @@ at a time.
 restarted fake whose behavior file is reset and whose state file holds only
 the reset's own readiness probe, so counters are read only as deltas. Together
 they exercise, on the wire, CT1 with one step per RPC in tree order, save
+`group inspect`, which runs ahead of `group set-operator-in-charge`, and
 `sp inspect`, `cluster get-status`, `cn check-restore`, `sp withdraw-grow`
 and `group confirm-wipe`, which run last, in that order, so that the steps
 before them keep their numbers, the unit tests' sweep table running the
@@ -1021,10 +1022,10 @@ bare `cluster create` sending no `dn_bin_conf`, no `scrub_conf` and no
 `start_hold_conf`, a typed `--scrub-days` or `--start-hold-seconds` sent as
 typed (its zero included),
 the silence of the environment and the config file on leaf flags (CT9),
-`--timeout` refused or clamped from every carrier, the code name of every gRPC
-code (CT5), and the `--rev` refusal on the leaves with no token field other
-than the one the suite types it on, which the unit tests pin on every such
-leaf (CT1).
+`--timeout` refused from every carrier and clamped, the code name of every
+gRPC code (CT5), and the `--rev` refusal on the leaves with no token field
+other than the one the suite types it on, which the unit tests pin on every
+such leaf (CT1).
 
 Out of scope: real-gateway runs, which are the gateway suite's harness;
 concurrency, which stays with gatewayctl's barrier runner; performance; and

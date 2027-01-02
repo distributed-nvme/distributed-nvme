@@ -1,6 +1,6 @@
 {
   "name": "dn_test_wrappers",
-  "doc": "The test build's hooks a DN test agent uses: the error and delay wrappers over a side (create, the fault RPCs, delete; a delete of what is gone is not found, which counts as done), the passthru claim, and dnvtest_read_raw, which the CN lineage check reads raw blocks with.",
+  "doc": "The test build's calls around a DN test agent: the error and delay wrappers over a side, which the agent makes and deletes and the test faults (create, the fault RPCs, delete; a delete of what is gone is not found, which counts as done), the passthru claim by which a lab case holds a bdev, and dnvtest_read_raw, the test build's raw read of a bdev, with which the lab and the e2e suite read a side.",
   "role": "dn",
   "build": "test",
   "setup": {"files": [{"name": "side", "size_mib": 16}]},

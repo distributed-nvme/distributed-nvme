@@ -341,7 +341,7 @@ func TestFindDnCandidatesAntiAffine(t *testing.T) {
 // TestFindDnCandidatesAntiAffineTriggerIsRequiredCnt is the tier trigger of
 // architecture.md, Per-operation allocation,
 // itself: tier 2 fires on requiredCnt — the DNs the caller must actually place
-// — and NEVER on candCnt, the oversampled scan width (RequiredCnt ×
+// — and NEVER on candCnt, the oversampled scan width (requiredCnt ×
 // dn_batch_size, default 16). A scan returns at most one candidate per
 // location, so under the candCnt reading tier 1 would be discarded in every
 // cluster with fewer than a batch of out-of-domain domains and the exclusion

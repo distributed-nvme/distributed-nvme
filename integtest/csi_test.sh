@@ -997,9 +997,10 @@ CSICALL_GO=$(
 //	csicall [-timeout SECS] SOCKET METHOD [REQUEST]
 //
 // REQUEST is the request in protobuf's JSON form. The reply prints as one
-// line of JSON with the fields' proto names; a call the plugin refuses
-// prints "<code>: <message>" and exits 3; wrong use exits 2, a socket that
-// cannot be dialled 1.
+// line of JSON with the fields' proto names; a call the plugin refuses, or
+// one whose socket cannot be dialled (grpc.NewClient does no IO, so that
+// shows at the call, as Unavailable), prints "<code>: <message>" and exits
+// 3; wrong use exits 2, and a target grpc cannot parse 1.
 package main
 
 import (
@@ -3619,7 +3620,7 @@ diagnostics() {
 	diag "the node's mounts of the driver's volumes" lane_sudo grep -E 'kubernetes.io/csi|/vols/' /proc/self/mountinfo
 }
 
-# k3s_remove removes the run's k3s with its uninstall script, which puts back
+# k3s_remove removes the run's k3s with its uninstall script and puts back
 # the kernel settings k3s changed (k3s_uninstall), checks that the uninstall
 # left nothing of k3s's in the namespace and process table the lane shares
 # with the build host (k3s_residue), and that the build host still reaches

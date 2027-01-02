@@ -30,9 +30,9 @@ func dnTestConf() *pb.DnConf {
 
 // TestDnSyncupRequestGolden pins the SyncupDn request of RW13: the DnConf's
 // side pointer list verbatim and the STORED dn_bin_conf's extent_size. The
-// agent formats every disk header with that number (architecture.md, Disk
-// node), so the request must carry the cluster's own value and never a constant
-// this binary holds.
+// agent makes its DN store with that number as the store's cluster size
+// (architecture.md, Disk node), so the request must carry the cluster's own
+// value and never a constant this binary holds.
 func TestDnSyncupRequestGolden(t *testing.T) {
 	conf := dnTestConf()
 	// The stored conf of a cluster created without an explicit extent size:

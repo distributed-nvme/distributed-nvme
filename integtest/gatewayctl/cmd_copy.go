@@ -1,5 +1,5 @@
 // The copy half of the driver's subcommand table: clones, migrations and the
-// two bitmap reads (architecture.md, Clones, Migrations and Bitmap reads).
+// bitmap read (architecture.md, Clones, Migrations and Bitmap reads).
 //
 // Everything here is SP-scoped, so every mutator carries the SP's revision
 // token as `--rev` and every reader carries none — the read RPCs take no token
@@ -7,9 +7,9 @@
 // value: a zero token is the "I did not read first" case the B4 stage sends on
 // purpose, so no subcommand of this file second-guesses it.
 //
-// The two bitmap reads are the one place where a job returns something other
+// The bitmap read is the one place where a job returns something other
 // than its reply message: protojson would print the `bitmap` bytes as base64,
-// and this driver prints bitmaps as hex, so they return a plain map that
+// and this driver prints bitmaps as hex, so it returns a plain map that
 // resultToAny passes through untouched.
 package main
 
@@ -91,10 +91,10 @@ func bitmapArg(spec string) []byte {
 
 // hexBitmapResult reshapes a bitmap reply for the script, which gets bitmaps
 // printed as hex. protojson renders a bytes field as base64, which is not
-// what the fakes are seeded with nor what the assertions quote, so both reads
-// return this plain map instead of their reply message; resultToAny prints a
-// non-proto result as it is. byte_cnt travels with it so a length assertion
-// needs no jq string arithmetic.
+// what the assertions quote, so the read returns this plain map instead of
+// its reply message; resultToAny prints a non-proto result as it is.
+// byte_cnt travels with it so a length assertion needs no jq string
+// arithmetic.
 func hexBitmapResult(bitmap []byte) map[string]any {
 	return map[string]any{
 		"bitmap_hex": hex.EncodeToString(bitmap),
@@ -113,8 +113,10 @@ func hexBitmapResult(bitmap []byte) map[string]any {
 // them on its own (validateCloneGeometry): --src-slices is the source SP's
 // slice count, --src-stripe its stripe unit and --src-cluster its store's
 // cluster size, the bytes one bit of the has-data bitmap covers. Case S
-// stage 13 sends all three at their ceilings; no suite stage sends one past
-// its bound, and TestValidateCloneGeometry pins those refusals.
+// stage 13 sends the slice count at its ceiling, the widest stripe unit whose
+// row stays within the bound and the default store cluster, after a stripe
+// unit of twice that width, which the gateway refuses;
+// TestValidateCloneGeometry pins the other refusals.
 //
 // The source transport is registered through trConfFlags under the `src-`
 // prefix and becomes the single entry of the repeated src_tr_conf. When all
@@ -172,7 +174,7 @@ func setupCreateClone(fs *flag.FlagSet) job {
 // PROVE from the primary's CN that the clone is detached before it removes
 // the clone, and an unreachable agent is a refusal rather than a pass; with
 // it the proof is skipped, which is how case S stage 13 abandons a clone
-// whose fake source has already been torn down.
+// whose source never existed.
 func setupDeleteClone(fs *flag.FlagSet) job {
 	spName := fs.String("sp", "", "sp_name")
 	var rev hexUint

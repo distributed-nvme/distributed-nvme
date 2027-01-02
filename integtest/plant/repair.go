@@ -11,7 +11,8 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Repairs, forced starts and the operator's flag (model/repair.go)
+// Repairs, forced starts and the operator's flag (model/repair.go,
+// model/forcedstart.go, model/lineage.go)
 // ---------------------------------------------------------------------------
 
 // plantedGrp is where findPlantedGrp found a group: its slice as the

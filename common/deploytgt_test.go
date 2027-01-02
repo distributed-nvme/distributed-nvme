@@ -26,7 +26,7 @@ var tgtRoles = []string{"dn", "cn"}
 
 // readShippedUnit reads a unit of deploy/systemd/ into its settings: the key
 // "Section.Name" to the values of its lines in their order. Comments and
-// blank lines are left out; the kit's units continue no line.
+// blank lines are left out; the units it reads continue no line.
 func readShippedUnit(t *testing.T, name string) map[string][]string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join("..", "deploy", "systemd", name))

@@ -34,8 +34,8 @@
 # fresh image files (E2E11): smoke, ops, copy, react, cutoff. `--only` picks
 # one, or one of the opt-in cases of OPTIN_CASES, which only `--only` runs.
 # The smoke case's nodes run the product builds of dnv_tgt and dnv-agent;
-# every other case's run the test builds (their fault hooks and dnvtest
-# RPCs). A run sweeps what an earlier run of the suite left at its start,
+# every other case's run the test builds, whose dnvtest RPCs setup's raw
+# reads of a node take. A run sweeps what an earlier run of the suite left at its start,
 # and leaves the lane clean at its end, whether it passed or failed: the
 # diagnostics of a failure are taken first, then every process of the suite
 # is stopped, its kernel controllers disconnected, its nftables table
@@ -132,8 +132,8 @@ DEMOTION_HOLD_TIMEOUT=
 FENCE_ROUND_INTERVALS=
 DEFAULT_START_HOLD=
 # common.DefaultStripeUnit, the stripe unit a cluster stores when its create
-# names none, and common.MaxNvmeTcpCmdBytes, the most data one NVMe/TCP
-# command may carry to a controller node, which a pool's stripe times its
+# names none, and common.MaxNvmeTcpCmdBytes, the widest row of a volume's
+# stripe (dnv_stripe refuses a wider one), which a pool's stripe times its
 # slice count and the IO sizes host0 reads (host_io_sizes_check) are held
 # to. DEFAULT_STRIPE_SIZE keeps its name for the cases that read it.
 DEFAULT_STRIPE_SIZE=
@@ -141,8 +141,8 @@ MAX_NVME_TCP_CMD_BYTES=
 # The pool defaults the setup's assertions hold the stored conf to
 # (common.DefaultStoreClusterSize, common.DefaultMirrorRegionSize) and the
 # mirror's timers (common.DefaultLeaseMs, DefaultDeadlineMs,
-# DefaultMarginMs, DefaultHoldMs): the measured pauses are judged against
-# the hosts' IO timeout, and these say what a pause is made of.
+# DefaultMarginMs, DefaultHoldMs): these say what a pause is made of; a
+# pause is measured and logged, never gated.
 DEFAULT_STORE_CLUSTER_SIZE=
 DEFAULT_MIRROR_REGION_SIZE=
 DEFAULT_LEASE_MS=
@@ -964,7 +964,7 @@ run_case() { # <case name>
 #     -> the lane taken and prepared (preflight_lane: lanesuite's ls_setup,
 #        which sweeps what an earlier run of the suite left: setup step 1)
 #     -> the run list -> the lane's preflight (preflight_guests)
-#     -> setup (none for the upgrade case, which builds its own)
+#     -> setup, for the first case of the run list, whichever it is
 #     -> the case loop, setup_between_cases before every case but the first
 #     -> run_summary
 #

@@ -852,7 +852,8 @@ func TestGetCapacity(t *testing.T) {
 	if got := lastReq(); !proto.Equal(got, wantReq) {
 		t.Errorf("the capacity request is %v, want %v", got, wantReq)
 	}
-	// The class's own arithmetic is gone: no read of the cluster.
+	// The driver does no capacity arithmetic of its own: no read of the
+	// cluster.
 	if n := g.methodCalls("GetCluster"); n != 0 {
 		t.Errorf("GetCapacity called GetCluster %d times, want none", n)
 	}

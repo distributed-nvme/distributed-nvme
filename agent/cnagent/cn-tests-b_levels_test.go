@@ -15,7 +15,7 @@ import (
 // not keep read MISSING with RES_REASON_SP_LEVEL, and the way back up
 // builds the same stack again with nothing made anew.
 
-// tbKinds lists the kinds of the harness pool's objects the CN node holds:
+// kinds lists the kinds of the harness pool's objects the CN node holds:
 // "ctrlr", "mirror", "concat", "store", "lvol", "gate", "base",
 // "subsystem".
 func (w *tbWorld) kinds() []string {

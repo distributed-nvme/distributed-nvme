@@ -271,11 +271,12 @@ const (
 	// A host-facing subsystem row of a cntlr whose NQN the stored request of
 	// another cntlr of its node also names, set on both channels, its details
 	// naming the other cntlrs' pools: RES_STATUS_PENDING for the cntlr that
-	// built the subsystem, or that has no namespace under the NQN, and
-	// RES_STATUS_ERROR for any other, whose health epoch then follows as for
-	// any error row, so the worker's cntlr replacement moves it. No health
-	// rule reads the reason; the verdict never names the row, which no
-	// re-send changes.
+	// builds the subsystem (the one whose serial it carries, else the first
+	// by pool and cntlr), and RES_STATUS_ERROR for any other, on its
+	// namespace and gate rows under the NQN too, whose health epoch then
+	// follows as for any error row, so the worker's cntlr replacement moves
+	// it. No health rule reads the reason; the verdict never names the row,
+	// which no re-send changes.
 	ResReason_RES_REASON_SHARED_NQN ResReason = 14
 	// A created volume's lvol is not listed in a slice's store: its data is
 	// gone from that slice. Set on the RES_STATUS_ERROR lvol row; the agent
@@ -1611,8 +1612,9 @@ type BdevIoStat struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The bdev read.
 	BdevName string `protobuf:"bytes,1,opt,name=bdev_name,json=bdevName,proto3" json:"bdev_name,omitempty"`
-	// Why the read failed, cut to the row text cap; empty when it answered.
-	// A failed read carries no counters.
+	// Why the read failed, cut to common.IoStatErrorMax by its start so that
+	// its end, the cause, stays; empty when it answered. A failed read
+	// carries no counters.
 	ReadError string `protobuf:"bytes,2,opt,name=read_error,json=readError,proto3" json:"read_error,omitempty"`
 	// Ticks per second of the latency counters.
 	TickRate             uint64 `protobuf:"varint,3,opt,name=tick_rate,json=tickRate,proto3" json:"tick_rate,omitempty"`
@@ -5905,8 +5907,9 @@ type Cntlr struct {
 	Disabled   bool   `protobuf:"varint,5,opt,name=disabled,proto3" json:"disabled,omitempty"`
 	ErrEpoch   uint64 `protobuf:"varint,6,opt,name=err_epoch,json=errEpoch,proto3" json:"err_epoch,omitempty"`
 	// settling is true from the moment this cntlr becomes primary (or,
-	// still primary, is re-enabled) until the worker first observes it
-	// clean in that role with its stack built — no row outside
+	// still primary, takes a new term or is re-enabled) until the worker
+	// first observes it clean in that role, serving its term
+	// (CntlrInfo.term_served) with its stack built — no row outside
 	// leg_id_to_leg and grp_id_to_mirror PROVISIONING or PENDING, or
 	// MISSING, but for the rows with the source fault's reason, which the
 	// cn agent writes on every row that waits on a clone's source not
@@ -12213,9 +12216,10 @@ type CreateSubsystemRequest struct {
 	// Take an NQN another storage pool of the cluster holds a subsystem of,
 	// as the destination pool of a move does. Without it the gateway refuses
 	// such an NQN; with it the gateway still refuses while a controller node
-	// holds a cntlr of both pools, as on such a node no cntlr changes the
-	// subsystem and the other pool's cntlr builds nothing of it; an NQN two
-	// other pools hold is refused either way.
+	// holds a cntlr of both pools, as on such a node one pool's cntlr alone
+	// builds the subsystem and the other pool's cntlr builds nothing of it
+	// (RES_REASON_SHARED_NQN); an NQN two other pools hold is refused either
+	// way.
 	ShareNqn      bool `protobuf:"varint,6,opt,name=share_nqn,json=shareNqn,proto3" json:"share_nqn,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

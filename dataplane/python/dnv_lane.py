@@ -64,8 +64,9 @@ from common import MiB, TestFail, check, log, wait_until  # noqa: E402,F401
 
 # The lane's layout (8 vCPUs, 4096 x 2 MiB hugepages): process name -> (core mask, hugepage MB,
 # NVMe/TCP port). A module suite runs one process, "mod", with the mirror's module tests' cores
-# and memory; the lab runs two CNs, three DNs and a host-side load process at once (5120 MB in
-# all), and core 7 is left to host tools.
+# and memory. The other names are the lab's processes (two CNs, three DNs and a host-side load
+# process, 5120 MB in all), which the lab starts from its own layout (lab/dnvlab/world.py,
+# LAYOUT); core 7 ("host") is left to host tools.
 LAYOUT = {
     'mod': ('0x3', 1536, 4420),
     'cn_a': ('0x3', 1024, 4420),

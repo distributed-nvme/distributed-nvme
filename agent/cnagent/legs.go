@@ -24,9 +24,12 @@ import (
 // it was attached by the host NQN of this term, which no other cntlr and no
 // other term carries, and a confirmation stays true for its term.
 
-// The bdev_nvme options of a leg controller: a lost controller is given up
-// after 30 s, reconnected every second, and its IO fails at once while it
-// reconnects, so that the mirror's leg deadline decides alone.
+// The bdev_nvme options of a leg controller: a lost controller is
+// reconnected every second until its loss timeout gives it up, with no fast
+// IO fail timeout of its own; its IO fails at once meanwhile, since the
+// process's initiator retries no IO (bdev_retry_count 0 in the role's
+// start-up config, dataplane.md DP7), so that the mirror's leg deadline
+// decides alone.
 const (
 	legCtrlrLossTimeoutSec  = 30
 	legReconnectDelaySec    = 1
@@ -44,7 +47,8 @@ func (p *pass) connectTimeoutUs() uint64 {
 
 // The details of the leg rows a reading writes too (rows.go), with the
 // same words, so that a converge's row and a read's row of a leg read
-// alike.
+// alike; a held leg's, which no reading writes, the leg step writes too
+// (mirrors.go).
 const (
 	detailsLegNotProvisioned = "the side is not provisioned"
 	detailsLegUnfenced       = "no fence confirmation of the leg at the term"
@@ -214,7 +218,8 @@ func (p *pass) keepLeg(l legRef, c *tgt.NvmeController, cname, bname,
 	case p.holdSet(l):
 		ref.Pending(cname, detailsLegHold)
 	case ref.Written():
-		// fence wrote PENDING: the controller stands all the same.
+		// fence wrote PENDING or PROVISIONING: the controller stands all
+		// the same.
 		ref.Ok(cname, "attached (controller "+ctrlrStates(c)+")")
 	}
 	return bname

@@ -1,13 +1,14 @@
-// Command fakeagent is the fake dn/cn agent pair of the dnv-worker
-// integration suite (dnv-worker.md, Integration test plan, The fake
-// agent): the behavior-file front of the integtest/agentfake library, served
-// over TCP. One binary with a `dn` and a `cn` subcommand, serving the
+// Command fakeagent is the fake dn/cn agent pair of the dnv-worker and
+// dnv-gateway integration suites (dnv-worker.md, Integration test plan, The
+// fake agent): the behavior-file front of the integtest/agentfake library,
+// served over TCP. One binary with a `dn` and a `cn` subcommand, serving the
 // generated DiskNodeAgent resp. ControllerNodeAgent service on a plaintext
 // listener behind the real server interceptors (grpc.md, Wiring), so
 // `agent.log` carries one `grpc server request`/`reply`/`recv`/`send` record
-// per message with the caller's trace id — the suite's evidence of what the
-// worker sent and which worker sent it (RW10). The JSON log goes to stderr
-// through common's default logger; the script redirects it into `agent.log`.
+// per message with the caller's trace id — the worker suite's evidence of
+// what the worker sent and which worker sent it (RW10). The JSON log goes to
+// stderr through common's default logger; the script redirects it into
+// `agent.log`.
 //
 // Two files in --dir drive and record the fake:
 //
@@ -24,8 +25,9 @@
 //	               instead of killing the agent.
 //	state.json     the stored state (agentfake.StateFileName): the last
 //	               accepted request and revision per object plus the received
-//	               clone bitmap chunks, each cntlr's term, each pool's fence
-//	               and the data planes, written on every change and loaded at
+//	               clone bitmap chunks, each cntlr's term and forced terms,
+//	               each pool's fence, the terms a data plane restart took and
+//	               the data planes, written on every change and loaded at
 //	               start, so a killed and restarted fake replies like a
 //	               restarted agent; a hand edit while the fake runs — a
 //	               stored revision set by hand, the store emptied — is seen

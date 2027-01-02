@@ -612,7 +612,7 @@ The calls of the CN agent, by procedure; why each procedure runs so is the agent
   releases its gates the same way.
 - **Park:** listener ANA inaccessible, `set_mode fail_all` 3/0x02; the CN agent then drains the
   writes in flight with `suspend` {10000, resume} and `resume` {} before it reports the park
-  (`agent/cnagent/gates.go`); unpark in reverse.
+  (`parkGates`, `agent/cnagent/hostside.go`); unpark in reverse.
 - **Read-only level:** `set_mode fail_writes`.
 - **Snapshot barrier:** `suspend` {10000, resume} on every gate that reads the origin; per slice a
   snapshot; `resume` {}; then per slice the clone of the hidden snapshot.

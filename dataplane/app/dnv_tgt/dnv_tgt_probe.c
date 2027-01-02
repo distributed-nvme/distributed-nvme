@@ -82,9 +82,9 @@
  *      the context off g_probes and frees it. It is called from two places
  *      only: the read's completion callback, and a path on which no read was
  *      submitted and no io-wait entry is queued (the params are refused, the
- *      open failed, the offset is refused, another read is in flight, an
- *      allocation failed, the submit answered an error other than a queued
- *      -ENOMEM).
+ *      call came after the shutdown, the open failed, the offset is refused,
+ *      another read is in flight, an allocation failed, the submit answered
+ *      an error other than a queued -ENOMEM).
  *  P3. The timer callback never frees. It unregisters the timer, answers
  *      -ETIMEDOUT when the request is unanswered, and returns. The context
  *      stays on g_probes, owned by the read, which is neither aborted nor

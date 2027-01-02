@@ -107,8 +107,9 @@ const (
 	// with the tag dnvtest, so that the agent of each binary accepts the
 	// fake it runs over (agent.TakesTestBuild).
 	BuildDefault Build = iota
-	// BuildTest is the test build: the product's methods, the error, delay
-	// and passthru bdevs and the dnvtest RPCs.
+	// BuildTest is the test build: the product's methods and the error,
+	// delay and passthru bdevs; the fake registers no dnvtest RPC
+	// (fixDnvtest, integtest/tgtconform/conform_test.go).
 	BuildTest
 	// BuildProduct is the product build: a test build's method is answered
 	// CodeMethodNotFound.

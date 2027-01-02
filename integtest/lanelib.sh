@@ -41,8 +41,9 @@
 #                         product), --json the ROLE's config (dn, cn or host),
 #                         its own -r socket LANE_DIR/NAME.sock, the core mask
 #                         MASK (disjoint from every other dnv_tgt's), -s MEM
-#                         MiB, --no-pci unless ARG gives PCI addresses; it
-#                         returns once framework_wait_init answers on the socket
+#                         MiB, --no-pci unless an ARG is given (PCI
+#                         addresses), then ARG; it returns once
+#                         framework_wait_init answers on the socket
 #   lane_tgt_register NAME BIN DIR STEM
 #                         a dnv_tgt another script started (lanesuite.sh), its
 #                         files DIR/STEM.pid, .rc, .log and .sock, for
@@ -695,7 +696,8 @@ EOF
 )
 
 # lane_tgt_start NAME BUILD ROLE MASK MEM [ARG...]: a dnv_tgt of BUILD (test
-# or product) with ROLE's (dn or cn) start-up config, at LANE_DIR/NAME.sock.
+# or product) with ROLE's (dn, cn or host) start-up config, at
+# LANE_DIR/NAME.sock.
 lane_tgt_start() {
 	local name=$1 build=$2 role=$3 mask=$4 mem=$5 bin
 	shift 5

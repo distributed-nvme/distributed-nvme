@@ -14,13 +14,15 @@ import (
 // three cntlr mutators and the two Inspect RPCs.
 //
 // A Cntlr is the SP's presence on one controller node: the record that makes
-// a cn agent build the stack of architecture.md, Primary cntlr, for the pool
-// and export its namespaces. The
-// three mutators therefore all maintain the same three things together — the
-// SpConf's `cntlr_id_list`, the CN's budget and pointer list, and the
-// `nvme_tr_conf_list` of every CdcEntry of the SP — because a discovery entry
-// that advertises a controller the SP no longer has (or hides one it does)
-// sends hosts at a node that will refuse them.
+// a cn agent build the pool's stack there — the primary's of architecture.md,
+// Primary cntlr, or a standby's subsystems, namespaces and gates
+// (architecture.md, Standby cntlr) — and export its namespaces. CreateCntlr
+// and DeleteCntlr therefore maintain three things together — the SpConf's
+// `cntlr_id_list`, the CN's budget and pointer list, and the
+// `nvme_tr_conf_list` of every CdcEntry of the SP, which UpdateCntlrEnabled
+// sets too — because a discovery entry that advertises a controller the SP
+// no longer has (or hides one it does) sends hosts at a node that will
+// refuse them.
 //
 // The two Inspect RPCs are the opposite shape: they write nothing, resolve
 // everything the agent request needs in one Snapshot and make the single
@@ -38,16 +40,16 @@ const (
 )
 
 // resolveCntlr reads one Cntlr of the SP and returns its key alongside it,
-// because every caller that finds the record also rewrites or deletes that
+// because a mutator that finds the record also rewrites or deletes that
 // exact key.
 //
-// The id list is the existence check (architecture.md, Cntlrs: "NOT_FOUND id
-// not in list") and the key is only then read: the list is what bounds the SP
-// and what Create/DeleteCntlr maintain, so an id that is not in it names
-// nothing even if a stale key were still lying around. The reverse — a listed
-// id whose key is gone — is a lost invariant key and therefore an ABORTED
-// (architecture.md, UNEXPECTED_ERROR → `ABORTED`), not a user-visible
-// NOT_FOUND.
+// The id list is the existence check (architecture.md, Cntlrs: "NOT_FOUND
+// when the id is not in the list") and the key is only then read: the list
+// is what bounds the SP and what Create/DeleteCntlr maintain, so an id that
+// is not in it names nothing even if a stale key were still lying around.
+// The reverse — a listed id whose key is gone — is a lost invariant key and
+// therefore an ABORTED (architecture.md, UNEXPECTED_ERROR → `ABORTED`), not
+// a user-visible NOT_FOUND.
 func resolveCntlr(
 	stm etcdutil.STM,
 	sc *spScope,
@@ -120,8 +122,8 @@ type cntlrPlan struct {
 // token, and a pool whose deletion has begun would answer RESOURCE_EXHAUSTED
 // rather than "is being deleted". The cntlr count ceiling follows them here
 // for the same reason (GW9): a pool at it would otherwise hear that no CN is
-// free. The deciding STM checks all three again (AG4); this read only fixes
-// which refusal such a caller is given.
+// free. The deciding STM checks all three again (GW6, GW9); this read only
+// fixes which refusal such a caller is given.
 //
 // The snapshot serves every read at one store revision, so a slice or cntlr
 // its SpConf lists and the store lacks is a lost invariant key, never a torn
@@ -238,13 +240,13 @@ func planCreateCntlr(
 // The CN exclusion and the tier-1 locations the scan was given come from the
 // pool's cntlrs as the plan read them, and a cntlr committed after that read
 // would make both stale. A TOKEN-CARRYING caller never gets that far: whatever
-// committed that cntlr — another CreateCntlr, the worker's AR7 replacement —
-// bumped SpRev, which fails the token at the STM's openSp (GW6). GW6 is
-// presence-based, so a token-LESS CreateCntlr is not serialized by it; the STM
-// therefore compares the cntlrs it reads with the plan and re-plans on one the
-// plan did not see (below), which keeps architecture.md, Finding CN
-// candidates, and the tier 1 of architecture.md, Per-operation allocation,
-// whole for every caller.
+// committed that cntlr — another CreateCntlr, the worker's cntlr replacement
+// (dnv-worker.md AR7) — bumped SpRev, which fails the token at the STM's
+// openSp (GW6). GW6 is presence-based, so a token-LESS CreateCntlr is not
+// serialized by it; the STM therefore compares the cntlrs it reads with the
+// plan and re-plans on one the plan did not see (below), which keeps
+// architecture.md, Finding CN candidates, and the tier 1 of architecture.md,
+// Per-operation allocation, whole for every caller.
 func (s *Server) CreateCntlr(
 	ctx context.Context,
 	req *pb.CreateCntlrRequest,
@@ -325,19 +327,20 @@ func (s *Server) CreateCntlr(
 			// plan read them: their CNs for architecture.md, Finding CN
 			// candidates, and their locations for the tier 1 of
 			// architecture.md, Per-operation allocation. A cntlr committed
-			// since — by another CreateCntlr, or the worker's AR7 replacement
-			// — is missing from that plan, so the pick may sit in its failure
-			// domain behind a capacity key verifyPick still finds, or on its
-			// very CN, when the scan ran after that cntlr's charge. Only the
-			// cntlrs this transaction reads can tell, so a cntlr on a CN the
-			// plan did not hold makes the round a changed candidate (GW9) and
-			// the next round plans from the pool as it now stands. Only a gain
-			// is checked: a cntlr that has left since the plan frees room the
-			// round did not count on, which GW9 never re-scans for. Only a
-			// token-less request gets here with a gained cntlr: the gain's
-			// SpRev bump fails a sent token at openSp above. The check runs
-			// after the slot checks, so a request that can never commit is
-			// refused rather than re-planned.
+			// since — by another CreateCntlr, or the worker's cntlr
+			// replacement (dnv-worker.md AR7) — is missing from that plan, so
+			// the pick may sit in its failure domain behind a capacity key
+			// verifyPick still finds, or on its very CN, when the scan ran
+			// after that cntlr's charge. Only the cntlrs this transaction
+			// reads can tell, so a cntlr on a CN the plan did not hold makes
+			// the round a changed candidate (GW9) and the next round plans
+			// from the pool as it now stands. Only a gain is checked: a cntlr
+			// that has left since the plan frees room the round did not count
+			// on, which GW9 never re-scans for. Only a token-less request
+			// gets here with a gained cntlr: the gain's SpRev bump fails a
+			// sent token at openSp above. The check runs after the slot
+			// checks, so a request that can never commit is refused rather
+			// than re-planned.
 			for _, cntlr := range cntlrs {
 				if !containsName(plan.SpCnAddrs, cntlr.GetAddrPort()) {
 					return errCandidateChanged
@@ -403,15 +406,15 @@ func (s *Server) CreateCntlr(
 }
 
 // DeleteCntlr is the DeleteCntlr of architecture.md, Cntlrs: it removes one
-// cntlr record, after which the sides drop its export and the cn agent tears
-// its stack down.
+// cntlr record, after which the cn agent tears its stack down. No side's
+// request names the cntlr: a leg subsystem admits the pool's primary alone.
 //
 // It refuses a primary and refuses an enabled cntlr (`primary == true` or
-// `disabled == false` ⇒ FAILED_PRECONDITION): disabling is what triggers the
-// failover election of dnv-worker.md AR5 and takes the
-// controller's namespaces ANA-inaccessible, so requiring the disable first
-// means a failover has already happened by the
-// time the record disappears — hosts have moved before their paths do. It
+// `disabled == false` ⇒ FAILED_PRECONDITION): disabling is what takes the
+// cntlr out of the discovery records and has the worker move a primary's
+// role, by a planned handover or a failover (dnv-worker.md AR5), so
+// requiring the disable first means the role has moved by the time the
+// record disappears — hosts have moved before their paths do. It
 // refuses a cntlr whose release_phase is not NONE as well: that cntlr is the
 // old primary of a planned handover under way, whose record holds the phase
 // the worker resumes from, and its stack keeps the paths until the new
@@ -552,10 +555,12 @@ func planDeleteCntlr(
 // UpdateCntlrEnabled is the UpdateCntlrEnabled of architecture.md, Cntlrs: the
 // flag that takes a controller out of, or back into, service.
 //
-// Disabling removes the cntlr from primary eligibility and makes its
-// namespaces ANA-inaccessible, so its CN must stop being advertised in the
-// SP's CdcEntries at the same instant (architecture.md [D18]) — a host that
-// discovers a disabled controller finds only inaccessible paths there.
+// Disabling removes the cntlr from primary eligibility, so its CN stops
+// being advertised in the SP's CdcEntries at the same instant
+// (architecture.md [D18]): the entries list the enabled primary and the
+// standbys a failover may elect, and no other cntlr. The cn agent reads no
+// disabled flag: a disabled primary serves until the worker has moved its
+// role (dnv-worker.md AR5).
 // Enabling puts the address back when the listing rule lists the cntlr: at
 // once for the primary or a standby with a zero err_epoch, and at its next
 // clean round for any other. Disabling the last enabled cntlr is allowed: the
@@ -563,13 +568,13 @@ func planDeleteCntlr(
 // call to make, and dnvctl does not warn about it (dnvctl.md CT8).
 //
 // Enabling a cntlr that is still the primary also marks it settling
-// (dnv-worker.md HL2): its cn agent converged the standby shape while it was
-// disabled and now builds the primary stack from it, the work
-// a promotion does, so AR5 must not judge that build by primary_unhealthy
-// alone. It writes the primary's primary_epoch with the call's clock too, as
-// a promotion does: the bound of a term not served (dnv-worker.md HL10)
-// counts from it, and an older epoch would judge the new build at once. For
-// the same reason it clears an err_epoch dated at the primary_epoch it
+// (dnv-worker.md HL2), as a promotion does, so that the failover judges it
+// by cntlr_unhealthy where that is the longer bound (dnv-worker.md AR5)
+// until the worker has seen it clean in the role, its stack built and its
+// term served. It writes the primary's primary_epoch with the call's clock
+// too, as a promotion does: the bound of a term not served (dnv-worker.md
+// HL10) counts from it, and an older epoch would judge the primary at once.
+// For the same reason it clears an err_epoch dated at the primary_epoch it
 // replaces, the verdict of the old one's term not served (restartBound).
 //
 // A request that asks for the state already stored writes NOTHING and bumps
@@ -606,8 +611,9 @@ func (s *Server) UpdateCntlrEnabled(
 		}
 		cntlr.Disabled = want
 		if req.GetEnabled() && cntlr.GetPrimary() {
-			// A re-enabled primary settles again (HL2), as a promoted one,
-			// and its bound of a term not served starts again (HL10).
+			// A re-enabled primary settles again, as a promoted one, and its
+			// bound of a term not served starts again (dnv-worker.md HL2,
+			// HL10).
 			cntlr.Settling = true
 			restartBound(cntlr, now)
 		}

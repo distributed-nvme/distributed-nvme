@@ -111,10 +111,10 @@ type OsClient interface {
 	// WriteFileDirect writes data straight into the existing file at path
 	// with a plain open/truncate/write/close — no temp file, no rename, no
 	// create: a missing file is an error wrapping fs.ErrNotExist. It exists
-	// for kernel virtual filesystems (sysfs, configfs, debugfs), where
-	// the atomic-replace protocol of WriteFile is impossible: none of them
-	// lets a file be created, so a temp file + rename can never succeed
-	// there. Use WriteFile for every regular-file write; use
+	// for sysfs attributes, such as the ctrl_loss_tmo the CSI node plugin
+	// writes, where the atomic-replace protocol of WriteFile is impossible:
+	// sysfs lets no file be created, so a temp file + rename can never
+	// succeed there. Use WriteFile for every regular-file write; use
 	// WriteFileDirect only for virtual-filesystem attribute writes
 	// (osclient.md, ReadFile / WriteFile / WriteFileDirect).
 	WriteFileDirect(ctx context.Context, path string, data string) (err error)
@@ -180,8 +180,7 @@ var ErrDialTimeout = errors.New("timed out")
 
 // UnmarshalProto decodes raw into target as ReadProto does, an error of the
 // decode wrapping ErrProtoDecode. Every ReadProto of LimitedOsClient
-// decodes through it, and so do the agents' fake nodes and the store's
-// test fake.
+// decodes through it, and so does the agent store's test fake.
 func UnmarshalProto(raw []byte, target proto.Message) error {
 	if err := proto.Unmarshal(raw, target); err != nil {
 		return fmt.Errorf("%w: %w", ErrProtoDecode, err)
@@ -274,8 +273,8 @@ func appendErr(attrs []any, err error) []any {
 // device-number read or a directory listing (log.md R9): ReadLevel, but a
 // path found absent is an answer, not a failure, so it is Debug too; a raw
 // block read takes ReadLevel alone. Callers decide by that answer (an absent
-// file reads as "no such object"), and a dn's background read finds a whole
-// disk's partition file absent on every round.
+// file reads as "no such object"), and every read of a whole disk's sizes or
+// write cache finds its partition file absent (Cmd.DiskSizes (agent/disk.go)).
 func pathReadLevel(err error) slog.Level {
 	if errors.Is(err, fs.ErrNotExist) {
 		return slog.LevelDebug
@@ -622,10 +621,10 @@ func (c *LimitedOsClient) WriteFileDirect(
 
 // writeExisting writes data into the file at path, which must exist: it opens
 // it write-only and truncated, never with O_CREATE (osclient.md, ReadFile /
-// WriteFile / WriteFileDirect). configfs and sysfs have no create operation,
-// so a create only ever worked on a path that left them for a real file
-// system, where it made a file; a missing attribute is ENOENT. The write's
-// error wins over the close's.
+// WriteFile / WriteFileDirect). sysfs has no create operation, so a create
+// only ever worked on a path that left it for a real file system, where it
+// made a file; a missing attribute is ENOENT. The write's error wins over the
+// close's.
 func writeExisting(path string, data []byte) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
 	if err != nil {
@@ -638,11 +637,10 @@ func writeExisting(path string, data []byte) error {
 	return err
 }
 
-// ReadBlockDirect is the O_DIRECT twin of ReadBlock for bytes another
-// writer puts on the device with its own IO, past any page cache: the start
-// of a volume the CSI node plugin judges before it formats it, which a
-// buffered read could answer from an old copy (osclient.md,
-// ReadBlockDirect).
+// ReadBlockDirect reads with O_DIRECT the bytes another writer puts on the
+// device with its own IO, past any page cache: the start of a volume the
+// CSI node plugin judges before it formats it, which a buffered read could
+// answer from an old copy (osclient.md, ReadBlockDirect).
 // It runs the same body as ReadBlockDirectAt, but as an OsClient
 // operation: under one semaphore slot and with its "os read block direct"
 // record.
@@ -828,8 +826,8 @@ var rawOpen = syscall.Open
 // lands in a 4096-aligned scratch buffer and is copied out. A short read is an
 // error, never a silently truncated buffer.
 //
-// Like WriteBlockAt it takes no context, does no logging and holds no OsClient
-// semaphore slot; the caller logs. It may block for as long as the device
+// It takes no context, does no logging and holds no OsClient semaphore
+// slot; the caller logs. It may block for as long as the device
 // queues IO — without limit while no path of a multipath device can serve and
 // one stays live (osclient.md, Exported raw helpers); no production code
 // outside this package calls it.

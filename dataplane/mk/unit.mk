@@ -67,7 +67,7 @@ UT_CFLAGS := $(DNV_CFLAGS) -DSPDK_UNIT_TEST=1 -I$(MODULE_DIR) -I$(MODULE_DIR)/in
 
 UT_DEFAULT_PKGS := spdk_ut spdk_ut_mock spdk_thread spdk_util spdk_log
 
-# SPDK's own mock list (spdk/mk/spdk.mock.unittest.mk): libspdk_ut_mock
+# SPDK's own mock list (spdk-26.09/mk/spdk.mock.unittest.mk): libspdk_ut_mock
 # defines __wrap_<sym> for each, so MOCK_SET(calloc, NULL) works.
 UT_MOCK_SYMBOLS := calloc pthread_mutexattr_init pthread_mutex_init recvmsg sendmsg writev
 

@@ -1129,7 +1129,7 @@ func TestFollowerFollowsTheCdc(t *testing.T) {
 		t.Errorf("discovery connections %v, want both configured cdcs", got)
 	}
 
-	// A failover replaced cn0 by cn2.
+	// A cntlr replacement: cn2 listed instead of cn0.
 	both(logEntry{subNqn: nqn, ep: mustEndpoint(fakeCn1)},
 		logEntry{subNqn: nqn, ep: mustEndpoint(fakeCn2)})
 	if err := syncDrained(ctx, n); err != nil {

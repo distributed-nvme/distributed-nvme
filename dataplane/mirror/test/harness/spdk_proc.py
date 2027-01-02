@@ -23,7 +23,7 @@ Every process gets:
                            pci_allowed gets -A <bdf> for each device it may take instead
                            (the perf kit's userspace NVMe drive: perf/README.md)
 
-cleanup_stale() kills the leftovers of this repository's dnv_tgt (the default, the
+cleanup_stale() kills the leftovers of this folder's dnv_tgt (the default, the
 one set_binary() chose, the mutants) and of the programs set_extra_binaries() names
 (the perf kit's stock spdk_tgt).
 """
@@ -102,7 +102,7 @@ def set_extra_binaries(paths):
 
 
 def _is_our_binary(path):
-    """dnv_tgt of this repository: the default build, the one set_binary chose, or a mutant;
+    """dnv_tgt of this folder: the default build, the one set_binary chose, or a mutant;
     or a program set_extra_binaries() named."""
     return (path in (BIN, DEFAULT_BIN) or path.startswith(os.path.join(MUTANTS_DIR, 'dnv_tgt_'))
             or path in EXTRA_BINS)

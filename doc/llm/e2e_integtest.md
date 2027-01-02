@@ -37,19 +37,22 @@ statements:
   host NQN of the term and confirmed, and a create that commits on a real
   etcd the `CreateStoragePool` transaction `EtcdMaxTxnOps` is sized by, at
   two cntlrs rather than the widest shape's cntlr ceiling.
-* **A host's commands stay within what a controller node takes.** The pool
-  names no stripe and stores the cluster's narrowed to its slice count, its
-  stripe times its slice count within `MaxNvmeTcpCmdBytes` (`architecture.md`,
-  Common validation, the stripe's product), and the optimal IO size and the
-  largest request host0's block layer takes for the pool's namespace, its
-  head device and every path device, and for a clone's namespace while the
-  clone copies and after it (`architecture.md`, Clones), are within that
-  bound, at every slice count the run builds; the namespace's logical blocks
-  are 4096 bytes.
+* **A pool's stripe row and a host's IO sizes stay within one bound.** The
+  pool names no stripe and stores the cluster's narrowed to its slice count,
+  its stripe times its slice count within `MaxNvmeTcpCmdBytes`
+  (`architecture.md`, Common validation, the stripe's product), and the two
+  IO sizes host0's block layer holds for the pool's namespace, its optimal
+  IO size and its largest request, read on the head device and on every path
+  device, and for a clone's namespace while the clone copies and after it
+  (`architecture.md`, Clones), are within that bound, at every slice count
+  the run builds; the namespace's logical blocks are 4096 bytes.
 * **The operator surface works against a real control plane.** Every
   `Gateway` RPC but the cluster and node deletions and listings, the listing
-  of workers and the capacity read of the layer above, `GetClusterCapacity`,
-  is issued by the shipped `dnvctl` against a real gateway, etcd and agents,
+  of workers, the capacity read of the layer above, `GetClusterCapacity`,
+  the take-back of a grow, `WithdrawGrow`, the re-point of a clone,
+  `UpdateCloneTrConf`, and the change of a transfer's hosts,
+  `UpdateTransferHosts`, is issued by the shipped `dnvctl` against a real
+  gateway, etcd and agents,
   and no echoed id is the whole of an assertion: a mutation is read back from
   its record and, where the data plane is the point, from the typed rows of
   the node's agent, from the RPC listing of the node's `dnv_tgt` and from the
@@ -169,7 +172,8 @@ statements:
 * **The product builds serve a pool.** The smoke case's nodes run the product
   `dnv_tgt`, which carries no test RPC and no fault bdev, and the product
   `dnv-agent`, which carries no test hook; every other case's nodes run the
-  test builds, whose fault hooks and test RPCs the cases use.
+  test builds, for setup's raw read of the sides: no case uses a test hook
+  of an agent or a fault bdev on a node.
 * **Every case but upgrade ends with its pool sound and the lane as it was
   found.** Before its teardown every such case's pool reads sound by the
   status read and by its primary's typed rows, every store and every mirror;
@@ -251,7 +255,9 @@ case and stage that make each are in The cases.
 * One NQN and one namespace identity from every cntlr make one multipath
   device; the namespace is optimized through the primary and inaccessible
   through the standby (setup).
-* A host never sends a command larger than the target takes (setup; copy).
+* The IO sizes a host's block layer holds for a namespace, its optimal IO
+  size and its largest request, are within `MaxNvmeTcpCmdBytes` (setup;
+  copy).
 * Each cntlr's subsystem takes controller ids in its slot's range, and a
   third cntlr's subsystem in its own (ops).
 * A pool's growth appends one data group per crossing of the store's mark:
@@ -346,11 +352,14 @@ case and stage that make each are in The cases.
 
 **What it does not prove.** The RPCs it never issues, the deletions of
 clusters, disk nodes and controller nodes, the listings of disk nodes,
-controller nodes and workers, and the capacity read `GetClusterCapacity`
-(`architecture.md`, Clusters), and those a default run never issues, the
+controller nodes and workers, the capacity read `GetClusterCapacity`
+(`architecture.md`, Clusters), the take-back of a grow `WithdrawGrow`, the
+re-point of a clone `UpdateCloneTrConf` and the change of a transfer's
+hosts `UpdateTransferHosts`, and those a default run never issues, the
 listing of clusters, the id step and the restore check
 `CheckControllerNodeRestore` (`architecture.md`, Controller nodes), which
-only the opt-in upgrade case does: the gateway suite issues each of them,
+only the opt-in upgrade case does: the gateway suite issues each of them
+but `WithdrawGrow`, which the gateway package's Go tests issue,
 the dnvctl suite each against its fake gateway, and the csi suite reaches the
 capacity read through dnv-csi and through `dnvctl`; this run discards the
 whole cluster between cases. Error paths, beyond the few refusals the cases
@@ -411,10 +420,11 @@ the steps that read a converge's calls see its reads too (`log.md` R6, R9).
 
 The smoke case's nodes run the product `dnv_tgt` and the product
 `dnv-agent`, which the release ships; every other case's run the test
-builds, whose test hooks and test RPCs the cases need: a disk node agent's
-wrapper of a side or a disk under an error or a delay bdev, the test RPCs a
-case drives such a fault with, host1's loads and raw reads, and the planted
-pattern's read of setup (`dataplane.md`, The two builds). The suite computes
+builds, whose raw read of a side the planted pattern's read of setup needs,
+and no case uses a test hook of an agent or a fault bdev on a node; host1
+is the test build in every case, for its loads, its verifies and raw reads
+and the delay bdevs that pace its loads (`dataplane.md`, The two builds).
+The suite computes
 the NQNs and the names of the SPDK objects the agents mint, mirroring
 `common/name_fmt.go` (`dataplane.md` DP21), and never mints one; it renders
 ids from dnvctl's decimal strings, never through shell arithmetic, as a
@@ -543,8 +553,10 @@ backups with it and restores one with etcd's restore tool, shipped for that
 case alone: the backup and the restore are the operator's acts that case
 tests (`architecture.md`, etcd backup and restore), not a write the suite
 makes in place of `dnvctl`. A node's `dnv_tgt` is read through its RPC
-listings and, for a fault, driven through the test build's RPCs; no case
-makes or removes an object of the pool through them.
+listings and, for a fault, driven through its own RPCs, a leg failed in the
+primary's mirror (`dnv_mirror_fail_leg`) and a dead disk node's listeners
+removed (`nvmf_subsystem_remove_listener`); no case makes or removes an
+object of the pool through them.
 
 E2E3. **The dn agents per disk-node machine default to the placement bound**
 (Topology and parameters, The placement bound), in a run that holds the react
@@ -621,13 +633,15 @@ E2E7. **No direct-IO flags to dd.** The lane's dd mishandles direct IO, so
 every dd write on host0 is buffered and synced and every dd read that must
 reach the media follows a cache drop. host0's IO that may block runs
 detached, as its IO may wait on a path and `timeout` cannot bound a task in
-uninterruptible sleep: the read-only level's read, the write loop, the
+uninterruptible sleep: the write loop, the
 stamped writer, the writer to new blocks and the many-pools case's writers
 and path sampler, each a process of host0's role that reports through files
 and stops on its stop file or by itself after a bound. Every other read,
 cache drop and device write of host0 runs under a watchdog on the suite's
 machine (`ssh_host_watched`), which abandons IO blocking where nothing said
-it would, so the run dies with diagnostics, never hangs. host1's IO is a call
+it would, so the run dies with diagnostics, never hangs; the ops case's
+write probe alone runs bare, where the namespace's gate fails a write at
+once or serves it. host1's IO is a call
 of its `dnv_tgt`, which answers or ends by its own timeout.
 
 E2E8. **Every process through its role's launcher, signals by pid file.**
@@ -745,12 +759,13 @@ call that changes the node, after a mark of the agent's log (`dataplane.md`,
 Records).
 
 **Setup** proves each layer before the next rests on it: the gateway serving;
+the node check of every node (Preflight);
 the cluster storing its conf (`gateway.md` GW11); every node registered,
 through the `ABORTED` a not-yet-serving agent causes, with its typed rows
 OK, a disk node's disk, listener, local store and store, its store's
 cluster equal to the extent size, its data clusters the image file's extents
 but the first and every one free, and a controller node's listener and local
-store; the node check of every node (Preflight); the create read back field
+store; the create read back field
 by field — each leg on its own disk node, each group across machines, the
 cntlrs on distinct nodes with one primary, the slots (`architecture.md`,
 cntlid slots), and the stripe, the cluster's narrowed to the slice count, its
@@ -764,7 +779,7 @@ moving under the wait is followed and reported; a thin device with its
 volume; and a namespace over it, under a subsystem admitting both hosts,
 that host0 reaches through the cdc, the export gate and the connect verdict
 and sees optimized through the primary and inaccessible through the standby,
-with 4096-byte logical blocks, host0's block layer taking an optimal IO size
+with 4096-byte logical blocks, host0's block layer holding an optimal IO size
 and a largest request within `MaxNvmeTcpCmdBytes` for the namespace's head
 device and both path devices. Before any host writes to the pool, host0 reads
 the volume whole as zeros (`architecture.md` [D15]), and each side, read raw
@@ -804,8 +819,9 @@ build the shape fails after one build.
 ending do not exercise, with absolute counts and an unchanged digest: the
 pool's reads; a data grow (`architecture.md`, GrowSlice), the group on as
 many machines as it has legs, provisioned and created, its mirror made with
-no first fill and the slice's store grown, the agent's own calls showing the
-concat appended and the store grown, under host1's verified load; the cntlid
+no first fill and the slice's store grown, the primary's typed rows showing
+the mirror whole with no resync, the concat sound and the store's data
+clusters grown, under host1's verified load; the cntlid
 slots grown, each cntlr's subsystem in its slot's range of controller ids,
 read from its `dnv_tgt`'s `nvmf_get_subsystems`, and a third cntlr on the
 third controller node in the new slot, its shape a standby's, refused
@@ -858,7 +874,7 @@ gate and admitting host1 alone, which reads the origin's digest through it and
 is refused a write. A clone of that transfer into the same pool is served at
 once, hydrated over the origin's has-data clusters with the bitmaps appended,
 host1's write to it kept, then detached, latched and drained by the worker;
-host0's IO sizes for its namespace hold while it copies and after (Purpose).
+host0's IO sizes for its namespace hold after it (Purpose).
 The transfer's delete serves the origin again and leaves the clone readable
 with no source. A migration of a leg is the mirror's replace through the
 primary (`dnv_mirror_replace_leg`): the new leg fills under the fill rate, the
@@ -902,7 +918,8 @@ its hydrate pause, across a planned handover of its primary in its middle and
 then of its source pool's primary, the clone given both of the source's cntlr
 addresses, the source sized to whole clusters for each slice of the case's
 pool (32 MiB at 32 slices) and the destination of the source's size, as
-CreateClone's precondition asks, which the stage asserts: the copy goes on
+CreateClone's precondition asks, which the stage asserts: host0's IO sizes
+for the clone's namespace hold while it copies, and the copy goes on
 from at least the count read before and ends with a destination equal to
 the whole source (Purpose). Last, three more clones of that source into
 volumes of the case's pool. A clone into a volume host1 wrote is refused
@@ -1243,7 +1260,7 @@ host1 no controller or bdev; host0 holds no controller of the suite's host
 NQNs; no process of the suite runs but the nodes', host1's and the control
 plane's; and the space guard holds — each image file's allocation, the run's
 allocation within the case's run cap (E2E5), and the lane's free space at
-preflight's floor.
+the suite's floor, which preflight holds an extent a disk node higher.
 
 **The lane-limited stages.** What one lane machine cannot run as a
 deployment would, and the form each takes instead:

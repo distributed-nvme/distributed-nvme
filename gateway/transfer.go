@@ -14,10 +14,12 @@ import (
 // This file is architecture.md, Transfers / gateway.md, Transfers: the source
 // half of the cross-SP live migration (architecture.md, Transfer + clone =
 // cross-SP live migration). A Transfer is a pure etcd record — it names
-// an existing namespace of this SP and the hosts allowed to reach it through
-// the xfer subsystem — so all four RPCs are the standard mutator/reader shape
-// with no agent call anywhere (AG1: the cntlrs learn about the record from the
-// SpRev bump and build the stack themselves).
+// an existing namespace of this SP and the hosts allowed to reach its volume
+// through the transfer subsystem — so the four RPCs make no agent call
+// anywhere (AG1: the cntlrs learn about the record from the SpRev bump and
+// build the transfer themselves). Three are the standard mutator/reader
+// shape; DeleteTransfer plans first, behind a range of the cluster's clone
+// records (GW9, GW21).
 
 // The op names the bump helper cites in its error messages; they are the RPC
 // names so a log line names something greppable (gateway.md, Log records).
@@ -28,8 +30,8 @@ const (
 )
 
 // resolveTransfer reads one Transfer of the SP and returns its key alongside
-// it, because every caller that finds the record also rewrites or deletes that
-// exact key (GW5: an id-addressed or named object that is absent is
+// it, because a mutator that finds the record also rewrites or deletes that
+// exact key (GW7: an id-addressed or named object that is absent is
 // NOT_FOUND).
 //
 // The record is looked up by key rather than through SpConf.xfer_name_list:
@@ -51,16 +53,17 @@ func resolveTransfer(
 // nsTransferRef is the guard of DeleteNamespace, UpdateNamespaceDev and
 // CreateNamespace (architecture.md, Transfers): the name of the first transfer
 // of the SP whose origin is the namespace place (nqn, nsIdx). Every cntlr
-// builds its xfer stack from the origin while its transfer lives, the
-// primary's mapping the origin's thin device where it serves the transfer, so
-// deleting the origin would leave every cntlr reporting the transfer in error
-// and the destination reading errors, repointing it would move a live copy to
-// another thin device mid-copy, and a new namespace at a place a transfer
-// still names would become that transfer's origin unasked. The walk is
-// xfer_name_list, bounded by MaxXferCntPerSp; a listed transfer whose key is
-// gone is ABORTED, as tdCloneRef reads a missing clone. The caller's STM has
-// read the pool's transfer list too, and a transfer created or deleted
-// meanwhile rewrites that list, so the commit fails and the STM runs again.
+// builds its transfer from the origin while the transfer lives, the
+// primary's transfer gate taking the volume of the origin's thin device as
+// its base, so deleting the origin would leave every cntlr reporting the
+// transfer in error and the destination reading errors, repointing it would
+// move a live copy to another thin device mid-copy, and a new namespace at a
+// place a transfer still names would become that transfer's origin unasked.
+// The walk is xfer_name_list, bounded by MaxXferCntPerSp; a listed transfer
+// whose key is gone is ABORTED, as tdCloneRef reads a missing clone. The
+// caller's STM has read the pool's transfer list too, and a transfer created
+// or deleted meanwhile rewrites that list, so the commit fails and the STM
+// runs again.
 func nsTransferRef(
 	stm etcdutil.STM,
 	sc *spScope,
@@ -156,9 +159,11 @@ func errNsInTransfer(nqn string, nsIdx uint32, xferName string) error {
 }
 
 // CreateTransfer is the CreateTransfer of architecture.md, Transfers: it
-// retires an existing namespace of this SP behind an xfer subsystem so a
-// destination SP's clone can read the bytes over NVMe-oF (architecture.md,
-// Transfer + clone = cross-SP live migration).
+// exports the volume of an existing namespace of this SP through a transfer
+// subsystem, whose gate fails writes, so a destination SP's clone can read
+// the bytes over NVMe-oF (architecture.md, Transfer + clone = cross-SP live
+// migration). The origin namespace stays, parked only while the transfer
+// carries auto_suspend.
 //
 // The origin is resolved — the Subsystem by ori_nqn and the Namespace by
 // ori_ns_idx inside it — inside the STM and NOT_FOUND when either is absent:
@@ -170,10 +175,11 @@ func errNsInTransfer(nqn string, nsIdx uint32, xferName string) error {
 // worker adds the clone-source host NQNs of every cntlr of a destination pool
 // in this cluster itself), which is why it is validated with the host-NQN
 // rules of architecture.md, Common validation, and stored verbatim; nothing
-// here touches a CdcEntry, because the xfer subsystem
-// is reached by the destination through the transport addresses its operator
-// already knows and is never advertised as a dnv discovery subsystem
-// (gateway.md, Transfers).
+// here touches a CdcEntry, because the transfer subsystem is reached by the
+// destination through the paths of its clone — this pool's cntlrs, which the
+// worker derives, for a destination of this cluster, the clone's own
+// src_tr_conf_list for any other — and is never advertised as a dnv
+// discovery subsystem (gateway.md, Transfers).
 func (s *Server) CreateTransfer(
 	ctx context.Context,
 	req *pb.CreateTransferRequest,
@@ -290,15 +296,17 @@ func (s *Server) CreateTransfer(
 //
 // force == false FINALIZES a completed copy: it additionally sets
 // suspended = true on the origin namespace in the same STM, so the source
-// stays retired once the Transfer record — the only other thing keeping the
-// origin's namespace parked and ANA inaccessible — is gone. Doing it
-// in this transaction and not in a follow-up UpdateNamespaceSuspended is what
-// closes the window in which the next syncup would unpark the source while the
-// destination is already serving the same nguid.
+// stays parked once the Transfer record — with auto_suspend, the only other
+// thing keeping the origin's namespace parked and ANA inaccessible — is
+// gone. Doing it in this transaction and not in a follow-up
+// UpdateNamespaceSuspended is what closes the window in which the next syncup
+// would unpark the source while the destination is already serving the same
+// nguid.
 //
 // force == true ABORTS: the origin is left untouched with suspended still
-// false, so the next syncup gives its gate its volume back and moves the
-// namespace back to the optimized state (the abort path of architecture.md,
+// false, so the next syncup ends its park: its gate, which kept its base
+// through the park, leaves the mode that fails every IO, and the namespace's
+// ANA state returns to optimized (the abort path of architecture.md,
 // Transfer + clone = cross-SP live migration).
 //
 // Either way the call is refused while a clone record of this cluster names
@@ -366,7 +374,7 @@ func (s *Server) DeleteTransfer(
 				if stm.Get(ssKey, subsystem) {
 					ns := findNs(subsystem, xfer.GetOriNsIdx())
 					// Rewritten only when the flag actually moves: an
-					// origin that is already retired needs no write, so
+					// origin that is already suspended needs no write, so
 					// finalizing a transfer twice leaves the subsystem key
 					// byte-identical. (It does NOT keep the key out of the
 					// conflict window — stm.Get above has already put it in
@@ -537,10 +545,10 @@ func (s *Server) GetTransfer(
 // operator calls after a destination in another cluster changed its hosts.
 //
 // No CdcEntry is touched — unlike UpdateSubsystemHosts (architecture.md,
-// Subsystems, namespaces), which maintains one — because the xfer subsystem is
-// not a discovery-advertised dnv subsystem (gateway.md, Transfers): it exists
-// only for the destination SP's clone, which is told where
-// to connect out of band.
+// Subsystems, namespaces), which maintains one — because the transfer
+// subsystem is not a discovery-advertised dnv subsystem (gateway.md,
+// Transfers): it exists only for the destination SP's clone, whose request
+// carries the paths to it.
 //
 // The list is rewritten and the SP bumped unconditionally: this RPC is not
 // among GW6's no-writes, and a caller that resends the same list still wants

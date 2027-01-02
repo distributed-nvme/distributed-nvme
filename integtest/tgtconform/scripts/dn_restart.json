@@ -1,6 +1,6 @@
 {
   "name": "dn_restart",
-  "doc": "A DN-role dnv_tgt ended and started again, as the DN agent finds it after a crash or an orderly stop of the process: a kill, then a SIGTERM with an exit status of 0, each with the store loaded and a side exported. After each, a new instance id, the role config's TCP transport, no bdev, store or subsystem but the discovery one; the store's load answers ENODEV until the disk's bdev is made again, then finds the store with its two thick sides and the free clusters it had; and the side's export is made again under the same NQN with the namespace on the side.",
+  "doc": "A DN-role dnv_tgt ended and started again, as the DN agent finds it after a crash or an orderly stop of the process: a kill, then a SIGTERM with an exit status of 0, each with the store loaded and a side exported. After each, a new instance id, the role config's TCP transport, no bdev, store or subsystem but the discovery one; the store's load answers ENODEV until the disk's bdev is made again, then finds the store with its two thick sides and the free clusters it had; and, after the kill, the side's export is made again under the same NQN with the namespace on the side.",
   "role": "dn",
   "setup": {"files": [{"name": "disk", "size_mib": 128}]},
   "steps": [

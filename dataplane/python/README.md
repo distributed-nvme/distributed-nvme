@@ -10,7 +10,7 @@ module ([`stripe/design/DESIGN.md`](../stripe/design/DESIGN.md) section 10), of 
 and `dnv_tgt_probe_bdev` ([`app/dnv_tgt/dnv_tgt_probe.c`](../app/dnv_tgt/dnv_tgt_probe.c)).
 Python 3, standard library only.
 
-Where it is: `python/dnv_rpc.py` in this repository; in a dnv test stage it
+Where it is: `python/dnv_rpc.py` in this folder (`dataplane/`); in a dnv test stage it
 is `<stage>/dnv/python/dnv_rpc.py` (the stage's own `<stage>/python/` is
 SPDK's). The mirror harness imports it from the `python/` folder of its dnv
 root in both layouts ([`mirror/test/harness/README.md`](../mirror/test/harness/README.md), "Paths").
@@ -45,7 +45,7 @@ Run it with `python3 -B` (or `PYTHONDONTWRITEBYTECODE=1`) if no
 
 ```python
 import sys
-sys.path.insert(0, '<root>/python')    # <root>: this repository folder, or <stage>/dnv in a stage
+sys.path.insert(0, '<root>/python')    # <root>: this folder (dataplane/), or <stage>/dnv in a stage
 from dnv_rpc import Client, RpcError, bitmap_from_regions, regions_from_bitmap
 
 c = Client('/var/tmp/spdk.sock', timeout=60.0)
@@ -54,7 +54,7 @@ st = c.dnv_mirror_create('m0', ['n0n1', 'n1n1'], region_size=1 << 20, term=1,
 try:
     c.dnv_mirror_start('m0', ['n0n1'], term=2, lease_group='pool1')
 except RpcError as e:
-    print(e.code, e.message)   # -11, "start refused: healthy legs missing: <uuid>"
+    print(e.code, e.message)   # -11, "nothing written: start refused: healthy legs missing: <uuid>"
 
 # Answer a data bitmap request (DESIGN 9.2), or narrow a resync with token 0.
 st = c.dnv_mirror_get('m0')[0]
@@ -180,11 +180,12 @@ if st['data_bitmap']['wanted']:
 # dnv_lane.py
 
 The runner of the lane tests of dnv's bdev modules besides the mirror (a
-module's `test/lane/test_<m>.py`) and of the lab. Like the mirror harness it
-runs only on a test VM, from a dnv stage (`<stage>/dnv/python/dnv_lane.py`),
-started by [`scripts/vm-run.sh`](../scripts/vm-run.sh) (suites `concat`,
-`gate`, `stripe`, `blk4k`, `lab`, `lab-<flow>`, `campaign`); its module docstring
-is the reference.
+module's `test/lane/test_<m>.py`), of the lab and of the performance kit
+(`perf/run_perf.py`). Like the mirror harness it runs only on a test VM, from
+a dnv stage (`<stage>/dnv/python/dnv_lane.py`), started by
+[`scripts/vm-run.sh`](../scripts/vm-run.sh) (suites `concat`, `gate`,
+`stripe`, `blk4k`, `lab`, `lab-<flow>`, `campaign`, `perf`); its module
+docstring is the reference.
 
 - It reuses the mirror harness's `common.py` and `spdk_proc.py` unchanged
   (the marker guard and `sudo`, the stage layout, the `dnv_tgt` processes,

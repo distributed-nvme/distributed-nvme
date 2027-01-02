@@ -314,8 +314,8 @@ func (c *Client) scan(
 }
 
 // Range scans a prefix in ascending key order (EU2). The returned rev is the
-// store revision the scan was served at (resp.Header.Revision), which a caller
-// then uses as the starting revision of a watch. Values stay encoded: pass
+// store revision the scan was served at (resp.Header.Revision), from which a
+// caller then starts a watch, at rev + 1. Values stay encoded: pass
 // each KV to Decode, which logs the value it decodes.
 func (c *Client) Range(
 	ctx context.Context,
@@ -450,8 +450,8 @@ type Event struct {
 
 // IsCompacted reports whether a WatchTyped error is the server's ErrCompacted
 // cancellation (EU3). The caller must then rescan with Range and restart the
-// watch at the revision the scan was served at (SW4, VW3) instead of resuming
-// at the revision it had. It exists so that callers need not import
+// watch after the revision the scan was served at (SW4, VW3) instead of
+// resuming at the revision it had. It exists so that callers need not import
 // go.etcd.io/etcd/api/v3/v3rpc/rpctypes themselves.
 func IsCompacted(err error) bool {
 	return errors.Is(err, rpctypes.ErrCompacted)
@@ -926,9 +926,8 @@ func (c *Client) RangeKeysAtRev(
 
 // RangeAtRev is Range pinned to one store revision (EU2): the keys under
 // prefix with their values, in ascending key order. It exists for
-// model.LoadSp (MD3), which reads an SP's thin devices, repairs and retired
-// legs by one prefix each at the revision its snapshot was read at, and an
-// STM cannot
+// model.LoadSp (MD3), which reads an SP's thin devices and repairs by one
+// prefix each at the revision its snapshot was read at, and an STM cannot
 // range. A compacted rev is an error, as for RangeKeysAtRev. Same "etcd
 // range" record as Range; each value is logged as its caller decodes it.
 func (c *Client) RangeAtRev(

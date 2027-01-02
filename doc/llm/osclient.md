@@ -17,9 +17,9 @@ of each operation requires. It leans on `log.md` for the helpers it reuses
 (`PbToLogValue`, `TruncForLog`, `LogStrDataLimit`, `ReadLevel`,
 `LogEnabled`), for its rules on log levels, records, typed attributes and
 ctx propagation, and for the names and attributes of the records (`log.md`,
-OS commands and file IO); on `architecture.md`, Common validation, for the
-command timeouts, and Common agent rules for the local-store write protocol
-this client makes automatic; and on `dnagent.md` for the agents' calls (OS
+OS commands and file IO); on `architecture.md`, Common agent rules, for the
+command timeouts and the local-store write protocol this client makes
+automatic; and on `dnagent.md` for the agents' calls (OS
 calls — `oswrap.go`, `disk.go`).
 
 ## Scope and placement
@@ -38,15 +38,18 @@ calls — `oswrap.go`, `disk.go`).
   (`dnagent.md` SH4 to SH7) — and for the host-name and kernel release reads
   (`dnagent.md` SH34, CM4); the dn role for its disk's size, a block
   device's by its device number and two sysfs reads, an image file's by
-  `stat` (`dnagent.md` DN26, DN28), and, in the test build, for the read of
-  its wrap file (`dnagent.md` DN49); the cn role for the `ss` commands that
+  `stat` (`dnagent.md` DN26, DN28), for a block device's volatile write
+  cache (`dnagent.md` DN51), and, in the test build, for the read of
+  its wrap file (`dnagent.md` DN49); the cn role for its dials of the disk
+  nodes' listeners (`cnagent.md` CN10) and for the `ss` commands that
   reset its node's connections to a clone's source (`cnagent.md` CN53); and the
   node check and the gather for their reads, the local store's modification
   times among them, their commands, the node check's bind test of a
   controller node's leg source address and the archive's write (`dnagent.md`
   CM5, CM6). And `dnv-csi`'s node plugin, for its nvme-cli, blkid,
-  filesystem maker and mount commands, its sysfs and mount table reads, its
-  read of a volume's device link, its direct read of a volume's start before
+  blockdev, filesystem maker and mount commands, its sysfs and mount table
+  reads, its read of a volume's device link, the empty file it makes as a
+  block volume's mount target, its direct read of a volume's start before
   a format (`csi.md`, The node plugin, CSI17), its exclusive open of a
   volume's device before it drops the volume's paths (`csi.md` CSI16) and
   its write of a path's ctrl_loss_tmo in sysfs (`csi.md` CSI14). **All** OS
@@ -181,7 +184,7 @@ the method set is exactly the following, each taking the caller's ctx:
   locale its words change, so a reading built on them goes wrong
   silently.
 * Timeout and kill semantics (implements the command timeouts of
-  `architecture.md`, Common validation): the **caller** owns the deadline —
+  `architecture.md`, Common agent rules): the **caller** owns the deadline —
   agents wrap the ctx with the `CmdSoftTimeout` deadline (`agent.CmdCtx`;
   `dnagent.md` SH15) before calling, and the CSI node plugin does the same
   for its connects and discovery reads, never for a disconnect (`csi.md`
@@ -239,7 +242,7 @@ the method set is exactly the following, each taking the caller's ctx:
 * Each checks the ctx error after acquiring the semaphore and returns it if
   non-nil. That is the call's last cancellation point: the IO itself is not
   cancelable. For plain file IO on local disks this best-effort cancellation
-  is sufficient; a sysfs or configfs access the kernel holds returns only
+  is sufficient; a sysfs access the kernel holds returns only
   when the kernel does, however far past the caller's deadline
   (`dnagent.md` SH13, SH15).
 * `ReadFile` reads the whole file (`os.ReadFile`) and returns it as a

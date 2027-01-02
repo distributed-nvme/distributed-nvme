@@ -559,8 +559,9 @@ func TestRefusedUnsent(t *testing.T) {
 	}
 }
 
-// TestTimeoutClasses: the default timeout, a store load's, and
-// nvmf_subsystem_remove_host's.
+// TestTimeoutClasses: the default timeout, a store load's,
+// nvmf_subsystem_remove_host's, dnv_tgt_probe_bdev's and a hydrate's, its
+// caller's (dataplane.md DP13).
 func TestTimeoutClasses(t *testing.T) {
 	if LoadTimeout(0) != 60*time.Second || LoadTimeout(5000) != 65*time.Second {
 		t.Errorf("LoadTimeout: %v, %v", LoadTimeout(0), LoadTimeout(5000))

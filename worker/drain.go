@@ -47,17 +47,17 @@ import (
 
 // The records of the drain, in the style of dnv-worker.md, Log records.
 // msgSpDrainDone is the one an operator waits for; msgSpDrainFailed carries
-// every SPD2 refusal and every STM failure. msgSpDrainStep is non-normative —
-// like msgReactionSuppressed and msgPoolStatusUnparsable it exists so that an
-// operator (and the worker suite, dnv-worker.md, Integration test plan) can
-// see the drain advancing batch by batch rather than only that it finished.
+// every SPD2 refusal and every STM failure. msgSpDrainStep is non-normative:
+// it exists so that an operator (and the worker suite, dnv-worker.md,
+// Integration test plan) can see the drain advancing batch by batch rather
+// than only that it finished.
 const (
 	msgSpDrainFailed = "sp drain failed"
 	msgSpDrainStep   = "sp drain step"
 	msgSpDrainDone   = "sp drained"
 )
 
-// The "phase" attribute of the three records: SPD8's D1, the SPD15
+// The "phase" attribute of the step and failure records: SPD8's D1, the SPD15
 // batches, the SPD16 batch, D2 and D3.
 const (
 	drainPhaseCntlrs     = "cntlrs"
@@ -91,10 +91,9 @@ const (
 // remains and the loser's STM fails its compares, because a step is an
 // idempotent "pop what is still there".
 //
-// The lowest slice id rather than the first listed one, for the reason AR5
-// states explicitly and AR7/AR8 borrow: two overlapping owners must choose the
-// same target, and `slice_id_list` order is not guaranteed to be sorted by
-// anything.
+// The lowest slice id rather than the first listed one (SPD8): two
+// overlapping owners must choose the same target, and `slice_id_list` order
+// is not guaranteed to be sorted by anything.
 func (w *spWorker) drainStep(
 	ctx context.Context,
 	state *model.SpState,
@@ -284,10 +283,9 @@ func (w *spWorker) armDrain() {
 // no reaction. Those keep the cntlr_interval pass (AR1), so a drain of many
 // steps evaluates the reactions on the pass's cadence and not once more per
 // step. A live SP takes no cluster-conf gate here, exactly as its pass runs
-// the clone drain ahead of that gate: the clone drain's batches read no
-// cluster conf, and its final step reads it itself and fails alone when it
-// is unusable (CLD7). A wake-up that finds nothing left to drain does
-// nothing.
+// the clone drain ahead of that gate: neither the clone drain's batches nor
+// its final step read a cluster conf (CLD7). A wake-up that finds nothing
+// left to drain does nothing.
 func (w *spWorker) drainTick(ctx context.Context) {
 	state, ok := w.loadPassState(ctx)
 	if !ok {

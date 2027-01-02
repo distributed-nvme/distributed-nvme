@@ -15,15 +15,15 @@ import (
 // I/O, no etcd, no clock. Every handler runs its validation FIRST, before any
 // read, so a malformed request is refused without touching the store.
 // Validation that depends on stored state — a cntlid slot already in use, an
-// ns_idx already taken, a size that must divide the SP's stripe — is not here;
-// it happens inside the RPC's STM. CreateStoragePool also runs checks that
-// depend on the cluster it reads: validateBdevConf and the stripe's product
-// (validateMergedBdevConf) on the bdev_conf it merges over the cluster's, and
-// validatePrimaryThreshold against the cluster's cntlr_interval — each once
-// over the conf its plain pre-read returned, before its scans, and once more
-// inside its STM. The geometry rules of architecture.md, Common validation,
-// must hold for what the SP stores, and only the merge shows what an omitted
-// member becomes.
+// ns_idx already taken, a size that must be a whole number of the SP's volume
+// unit (spVolumeUnit) — is not here; it happens inside the RPC's STM.
+// CreateStoragePool also runs checks that depend on the cluster it reads:
+// validateBdevConf and the stripe's product (validateMergedBdevConf) on the
+// bdev_conf it merges over the cluster's, and validatePrimaryThreshold
+// against the cluster's cntlr_interval — each once over the conf its plain
+// pre-read returned, before its scans, and once more inside its STM. The
+// geometry rules of architecture.md, Common validation, must hold for what
+// the SP stores, and only the merge shows what an omitted member becomes.
 //
 // The rule for bounded numerics is that of architecture.md, Common validation:
 // a proto3 zero means "unset" and asks for the default, so zero is always
@@ -167,9 +167,10 @@ func validateHostFacingNqn(field string, value string) error {
 // validateCloneSrcNqn is validateNqn plus the dnv namespace rule for a
 // clone's source, CreateClone's src_nqn (architecture.md, Common
 // validation): one in the dnv namespace is taken only when it decodes as a
-// transfer NQN (common.IsCloneSrcNqn). The cn agent attributes a clone
-// source's controller by the transfer NQN it reads, so any other source in
-// the dnv namespace would read as an object dnv minted for another use.
+// transfer NQN (common.IsCloneSrcNqn). Any other NQN of the dnv namespace
+// names no volume a clone could copy: a leg's subsystem exports one side of
+// a mirror, the other kinds are host NQNs, and one that does not decode
+// names nothing dnv makes.
 func validateCloneSrcNqn(field string, value string) error {
 	if err := validateNqn(field, value); err != nil {
 		return err
@@ -798,8 +799,10 @@ func validateBitmap(bitmap []byte) error {
 }
 
 // validateGrowExtCnt is GrowSlice's rule on ext_cnt (architecture.md,
-// GrowSlice): a grow adds one data group, whose extents the request states;
-// a slice's metadata region never grows, so no grow is of a metadata group.
+// GrowSlice): a zero is refused. A grow adds one data group, which the
+// request's ext_cnt only asks for: the group's size is computed
+// (model.GrowExtCnt). A slice's metadata region never grows, so no grow is
+// of a metadata group.
 func validateGrowExtCnt(extCnt uint64) error {
 	if extCnt == 0 {
 		return errInvalid("ext_cnt must not be zero")

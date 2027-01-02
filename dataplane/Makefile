@@ -2,10 +2,11 @@
 # Copyright (c) 2026 dnv authors
 #
 # dataplane: one build for the blobstore fork (blobstore/spdk), the
-# dnv_mirror bdev module (mirror/), the target program dnv_tgt (app/dnv_tgt)
-# in its test and product builds, and SPDK's own programs linked with the
-# fork, against an unmodified, built SPDK v26.09 (scripts/bootstrap.sh makes
-# it). Nothing is written into an SPDK tree; everything lands in BUILD_DIR.
+# dnv_mirror bdev module (mirror/) and dnv's other bdev modules
+# (DNV_NEW_MODULES), the target program dnv_tgt (app/dnv_tgt) in its test
+# and product builds, and SPDK's own programs linked with the fork, against
+# an unmodified, built SPDK v26.09 (scripts/bootstrap.sh makes it). Nothing
+# is written into an SPDK tree; everything lands in BUILD_DIR.
 # SPDK programs never run on the build host, only on a test VM (README.md).
 #
 #   make [all]         generated RPC header, the fork's libraries (forklib),

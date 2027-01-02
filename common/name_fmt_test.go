@@ -12,8 +12,9 @@ import (
 // The vectors of this file are the data plane lab's (its names module and
 // that module's unit tests): the lab checks the agents' objects by these
 // names, so the Go names, UUIDs and identities must be byte-identical to
-// the lab's for the same ids. testCluster is the lab's cluster id, main's
-// cluster id of the name "lab" at the creation epoch 1765000000.
+// the lab's for the same ids. testCluster is the lab's cluster id,
+// ClusterId (model/keys.go) of the name "lab" at the creation epoch
+// 1765000000.
 const (
 	testCluster = uint64(0x0fb4c69689018b77)
 	testMaxId   = ^uint64(0)
@@ -178,7 +179,7 @@ func TestDnvUuid(t *testing.T) {
 }
 
 // DnNsIdentity is the deterministic namespace identity of a leg's
-// subsystem, byte for byte the lab's and main's formula.
+// subsystem, byte for byte the lab's formula.
 func TestDnNsIdentity(t *testing.T) {
 	uuid, nguid := DnNsIdentity(testCluster, 1, 6)
 	checkName(t, "DnNsIdentity uuid", uuid, "53c7ac80-cd4e-001a-e419-5b8bb29da1fd")
@@ -231,7 +232,7 @@ func TestXferNsIdentity(t *testing.T) {
 	}
 }
 
-// NvmeHostId is the lab's and main's formula: the first 16 bytes of
+// NvmeHostId is the lab's formula: the first 16 bytes of
 // sha256("dnv-hostid:" + host NQN) in UUID shape.
 func TestNvmeHostId(t *testing.T) {
 	const nqn = "nqn.2024-01.io.example:host1"

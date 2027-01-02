@@ -636,7 +636,8 @@ func (r *cntlrReading) row(base rowBase, keys ...string) *pb.ResInfo {
 // A primary also reports, as far as the pool's level keeps each layer (a
 // row the level suppresses reads MISSING with RES_REASON_SP_LEVEL and
 // carries no typed field): a row per leg of every group and per new leg of
-// every repair and migration, OK once attached (cntlrReading.legState); a
+// every repair and migration, OK once attached and neither its hold nor the
+// lineage rule keeps it out (cntlrReading.legState); a
 // row and a typed reading per group's mirror, running while a member leg
 // is in it (cntlrReading.mirror); a concat and a store row per slice, up
 // while the slice's mirrors run, with the store's typed fields
@@ -1111,8 +1112,9 @@ func (a *Agent) noteForcedLocked(key string, grpId uint64, term uint64) {
 // member leg is in it, each member in its slot by its place in leg_list,
 // healthy, or out while the primary keeps it out (legState); each joining
 // leg follows the members, filling, while the primary adds it: it holds no
-// slot while it is not attached, while the primary refuses its add, or,
-// under the record's abort flag, unless the replace has made it healthy.
+// slot while the primary keeps it out (legState), while the primary refuses
+// its add, or, under the record's abort flag, unless the replace has made it
+// healthy.
 // Once a joining leg is healthy, the leg it replaces holds no slot, as the
 // replace ends. A level that suppresses the mirror leaves a MISSING row and
 // no reading; a mirror with no member in it a PENDING row and no reading.

@@ -45,31 +45,37 @@ type healthObs int
 
 const (
 	// healthNone is "neither set nor clear": the reply said nothing about the
-	// object's health. Two things produce it — a REJECTED agent_reply (HL1's
-	// last row and HL2's trailer), which triggers a re-sync instead (RW4), and
+	// object's health. Three things produce it — a REJECTED agent_reply
+	// (HL1's rejection-code row and HL2's trailer), which triggers a re-sync
+	// instead (RW4); a clean reply of a cntlr driven as a standby at a
+	// revision below the one its child drives (HL2, cntlrDriver.observe); and
 	// a leg's reading that is neither ERROR nor a HEALTHY slot, or absent
 	// (HL2's Leg row clears on an explicit HEALTHY slot and on nothing else,
 	// legObservation below). Among them a leg in no running mirror, which is
 	// what a just-promoted primary reports while its mirrors start: clearing
 	// on it would wipe a dead leg's err_epoch at every promotion.
 	//
-	// RES_STATUS_PROVISIONING and MISSING rows are deliberately NOT healthNone
-	// for a node, a side or a cntlr: they are simply not ERROR rows, so a
-	// reply carrying them is a clean round (HL1 row 3, "no ERROR row in the
-	// latest known info"). architecture.md, Live-state reporting, makes
-	// PROVISIONING healthy ([D15]), and all HL1 row 4 and HL2's trailer forbid
-	// is SETTING an err_epoch — which healthClean never does.
+	// RES_STATUS_PROVISIONING, PENDING and MISSING rows are deliberately NOT
+	// healthNone for a node, a side or a cntlr: they are simply not ERROR
+	// rows, so a reply carrying them is a clean round (HL1 row 3, "no ERROR
+	// row in the latest known info"). architecture.md, Live-state reporting,
+	// makes PROVISIONING healthy ([D15]), and all HL1's PROVISIONING, PENDING
+	// and MISSING row and HL2's trailer forbid is SETTING an err_epoch —
+	// which healthClean never does.
 	healthNone healthObs = iota
-	// healthUnreachable is a stream that cannot be opened, breaks, or misses
-	// its reply within the round timeout, or a reply in time that answers
-	// from an observation too old (HL7).
+	// healthUnreachable is a missed round: a stream that cannot be opened,
+	// breaks, or misses its reply within the round timeout, a reply in time
+	// that answers from an observation too old (HL7), a starting answer past
+	// the start hold or after a data-plane restart (HL8), or, for a side or
+	// a cntlr, answers of unknown object past their bound (RW5).
 	healthUnreachable
-	// healthErrorRow is a RES_STATUS_ERROR row in the object's latest known
-	// info.
+	// healthErrorRow is a RES_STATUS_ERROR row in the info the object is
+	// judged by (healthClean); the cntlr driver also gives it for HL9's
+	// refusal and HL10's term not served (cntlrDriver.observe).
 	healthErrorRow
 	// healthClean is a clean round: reply in time from an observation not
-	// too old (HL7), an accepted code, no ERROR row in the latest known info
-	// (HL5).
+	// too old (HL7), an accepted code, no ERROR row in the info it is judged
+	// by — a node's latest known info, a side's or a cntlr's own report (HL5).
 	healthClean
 )
 
@@ -562,9 +568,9 @@ func (m *healthMonitor) observeSince(
 			reason = reasonInitial
 		}
 	default:
-		// HL1/HL2 (healthNone): a rejected code, and a leg row that is
-		// neither ERROR nor OK or is absent (legObservation), neither set
-		// nor clear.
+		// HL1/HL2 (healthNone): a rejected code, a standby's clean reply at
+		// an older revision, and a leg reading that is neither ERROR nor a
+		// HEALTHY slot or is absent (legObservation), neither set nor clear.
 		return false
 	}
 	if unhealthy && since != 0 && m.primaryKnown && since != m.primaryEpoch {
@@ -654,8 +660,7 @@ func (m *healthMonitor) observeSince(
 // wrong bin, which the bin scan of architecture.md, Finding DN candidates,
 // would then hand out as an allocation candidate for a DN HL1 has just flagged
 // unhealthy. An UNUSABLE stored conf is refused the same way and for exactly
-// the same reason (architecture.md, Common validation). The clone drain's
-// final step, which credits DNs, fails on it for the same reason (CLD7).
+// the same reason (architecture.md, Common validation).
 var errNoClusterConf = errors.New("cluster conf missing")
 
 // newDnMonitor builds the health monitor of one DN (HL1). The cluster conf the
@@ -756,9 +761,9 @@ func newCnMonitor(
 // rejection would freeze health, push planning and RW19 reporting for as long
 // as one leftover survived.
 //
-// The rejection codes (stale revision, unknown object, invalid conf, a failed
-// save) and any code this worker does not know mean the request was NOT
-// applied, so their replies carry no verdict.
+// The rejection codes (stale revision, stale term, unknown object, invalid
+// conf, a failed save, starting) and any code this worker does not know mean
+// the request was NOT applied, so their replies carry no verdict.
 func accepted(code uint32) bool {
 	return code == 0 || code == common.ReplyCodeLeftover
 }
@@ -802,8 +807,9 @@ func cnObservation(code uint32, info *pb.CnInfo) (healthObs, string) {
 // written to etcd; it exists so that the ERROR rows of a stale info do not
 // outlive the stream that reported them — the first reply on a fresh stream
 // carries the full info again (architecture.md, Check streams). The disk
-// counts are no row and have no status to mark: they are dropped, so the
-// count compare (RW13) waits for counts a live stream reports.
+// counts and the store's typed fields are no row and have no status to mark:
+// they are dropped, so the count compare (RW13) waits for counts a live
+// stream reports.
 func markDnUnknown(info *pb.DnInfo) {
 	if info == nil {
 		return
@@ -1064,8 +1070,9 @@ func cntlrHealthMaps(info *pb.CntlrInfo) []cntlrRowMap {
 }
 
 // The labels of the CntlrInfo maps whose rows the shared-state class reads
-// (sharedStateOf): the mirrors, the stores, a volume's lvols, keyed by
-// slice, and its stripe, keyed by td.
+// (sharedStateOf): the stores, a volume's lvols, keyed by slice, and its
+// stripe, keyed by td; and the mirrors, which primaryShapeBuilt leaves out
+// and termLost reads with their typed term.
 const (
 	mirrorMapLabel = "grp_id_to_mirror"
 	storeMapLabel  = "slice_id_to_store"
@@ -1074,10 +1081,11 @@ const (
 )
 
 // cntlrObservation applies the HL2 cntlr row to one CheckCntlr/SyncupCntlr
-// reply: any RES_STATUS_ERROR row of the latest known CntlrInfo OTHER than
-// leg_id_to_leg, whose rows belong to the legs (below) (cntlrHealthMaps). A
-// row of either of HL2's classes counts (sharedStateOf): the class steers AR5
-// and AR7, not the verdict, so the row stays visible and the epoch set. A
+// reply: any RES_STATUS_ERROR row of the CntlrInfo the reply itself reports
+// (ownInfo, HL5) OTHER than leg_id_to_leg, whose rows belong to the legs
+// (below) (cntlrHealthMaps). A row of either of HL2's classes counts
+// (sharedStateOf): the class steers AR5 and AR7, not the verdict, so the row
+// stays visible and the epoch set. A
 // primary whose node's data plane restarted reports its rows ERROR with the
 // reason RES_REASON_DATA_PLANE_RESTARTED, and one whose lease is lost its
 // mirror rows ERROR with RES_REASON_LEASE_LOST: the cntlr's own, so its pool
@@ -1144,10 +1152,11 @@ func cntlrErrorRows(info *pb.CntlrInfo) []cntlrRowId {
 //     (a created td whose lvol the slice's store does not list) or, for a
 //     td created or not, RES_REASON_VOLUME_NOT_ADOPTED (an lvol name that
 //     holds something the agent does not adopt) or RES_REASON_VOLUME_DEGRADED
-//     (an esnap clone lvol that opened without its source while no clone of
-//     the request names the volume). The stores live on the SP's legs,
-//     so every new primary meets the same lvols, and a failover would only
-//     bring the next one to them.
+//     (an lvol that opened without its external source — an esnap clone, or
+//     a clone of a snapshot whose chain ends in one — while no clone of the
+//     request that the agent does not hold detached names the volume). The
+//     stores live on the SP's legs, so every new primary meets the same
+//     lvols, and a failover would only bring the next one to them.
 //   - it is a clone's source row that reads RES_STATUS_ERROR with
 //     RES_REASON_CLONE_REFUSED: the primary starts no copy into a destination
 //     that holds data, or from a source of another size than the volume,
@@ -1334,13 +1343,13 @@ func (s *tdStacks) owner(row cntlrRowId) (uint64, bool) {
 // but RES_REASON_SOURCE_FAULT, or RES_STATUS_MISSING with neither
 // RES_REASON_SP_LEVEL nor RES_REASON_SOURCE_FAULT. It reads the reasons
 // alone, never the details, which are for people. HL2's settle requires it.
-// A primary reports what it still builds PROVISIONING — the stack over a
-// slice whose sides are not ready — or PENDING — a start that waits for its
-// legs' confirmations or its lease, a snapshot barrier: a clean reply that
+// A primary reports what it still builds PENDING or MISSING — the stack
+// over a slice whose sides are not ready, a start that waits for its legs'
+// confirmations or its lease, a snapshot barrier: a clean reply that
 // says nothing about the build still to come, and a settle on it would leave
 // that build to be judged by primary_unhealthy, which a long first build
 // exceeds. The mirror rows are left out: a grow's new group reads
-// PROVISIONING there while its sides are made, beside a serving store, and a
+// PENDING there while its sides are made, beside a serving store, and a
 // group a start could not run leaves the store over it short of what it
 // needs. A row the sp_level suppresses reads MISSING with RES_REASON_SP_LEVEL
 // and holds nothing, and so does every row the agent writes because a
@@ -1466,9 +1475,10 @@ func mirrorSlotOf(mirror *pb.MirrorInfo, legId uint64) *pb.MirrorInfo_Slot {
 // markCntlrUnknown records RES_STATUS_UNKNOWN on a cntlr's in-memory info
 // while its stream is dead (architecture.md, Live-state reporting), and drops
 // its typed fields, which no row's status can mark: the mirrors, the stores,
-// the gates, the clones and the repairs, the handover's terms, a standby's
-// unreached legs, and the groups' forced-start terms. A reading the node did
-// not give again decides nothing.
+// the gates, the clones and the repairs, the handover's terms, the legs the
+// lineage rule holds, a standby's unreached legs, and the groups' forced-start
+// terms. A reading the node did not give again decides nothing. stack_left
+// stays: it is read from a reply's own report alone (cntlrDriver.observe).
 func markCntlrUnknown(info *pb.CntlrInfo) {
 	if info == nil {
 		return
@@ -1495,7 +1505,8 @@ func markCntlrUnknown(info *pb.CntlrInfo) {
 }
 
 // markSideUnknown records RES_STATUS_UNKNOWN on a side's in-memory info while
-// its stream is dead (architecture.md, Live-state reporting).
+// its stream is dead (architecture.md, Live-state reporting), and clears its
+// ready flag.
 func markSideUnknown(info *pb.SideInfo) {
 	if info == nil {
 		return

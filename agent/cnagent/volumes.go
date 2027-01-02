@@ -520,11 +520,11 @@ func (p *pass) volCloneLvol(clone *pb.Clone, sliceId uint64, lvs string,
 // to be made an esnap clone of the clone's source: the volume was created
 // before the clone (CreateClone names a thin device that exists), so its
 // lvol is an empty thin lvol with no parent, and the clone's copy has not
-// started (neither parented nor latched for deletion) and it is not
-// detached. An lvol that holds a cluster is left as it is: the destination
-// must be empty (architecture.md, Clones; the clone is refused,
-// cloneRefusal), and the lvol of a clone whose copy started is a detached
-// slice, empty or not.
+// started (neither parented nor latched for deletion); its callers leave
+// out a clone the agent holds detached (volCloneDetached). An lvol that
+// holds a cluster is left as it is: the destination must be empty
+// (architecture.md, Clones; the clone is refused, cloneRefusal), and the
+// lvol of a clone whose copy started is a detached slice, empty or not.
 func volCloneParentWanted(clone *pb.Clone, lv *tgt.Lvol) bool {
 	return cloneNotStarted(clone) && lv.IsThinProvisioned &&
 		!lv.IsEsnapClone && !lv.IsClone && !lv.IsSnapshot &&

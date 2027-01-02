@@ -117,15 +117,15 @@ func latchCloneTo(
 	return bumpSpRevTo(s, op, conf.GetShardCode(), cid, spId)
 }
 
-// LatchCopiedClone is the worker's latch of a clone whose copy the primary's
-// report shows whole (dnv-worker.md CLD13): one STM that loads the SpConf and
-// the Clone and stages LatchClone. It returns whether it wrote and the SpRev
-// revision its STM committed.
+// LatchCopiedClone is the worker's latch of a clone the primary's report
+// shows detached from its source (dnv-worker.md CLD13): one STM that loads
+// the SpConf and the Clone and stages LatchClone. It returns whether it wrote
+// and the SpRev revision its STM committed.
 //
-// The caller's proof is about the clone id it read the report for, and a copy
-// only advances, so the proof stands at any later time for that id; the STM
-// therefore checks the id and no revision. It refuses, as the drain ops'
-// load refuses (CLD2), an SP that is gone, whose sp_id changed or that is
+// The caller's proof is about the clone id it read the report for, and a
+// detach is never undone, so the proof stands at any later time for that id;
+// the STM therefore checks the id and no revision. It refuses, as the drain
+// ops' load refuses (CLD2), an SP that is gone, whose sp_id changed or that is
 // deleting, and a Clone that is gone or whose clone_id changed: a clone
 // deleted and created again under the name is another clone, which the
 // report did not prove. A Clone already deleting — the gateway's DeleteClone
@@ -316,8 +316,9 @@ func loadCloneForOp(
 // The pool's revision therefore moves once for the latch and once for the
 // final STM, whatever the batch count (CLD12).
 //
-// Physical effect: none (CLD8). The CN drops its local chunk files in its
-// sweep (architecture.md, Teardown by sweep) once the clone has left the
+// Physical effect: none (CLD8). The CN drops its local chunk files when a
+// converge forgets the clones its request does not name,
+// forgetGoneClones (agent/cnagent/clones.go), once the clone has left the
 // cntlr's request, which the final STM's fan-out does (CLD5, CLD9); agents
 // never read etcd; and a push of the clone that finds a chunk key a batch
 // deleted ends there, harmlessly (CLD5). So the batch is pure bookkeeping

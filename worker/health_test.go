@@ -1402,17 +1402,16 @@ func TestHealthDnWriteNeedsClusterConf(t *testing.T) {
 // This is not the only worker STM write that takes a ClusterConf — the sp
 // role's model.GrowSlice, the leg repair ops model.CreateRepair,
 // model.FinishRepair and model.CancelRepair, and model.DrainSpSlice take one
-// too (reaction.go, drain.go) — but each of those is handed the conf the pass's
-// cluster-conf gate validated (passClusterConf), in the reaction pass or,
-// for DrainSpSlice, in the drain's wake-up too, and GrowSlice (both confs),
-// and DrainSpSlice, FinishRepair and CancelRepair (the cluster one) re-check
-// at the top of their own STMs besides. The clone drain's model.FinishCloneDelete takes one as well, read
-// from the cache ahead of every gate of the pass, and refuses an unusable
-// one at the top of its own STM (clonedrain.go, CLD7). The monitor's write
-// re-reads the conf from the RW21 cache per
-// write instead of using the snapshot the revision loop validated, so the
-// loop's gate does not cover the value this write uses; that, not uniqueness,
-// is why it validates again (health.go).
+// too, among others (reaction.go, drain.go) — but each of those is handed
+// the conf the pass's cluster-conf gate validated (passClusterConf), in the
+// reaction pass or, for DrainSpSlice, in the drain's wake-up too, and
+// GrowSlice (both confs), and CreateRepair, FinishRepair, CancelRepair and
+// DrainSpSlice (the cluster one) re-check at the top of their own STMs
+// besides. The clone drain's model.FinishCloneDelete takes none: it touches
+// no node record (clonedrain.go, CLD9). The monitor's write re-reads the
+// conf from the RW21 cache per write instead of using the snapshot the
+// revision loop validated, so the loop's gate does not cover the value this
+// write uses; that, not uniqueness, is why it validates again (health.go).
 func TestHealthDnWriteRefusesAnInvalidConf(t *testing.T) {
 	logs := captureLogs(t)
 	d, writer := healthTestDeps(t)
@@ -1580,8 +1579,9 @@ type cntlrRowField struct {
 
 // cntlrNotRows are CntlrInfo's fields that are not rows: the primary's
 // verdicts on the repairs, the typed readings beside the rows, the
-// handover's terms, a standby's unreached legs, and the groups' forced-start
-// terms, which the worker reads as fields and no health rule judges.
+// handover's terms, a standby's stack left and its unreached legs, the legs
+// the lineage rule holds, and the groups' forced-start terms, which the
+// worker reads as fields and no health rule judges.
 var cntlrNotRows = map[protoreflect.Name]bool{
 	"rep_id_to_repair_info":  true,
 	"grp_id_to_mirror_info":  true,
@@ -1938,11 +1938,11 @@ func TestHealthMarkCntlrUnknownCoversEveryMap(t *testing.T) {
 // CntlrInfo itself: a PROVISIONING or PENDING row, or a MISSING row with
 // neither the level's reason nor the clone source's, in any map HL2 judges a
 // cntlr by, the per-td volume rows included, except grp_id_to_mirror, where
-// a grow's or a repair's group fills beside a serving pool; never a leg row;
-// and never a row of any other status, or a MISSING one with either reason,
-// in any map. The reason alone counts: a MISSING "sp_level" with no reason
-// holds. A primary promoted at a term is built only once it serves that
-// term.
+// a grow's new group waits for its legs beside a serving pool; never a leg
+// row; and never a row of any other status, or a MISSING one with either
+// reason, in any map. The reason alone counts: a MISSING "sp_level" with no
+// reason holds. A primary promoted at a term is built only once it serves
+// that term.
 func TestPrimaryShapeBuilt(t *testing.T) {
 	fields := cntlrRowFields(t)
 	notJudged := map[string]bool{
@@ -2058,7 +2058,7 @@ func TestPrimaryShapeBuilt(t *testing.T) {
 		}
 	}
 	// The two shapes the group exclusion tells apart: a new pool's group,
-	// whose store is deferred with it, and a grow's, beside a serving pool.
+	// whose store waits for it, and a grow's, beside a serving pool.
 	newSp := &pb.CntlrInfo{
 		GrpIdToMirror:  map[uint64]*pb.ResInfo{1: status(prov)},
 		SliceIdToStore: map[uint64]*pb.ResInfo{1: status(prov)},

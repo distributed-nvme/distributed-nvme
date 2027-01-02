@@ -1009,8 +1009,9 @@ func testBdevConf() *pb.BdevConf {
 //
 // A fixture that names a constant cannot tell a reader that FORWARDED it from
 // one that SUBSTITUTED it, so the members a test asserts on that way carry a
-// deliberately non-default value instead: testBdevConf's data block size here,
-// and the extent size and both batch sizes in reactClusterConf (reaction_test).
+// deliberately non-default value instead: testBdevConf's store cluster size
+// here (testClusterSize), and the extent size and both batch sizes in
+// reactClusterConf (reaction_test).
 //
 // Each edit runs on the finished message, which is how a test names the one
 // member it cares about, or clears one to build the invalid stored conf a

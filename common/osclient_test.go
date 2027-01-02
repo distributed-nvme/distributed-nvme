@@ -380,8 +380,8 @@ func TestReadDirHoldsItsSlotUntilItReturns(t *testing.T) {
 // TestReadMtimeGivesItsSlotBack: an mtime read holds one slot like a listing
 // and gives it back when it returns, after a read that failed, as "not
 // exist" or otherwise, as well as after one that answered. A read that keeps
-// its slot leaves an agent, after as many age reads as it has slots, with
-// every call waiting for a slot that never comes.
+// its slot leaves the gather, after as many time reads of the local store's
+// files as it has slots, with every call waiting for a slot that never comes.
 func TestReadMtimeGivesItsSlotBack(t *testing.T) {
 	client := NewLimitedOsClient(1)
 	dir := t.TempDir()
@@ -793,8 +793,8 @@ func TestReadDirPartWayFailureReturnsNothing(t *testing.T) {
 
 // TestReadDirClosesTheDirectory: a listing closes the directory it opened
 // before it returns, one that fails part-way included. A directory left open
-// holds its descriptor until a garbage collection closes it, and an agent
-// lists many directories in one check round.
+// holds its descriptor until a garbage collection closes it, and the CSI node
+// plugin lists many directories in one pass of its follower.
 func TestReadDirClosesTheDirectory(t *testing.T) {
 	client := NewLimitedOsClient(0)
 	ctx := context.Background()
@@ -1477,9 +1477,9 @@ func TestFakeOsClientDefaultsAndOverrides(t *testing.T) {
 	}
 }
 
-// osclient.md, ReadFile / WriteFile / WriteFileDirect: WriteFileDirect creates
-// a missing file and overwrites an existing one in place, with no temp file
-// left behind, and emits its own "os write file direct" record.
+// osclient.md, ReadFile / WriteFile / WriteFileDirect: WriteFileDirect
+// overwrites an existing file in place and never creates a missing one, with
+// no temp file left behind, and emits its own "os write file direct" record.
 func TestWriteFileDirect(t *testing.T) {
 	capture := captureLogs(t)
 	client := NewLimitedOsClient(0)
@@ -1487,9 +1487,9 @@ func TestWriteFileDirect(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ana_state")
 
-	// A missing file fails and nothing is made: configfs and sysfs have no
-	// create operation, and a create only ever worked on a path that left
-	// them for a real file system (osclient.md, ReadFile / WriteFile /
+	// A missing file fails and nothing is made: sysfs has no create
+	// operation, and a create only ever worked on a path that left it for a
+	// real file system (osclient.md, ReadFile / WriteFile /
 	// WriteFileDirect).
 	if err := client.WriteFileDirect(ctx, path, "optimized"); err == nil ||
 		!errors.Is(err, fs.ErrNotExist) {
@@ -1498,7 +1498,7 @@ func TestWriteFileDirect(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the failed write made the file: %v", err)
 	}
-	// An existing attribute, as configfs holds it, is written in place.
+	// An existing attribute, as sysfs holds it, is written in place.
 	if err := os.WriteFile(path, []byte("unset"), 0o644); err != nil {
 		t.Fatalf("making the attribute: %v", err)
 	}
@@ -1543,8 +1543,8 @@ func TestWriteFileDirect(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Raw helpers — WriteBlockAt / ReadBlockDirectAt (osclient.md, Exported raw
-// helpers): exported, unlogged, semaphore-free
+// Raw helper — ReadBlockDirectAt (osclient.md, Exported raw helpers):
+// exported, unlogged, semaphore-free
 // ---------------------------------------------------------------------------
 
 // TestReadBlockDirectAtIsCloseOnExec: the descriptor the direct read opens is

@@ -17,26 +17,27 @@ in a name are "%016x".
   object               SPDK object                 name
   DN disk              AIO bdev                    dnv-{c}-{dn}-dk
   DN disk adapter      dnv_blk4k over the disk     dnv-{c}-{dn}-da     (the disk option blk4k)
-  DN disk format       lvol store                  dnv-{c}-{dn}
+  DN store             lvol store                  dnv-{c}-{dn}
   side                 thick lvol                  d4-{sp}-{side}      (alias dnv-{c}-{dn}/d4-...)
   leg export           NVMe-oF subsystem, nsid 1   nqn.2024-01.io.dnv:5:{c}:{sp}:{leg}
   cntlr host           bdev_nvme host NQN          nqn.2024-01.io.dnv:6:{c}:{sp}:{cntlr}
   leg on a CN          bdev_nvme controller        dnv-{c}-{cn}-c9-{sp}-{leg}  (bdev ...n1)
   group                dnv_mirror                  dnv-{c}-{cn}-ca-{sp}-{grp}
   slice's concat       dnv_concat                  dnv-{c}-{cn}-c1-{sp}-{slice}
-  thin pool            lvol store                  dnv-{c}-{sp}-{slice}
+  slice store          lvol store                  dnv-{c}-{sp}-{slice}
   volume, per slice    thin lvol                   c3-{td}    (alias dnv-{c}-{sp}-{slice}/c3-...)
   hidden snapshot      lvol snapshot               cb-{td}
-  raid0                dnv_stripe                  dnv-{c}-{cn}-c4-{sp}-{td}
-  ns-dev               dnv_gate                    dnv-{c}-{cn}-c6-{sp}-{ns}
+  stripe               dnv_stripe                  dnv-{c}-{cn}-c4-{sp}-{td}
+  namespace gate       dnv_gate                    dnv-{c}-{cn}-c6-{sp}-{ns}
   lease group          mirror and gate lease       dnv-{c}-{sp}
   host-facing          NVMe-oF subsystem           the user's NQN (nqn.2026-12.io.dnvlab:{pool})
 
-NQN kinds: 0 a DN's host NQN, 1 a CN's host NQN, 2 and 3 decoded only (the lab makes neither);
-4 a transfer's subsystem (dnv's XferNqn); 5 a leg's subsystem, one per leg, no CN id (dnv's
-LegNqn); 6 the host NQN a cntlr uses toward the legs of its pool, its own
-(mirror/design/CONTRACTS.md section 3 item 2), which dnv's CntlrHostNqn makes per term
-(pbconv.cntlr_host_nqn).
+NQN kinds: 4 a transfer's subsystem (dnv's XferNqn); 5 a leg's subsystem, one per leg, no CN id
+(dnv's LegNqn); 6 the host NQN a cntlr uses toward the legs of its pool, its own for a term
+(mirror/design/CONTRACTS.md section 3 item 2), which dnv's CntlrHostNqn makes with the term
+(pbconv.cntlr_host_nqn; cntlr_host_nqn here makes it without one); 7 a cntlr's clone-source host
+NQN (pbconv.clone_src_host_nqn). dnv has no kinds 0 to 3; parse_nqn still decodes them (0 and 1
+as dn_host_nqn and cn_host_nqn make them), and kind 6 only without the term.
 
 Parsers are strict, as dnv's (common/name_parse.go): a name that does not decode exactly is "not
 a dnv name" (None), never a half-decoded one, because a sweep's next move is a removal.
@@ -268,7 +269,7 @@ def disk_adapter(c, dn):
 
 
 def dn_store(c, dn):
-    """The DN's disk format: one lvol store per disk (37 characters)."""
+    """The DN's store: one lvol store per disk (37 characters)."""
     return '-'.join([DM_PREFIX, hex16(id_of(c)), hex16(id_of(dn))])
 
 
@@ -288,19 +289,20 @@ def leg_nqn(c, sp, leg):
 
 
 def dn_host_nqn(c, dn):
-    """A DN's host NQN (kind 0)."""
+    """A DN's kind-0 NQN (no kind of dnv's: a disk node connects to nothing)."""
     return _nqn(NQN_DN_HOST, c, dn)
 
 
 def cn_host_nqn(c, cn):
-    """A CN's host NQN (kind 1), per CN. The lab's legs admit the cntlr's host NQN instead
-    (cntlr_host_nqn)."""
+    """A CN's kind-1 NQN (no kind of dnv's). The legs admit the cntlr's host NQN of the term
+    instead (pbconv.cntlr_host_nqn)."""
     return _nqn(NQN_CN_HOST, c, cn)
 
 
 def cntlr_host_nqn(c, sp, cntlr):
-    """The host NQN a cntlr uses toward the legs of its pool (kind 6): its own, the same in
-    every term, so a cntlr promoted again fences its own earlier controllers too."""
+    """A cntlr's kind-6 NQN without a term. The host NQN its pool's legs admit carries the term
+    too (pbconv.cntlr_host_nqn, dnv's CntlrHostNqn: one per cntlr and term), so no agent admits
+    this one."""
     return _nqn(NQN_CNTLR_HOST, c, sp, cntlr)
 
 
@@ -336,7 +338,7 @@ def slice_concat(c, cn, sp, slc):
 
 
 def slice_store(c, sp, slc):
-    """A slice's thin pool: the lvol store on its concat (54 characters, no CN id)."""
+    """A slice's store: the lvol store on its concat (54 characters, no CN id)."""
     return '-'.join([DM_PREFIX, hex16(id_of(c)), hex16(id_of(sp)), hex16(id_of(slc))])
 
 
@@ -515,8 +517,8 @@ def is_dnv_nqn(nqn):
 
 
 def parse_store(name):
-    """Decode an lvol store name: StoreName('dn', c, (dn,)) for a DN's disk format,
-    StoreName('slice', c, (sp, slice)) for a slice's thin pool, else None."""
+    """Decode an lvol store name: StoreName('dn', c, (dn,)) for a DN's store,
+    StoreName('slice', c, (sp, slice)) for a slice's store, else None."""
     if not isinstance(name, str):
         return None
     f = name.split('-')

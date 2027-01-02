@@ -1091,9 +1091,10 @@ NQN; the lane's own identity files are never touched.
 CSI3. **kubectl runs on the lane only**, as the k3s binary's subcommand over
 ssh, with every manifest piped from the suite's machine, which installs no
 package: besides the tree's own builds it puts only csi-sanity, the pinned
-etcd release and, when the machine has no `jq`, `gojq` into `integtest/bin`
-(`layout.md`, Directory tree); it needs Go, ssh and scp, and curl, tar,
-sha256sum and flock for the etcd fetch.
+etcd release, the k3s binary and the sidecar images' archives (CSI1) and,
+when the machine has no `jq`, `gojq` into `integtest/bin` (`layout.md`,
+Directory tree); it needs Go, ssh and rsync, and curl, tar, sha256sum and
+flock for the etcd fetch.
 
 CSI4. **The driver's image reaches the node by import.** The suite builds
 the driver's image on the lane with podman from the driver's recipe, its

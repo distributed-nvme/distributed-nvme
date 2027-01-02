@@ -219,7 +219,8 @@ func CnConfKey(cid uint64, addrPort string) string {
 }
 
 // DnConfPrefix is the range prefix of every DN record of one cluster: the
-// ListDiskNodes page range (gateway.md GW10). The returned names are
+// ListDiskNodes page range (gateway.md GW10), which GetClusterCapacity and
+// the status read (gateway.md GW20) range too. The returned names are
 // the key suffixes after it.
 func DnConfPrefix(cid uint64) string {
 	return prefixOf(common.DnvPrefix, kindDnConf, idField(cid))
@@ -292,7 +293,9 @@ func SpConfKey(cid uint64, spName string) string {
 }
 
 // SpConfPrefix is the range prefix of every SP record of one cluster: the
-// ListStoragePools page range (gateway.md GW10).
+// ListStoragePools page range (gateway.md GW10), which the status read
+// (gateway.md GW20), AdvanceClusterIds (gateway.md GW19), CreateSubsystem's
+// search for the pools that share an NQN and SharedNqnCnAddrs range too.
 func SpConfPrefix(cid uint64) string {
 	return prefixOf(common.DnvPrefix, kindSpConf, idField(cid))
 }
@@ -438,8 +441,9 @@ func WorkerRegPrefix(role string) string {
 }
 
 // WorkerRegistryPrefix is the prefix of the whole worker registry, every role
-// at once: the one range of the gateway's ListWorkers (gateway/worker.go). No
-// worker ranges or watches it; each role's vote layer keeps to its own
+// at once: the one range of the gateway's ListWorkers (gateway/worker.go),
+// which its status read ranges too, in statusWorkerRows (gateway/status.go).
+// No worker ranges or watches it; each role's vote layer keeps to its own
 // WorkerRegPrefix.
 func WorkerRegistryPrefix() string {
 	return prefixOf(common.DnvPrefix, kindWorkerReg)
@@ -599,8 +603,8 @@ func ParseWorkerRegKey(key string) (string, string, bool) {
 // chunk of a clone's bitmap (MD2; architecture.md, Bitmap push protocol).
 // MD3's clone scan reads the
 // CloneBitmapPrefix keys-only, so a chunk's whole address comes out of its key
-// and never out of a value. Only this 7-field shape parses: a 6-field
-// clone_bitmap key and a migration key of any width are malformed here and
+// and never out of a value. Only this 7-field shape parses: a clone_bitmap
+// key of any other width and a key of another kind are malformed here and
 // skipped by the caller.
 func ParseCloneBmKey(
 	key string,
@@ -684,9 +688,10 @@ func ParseCnCapacityKey(key string) (uint64, string, bool) {
 // (MD2; cdc.md, Key helpers this document owns). Its field order is the key's
 // own and is deliberately
 // NOT the rev keys' order: cluster_id comes BEFORE shard_code, so that the
-// single CdcEntryPrefix watch spans every cluster (DS1) and dnv-cdc decides
-// ownership from the shard code it finds inside each key (DS2, WV2). A
-// malformed key is reported here and skipped by the caller, never guessed at.
+// single CdcEntryPrefix watch spans every cluster (cdc.md DS1) and dnv-cdc
+// decides ownership from the shard code it finds inside each key (cdc.md
+// DS2, WV2). A malformed key is reported here and skipped by the caller,
+// never guessed at.
 func ParseCdcEntryKey(
 	key string,
 ) (cid uint64, shard uint32, spId uint64, ssId uint64, ok bool) {

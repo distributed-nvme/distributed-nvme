@@ -54,8 +54,8 @@ type rowEntry struct {
 
 // poolCond is a condition of the whole cntlr (its term, its lease wait, its
 // release, its dnv_tgt), which CntlrInfo has no row of its own for: finish
-// shows it on each host-facing subsystem row whose own status is not as
-// bad, its details first.
+// shows it on each subsystem row, a host-facing one's or a transfer's, whose
+// own status is not as bad, its details first.
 type poolCond struct {
 	status  pb.ResStatus
 	details string
@@ -333,7 +333,7 @@ func (s *rowSink) Pool(status pb.ResStatus, details string,
 }
 
 // Typed fields: a later set replaces an earlier one; the reading sets
-// only those no step set (Has*).
+// only those no step set (typed).
 
 func (s *rowSink) SetMirrorInfo(grpId uint64, mi *pb.MirrorInfo) {
 	s.mu.Lock()
@@ -509,8 +509,9 @@ func joinDetails(a, b string) string {
 //     RES_REASON_DATA_PLANE_RESTARTED, and no leg row;
 //   - an object the level does not keep: MISSING with RES_REASON_SP_LEVEL;
 //   - an object present: OK, with the reason its state gives (a store
-//     with no free cluster or its metadata pages low, a mirror whose lease
-//     is not held, a parked gate);
+//     with no free cluster or its metadata pages low, a parked gate); a
+//     mirror whose lease is not held is an error with
+//     RES_REASON_LEASE_LOST;
 //   - an object absent: a converge's steps wrote its row; a read reports
 //     the row the cntlr's last converge wrote if it was an error, pending
 //     or provisioning one (the read does not know better why it is
@@ -579,8 +580,8 @@ type reading struct {
 
 // anaWanted are the namespaces step 14 keeps optimized on this node, by
 // namespace id: a serving primary's (its term served under the instance,
-// not lost, the level keeps the optimized listener) attached, unparked
-// namespaces (attachedOnNode).
+// neither lost nor deposed, the level keeps the optimized listener)
+// attached, unparked namespaces (attachedOnNode).
 func (r *reading) anaWanted() map[uint64]bool {
 	if r.anaWant != nil {
 		return r.anaWant
@@ -1393,7 +1394,7 @@ func (r *reading) volume(td *pb.ThinDevice) {
 			!td.GetCreated() && !p.made.HasLvol(sliceId, tdId):
 			// An lvol neither the request nor the made file says created
 			// is the converge's to adopt or refuse (volAdopt,
-			// volCloneLvol, Q22): its presence alone never reads OK, or
+			// volCloneLvol): its presence alone never reads OK, or
 			// the worker would mark created a volume the converge
 			// refuses.
 			r.held(ref, alias, "listed, not adopted yet: neither the "+
@@ -1571,10 +1572,10 @@ func (r *reading) repairs(mirrors map[uint64]*pb.MirrorInfo) {
 	}
 }
 
-// servedTerm reads term_served: the request's term once the term file
-// names it served, under this dnv_tgt instance, and the listener's ANA
-// state is optimized for every namespace whose gate has its base and that
-// is not parked (vacuous with none).
+// servedTerm reads term_served: the request's term, on a primary that is
+// not deposed, once the term file names it served, under this dnv_tgt
+// instance, and the listener's ANA state is optimized for every namespace
+// whose gate has its base and that is not parked (vacuous with none).
 func (r *reading) servedTerm() {
 	p := r.p
 	if p.deposed || !p.servedNow() {

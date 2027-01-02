@@ -78,7 +78,8 @@ func (s *CnAgentServer) syncupCn(ctx context.Context,
 }
 
 // syncupCnAdds is a newer SyncupCn that only adds cntlrs, under the node
-// read lock: the gate, the save and the held request replaced as one, the
+// read lock and the CN's object lock: the gate, the save and the held
+// request replaced as one, the
 // CN's rows read again. It answers nil when, under its lock, the request
 // is no such request any more; the caller then runs it under the write
 // lock.
@@ -154,7 +155,8 @@ func (s *CnAgentServer) dropRemovedCntlrs(ctx context.Context,
 // task of a cntlr is named bgName(key, what).
 func bgPrefixOf(cntlrKey string) string { return "cntlr/" + cntlrKey + "/" }
 
-// bgName names a background task of a cntlr: a responder, a hydrator.
+// bgName names a background task of a cntlr: a waiter, a responder, a
+// hydrator, a scrub watch.
 func bgName(cntlrKey, what string) string { return bgPrefixOf(cntlrKey) + what }
 
 // ---------------------------------------------------------------------------
@@ -173,8 +175,9 @@ func bgName(cntlrKey, what string) string { return bgPrefixOf(cntlrKey) + what }
 // arrived: the time the lease wait counts from.
 //
 // A request at the held revision is saved and applied again: the worker
-// sends one when a side's report changes the confirmations or the clone
-// paths it derives (a request may change at an equal revision).
+// sends one when a field it derives changes, the leg confirmations the sides
+// report, the clones' source paths or the transfers' hosts (dnv-worker.md
+// RW16; a request may change at an equal revision).
 func (s *CnAgentServer) syncupCntlr(ctx context.Context, key string,
 	req *pb.SyncupCntlrRequest, receipt time.Time) *pb.SyncupCntlrReply {
 	st := s.getCntlr(key)

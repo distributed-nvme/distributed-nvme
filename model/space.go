@@ -41,8 +41,8 @@ import (
 // two shares (spread): on the disk side the free extents per location, a
 // location holding at most one leg of each group, and on the controller side
 // the free extents per controller node, a node holding at most one cntlr of
-// each pool. The disk side wins a tie (DN_SPACE), else the budgets limit
-// (CN_BUDGET).
+// each pool. The disk side wins a tie (CAPACITY_LIMIT_DN_SPACE), else the
+// budgets limit (CAPACITY_LIMIT_CN_BUDGET).
 //
 // The largest first data group is the smaller of two bounds, each the
 // largest data group size k whose slice geometry (SliceGeometryOf, with the

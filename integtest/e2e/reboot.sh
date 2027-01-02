@@ -68,8 +68,10 @@ reboot_started() { # <v> <mark>
 	while read -r msg t val; do
 		case "$msg" in
 		agent_data_plane_seen)
-			# The first record of a start (SeeInstance) comes before it
-			# serves; a later one while it runs can only say restarted.
+			# The first record of a start (SeeInstance) comes after
+			# "agent serving", inside the startup pass that ends with
+			# "agent started"; a later one while it runs can only say
+			# restarted.
 			if [ -z "$REBOOT_SERVING_T" ] || [ -n "$REBOOT_STARTED_T" ]; then
 				REBOOT_SERVING_T="" REBOOT_STARTED_T="" REBOOT_STARTUP_MS=""
 			fi
@@ -192,7 +194,7 @@ reboot_kill_start() {
 
 # --- step 3: the node's processes killed together, and started again -------
 #
-# The machine reset of main's case on the lane: every process of the node,
+# The machine reset, in the form the lane gives it: every process of the node,
 # its dnv_tgt and its agent, killed at once (the role's process group), then
 # dnv_tgt and the agent started again as they last started. The agent finds
 # a new instance and reports its data plane restarted: in its record, and in

@@ -20,7 +20,8 @@ import (
 // This file is gateway.md GW20, the status read: GetClusterStatus of
 // architecture.md, Clusters, which lists what is wrong in a cluster, a page
 // of pools at a time, from etcd and the latest reports of the pools'
-// primaries, and stores nothing.
+// primaries and of their enabled standbys with no health epoch, and stores
+// nothing.
 //
 // It is the one handler that calls agents for many objects in one request,
 // so it bounds them itself: StatusFanOut pools at once, StatusAgentTimeout a
@@ -28,8 +29,8 @@ import (
 // address when that call fails (statusGate), so a node that hangs costs one
 // budget per read. An agent that does not answer is a row, never the RPC's
 // error; only the cluster's own reads answer ABORTED. Every row is judged
-// from typed fields of the records and of the primary's report; no status
-// text is parsed.
+// from typed fields of the records, of the primary's report and of a
+// standby's (standbyRows); no status text is parsed.
 
 // The status read's bounds (gateway.md GW20), variables so a test can
 // shorten them: the budget of one agent call, the pools read at once, and
@@ -46,7 +47,7 @@ var (
 // The page arguments are judged before the cluster read (GW10); the
 // cluster's conf is read plainly, as the capacity read reads it, and judged
 // as every reader that computes from it judges it, since the stale rule
-// reads its cntlr interval and the grow checks its extent size and batch.
+// reads its cntlr interval and the grow's disk node scan its bins and batch.
 // The pools are paged as ListStoragePools pages them (pageNames), the first
 // page also carries the cluster rows, and each pool is loaded with
 // model.LoadSp, its own snapshot, as the worker loads it. When the request
@@ -501,19 +502,21 @@ func primaryCntlrOf(state *model.SpState) (uint64, *pb.Cntlr, bool) {
 	return 0, nil, false
 }
 
-// statusReport is the primary's answer, or why there is none.
+// statusReport is the answer of a cntlr the read asks, the primary or a
+// standby, or why there is none.
 type statusReport struct {
 	reply *pb.GetCntlrInfoReply
 	err   error
 	// cut says the read's own deadline ended the call, not the agent.
 	cut bool
-	// noNode says the primary's controller node record is absent, so the
+	// noNode says the cntlr's controller node record is absent, so the
 	// read has no cn_id to call it by.
 	noNode bool
 }
 
-// callPrimary reads the primary's latest report: GetCntlrInfo, without the
-// counters, through the address gate.
+// callPrimary reads the latest report of a cntlr the read asks, the primary
+// or a standby (readPool): GetCntlrInfo, without the counters, through the
+// address gate.
 func (r *statusRead) callPrimary(
 	ctx context.Context,
 	state *model.SpState,
@@ -593,7 +596,7 @@ func (r *statusRead) dnRoom(
 // whose call names an address another pool's call is on waits for that
 // call's end, skips the address if it failed, and calls itself, at once
 // with the others, once it answered. So a node that hangs costs one budget
-// per read, however many pools it holds a primary of.
+// per read, however many cntlrs the read asks on it.
 type statusGate struct {
 	mu    sync.Mutex
 	first map[string]*statusCall
@@ -646,8 +649,8 @@ func (g *statusGate) call(
 // ---------------------------------------------------------------------------
 
 // statusInput is what the rows of one pool are computed from: the loaded
-// state, the primary's answer and the disk node scan, which is the one read
-// the computation makes (dnRoom).
+// state, the primary's answer, the asked standbys' answers and the disk node
+// scan, which is the one read the computation makes (dnRoom).
 type statusInput struct {
 	spName    string
 	cid       uint64
@@ -891,7 +894,7 @@ func (b *statusBuilder) poolRows() {
 			enabled = enabled || !cntlr.GetDisabled()
 		}
 		// With no cntlr enabled no failover can follow at any level. Else,
-		// from NO_STORE down the worker runs no reaction (dnv-worker.md
+		// from NO_STORE up the worker runs no reaction (dnv-worker.md
 		// AR3), so none follows until the level steps back. One of the two
 		// at most, so the text stays under the row text cap uncut.
 		if !enabled {
@@ -1658,15 +1661,16 @@ func (b *statusBuilder) lackingLegsRowed(
 
 // spaceAndGrowRows are each slice's store rows, from the typed store fields
 // of the primary's report (CntlrInfo.slice_id_to_store_info): a store with no
-// free cluster, whose writes that need a new cluster fail at once, and one
-// whose metadata pages reach common.MdPagesWarnPct, whatever its grow; and a
-// grow past the pool's mark that the worker cannot run. The grow's checks
-// are AR6's, in AR6's order (dnv-worker.md AR6), from the rules model shares
-// with the worker: a pending grow, a data grow the volumes do not need and a
-// grow the disk nodes have room for are not listed; a slice at its pool's
-// max_data_groups, a slice with no data group, a controller node short of
-// budget and no disk node with room are. An ERROR store row is the error
-// rows'.
+// free cluster, whose writes that need a new cluster fail at once unless the
+// gate holds them for a grow, for the pool's gate hold at most (noSpaceHold,
+// agent/cnagent/nospace.go), and one whose metadata pages reach
+// common.MdPagesWarnPct, whatever its grow; and a grow past the pool's mark
+// that the worker cannot run. The grow's checks are AR6's, in AR6's order
+// (dnv-worker.md AR6), from the rules model shares with the worker: a
+// pending grow, a data grow the volumes do not need and a grow the disk
+// nodes have room for are not listed; a slice at its pool's max_data_groups,
+// a slice with no data group, a controller node short of budget and no disk
+// node with room are. An ERROR store row is the error rows'.
 func (b *statusBuilder) spaceAndGrowRows(info *pb.CntlrInfo) {
 	state := b.in.state
 	lwm := uint64(

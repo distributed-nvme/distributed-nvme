@@ -51,8 +51,8 @@
 # delays no failover. The cost of leaving it off: after a reboot the instance
 # stays stopped until you start it. Once its sides have been unhealthy for
 # the pool's side_unhealthy, 600 seconds at the default, the worker repairs
-# each leg they hold onto another disk node, a copy of the whole leg, where
-# the leg's group keeps another healthy leg (dnv-worker.md AR8). In a pool of
+# each leg they hold onto another disk node, a copy of the regions that hold
+# data, where the leg's group keeps another healthy leg (dnv-worker.md AR8). In a pool of
 # one leg per group nothing replaces the leg, and each group with a leg on
 # the instance's disk serves no IO until the instance is back.
 #

@@ -1152,7 +1152,7 @@ func (n wholeNumber) refusalPrefix(text string) string {
 // 0x, in either case and padded with zeros, and reaches exactly one field as
 // the number the hex spells. Every other spelling Go's base-0 parse takes is
 // a usage error that issues no RPC: a leading zero, which base 0 reads as
-// octal, so a padded hex id copied from a device name or an NQN without its
+// octal, so a padded hex id copied from an object name or an NQN without its
 // 0x would name another object; 0o and 0b; an underscore; and a plus sign.
 // Decimal itself is the width walks' (textProbe and the field ends).
 func TestNumbersTakeDecimalOrHexOnly(t *testing.T) {

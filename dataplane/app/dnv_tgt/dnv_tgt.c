@@ -3,10 +3,10 @@
  *
  * dnv_tgt: dnv's SPDK application, built like spdk_tgt (standard SPDK
  * options: -m, -r, -s, --wait-for-rpc, -L, ...) with the bdev, nvmf, sock,
- * accel, iobuf and keyring subsystems and dnv's bdev modules. Two builds
- * (README.md, section 3): the test build adds every SPDK bdev module and
- * dnvtest's test RPCs (dnvtest.c), and may leave out the dnv_mirror module
- * (WITH_MIRROR=0); the product build links an explicit list of SPDK
+ * accel, iobuf, keyring and scheduler subsystems and dnv's bdev modules. Two
+ * builds (README.md, section 3): the test build adds every SPDK bdev module
+ * and dnvtest's test RPCs (dnvtest.c), and may leave out the dnv_mirror
+ * module (WITH_MIRROR=0); the product build links an explicit list of SPDK
  * libraries and every dnv module, without dnvtest. DNV_TGT_VERSION, the
  * repository's "git describe", comes from the Makefile. No macro tells the
  * builds apart (both compile the same objects; the product link leaves

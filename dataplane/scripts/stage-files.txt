@@ -95,7 +95,7 @@ spdk         build    spdk/nvmf_tgt/nvmf_tgt         build/bin/nvmf_tgt
 spdk         build    spdk/bdev_svc/bdev_svc         test/app/bdev_svc/bdev_svc
 spdk         build    spdk/esnap/esnap               test/lvol/esnap/esnap
 
-# --- the mirror suites (dnv stage): our own files go under dnv/, in the repository's layout ----------
+# --- the mirror suites (dnv stage): our own files go under dnv/, in this folder's layout ------------
 dnv          repo     mirror/test/harness/           dnv/mirror/test/harness/
 dnv          repo     python/                        dnv/python/
 # the lane suites of the other modules (scripts/vm-run.sh LANE_SCRIPT)

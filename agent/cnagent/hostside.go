@@ -407,14 +407,14 @@ func (p *pass) ensureListener(row rowRef, nqn string) {
 	p.probe.RefreshListeners(nqn)
 }
 
-// ensureHosts (cnagent.md CN33) makes the allowed hosts of subsystem nqn those
-// of want: a missing host is added at once; an extra one is removed only once
-// every gate of the subsystem is idle (a pending row otherwise), since a
-// removal pauses the subsystem for the IO of its namespaces. A removal's wait
-// for its controllers counts from *begin, the pass's first removal, so that
-// the pass's removals together wait InCallPollBound in the call at most; a
-// removal whose controllers outlive it is handed to a waiter, and its row
-// reads pending while the waiter runs, in this pass and the next ones.
+// ensureHosts (cnagent.md CN33) makes the allowed hosts of subsystem nqn
+// those of want: a missing host is added at once; an extra one is removed
+// only once every gate of the subsystem is idle (a pending row otherwise). A
+// removal's wait for its controllers counts from *begin, the pass's first
+// removal, so that the pass's removals together wait InCallPollBound in the
+// call at most; a removal whose controllers outlive it is handed to a waiter,
+// and its row reads pending while the waiter runs, in this pass and the next
+// ones.
 func (p *pass) ensureHosts(row rowRef, nqn string, want []string,
 	begin *time.Time) {
 	sub, known := p.probe.Subsystem(nqn)

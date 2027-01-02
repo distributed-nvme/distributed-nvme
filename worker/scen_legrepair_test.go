@@ -243,8 +243,8 @@ func TestScenLegRepairAbortedWhenTheBadLegReturns(t *testing.T) {
 
 // TestScenLegRepairAbortsANewLegWhoseDnDiesWhileNotReady pins the side
 // clock of the try-to-abort (AR8): the new leg's DN stops while the new
-// leg's side is not ready, so the side's health epoch is set while the leg, neither connected
-// nor probed, has none; once that epoch is side_unhealthy old the worker
+// leg's side is not ready, so the side's health epoch is set while the leg,
+// not attached, has none; once that epoch is side_unhealthy old the worker
 // tries to abort the repair, the primary confirms, and the drive step
 // cancels it, giving the side back. The leg, still bad, gets a second repair
 // on the other DN outside the group, in the cancel's own transaction, whose

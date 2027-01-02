@@ -194,9 +194,9 @@ func (c *stdCluster) nextSpId(t *testing.T) uint64 {
 	return model.SpNextId(c.load(t).Conf)
 }
 
-// sideOf finds a side of the pool by its id, in a slice's group or a clone's
-// clone meta group (poolGrps), or as the side of a repair's new leg: its leg
-// and the side; ok is false when the pool holds no such side.
+// sideOf finds a side of the pool by its id, in a slice's meta or data group
+// (poolGrps), or as the side of a repair's new leg: its leg and the side; ok
+// is false when the pool holds no such side.
 func (c *stdCluster) sideOf(t *testing.T, sideId uint64) (*pb.Leg, *pb.Side, bool) {
 	t.Helper()
 	state := c.load(t)

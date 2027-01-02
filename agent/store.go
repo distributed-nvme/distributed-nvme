@@ -113,8 +113,8 @@ func (s *Store) ReadInstance(
 }
 
 // SaveInstance saves instance, which ReadInstance returned, in the store
-// file name; an empty one saves nothing. It runs once the start's first
-// complete converge has ended (SH33).
+// file name; an empty one saves nothing. It runs once the first complete
+// converge under that instance has ended (SH33).
 func (s *Store) SaveInstance(ctx context.Context, name, instance string) error {
 	if instance == "" {
 		return nil
@@ -485,11 +485,13 @@ func (s *Store) Test(ctx context.Context, path string, size int) error {
 }
 
 // Remove deletes store files (rm -f: a file already gone is no error). No
-// store file is kept as a record of what is left to remove: the sweep finds
-// an object's resources by name (SH7), so an object's request and chunk files
-// go the moment its pointer leaves its parent's list, before any of its
+// store file is kept as a record of what is left to remove (SH7). On a cn the
+// sweep finds an object's resources by name, so an object's request and chunk
+// files go the moment its pointer leaves its parent's list, before any of its
 // resources is removed, and a crash in between is nothing worse than a
-// startup sweep.
+// startup sweep. On a dn a side's file goes last, once its leg subsystem and
+// its lvol are gone, so a removal that failed stays owed in the held side
+// (DN32).
 func (s *Store) Remove(ctx context.Context, paths ...string) error {
 	if len(paths) == 0 {
 		return nil

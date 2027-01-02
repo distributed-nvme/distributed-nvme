@@ -67,12 +67,12 @@ func newLegsWorldFrom(t *testing.T, legSrc string, term uint64,
 	return w
 }
 
-// legNqn is a leg's subsystem NQN.
+// legsNqn is a leg's subsystem NQN.
 func legsNqn(id uint64) string {
 	return common.NewNameFmt("").LegNqn(testCluster, testSp, id)
 }
 
-// hostOf is the harness cntlr's host NQN of term.
+// legsHost is the harness cntlr's host NQN of term.
 func legsHost(term uint64) string {
 	return common.NewNameFmt("").CntlrHostNqn(testCluster, testSp, testCntlr,
 		term)
@@ -145,8 +145,8 @@ func (w *legsWorld) legsPass() *pass {
 	return p
 }
 
-// slice is the pass's build of the harness's slice, as buildSlices makes
-// it.
+// legsSlice is the pass's build of the harness's slice, as buildSlices
+// makes it.
 func legsSlice(p *pass) *sliceBuild {
 	slice := sliceOf(p.req, testSlice)
 	b := &sliceBuild{id: testSlice, slice: slice, groups: groupsOf(slice)}
