@@ -837,7 +837,13 @@ show (`architecture.md`, Subsystems, namespaces); a disabled disk node and a
 disabled controller node each proven by a refusal; the deletes; and an ext4
 file system's fstrim, which frees the files' whole clusters where the stripe
 unit is at least the cluster (below it, as at 32 slices, what it frees is
-logged), and frees none of a volume with a snapshot below it.
+logged), and frees none of a volume with a snapshot below it. The pool's data
+in use is read from `sp inspect` after each step, from a reply whose
+observation of the primary was made entirely after the step: the second new
+observation since the first reply, no converge of the cntlr running
+(`dnagent.md` SH28 to SH30), as the primary reports what its agent last read,
+about a check round before, and longer while a converge of the cntlr holds
+its reads off (`dnv-worker.md` HL7).
 
 **copy** proves the four RPC groups that move bytes — transfer, clone,
 migration and repair — each judged by the typed rows of the pool's primary,
@@ -1211,8 +1217,14 @@ name no report, space, row, group or "more" row of the pool, but one a stage
 left on purpose and names in `STATUS_ALLOW`, every page of the read taken;
 and the primary's typed rows must read every slice's store OK with its typed
 fields, and every mirror running at the pool's term with its lease held, no
-resync, as many slots as legs and every slot healthy with no fill, waited for
-while a fill or a resync still runs. The check's own proof runs at every
+resync, as many slots as legs and every slot healthy with no fill. Both are
+read once the pool is settled, which the check waits for first: the primary
+reporting the pool's revision, no converge of the cntlr or of its controller
+node running, and no fill or resync running. A case's last step can leave
+the primary converging for seconds at 32 slices, while no check round reads
+it (`dnagent.md` SH29, SH30; `dnv-worker.md` HL7), and an observation older
+than the status read's bound is a report row (`architecture.md`, Clusters,
+GetClusterStatus). The check's own proof runs at every
 preflight on saved samples. Then it proves that a pool deletes back to
 nothing: only setup's subsystem, namespace and thin device may remain before
 it; the hosts let go first, host0's controllers of the suite's host NQN

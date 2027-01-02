@@ -3904,7 +3904,10 @@ How to confirm: `dnvctl sp get` shows the pool's
 number of entries of `sp_conf.slice_id_list`. `dnvctl sp inspect` shows,
 for each slice under `space.slice_list`, the store's bytes in use,
 `used_data_bytes`; read it before and after an `fstrim`, a few seconds
-apart, as the primary's report lags the trim.
+apart, as the primary's report lags the trim: the reply's
+`obs_stamp.obs_time` is when the primary's agent read the stores, about once
+every `cntlr_interval` of the cluster's health checks, so wait until it has
+changed twice since the trim ended.
 
 Safe steps: for a pool whose hosts count on discards, use at most four
 slices with the default stripe unit and store cluster, or name both as
@@ -3931,13 +3934,15 @@ When to stop: the pool's space in use stays the same a minute after an
 equals its store cluster: ask for help.
 
 Tested: the end-to-end suite's ops case, stage 10, makes an ext4 file system on a
-volume, writes and removes files and runs `fstrim`: the pool's bytes in use
-drop by the files' whole store clusters, and a volume with a snapshot below
-it frees none. Its setup checks that a pool that names no stripe unit
-stores the narrowed one, whose product with the slice count is within the
-bound. The lab's `discard` case checks the store's discard on one slice and
-on four. No test runs a pool whose stripe unit is below its store cluster
-under `fstrim`.
+volume, writes and removes files and runs `fstrim`, reading the pool's
+bytes in use after each step as above: they drop by the files' whole store
+clusters, and a volume with a snapshot below it frees none. At thirty-two
+slices, where the stripe unit is below the store cluster, it logs what
+`fstrim` frees, which depends on where the file system put the files, and
+checks that it frees none under a snapshot. Its setup checks that a pool that names
+no stripe unit stores the narrowed one, whose product with the slice count
+is within the bound. The lab's `discard` case checks the store's discard on
+one slice and on four.
 
 ## A copy's speed
 

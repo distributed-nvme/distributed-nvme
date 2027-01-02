@@ -1572,12 +1572,13 @@ ops_delete_tds() {
 #
 # A host's fstrim (lab.discard): host0 makes an ext4 file system on a volume
 # of its own, writes OPS_TRIM_FILES files of OPS_TRIM_MIB MiB, removes them
-# and runs fstrim; the pool's used bytes, read from `sp inspect`, grow by the
-# files and then drop: a discard frees a slice store's cluster where it
-# covers the cluster whole on its slice, asserted where the stripe unit is
-# at least the cluster and logged where it is below. Then the files again,
-# a snapshot of the volume, the files removed and fstrim: a discard on a
-# volume with a snapshot below it frees no cluster.
+# and runs fstrim; the pool's used bytes, read from `sp inspect` after each
+# step from an observation made after it, grow by the files and then drop: a
+# discard frees a slice store's cluster where it covers the cluster whole on
+# its slice, asserted where the stripe unit is at least the cluster and
+# logged where it is below. Then the files again, a snapshot of the volume,
+# the files removed and fstrim: a discard on a volume with a snapshot below
+# it frees no cluster.
 TD_TRIM=s3
 TD_TRIM_SNAP=s4
 # A namespace index is 1 to common.MaxNsCntPerSs (architecture.md,
@@ -1598,9 +1599,9 @@ ops_trim() {
 	printf '%s' "$out"
 }
 
-# ops_used_at_least / ops_used_at_most poll `sp inspect` for the pool's
-# data bytes in use, every slice read from the primary's report; the
-# reading stays in OPS_USED.
+# ops_used_read reads `sp inspect` once. It is true when the primary's report
+# reads every slice; the pool's data bytes in use are then in OPS_USED and
+# the reply in CTL_OUT.
 OPS_USED=""
 ops_used_read() {
 	ctl_try sp inspect || return 1
@@ -1610,12 +1611,64 @@ ops_used_read() {
 	'' | *[!0-9]*) return 1 ;;
 	esac
 }
-ops_used_at_least() { ops_used_read && [ "$OPS_USED" -ge "$1" ]; }
-ops_used_at_most() { ops_used_read && [ "$OPS_USED" -le "$1" ]; }
+
+# ops_used_fresh <label> puts into OPS_USED a reading of the pool's data bytes
+# in use that was made after the caller's last step, and logs it with each
+# slice's share in MiB.
+#
+# `sp inspect` answers from the primary's latest observation, which the cn
+# agent reads about once per check round (cntlr_interval, which every cluster
+# of the suite stores as common.DefaultHealthCheckInterval), and not at all
+# while a converge of the cntlr runs, so a reading taken right after a step
+# can still show the pool before it. The stamp the reply carries tells them
+# apart, as freshRule (integtest/cnagentctl/fresh.go) does: an observation's
+# obs_time is when its reading ended, one read or converge of a cntlr runs at
+# a time, and a converge takes its locks only once a read has ended
+# (dnagent.md SH28 to SH30). So the first observation newer than the one the
+# first reply carries may have begun before the step, and one newer than that
+# was made after it. The helper takes the first reply that carries the second
+# new observation since its first reply, while no converge of the cntlr runs
+# (converge_start unset); a reply of another primary or of a restarted agent
+# starts the count again. It costs about two rounds. A discard or a write that
+# has returned to the host is counted in the store already: a cluster is taken
+# before its write goes down, and a discard that frees a cluster completes
+# after the free.
+OPS_FRESH_WHO=""
+OPS_FRESH_SEEN=""
+OPS_FRESH_NEW=0
+ops_used_fresh() { # <label>
+	OPS_FRESH_WHO=""
+	OPS_FRESH_SEEN=""
+	OPS_FRESH_NEW=0
+	wait_until "$WAIT_PROVISION" \
+		"sp inspect to read every slice from an observation made after the step ($1)" \
+		ops_used_fresh_try
+	log "  pool data in use $1: $OPS_USED bytes (observation of" \
+		"$(jq_of "$CTL_OUT" '.obs_stamp.obs_time'); MiB a slice:" \
+		"$(jq_of "$CTL_OUT" '[.space.slice_list[] | (.used_data_bytes // "0" | tonumber) / 1048576 | floor] | join(",")'))"
+}
+ops_used_fresh_try() {
+	local who t
+	ops_used_read || return 1
+	who=$(jq_of "$CTL_OUT" '"\(.primary_cntlr_id) \(.obs_stamp.agent_start_time)"')
+	t=$(jq_of "$CTL_OUT" '.obs_stamp.obs_time // ""')
+	if [ "$who" != "$OPS_FRESH_WHO" ]; then
+		OPS_FRESH_WHO=$who
+		OPS_FRESH_SEEN=$t
+		OPS_FRESH_NEW=0
+		return 1
+	fi
+	if [ -n "$t" ] && [ "$t" != "$OPS_FRESH_SEEN" ]; then
+		OPS_FRESH_SEEN=$t
+		OPS_FRESH_NEW=$((OPS_FRESH_NEW + 1))
+	fi
+	[ "$OPS_FRESH_NEW" -ge 2 ] &&
+		[ -z "$(jq_of "$CTL_OUT" '.obs_stamp.converge_start // ""')" ]
+}
 
 ops_fstrim() {
 	stage 10 "fstrim on ext4 frees the files' clusters, and frees none with a snapshot below the volume"
-	local bytes tdid nsid out used0 used1 used2 used3 used4 files cl unit want
+	local bytes tdid nsid out used0 usedm used1 used2 usedr used3 used4 files cl unit
 	sp_refresh
 	sp_read_roles
 	cl=$(sp_field '.sp_conf.bdev_conf.store_conf.cluster_size')
@@ -1634,55 +1687,73 @@ ops_fstrim() {
 	host_wait_ana 0 "$SS0" "$PRIMARY_TRADDR" "$UUID_TRIM" optimized
 	wait_dev 0 "$UUID_TRIM"
 
-	wait_until "$WAIT_PROVISION" "sp inspect to read every slice" ops_used_at_least 0
+	# Every reading below is a fresh one (ops_used_fresh), and every bound is
+	# asserted on it. A thin volume takes no cluster before its first write,
+	# and the files' bytes are random, so after each fill the pool holds at
+	# least the files' bytes over used0, whatever the layout: each cluster
+	# maps as many bytes of the volume as it holds.
+	ops_used_fresh "before the file system"
 	used0=$OPS_USED
 	out=$(ops_trim trim_mkfs "$UUID_TRIM")
 	case "$out" in
 	trim=mounted*) ;;
 	*) die "host0: ext4 was not made and mounted on $TD_TRIM: $out" ;;
 	esac
+	ops_used_fresh "with the file system"
+	usedm=$OPS_USED
+	assert_ge "$usedm" "$used0" "mkfs, with no discard, freed no cluster"
 	out=$(ops_trim trim_fill "$OPS_TRIM_FILES" "$OPS_TRIM_MIB")
 	assert_eq "$out" "trim=filled bytes=$files" "host0: the files written and synced"
-	wait_until "$WAIT_PROVISION" "sp inspect to show the files' $files bytes in use over the $used0 before" \
-		ops_used_at_least "$((used0 + files))"
+	ops_used_fresh "with the files"
 	used1=$OPS_USED
+	assert_ge "$used1" "$usedm" "the files' writes freed no cluster"
+	assert_ge "$used1" "$((used0 + files))" \
+		"the pool's data in use with the files: the files' $files bytes over the $used0 before the file system"
 	out=$(ops_trim trim_unfill)
 	case "$out" in
 	trim=trimmed*) ;;
 	*) die "host0: fstrim did not run: $out" ;;
 	esac
 	log "  host0: the files removed, $out"
+	ops_used_fresh "after fstrim"
+	used2=$OPS_USED
+	# Where the stripe unit is at least the cluster, a file's extent holds
+	# its clusters whole on their slices but at its two ends, so fstrim frees
+	# them all but those. Where it is below, a cluster of a slice maps units
+	# spread over slice_cnt x cluster bytes of the volume, and fstrim frees
+	# only the clusters whose units all lie in one free extent of the file
+	# system: how many depends on where ext4 put the files, so the drop is
+	# logged, and only bounded by what the pool held with the files.
 	if [ "$unit" -ge "$cl" ]; then
-		want=$((used1 - files + 2 * OPS_TRIM_FILES * cl))
-		wait_until "$WAIT_PROVISION" \
-			"sp inspect to show the files' clusters freed: at most $want bytes in use, from $used1" \
-			ops_used_at_most "$want"
-		used2=$OPS_USED
+		assert_le "$used2" "$((used1 - files + 2 * OPS_TRIM_FILES * cl))" \
+			"fstrim freed the files' clusters, all but two a file"
 	else
-		wait_until "$WAIT_PROVISION" "sp inspect to read every slice" ops_used_at_least 0
-		used2=$OPS_USED
+		assert_le "$used2" "$used1" "fstrim took no cluster"
 		log "  the stripe unit ($unit) is below the cluster ($cl): the drop is logged, not asserted"
 	fi
-	log "  pool data in use: $used0 before the file system, $used1 with the files," \
-		"$used2 after fstrim: $((used1 - used2)) bytes freed of the files' $files"
+	log "  pool data in use: $used0 before the file system, $usedm with it," \
+		"$used1 with the files, $used2 after fstrim: $((used1 - used2)) bytes freed of the files' $files"
 
 	# The same with a snapshot below the volume, whose discard frees nothing.
-	# The files again take what the first fstrim freed: their bytes where
-	# the stripe unit is at least the cluster; where it is below, the
-	# clusters the first files took may all still be held, and the pool's
-	# use is back to what it was with the files.
+	# The files again take clusters and free none: no fewer than after
+	# fstrim, at least their bytes over used0, and, where the stripe unit is
+	# at least the cluster, the clusters the first fstrim freed, all but two a
+	# file. Where it is below, they may land in clusters that fstrim left,
+	# which only the first two bounds cover.
 	out=$(ops_trim trim_fill "$OPS_TRIM_FILES" "$OPS_TRIM_MIB")
 	assert_eq "$out" "trim=filled bytes=$files" "host0: the files written again"
+	ops_used_fresh "with the files again"
+	usedr=$OPS_USED
+	assert_ge "$usedr" "$used2" "the files written again freed no cluster"
+	assert_ge "$usedr" "$((used0 + files))" \
+		"the pool's data in use with the files again: the files' $files bytes over the $used0 before the file system"
 	if [ "$unit" -ge "$cl" ]; then
-		want=$((used2 + files - 2 * OPS_TRIM_FILES * cl))
-	else
-		want=$((used1 - 2 * OPS_TRIM_FILES * cl))
+		assert_ge "$usedr" "$((used2 + files - 2 * OPS_TRIM_FILES * cl))" \
+			"the files written again took the clusters fstrim freed, all but two a file"
 	fi
-	wait_until "$WAIT_PROVISION" "sp inspect to show the files in use again: at least $want bytes" \
-		ops_used_at_least "$want"
 	ctl_ok td create --name "$TD_TRIM_SNAP" --ori "$TD_TRIM" --size 0
 	wait_until "$WAIT_PROVISION" "$TD_TRIM_SNAP to report created" td_created "$TD_TRIM_SNAP"
-	wait_until "$WAIT_PROVISION" "sp inspect to read every slice" ops_used_at_least 0
+	ops_used_fresh "with $TD_TRIM_SNAP below $TD_TRIM"
 	used3=$OPS_USED
 	out=$(ops_trim trim_unfill)
 	case "$out" in
@@ -1690,13 +1761,12 @@ ops_fstrim() {
 	*) die "host0: fstrim did not run over the snapshot: $out" ;;
 	esac
 	log "  host0: the files removed over the snapshot, $out"
-	wait_until "$WAIT_PROVISION" "sp inspect to read every slice" ops_used_at_least 0
-	sleep 5
-	wait_until "$WAIT_PROVISION" "sp inspect to read every slice" ops_used_at_least 0
+	ops_used_fresh "after fstrim over $TD_TRIM_SNAP"
 	used4=$OPS_USED
 	assert_ge "$used4" "$used3" \
 		"a discard on a volume with a snapshot below it freed no cluster ($used3 bytes in use before, $used4 after)"
-	log "  with $TD_TRIM_SNAP below $TD_TRIM: $used3 bytes in use before fstrim, $used4 after"
+	log "  with $TD_TRIM_SNAP below $TD_TRIM: $usedr bytes in use with the files again," \
+		"$used3 with the snapshot, $used4 after fstrim"
 
 	out=$(ops_trim trim_umount)
 	assert_eq "$out" trim=unmounted "host0: the file system unmounted"

@@ -5150,9 +5150,12 @@ case_finish() {
 # The primary's typed rows: every slice's store row OK with its typed
 # fields, every group's mirror running at the pool's term with its lease
 # held, no resync, every slot of a leg healthy with no fill, as many slots
-# as the group has legs. A mirror that still copies is waited for first,
-# with a bound, as a case can end while a mirror fills a leg.
-STATUS_MIRROR_WAIT=600
+# as the group has legs. Both are read once the pool is settled, which is
+# waited for first, with a bound (status_pool_settled): the primary's report
+# of the pool's revision with no converge running, as a case can end while
+# the primary still converges its last step, and no mirror copying, as a case
+# can end while a mirror fills a leg.
+STATUS_SETTLE_WAIT=600
 STATUS_PAGE_MAX=8
 STATUS_ALLOW=""
 STATUS_FAULT_KINDS='STATUS_KIND_REPORT STATUS_KIND_SPACE STATUS_KIND_ROW STATUS_KIND_GROUP STATUS_KIND_MORE'
@@ -5237,24 +5240,46 @@ status_check_samples() {
 		"unhealthy and stale mirror while they pass a whole one"
 }
 
-# status_mirrors_idle is true once no mirror of the pool on the primary runs
-# a fill or a resync, read from one `cntlr inspect`; STATUS_INSPECT keeps
-# the winning reply.
+# status_pool_settled is true once the primary's report is of the pool as the
+# case left it and no mirror of the pool on the primary runs a fill or a
+# resync, read from one `cntlr inspect`; STATUS_INSPECT keeps the winning
+# reply. The report is of the pool as the case left it once its
+# applied_revision is at or past the pool's SpRev, which `sp get` reads again
+# at every poll (as rep_report_current (lib.sh) does), and no converge of the
+# cntlr, nor of its controller node (`cn inspect`), runs: obs_stamp's
+# converge_start unset on both. A case's last step can leave the primary
+# converging it, as a delete does for seconds at 32 slices, and no read of
+# the cntlr runs while either converges (dnagent.md SH29, SH30): a status read
+# can then find the primary's observation older than
+# common.ObsMaxAgeIntervals of the cntlr interval and name a REPORT row for it.
 STATUS_INSPECT=""
-STATUS_MIRROR_LAST=""
-status_mirrors_idle() { # <cntlr id>
-	local sig
+STATUS_SETTLED_LAST=""
+status_pool_settled() { # <cntlr id>
+	local pool rev conv node copying sig
+	ctl_try sp get || return 1
+	pool=$(jq_of "$CTL_OUT" '.sp_rev.revision')
+	ctl_try cn inspect --addr "$PRIMARY_ADDR" || return 1
+	node=$(jq_of "$CTL_OUT" '.obs_stamp.converge_start // ""')
 	ctl_try cntlr inspect --id "$1" || return 1
-	sig=$(jq_of "$CTL_OUT" '[(.cntlr_info.grp_id_to_mirror_info // {}) | to_entries[]
+	rev=$(jq_of "$CTL_OUT" '.applied_revision // "0"')
+	conv=$(jq_of "$CTL_OUT" '.obs_stamp.converge_start // ""')
+	copying=$(jq_of "$CTL_OUT" '[(.cntlr_info.grp_id_to_mirror_info // {}) | to_entries[]
 		| select((.value.resync.active // false)
 		         or ([.value.slot_list[]? | select(.fill != null)] | length) > 0)
 		| "group \(.key)"] | join(", ")')
-	if [ "$sig" != "$STATUS_MIRROR_LAST" ]; then
-		STATUS_MIRROR_LAST=$sig
-		log "  mirrors still copying on cntlr $1: ${sig:-none}"
+	sig="applied_revision $rev, the pool's revision $pool; converge of the cntlr running since: ${conv:-none}, of its node: ${node:-none}; mirrors still copying: ${copying:-none}"
+	if [ "$sig" != "$STATUS_SETTLED_LAST" ]; then
+		STATUS_SETTLED_LAST=$sig
+		log "  cntlr $1: $sig"
 	fi
 	STATUS_INSPECT=$CTL_OUT
-	[ -z "$sig" ]
+	case "$pool" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	case "$rev" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	[ "$rev" -ge "$pool" ] && [ -z "$conv" ] && [ -z "$node" ] && [ -z "$copying" ]
 }
 
 case_status_check() {
@@ -5268,10 +5293,10 @@ case_status_check() {
 	[ "${#grps[@]}" -gt 0 ] || die "sp get lists no group of $SP"
 	term=$(sp_field '[.cntlr_list[] | select(.primary) | .primary_revision] | first')
 
-	STATUS_MIRROR_LAST=""
-	wait_until "$STATUS_MIRROR_WAIT" \
-		"the primary's mirrors, cntlr $PRIMARY_CNTLR_ID, to run no fill and no resync" \
-		status_mirrors_idle "$PRIMARY_CNTLR_ID"
+	STATUS_SETTLED_LAST=""
+	wait_until "$STATUS_SETTLE_WAIT" \
+		"the primary, cntlr $PRIMARY_CNTLR_ID, to report the pool's revision with no converge running and its mirrors to run no fill and no resync" \
+		status_pool_settled "$PRIMARY_CNTLR_ID"
 
 	# Every page of the status read, its rows taken together.
 	all='{"row_list":[]}'

@@ -3151,8 +3151,10 @@ design:
   accepted. Procedure written, [stripes and
   discards](operations.md#stripes-and-discards). The end-to-end suite's
   `ops` case runs `fstrim` on ext4 and sees the files' whole store
-  clusters freed, and none under a snapshot; the lab's `discard` case
-  checks the store's discard on one slice and on four.
+  clusters freed where the stripe unit equals the store cluster, and none
+  under a snapshot; at thirty-two slices, where the unit is below it, it
+  logs what `fstrim` frees. The lab's `discard` case checks the store's
+  discard on one slice and on four.
 - **Space that dnv frees comes back to the pool, and to a disk only where
   the disk takes a discard.** A host's discard of whole store clusters
   gives them back to the slice's store at once, and the store passes the
